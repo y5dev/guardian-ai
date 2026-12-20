@@ -453,10 +453,16 @@ mod tests {
     #[test]
     fn every_subject_constant_has_a_label() {
         let src = include_str!("../../shared-types/rust/src/lib.rs");
+        // Объявление — до `;` (rustfmt может перенести значение на следующую строку); значение обязано извлечься.
         let names: Vec<&str> = src
-            .lines()
-            .filter(|l| l.starts_with("pub const SUBJECT_"))
-            .filter_map(|l| l.split('"').nth(1))
+            .split("pub const SUBJECT_")
+            .skip(1)
+            .map(|decl| {
+                let decl = decl.split(';').next().unwrap();
+                decl.split('"')
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("значение константы SUBJECT_{decl} не извлеклось"))
+            })
             .collect();
         assert!(names.len() >= 11, "константы subject не найдены");
         for n in names {
