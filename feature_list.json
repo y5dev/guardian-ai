@@ -37,7 +37,7 @@
       "depends_on": ["F002"],
       "status": "not_started",
       "evidence": "",
-      "notes": "T-0008 (PR по issue #13): модуль чтения Defender agent/src/defender.rs, юнит-тесты на фикстурах; брандмауэр и SmartScreen — отдельные тикеты, статус не меняется. T-0068 (issue #92): защита от подделки (IsTamperProtected, правило DEF-005), безопасность COM процесса задаётся один раз в agent/src/com.rs."
+      "notes": "T-0008 (PR по issue #13): модуль чтения Defender agent/src/defender.rs, юнит-тесты на фикстурах; брандмауэр и SmartScreen — отдельные тикеты, статус не меняется."
     },
     {
       "id": "F004",

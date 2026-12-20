@@ -4,10 +4,10 @@
 //! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `defender`.
 // data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
-    SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
-    SUBJECT_DEFENDER_TAMPER_OFF,
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
+    SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
 };
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
@@ -142,18 +142,20 @@ fn event(
     now: &str,
     id: String,
 ) -> Result<SecurityEvent, Error> {
-    let subject = subject
-        .map(|n| Subject::new(n.to_owned(), None, None))
-        .transpose()?;
-    SecurityEvent::new(
-        SchemaVersion::V10,
+    let subject = subject.map(|n| RawSubject {
+        name: n.to_owned(),
+        publisher: None,
+        path: None,
+    });
+    // `anonymized: true` ставит только `anonymize::event`; subject — наша константа, путей и имён нет.
+    anonymize::event(
         id,
         now.to_owned(),
         kind,
         Component::Defender,
         sev,
         subject,
-        true, // в событии нет путей и имён — обезличивать нечего
+        &Identity::default(),
     )
 }
 
