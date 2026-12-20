@@ -34,6 +34,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     UNICODE_STRING, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
@@ -178,7 +179,7 @@ fn pick_user(
 ) -> Result<String, &'static str> {
     const MISMATCH: &str = "ipc: console user: name mismatch";
     let same =
-        |n: &str, want: &Option<String>| want.as_deref().is_some_and(|w| n.eq_ignore_ascii_case(w));
+        |n: &str, want: &Option<String>| want.as_deref().is_some_and(|w| same_account_name(n, w));
     match sids.len() {
         0 => return Err("ipc: console user: no loaded profile"),
         1 => {
@@ -199,6 +200,16 @@ fn pick_user(
         (Some(s), None) => Ok(s),
         _ => Err("ipc: console user: ambiguous"),
     }
+}
+
+/// Имена учётных записей равны так, как их сравнивает Windows: ordinal без учёта регистра по таблице верхнего регистра
+/// ОС — для любых букв, не только латиницы (WTS отдаёт имя, как его набрали при входе, LSA — как оно хранится).
+fn same_account_name(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+    let (Ok(na), Ok(nb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    unsafe { CompareStringOrdinal(a.as_ptr(), na, b.as_ptr(), nb, 1) == CSTR_EQUAL }
 }
 
 /// SID учётных записей пользователей с загруженным профилем (разделы `HKEY_USERS`, без `…_Classes`).
@@ -850,7 +861,7 @@ pub fn request(
     let hello = c.recv()?;
     let hello = parse_ipc_hello(std::str::from_utf8(&hello).map_err(bad)?).map_err(bad)?;
     let req = IpcRequest::new(
-        SchemaVersion::V10,
+        SchemaVersion::V20,
         hello.token().to_owned(),
         hello.snapshot_id().to_owned(),
         command,
@@ -1186,6 +1197,35 @@ mod tests {
             pick_user(v(&["S-1-5-21-1-2-3-1001"]), none, names),
             Err("ipc: console user: name mismatch")
         );
+        // Кириллица и другой регистр: WTS — как набрали при входе, LSA — как хранится.
+        let cyr = |s: &str| (s == "S-1-5-21-1-2-3-1003").then(|| r"PC\Юрий".to_owned());
+        for typed in [r"pc\юрий", r"PC\ЮРИЙ", r"Pc\юРиЙ"] {
+            assert_eq!(
+                pick_user(v(&["S-1-5-21-1-2-3-1003"]), || Some(typed.to_owned()), cyr).as_deref(),
+                Ok("S-1-5-21-1-2-3-1003"),
+                "{typed}"
+            );
+            assert_eq!(
+                pick_user(
+                    v(&["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1003"]),
+                    || Some(typed.to_owned()),
+                    |s| cyr(s).or_else(|| names(s))
+                )
+                .as_deref(),
+                Ok("S-1-5-21-1-2-3-1003"),
+                "{typed}"
+            );
+        }
+        // Другое имя кириллицей — по-прежнему отказ.
+        assert_eq!(
+            pick_user(
+                v(&["S-1-5-21-1-2-3-1003"]),
+                || Some(r"PC\юля".to_owned()),
+                cyr
+            ),
+            Err("ipc: console user: name mismatch")
+        );
+        assert!(same_account_name("ÉLODIE", "élodie") && !same_account_name("юрий", "юри"));
         // Несколько — по имени пользователя сессии.
         assert_eq!(
             pick_user(v(&["S-1-5-21-1-2-3-1001", "S-1-12-1-5-6-7-8"]), bob, names).as_deref(),
@@ -1337,7 +1377,7 @@ mod tests {
         let c2 = Conn::open(&n, me).unwrap();
         c2.recv().unwrap();
         let replay = IpcRequest::new(
-            SchemaVersion::V10,
+            SchemaVersion::V20,
             h1.token().into(),
             h1.snapshot_id().into(),
             IpcCommand::ServiceStatus,

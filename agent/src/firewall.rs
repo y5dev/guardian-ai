@@ -2,15 +2,13 @@
 //! `MSFT_NetFirewallProfile` (`ROOT\StandardCimv2`) через COM — без PowerShell и сторонних процессов. Правила и
 //! профили не создаются и не меняются. Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом
 //! `firewall`. Читается действующее состояние (контекст WMI `PolicyStore = ActiveStore`, т. е. с учётом групповой
-//! политики), а не `PersistentStore`. «Неизвестно» не равно «исправно»: оно даёт событие с subject `check_failed`.
+//! политики), а не `PersistentStore`. «Неизвестно» не равно «исправно»: оно даёт событие kind `check_failed`.
 //! Строки из WMI недоверенные: используются только для выбора профиля, в события не попадают.
 
 // data-inventory: DI-002 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
-use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
-};
+use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -137,17 +135,23 @@ impl FirewallStatus {
         found
             .into_iter()
             .map(|(profile, sev)| {
-                let label = profile.map_or(SUBJECT_CHECK_FAILED, Profile::label);
-                let subject = Some(RawSubject {
-                    name: label.to_owned(),
-                    publisher: None,
-                    path: None,
-                });
+                // Профиль не определён — сбой проверки (kind `check_failed`, без subject), а не «исправно».
+                let (kind, subject) = match profile {
+                    Some(p) => (
+                        EventKind::ProtectionStateChanged,
+                        Some(RawSubject {
+                            name: p.label().to_owned(),
+                            publisher: None,
+                            path: None,
+                        }),
+                    ),
+                    None => (EventKind::CheckFailed, None),
+                };
                 // `anonymized: true` ставит только `anonymize::event`; имя профиля — наша константа.
                 anonymize::event(
                     new_id(),
                     now.to_owned(),
-                    EventKind::ProtectionStateChanged,
+                    kind,
                     Component::Firewall,
                     sev,
                     subject,
@@ -241,6 +245,9 @@ mod tests {
         ]
     }
 
+    /// Условная метка сбоя проверки в тестах (у такого события kind `check_failed` и нет subject).
+    const CHECK_FAILED: &str = "<check_failed>";
+
     fn events(s: &FirewallStatus) -> Vec<(Severity, Option<String>)> {
         let mut n = 0u32;
         s.to_events(NOW, || {
@@ -249,7 +256,14 @@ mod tests {
         })
         .expect("события проходят схему")
         .iter()
-        .map(|e| (e.severity(), e.subject().map(|s| s.name().to_owned())))
+        .map(|e| {
+            let label = if e.kind() == EventKind::CheckFailed {
+                Some(CHECK_FAILED.to_owned())
+            } else {
+                e.subject().map(|s| s.name().to_owned())
+            };
+            (e.severity(), label)
+        })
         .collect()
     }
 
@@ -291,7 +305,7 @@ mod tests {
 
     #[test]
     fn unknown_is_reported_as_check_failed_not_healthy() {
-        let failed = [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))];
+        let failed = [(Severity::Info, Some(CHECK_FAILED.to_owned()))];
         assert_eq!(events(&classify(&[])), failed);
         // Enabled = 2 («не задано») у одного профиля при здоровых остальных.
         let mut r = healthy();
@@ -312,7 +326,7 @@ mod tests {
         let r = [row("Public\u{202e}evil", 0, 2), row("\u{0}", 0, 2)];
         assert_eq!(
             events(&classify(&r)),
-            [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))]
+            [(Severity::Info, Some(CHECK_FAILED.to_owned()))]
         );
         // Подделка вместе с настоящим профилем не заменяет его.
         let mut h = healthy();
@@ -325,7 +339,7 @@ mod tests {
         for u in [Unavailable::AccessDenied, Unavailable::Failed] {
             assert_eq!(
                 events(&FirewallStatus::Unavailable(u)),
-                [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))]
+                [(Severity::Info, Some(CHECK_FAILED.to_owned()))]
             );
         }
     }
