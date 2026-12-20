@@ -1,18 +1,33 @@
 // Проверки УГ-18 по конфигу без линковки tauri (на Windows тестовый exe с tauri требует manifest).
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 #[test]
-fn csp_is_strict() {
+fn csp_is_exact() {
     let conf = include_str!("../tauri.conf.json");
-    let csp = conf.split("\"csp\"").nth(1).expect("csp задан");
-    assert!(csp.contains("default-src 'self'"));
-    assert!(!csp.contains("unsafe-"));
-    assert!(!csp.contains("http://*") && !csp.contains("https:") && !csp.contains(" *"));
+    assert!(conf.contains(&format!("\"csp\": \"{CSP}\"")));
+    assert!(!conf.contains("dangerousDisableAssetCspModification"));
+    assert!(conf.contains("embedBootstrapper"));
+    assert!(!conf.contains("downloadBootstrapper") && !conf.contains("fixedRuntime"));
 }
 
 #[test]
-fn no_risky_capabilities_or_devtools() {
+fn no_risky_capabilities_plugins_or_devtools() {
     let caps = include_str!("../capabilities/default.json");
-    for bad in ["shell", "fs:", "http:", "opener", "core:default"] {
+    assert!(caps.contains("\"windows\": [\"main\"]"));
+    for bad in [
+        "shell",
+        "fs:",
+        "http:",
+        "opener",
+        "process",
+        "updater",
+        "core:default",
+        "remote",
+    ] {
         assert!(!caps.contains(bad), "capability {bad}");
     }
-    assert!(!include_str!("../Cargo.toml").contains("devtools"));
+    let manifest = include_str!("../Cargo.toml");
+    for bad in ["devtools", "tauri-plugin"] {
+        assert!(!manifest.contains(bad), "{bad}");
+    }
 }

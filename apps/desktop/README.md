@@ -7,9 +7,9 @@ Tauri v2 + React/TypeScript (Vite). UI, уведомления, показ ре�
 ## Безопасность WebView (УГ-18)
 
 - Строгая CSP в `src-tauri/tauri.conf.json`: `default-src 'self'`, без `unsafe-*` и удалённых источников.
-- Только локально собранный фронтенд (`dist`); навигация на внешние адреса блокируется (`src/nav.rs`).
+- Только локально собранный фронтенд (`dist`); внешняя навигация и `window.open` блокируются в ядре (`src/lib.rs`, `src/nav.rs`); окно создаётся в коде.
 - Capabilities — одно разрешение `allow-service-status`; плагинов shell/fs/http/open нет.
-- Недоверенные строки — только текстом JSX, без `dangerouslySetInnerHTML` (проверяет тест).
+- Недоверенные строки — только текстом JSX, без `dangerouslySetInnerHTML` (ESLint `react/no-danger` = error в CI + тест).
 - Devtools: cargo-фича `devtools` не включена, в release-сборке выключены.
 
 ## Команды

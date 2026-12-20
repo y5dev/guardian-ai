@@ -26,6 +26,7 @@ echo "== десктоп (Tauri + React): фронтенд"
 (
   cd apps/desktop
   npm ci --ignore-scripts
+  npm run lint
   npm run build
   npm test
 )
