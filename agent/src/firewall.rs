@@ -8,10 +8,9 @@
 // data-inventory: DI-002 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
-use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity};
-
-/// Subject события «не удалось определить состояние» (константа; отличает его от обычного info).
-pub const CHECK_FAILED: &str = "check_failed";
+use guardian_shared_types::{
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -138,7 +137,7 @@ impl FirewallStatus {
         found
             .into_iter()
             .map(|(profile, sev)| {
-                let label = profile.map_or(CHECK_FAILED, Profile::label);
+                let label = profile.map_or(SUBJECT_CHECK_FAILED, Profile::label);
                 let subject = Some(RawSubject {
                     name: label.to_owned(),
                     publisher: None,
@@ -291,7 +290,7 @@ mod tests {
 
     #[test]
     fn unknown_is_reported_as_check_failed_not_healthy() {
-        let failed = [(Severity::Info, Some(CHECK_FAILED.to_owned()))];
+        let failed = [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))];
         assert_eq!(events(&classify(&[])), failed);
         // Enabled = 2 («не задано») у одного профиля при здоровых остальных.
         let mut r = healthy();
@@ -312,7 +311,7 @@ mod tests {
         let r = [row("Public\u{202e}evil", 0, 2), row("\u{0}", 0, 2)];
         assert_eq!(
             events(&classify(&r)),
-            [(Severity::Info, Some(CHECK_FAILED.to_owned()))]
+            [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))]
         );
         // Подделка вместе с настоящим профилем не заменяет его.
         let mut h = healthy();
@@ -325,7 +324,7 @@ mod tests {
         for u in [Unavailable::AccessDenied, Unavailable::Failed] {
             assert_eq!(
                 events(&FirewallStatus::Unavailable(u)),
-                [(Severity::Info, Some(CHECK_FAILED.to_owned()))]
+                [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))]
             );
         }
     }

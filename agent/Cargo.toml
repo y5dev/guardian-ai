@@ -8,6 +8,7 @@ publish = false
 guardian-shared-types = { path = "../packages/shared-types/rust" }
 
 [dev-dependencies]
+guardian-rules-engine = { path = "../packages/rules-engine" }
 serde_json = "1"
 
 [target."cfg(windows)".dependencies]

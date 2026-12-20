@@ -232,6 +232,89 @@ pub fn parse_subject(s: &str) -> Result<Subject, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "InstalledProgramRaw")]
+pub struct InstalledProgram {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstalledProgramRaw {
+    name: String,
+    #[serde(default)]
+    publisher: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+impl TryFrom<InstalledProgramRaw> for InstalledProgram {
+    type Error = Error;
+
+    fn try_from(r: InstalledProgramRaw) -> Result<Self, Error> {
+        let v = Self {
+            name: r.name,
+            publisher: r.publisher,
+            version: r.version,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl InstalledProgram {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(name: String, publisher: Option<String>, version: Option<String>) -> Result<Self, Error> {
+        let v = Self { name, publisher, version };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.name;
+if v.chars().count() < 1 { return Err(err("name", "короче 1 символов")); }
+if v.chars().count() > 256 { return Err(err("name", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("name", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.publisher {
+if v.chars().count() > 256 { return Err(err("publisher", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("publisher", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.version {
+if v.chars().count() > 64 { return Err(err("version", "длиннее 64 символов")); }
+if !check_safe_text(v) { return Err(err("version", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn publisher(&self) -> Option<&str> {
+        self.publisher.as_deref()
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_installed_program(s: &str) -> Result<InstalledProgram, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "SecurityEventRaw")]
 pub struct SecurityEvent {

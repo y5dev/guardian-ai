@@ -7,6 +7,7 @@ pub mod firewall;
 pub mod identity;
 pub mod log;
 pub mod process;
+pub mod programs;
 #[cfg(windows)]
 pub mod service;
 

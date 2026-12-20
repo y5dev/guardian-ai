@@ -1,0 +1,11 @@
+[package]
+name = "guardian-rules-engine"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Только чистая логика: никаких сетевых, системных и FFI-зависимостей (проверяет тест `deps_are_pure`).
+[dependencies]
+guardian-shared-types = { path = "../shared-types/rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
