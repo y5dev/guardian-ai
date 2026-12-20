@@ -44,10 +44,15 @@ if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
 # обычным пользователем) — иначе отказ, удалить вручную. Рекурсивных операций над чужим деревом нет.
 $dataDir = Split-Path $logDir
 if (Test-Path -LiteralPath $dataDir) {
-    $item = Get-Item -LiteralPath $dataDir -Force
-    $owner = (Get-Acl -LiteralPath $dataDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
-        throw "$dataDir создан не администратором или является ссылкой; удалите его вручную и повторите."
+    # Дерево фиксированной глубины: проверяем сам каталог, logs и всё, что в logs лежит (владелец и reparse point).
+    $toCheck = @($dataDir)
+    if (Test-Path -LiteralPath $logDir) { $toCheck += $logDir; $toCheck += @(Get-ChildItem -LiteralPath $logDir -Force | ForEach-Object { $_.FullName }) }
+    foreach ($p in $toCheck) {
+        $item = Get-Item -LiteralPath $p -Force
+        $owner = (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
+            throw "$p создан не администратором или является ссылкой; удалите $dataDir вручную и повторите."
+        }
     }
 }
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
