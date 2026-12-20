@@ -330,6 +330,13 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh api repos/o/r/merges -f base=develop -f head=x',
     'gh api -X PATCH repos/o/r/git/refs/heads/develop -f sha=abc -F force=true',
     'gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc',
+    'gh api -vX PUT repos/o/r/pulls/5/merge',
+    'gh api -X PUT repos/o/r/pulls/5/%6derge',
+    'gh api -X PUT repos/o/r/contents/a.txt -f message=x -f content=eA== -f branch=develop',
+    'gh api -X POST repos/o/r/git/commits -f message=x',
+    'curl https://api.github.com/repos/o/r/pulls/5/merge',
+    "gh api graphql -f query='mutation{createCommitOnBranch(input:{}){clientMutationId}}'",
+    'gh api graphql -F query=@q.graphql',
     'gh api --method PUT repos/o/r/pulls/5/merge',
     'gh api --method=PUT repos/o/r/pulls/5/merge -f merge_method=squash',
     'gh api repos/o/r/pulls/5/merge --method put',
@@ -367,6 +374,9 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh api repos/o/r/issues/5/comments --paginate --jq ".[] | select(.author_association==\\"OWNER\\") | .body"',
     'gh api repos/o/r/issues/5 --jq .id',
     'gh api repos/o/r/git/refs/heads/develop --jq .object.sha',
+    'gh api repos/o/r/contents/README.md --jq .sha',
+    'gh api "repos/o/r/pulls/5/merge" -H "Accept: application/vnd.github+json" --include',
+    "gh api graphql -f query='{node(id:\"PVTIF_x\"){id}}'",
     'gh pr view 5 --json mergeable,mergedAt',
     'gh pr checks 5 --watch',
     "gh pr comment 5 --body 'не делать gh api -X PUT repos/o/r/pulls/5/merge'",
@@ -374,6 +384,14 @@ for (const tool of ['Bash', 'PowerShell']) {
     test(`allows read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
   }
 }
+test('blocks GraphQL mutation in heredoc of gh api (heredoc у gh api не снимается)', () => {
+  const command = "gh api graphql --input - <<'EOF'\n{\"query\":\"mutation{mergePullRequest(input:{}){clientMutationId}}\"}\nEOF";
+  assert.strictEqual(verdict('Bash', { command }), 'deny');
+});
+test('allows reading local .git/refs (не API)', () => {
+  assert.strictEqual(verdict('Bash', { command: 'cat .git/refs/heads/main' }), null);
+  assert.strictEqual(verdict('PowerShell', { command: 'Get-Content .git/refs/heads/main' }), null);
+});
 test('allows searching for mergePullRequest (no graphql call)', () => {
   assert.strictEqual(verdict('PowerShell', { command: 'Select-String -Path .claude/hooks/*.js -Pattern mergePullRequest' }), null);
   assert.strictEqual(verdict('Bash', { command: 'grep -rn mergePullRequest .claude/' }), null);

@@ -53,7 +53,7 @@ if (tool === 'Read' || tool === 'Edit' || tool === 'Write') {
 // Тело heredoc / here-string — текст, а не команды, только когда его читает команда-потребитель текста
 // (git commit/tag/notes/merge, gh, glab, orca) и строка с оператором без >, $( и `: остаётся только эта строка.
 // Всё остальное (cat <<EOF > файл, bash, присваивание here-string переменной…) проверяется целиком.
-const TEXT_CMD = /^\s*(?:git(?:\s+-\S+(?:\s+\S+)?)*\s+(?:commit|tag|notes|merge)|gh|glab|orca)\b[^>`$;&|<()]*$/;
+const TEXT_CMD = /^\s*(?:git(?:\s+-\S+(?:\s+\S+)?)*\s+(?:commit|tag|notes|merge)|gh(?![ \t]+api\b)|glab|orca)\b[^>`$;&|<()]*$/;
 const INTERP = /\b(?:ba|z|da|k)?sh\b|\b(?:node|python3?|pwsh|powershell|perl|ruby|eval|source|xargs|iex|Invoke-Expression)\b|(?:^|\s)\.\s/;
 const isText = (l) => TEXT_CMD.test(l) && !INTERP.test(l);
 // Heredoc — только Bash, here-string @'…'@ — только PowerShell (в Bash @'…' — обычная кавычка до первого ').
@@ -280,28 +280,36 @@ if (isShell) {
   if (/gh\s+pr\s+merge\b[^\n]*--admin\b/.test(cmd)) {
     deny('gh pr merge --admin обходит защиту ветки. Мерж — только после зелёного CI и ревью безопасности.');
   }
-  // 2e. Мерж PR через API мимо `gh pr merge` (УГ-16): REST .../pulls/<n>/merge с методом не GET/HEAD или с телом
-  //     (gh api -f/-F/--input — неявный POST; curl -d/-T/--json/--form; Invoke-RestMethod -Body/-InFile), любой порядок
-  //     флагов, слитные короткие (-sX PUT); GraphQL mergePullRequest/enablePullRequestAutoMerge.
-  //     Проверяется вся команда, а не строка: перенос (\, `) или многострочный литерал не разрывают проверку.
-  //     Чтение (gh api .../pulls/<n>/merge без метода и тела — «смержен ли») разрешено.
-  // ponytail: путь, собранный из переменной (gh api -X PUT "$url"), и запрос из файла (-F query=@q.graphql) не видны.
-  //     Так же — запись в /merges (слияние веток) и git/refs (сдвиг ветки через API мимо guardrails push).
-  const MERGE_PATH = /pulls\/[^\s/'"]+\/merge(?![\w-])|\/merges(?![\w-])|\bgit\/refs\b/i;
-  const NOT_READ = `['"]?(?![Gg][Ee][Tt]\\b|[Hh][Ee][Aa][Dd]\\b)[^\\s'"]`;
-  const CLUSTER = '-[sSLikvgnqI]*'; // короткие флаги без значения перед X/d/f/F/T: -sX PUT, -sSd @f
-  const WRITE = [
-    new RegExp(`(?:^|\\s)(?:${CLUSTER}X[\\s=]*|--(?:request|method)(?:\\s+|=))${NOT_READ}`),
-    new RegExp(`(?:^|\\s)-me\\w*(?:\\s+|:)${NOT_READ}`, 'i'), // PowerShell -Method/-Meth/-Method:Put
-    new RegExp(`(?:^|\\s)(?:${CLUSTER}[dfFT]|--(?:field|raw-field|input|data[\\w-]*|upload-file|json|form[\\w-]*))(?=[\\s=\\w@'"]|$)`),
-    /(?:^|\s)-(?:body|infile)\b/i,
-  ];
+  // 2e. Мерж и запись в ветки через API мимо `gh pr merge` и guardrails push (УГ-16). Fail-closed: если в команде есть
+  //     путь API к слиянию или содержимому веток (repos/… с merge, /git/, /contents или %-кодированием), разрешено только
+  //     чтение через `gh api` с флагами из списка ниже (-X/--method — только GET/HEAD). Любой другой флаг (-f/-F/--input —
+  //     неявный POST, слитные -iX…), curl, Invoke-RestMethod — запрет. Проверяется вся команда, а не строка: перенос
+  //     (\, `) или многострочный литерал не разрывают проверку; heredoc у `gh api` не снимается (TEXT_CMD).
+  // ponytail: путь из переменной (gh api -X PUT "$url") не виден — остаются правило AGENTS.md и защита веток на сервере.
+  if (/repos\/\S*(?:merge|\/git\/|\/contents|%)/i.test(cmd)) {
+    const READ_FLAG = /^(?:-[iqtH]|--(?:include|jq|template|header|paginate|slurp|silent|verbose|hostname|cache))(?:=|$)/;
+    const toks = cmd.split(/\s+/).map((t) => t.replace(/^['"]|['"]$/g, ''));
+    const readOnly =
+      /\bgh(?:\.exe)?\s+api\b/.test(cmd) &&
+      toks.every((t, k) => {
+        if (!/^-./.test(t)) return true;
+        const m = /^(?:-X|--method)(?:=?(.+))?$/.exec(t);
+        if (m) return /^(?:get|head)$/i.test((m[1] ?? toks[k + 1] ?? '').replace(/^['"]|['"]$/g, ''));
+        return READ_FLAG.test(t);
+      });
+    if (!readOnly) {
+      deny('Мерж PR и запись в ветки через API (…/pulls/<n>/merge, /merges, /git/, /contents) запрещены: ' +
+        'только чтение через gh api. Мерж — владелец после зелёного CI и ревью безопасности.');
+    }
+  }
+  // GraphQL: мутации слияния и записи в ветки; запрос из файла (-F query=@f, --input) не проверить — тоже запрет.
   if (
-    (MERGE_PATH.test(cmd) && WRITE.some((r) => r.test(cmd))) ||
-    (/\bgraphql\b/i.test(cmd) && /\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch|updateRef|updateRefs)\b/i.test(cmd))
+    /\bgraphql\b/i.test(cmd) &&
+    (/\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch|updateRefs?|createRef|deleteRef|createCommitOnBranch|revertPullRequest)\b/i.test(cmd) ||
+      /=@|(?:^|\s)--input\b/.test(cmd))
   ) {
-    deny('Мерж PR через API (gh api/curl/Invoke-RestMethod …/pulls/<n>/merge, GraphQL mergePullRequest) запрещён. ' +
-      'Мерж — владелец после зелёного CI и ревью безопасности.');
+    deny('GraphQL-мутации слияния и записи в ветки (mergePullRequest, createCommitOnBranch, updateRef…) и запрос из ' +
+      'файла запрещены. Мерж — владелец после зелёного CI и ревью безопасности.');
   }
 }
 
