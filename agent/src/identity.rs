@@ -1,6 +1,8 @@
 //! Фактические значения для обезличивания ([`Identity`]) из системы: профили из реестра, учётные записи, имя
 //! компьютера и домен. Только чтение; значения никуда не пишутся и не логируются.
 
+// data-inventory: DI-017 (docs/DATA_INVENTORY.md)
+
 use crate::anonymize::{redirect_target_ok, Identity};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};

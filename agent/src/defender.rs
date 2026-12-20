@@ -4,7 +4,8 @@
 //! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `defender`.
 // data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
-use guardian_shared_types::{Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity};
+use crate::anonymize::{self, Identity};
+use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity};
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
 const STALE_SIGNATURE_DAYS: u32 = 7;
@@ -94,15 +95,15 @@ impl DefenderStatus {
         found
             .into_iter()
             .map(|(kind, sev)| {
-                SecurityEvent::new(
-                    SchemaVersion::V10,
+                // `anonymized: true` ставит только `anonymize::event`; путей и имён в событии нет.
+                anonymize::event(
                     new_id(),
                     now.to_owned(),
                     kind,
                     Component::Defender,
                     sev,
                     None,
-                    true, // в событии нет путей и имён — обезличивать нечего
+                    &Identity::default(),
                 )
             })
             .collect()
