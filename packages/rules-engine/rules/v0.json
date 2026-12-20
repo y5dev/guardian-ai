@@ -29,6 +29,13 @@
     "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_tamper_off" }
   },
   {
+    "id": "DEF-006",
+    "title": "Основной антивирус — сторонний",
+    "severity": "info",
+    "reason": "Defender уступил роль основного антивируса другой программе. Центр безопасности Windows сообщает, что она включена и её базы актуальны, а её процесс запущен из папки Program Files. Регистрацию в Центре безопасности можно подделать, поэтому без этих подтверждений такой антивирус не засчитывается.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["info"], "subject_name": "third_party_av_active" }
+  },
+  {
     "id": "DEF-003",
     "title": "Сигнатуры Defender устарели",
     "severity": "medium",
@@ -50,6 +57,13 @@
     "severity": "medium",
     "reason": "Один из профилей брандмауэра (частный или доменный) выключен или разрешает входящие подключения.",
     "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"] }
+  },
+  {
+    "id": "FW-003",
+    "title": "Сеть защищает сторонний брандмауэр",
+    "severity": "info",
+    "reason": "Брандмауэр Windows выключен, вместо него работает другой брандмауэр. Центр безопасности Windows сообщает, что он включён, а его процесс запущен из папки Program Files. Без этих подтверждений выключенный брандмауэр Windows считается проблемой.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["info"], "subject_name": "third_party_firewall_active" }
   },
   {
     "id": "CHK-001",

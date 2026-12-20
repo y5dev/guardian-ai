@@ -4,7 +4,7 @@
     {
       "id": "DI-001",
       "title": "Состояние антивирусной защиты",
-      "collected": "Реализовано (agent/src/defender.rs): включены ли служба Defender, антивирус и защита в реальном времени, режим работы Defender (активный или пассивный при стороннем антивирусе), возраст антивирусных баз в днях, включена ли защита от подделки (IsTamperProtected). План: дата последней проверки; имена и состояние антивирусов, зарегистрированных в центре безопасности Windows.",
+      "collected": "Реализовано (agent/src/defender.rs): включены ли служба Defender, антивирус и защита в реальном времени, режим работы Defender (активный или пассивный при стороннем антивирусе), возраст антивирусных баз в днях, включена ли защита от подделки (IsTamperProtected). Сторонние антивирусы из Центра безопасности Windows — DI-019. План: дата последней проверки.",
       "source": "Центр безопасности Windows (Windows Security Center API) и состояние Defender через штатный WMI-класс MSFT_MpComputerStatus. Только чтение.",
       "purpose": "Ответ «не отключена ли важная защита» (F003); не конфликтовать со сторонним антивирусом.",
       "storage": "В снимке состояния в хранилище службы.",
@@ -12,8 +12,8 @@
       "leaves_device": "on_consent",
       "anonymization": "Персональных данных нет. Имена продуктов — недоверенный текст: санитизация перед показом и перед запросом к модели.",
       "access": "Служба — чтение и запись; текущий пользователь — чтение через приложение.",
-      "schema": "SecurityEvent: component=defender, kind=protection_state_changed (выключена защита; subject defender_passive — пассивный режим, defender_absent — Defender отсутствует, defender_tamper_off — выключена защита от подделки, check_failed — состояние не удалось прочитать или оно неизвестно) или update_missing (базы старше 7 дней)",
-      "status": "implemented частично: Defender через WMI; центр безопасности Windows — planned"
+      "schema": "SecurityEvent: component=defender, kind=protection_state_changed (выключена защита; subject defender_passive — пассивный режим, defender_absent — Defender отсутствует, defender_tamper_off — выключена защита от подделки, third_party_av_active — Defender пассивен или отсутствует, основной антивирус сторонний и подтверждён (info), check_failed — состояние не удалось прочитать или оно неизвестно) или update_missing (базы старше 7 дней)",
+      "status": "implemented частично: Defender через WMI; сторонние антивирусы из Центра безопасности — DI-019"
     },
     {
       "id": "DI-002",
@@ -26,7 +26,7 @@
       "leaves_device": "on_consent",
       "anonymization": "Персональных данных нет. Имена сетей не собираются.",
       "access": "Служба — чтение и запись; текущий пользователь — чтение через приложение.",
-      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed",
+      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed; subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)",
       "status": "implemented"
     },
     {
@@ -252,6 +252,20 @@
       "access": "Только служба (и десктоп — для PID сервера) в памяти процесса.",
       "schema": "Не входит в схему: не передаётся по IPC и не сохраняется.",
       "status": "implemented"
+    },
+    {
+      "id": "DI-019",
+      "title": "Сторонние антивирус и брандмауэр (Центр безопасности Windows)",
+      "collected": "Для каждого антивируса и брандмауэра, зарегистрированного в Центре безопасности Windows (кроме записи самого Defender): отображаемое имя продукта, путь к его исполняемому файлу, состояние «включён / базы актуальны» (productState), запущен ли процесс с этим путём и действительна ли подпись файла. Итог — подтверждена ли активность стороннего продукта. Не более 16 записей каждого вида.",
+      "source": "WMI-классы AntiVirusProduct и FirewallProduct (ROOT\\SecurityCenter2): поля displayName, pathToSignedProductExe, pathToSignedReportingExe, productState; список процессов (DI-016); подпись файла (DI-007). Только чтение, через COM-безопасность службы (agent/src/com.rs).",
+      "purpose": "Не считать пассивный Defender и выключенный брандмауэр Windows проблемой, когда защищает подтверждённо работающий сторонний продукт, и не верить поддельной регистрации (F003; не конфликтовать со сторонним антивирусом).",
+      "storage": "Только в памяти службы при проверке; в снимок попадает лишь событие с нашей меткой (third_party_av_active / third_party_firewall_active) или прежняя находка Defender/брандмауэра.",
+      "retention": "Имя и путь продукта не сохраняются; события — в составе истории снимков (90 дней).",
+      "leaves_device": "on_consent",
+      "anonymization": "Имя продукта — недоверенный текст: обрезка до 128 символов, замена имён пользователя/компьютера/домена (redact), проверка SafeText; путь — только через нормализатор и обезличивание (anonymize::normalize_path). Ни имя, ни путь не попадают в события и не служат subject правил.",
+      "access": "Служба — чтение. К IPC и приложению пока не подключено.",
+      "schema": "SecurityEvent: component=defender, subject third_party_av_active (info, правило DEF-006); component=firewall, subject third_party_firewall_active (info, правило FW-003)",
+      "status": "implemented (agent/src/security_center.rs: библиотека, к службе, IPC и UI не подключена). Ограничение: доступ к ROOT\\SecurityCenter2 и к путям процессов под LocalService проверит лаборатория #95; без доступа — «не удалось проверить», а не «стороннего продукта нет»"
     }
   ],
   "not_collected": [

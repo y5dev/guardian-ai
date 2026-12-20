@@ -31,6 +31,10 @@ pub const SUBJECT_UPDATE_SERVICE_DISABLED: &str = "update_service_disabled";
 pub const SUBJECT_UPDATES_PAUSED: &str = "updates_paused";
 /// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
 pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
+/// Defender пассивен или отсутствует, основной антивирус — сторонний, и его активность подтверждена (T-0070).
+pub const SUBJECT_THIRD_PARTY_AV_ACTIVE: &str = "third_party_av_active";
+/// Брандмауэр Windows выключен, сеть защищает сторонний брандмауэр с подтверждённой активностью (T-0070).
+pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_active";
 
 #[cfg(test)]
 mod tests {

@@ -8,8 +8,10 @@
 // data-inventory: DI-002 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
+use crate::security_center::ThirdParty;
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
+    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,11 +108,24 @@ impl FirewallStatus {
     pub fn to_events(
         &self,
         now: &str,
+        new_id: impl FnMut() -> String,
+    ) -> Result<Vec<SecurityEvent>, Error> {
+        self.to_events_with(ThirdParty::Unknown, now, new_id)
+    }
+
+    /// То же с учётом стороннего брандмауэра из Центра безопасности (`security_center`). Выключенные профили при
+    /// подтверждённом стороннем брандмауэре — одно событие info с subject `third_party_firewall_active` вместо
+    /// находок «выключен». Не подтверждён, не зарегистрирован или Центр не прочитан — профили оцениваются как
+    /// выключенные. Политика входящих у включённого профиля оценивается всегда.
+    pub fn to_events_with(
+        &self,
+        fw: ThirdParty,
+        now: &str,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
-        let mut found: Vec<(Option<Profile>, Severity)> = Vec::new();
+        let mut found: Vec<(&str, Severity)> = Vec::new();
         match self {
-            FirewallStatus::Unavailable(_) => found.push((None, Severity::Info)),
+            FirewallStatus::Unavailable(_) => found.push((SUBJECT_CHECK_FAILED, Severity::Info)),
             FirewallStatus::Checked(states) => {
                 // Одно событие на модуль, если хоть что-то определить не удалось (профиль не вернулся,
                 // «не задано», неизвестная политика у включённого профиля).
@@ -118,26 +133,29 @@ impl FirewallStatus {
                     s.enabled.is_none() || (s.enabled == Some(true) && s.default_inbound.is_none())
                 });
                 if unknown {
-                    found.push((None, Severity::Info));
+                    found.push((SUBJECT_CHECK_FAILED, Severity::Info));
+                }
+                let covered = fw == ThirdParty::Confirmed;
+                if covered && states.iter().any(|s| s.enabled == Some(false)) {
+                    found.push((SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, Severity::Info));
                 }
                 for s in states {
-                    if s.enabled == Some(false) {
+                    if s.enabled == Some(false) && !covered {
                         let sev = if s.profile == Profile::Public {
                             Severity::High
                         } else {
                             Severity::Medium
                         };
-                        found.push((Some(s.profile), sev));
+                        found.push((s.profile.label(), sev));
                     } else if s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow) {
-                        found.push((Some(s.profile), Severity::Medium));
+                        found.push((s.profile.label(), Severity::Medium));
                     }
                 }
             }
         }
         found
             .into_iter()
-            .map(|(profile, sev)| {
-                let label = profile.map_or(SUBJECT_CHECK_FAILED, Profile::label);
+            .map(|(label, sev)| {
                 let subject = Some(RawSubject {
                     name: label.to_owned(),
                     publisher: None,
@@ -328,6 +346,48 @@ mod tests {
                 [(Severity::Info, Some(SUBJECT_CHECK_FAILED.to_owned()))]
             );
         }
+    }
+
+    #[test]
+    fn third_party_firewall_covers_disabled_profiles_only_when_confirmed() {
+        let mut r = healthy();
+        r[2] = row("Public", 0, 4);
+        r[1] = row("Private", 1, 2);
+        let s = classify(&r);
+        let ev = |tp| {
+            let mut n = 0u32;
+            s.to_events_with(tp, NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap()
+            .iter()
+            .map(|e| (e.severity(), e.subject().map(|s| s.name().to_owned())))
+            .collect::<Vec<_>>()
+        };
+        // Политика входящих у включённого профиля остаётся находкой и при стороннем брандмауэре.
+        assert_eq!(
+            ev(ThirdParty::Confirmed),
+            [
+                (
+                    Severity::Info,
+                    Some(SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE.to_owned())
+                ),
+                (Severity::Medium, Some("Private".into()))
+            ]
+        );
+        for tp in [
+            ThirdParty::Unconfirmed,
+            ThirdParty::None,
+            ThirdParty::Unknown,
+        ] {
+            assert_eq!(ev(tp), events(&s), "{tp:?}");
+        }
+        // Все профили включены — отдельного события о стороннем брандмауэре нет.
+        assert!(classify(&healthy())
+            .to_events_with(ThirdParty::Confirmed, NOW, || "x".into())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

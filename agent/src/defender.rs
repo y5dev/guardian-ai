@@ -5,9 +5,11 @@
 // data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
+use crate::security_center::ThirdParty;
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
     SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
+    SUBJECT_THIRD_PARTY_AV_ACTIVE,
 };
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
@@ -82,19 +84,42 @@ impl DefenderStatus {
     pub fn to_events(
         &self,
         now: &str,
+        new_id: impl FnMut() -> String,
+    ) -> Result<Vec<SecurityEvent>, Error> {
+        self.to_events_with(ThirdParty::Unknown, now, new_id)
+    }
+
+    /// То же с учётом стороннего антивируса из Центра безопасности (`security_center`). Пассивный или отсутствующий
+    /// Defender при подтверждённом стороннем антивирусе — отдельное состояние (info, subject
+    /// `third_party_av_active`). Пассивный Defender, когда сторонний не подтверждён или не зарегистрирован, — как
+    /// выключенная защита (high). Центр безопасности не прочитан (`Unknown`) — прежняя оценка «не норма, пока не
+    /// подтверждено» (medium).
+    pub fn to_events_with(
+        &self,
+        av: ThirdParty,
+        now: &str,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
         let mut found = Vec::new();
         match self.mode {
+            Mode::Absent | Mode::Passive if av == ThirdParty::Confirmed => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Info,
+                Some(SUBJECT_THIRD_PARTY_AV_ACTIVE),
+            )),
             Mode::Absent => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Medium,
                 Some(SUBJECT_DEFENDER_ABSENT),
             )),
-            // Пассивный режим — не норма, пока нет проверки стороннего антивируса.
+            // Пассивный режим — не норма, пока сторонний антивирус не подтверждён.
             Mode::Passive => found.push((
                 EventKind::ProtectionStateChanged,
-                Severity::Medium,
+                if av == ThirdParty::Unknown {
+                    Severity::Medium
+                } else {
+                    Severity::High
+                },
                 Some(SUBJECT_DEFENDER_PASSIVE),
             )),
             Mode::Active => {
@@ -393,6 +418,38 @@ mod tests {
     #[test]
     fn bad_timestamp_is_rejected_by_schema() {
         assert!(classify(None).to_events("вчера", || "x".into()).is_err());
+    }
+
+    #[test]
+    fn third_party_av_changes_passive_and_absent_only_when_confirmed() {
+        let ev = |r: Option<RawDefender>, av| {
+            classify(r)
+                .to_events_with(av, NOW, || "00000000-0000-4000-8000-000000000001".into())
+                .unwrap()
+                .iter()
+                .map(|e| (e.severity(), e.subject().map(|s| s.name().to_owned())))
+                .collect::<Vec<_>>()
+        };
+        let passive = Some(raw(false, "Passive", 0));
+        let ok = [(
+            Severity::Info,
+            Some(SUBJECT_THIRD_PARTY_AV_ACTIVE.to_owned()),
+        )];
+        assert_eq!(ev(passive.clone(), ThirdParty::Confirmed), ok);
+        assert_eq!(ev(None, ThirdParty::Confirmed), ok);
+        let off = [(Severity::High, Some(SUBJECT_DEFENDER_PASSIVE.to_owned()))];
+        assert_eq!(ev(passive.clone(), ThirdParty::Unconfirmed), off);
+        assert_eq!(ev(passive.clone(), ThirdParty::None), off);
+        assert_eq!(
+            ev(passive, ThirdParty::Unknown),
+            [(Severity::Medium, Some(SUBJECT_DEFENDER_PASSIVE.to_owned()))]
+        );
+        assert_eq!(
+            ev(None, ThirdParty::Unconfirmed),
+            [(Severity::Medium, Some(SUBJECT_DEFENDER_ABSENT.to_owned()))]
+        );
+        // Активный Defender от стороннего антивируса не зависит.
+        assert!(ev(Some(raw(true, "Normal", 0)), ThirdParty::Confirmed).is_empty());
     }
 
     /// Живой запрос только на чтение; ничего не меняет. Окружение без Defender (Absent) — тоже допустимый результат.

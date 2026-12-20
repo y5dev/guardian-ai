@@ -483,6 +483,10 @@ pub enum SubjectLabel {
     RebootPending,
     #[serde(rename = "os_unsupported")]
     OsUnsupported,
+    #[serde(rename = "third_party_av_active")]
+    ThirdPartyAvActive,
+    #[serde(rename = "third_party_firewall_active")]
+    ThirdPartyFirewallActive,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.
