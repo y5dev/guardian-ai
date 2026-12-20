@@ -41,5 +41,15 @@
 - Токен службы — write-restricted (`sc sidtype restricted`): писать она может только туда, куда явно пущен её service SID.
 - Если у службы появятся собственные control-коды, их нужно учесть в [модели угроз](../docs/THREAT_MODEL.md) (граница Г2).
 
-Сборщики состояния — в `src/collectors/`; каждый ссылается на запись каталога данных комментарием
-`// data-inventory: DI-NNN` ([docs/DATA_INVENTORY.md](../docs/DATA_INVENTORY.md)), иначе `bash init.sh` падает.
+Каждый сборщик (файл в `src/collectors/` или код, читающий систему штатными API, как `src/process.rs`) ссылается на
+запись каталога данных комментарием `// data-inventory: DI-NNN` ([docs/DATA_INVENTORY.md](../docs/DATA_INVENTORY.md)),
+иначе `bash init.sh` падает.
+
+## Сборщик: список процессов (`agent/src/process.rs`)
+
+Только чтение: ToolHelp-снимок (PID, родитель, имя) и путь образа через `QueryFullProcessImageNameW` с правом
+`PROCESS_QUERY_LIMITED_INFORMATION`. Нет доступа к процессу — путь `None`, права не повышаются; память процессов,
+командные строки и окружение не читаются, процессы не завершаются. Имя и путь — недоверенные строки: проходят
+`Subject::new` из shared-types; недопустимое имя заменяется на `<invalid>`, недопустимый путь отбрасывается
+(`path_dropped`). Обезличивание путей — точка `sanitize_path`, пока консервативная (TODO #78, T-0062).
+Запись каталога данных — DI-016.
