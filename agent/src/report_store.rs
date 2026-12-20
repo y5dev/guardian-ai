@@ -26,9 +26,10 @@ fn bad(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-/// `report-<uuid>.json`: только наши файлы; чужие в каталоге не трогаем.
+/// `report-<uuid>.json` или остаточный `report-<uuid>.json.tmp`: только наши файлы; чужие не трогаем.
 fn is_ours(name: &str) -> bool {
     name.strip_prefix("report-")
+        .and_then(|n| n.strip_suffix(".tmp").or(Some(n)))
         .and_then(|n| n.strip_suffix(".json"))
         .is_some_and(|id| {
             id.len() == 36
@@ -96,7 +97,7 @@ impl ReportStore {
         for e in fs::read_dir(&self.dir)? {
             let e = e?;
             let old = e.file_name().to_str().is_some_and(is_ours)
-                && e.metadata()?.is_file()
+                && e.file_type()?.is_file() // ссылки (symlink/junction) не следуем и не удаляем
                 && e.metadata()?
                     .modified()?
                     .checked_add(limit)
@@ -208,6 +209,48 @@ mod tests {
         assert_eq!(s.prune(now).unwrap(), 1);
         assert!(!old.exists() && new.exists() && other.exists());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_old_leftover_tmp_only_by_strict_name() {
+        let d = tmp("prune-tmp");
+        let s = ReportStore::new(&d);
+        let old_tmp = d.join(format!("report-{ID}.json.tmp"));
+        let fresh_tmp = d.join("report-33333333-3333-4333-8333-333333333333.json.tmp");
+        let foreign = [
+            d.join("report-x.json.tmp"),
+            d.join("other.tmp"),
+            d.join(format!("report-{ID}.tmp")),
+        ];
+        for f in [&old_tmp, &fresh_tmp].into_iter().chain(foreign.iter()) {
+            fs::write(f, "x").unwrap();
+        }
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs((RETENTION_DAYS + 1) * 86_400);
+        for f in [&old_tmp].into_iter().chain(foreign.iter()) {
+            fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert_eq!(s.prune(now).unwrap(), 1);
+        assert!(!old_tmp.exists() && fresh_tmp.exists() && foreign.iter().all(|f| f.exists()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_does_not_follow_links() {
+        let d = tmp("prune-link");
+        let target = tmp("prune-link-target").join("secret");
+        fs::write(&target, "x").unwrap();
+        let link = d.join(format!("report-{ID}.json.tmp"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let far = SystemTime::now() + Duration::from_secs((RETENTION_DAYS + 1) * 86_400);
+        assert_eq!(ReportStore::new(&d).prune(far).unwrap(), 0);
+        assert!(target.exists() && link.symlink_metadata().is_ok());
     }
 
     #[cfg(unix)]
