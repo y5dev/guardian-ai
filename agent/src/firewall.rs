@@ -1,0 +1,307 @@
+//! Проверка Windows Firewall по сетевым профилям (домен / частная / публичная). Только чтение: WMI-класс
+//! `MSFT_NetFirewallProfile` (`ROOT\StandardCimv2`) через COM — без PowerShell и сторонних процессов. Правила и
+//! профили не создаются и не меняются. Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом
+//! `firewall`. Строки из WMI недоверенные: используются только для выбора профиля, в события не попадают.
+
+use guardian_shared_types::{
+    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Domain,
+    Private,
+    Public,
+}
+
+impl Profile {
+    const ALL: [Profile; 3] = [Profile::Domain, Profile::Private, Profile::Public];
+
+    /// Профиль по имени из WMI; незнакомое имя игнорируется.
+    fn parse(name: &str) -> Option<Profile> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.label().eq_ignore_ascii_case(name.trim()))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Profile::Domain => "Domain",
+            Profile::Private => "Private",
+            Profile::Public => "Public",
+        }
+    }
+}
+
+/// Сырая строка `MSFT_NetFirewallProfile` (недоверенная: любое поле может отсутствовать).
+/// `enabled`: 0 — выкл., 1 — вкл., 2 — не задано. `default_inbound`: 0 — не задано, 2 — разрешать, 4 — блокировать.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawProfile {
+    pub name: String,
+    pub enabled: Option<u32>,
+    pub default_inbound: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inbound {
+    Block,
+    Allow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileState {
+    pub profile: Profile,
+    /// `None` — неизвестно (профиль или поле не вернулись, значение «не задано»); неизвестное не считаем проблемой.
+    pub enabled: Option<bool>,
+    pub default_inbound: Option<Inbound>,
+}
+
+/// Почему состояние не получено (без текста ошибки ОС: он недоверенный и может содержать лишнее).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    AccessDenied,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirewallStatus {
+    Checked(Vec<ProfileState>),
+    /// «Не удалось проверить» — штатный статус, не падение.
+    Unavailable(Unavailable),
+}
+
+/// Чистая классификация сырого ответа: по записи на каждый из трёх профилей.
+pub fn classify(rows: &[RawProfile]) -> FirewallStatus {
+    let states = Profile::ALL
+        .into_iter()
+        .map(|profile| {
+            let row = rows
+                .iter()
+                .find(|r| Profile::parse(&r.name) == Some(profile));
+            ProfileState {
+                profile,
+                enabled: match row.and_then(|r| r.enabled) {
+                    Some(0) => Some(false),
+                    Some(1) => Some(true),
+                    _ => None,
+                },
+                default_inbound: match row.and_then(|r| r.default_inbound) {
+                    Some(2) => Some(Inbound::Allow),
+                    Some(4) => Some(Inbound::Block),
+                    _ => None,
+                },
+            }
+        })
+        .collect();
+    FirewallStatus::Checked(states)
+}
+
+impl FirewallStatus {
+    /// Находки в формате схемы; исправное состояние — пустой список. `now` и `new_id` — от вызывающего.
+    pub fn to_events(
+        &self,
+        now: &str,
+        mut new_id: impl FnMut() -> String,
+    ) -> Result<Vec<SecurityEvent>, Error> {
+        let mut found: Vec<(Option<Profile>, Severity)> = Vec::new();
+        match self {
+            FirewallStatus::Unavailable(_) => found.push((None, Severity::Info)),
+            FirewallStatus::Checked(states) => {
+                for s in states {
+                    if s.enabled == Some(false) {
+                        let sev = if s.profile == Profile::Public {
+                            Severity::High
+                        } else {
+                            Severity::Medium
+                        };
+                        found.push((Some(s.profile), sev));
+                    } else if s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow) {
+                        found.push((Some(s.profile), Severity::Medium));
+                    }
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|(profile, sev)| {
+                let subject = profile
+                    .map(|p| Subject::new(p.label().to_owned(), None, None))
+                    .transpose()?;
+                SecurityEvent::new(
+                    SchemaVersion::V10,
+                    new_id(),
+                    now.to_owned(),
+                    EventKind::ProtectionStateChanged,
+                    Component::Firewall,
+                    sev,
+                    subject,
+                    true, // имя профиля — наша константа, личных данных нет
+                )
+            })
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+pub use win::collect;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use serde::Deserialize;
+    use wmi::{WMIConnection, WMIError};
+
+    /// E_ACCESSDENIED и WBEM_E_ACCESS_DENIED.
+    const ACCESS_DENIED: [i32; 2] = [0x8007_0005u32 as i32, 0x8004_1003u32 as i32];
+
+    #[derive(Deserialize)]
+    #[serde(rename = "MSFT_NetFirewallProfile")]
+    #[serde(rename_all = "PascalCase")]
+    struct Row {
+        name: Option<String>,
+        enabled: Option<u32>,
+        default_inbound_action: Option<u32>,
+    }
+
+    fn reason(e: &WMIError) -> Unavailable {
+        match e {
+            WMIError::HResultError { hres } if ACCESS_DENIED.contains(hres) => {
+                Unavailable::AccessDenied
+            }
+            _ => Unavailable::Failed,
+        }
+    }
+
+    /// Читает состояние брандмауэра. Никогда не падает: любой сбой даёт `FirewallStatus::Unavailable`.
+    pub fn collect() -> FirewallStatus {
+        let rows: Result<Vec<Row>, WMIError> =
+            WMIConnection::with_namespace_path("ROOT\\StandardCimv2").and_then(|con| {
+                con.raw_query(
+                    "SELECT Name, Enabled, DefaultInboundAction FROM MSFT_NetFirewallProfile",
+                )
+            });
+        match rows {
+            Ok(rows) => classify(
+                &rows
+                    .into_iter()
+                    .map(|r| RawProfile {
+                        name: r.name.unwrap_or_default(),
+                        enabled: r.enabled,
+                        default_inbound: r.default_inbound_action,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(e) => FirewallStatus::Unavailable(reason(&e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-20T10:00:00Z";
+
+    fn row(name: &str, enabled: u32, inbound: u32) -> RawProfile {
+        RawProfile {
+            name: name.into(),
+            enabled: Some(enabled),
+            default_inbound: Some(inbound),
+        }
+    }
+
+    fn healthy() -> Vec<RawProfile> {
+        vec![
+            row("Domain", 1, 4),
+            row("Private", 1, 4),
+            row("Public", 1, 4),
+        ]
+    }
+
+    fn events(s: &FirewallStatus) -> Vec<(Severity, Option<String>)> {
+        let mut n = 0u32;
+        s.to_events(NOW, || {
+            n += 1;
+            format!("00000000-0000-4000-8000-{n:012}")
+        })
+        .expect("события проходят схему")
+        .iter()
+        .map(|e| (e.severity(), e.subject().map(|s| s.name().to_owned())))
+        .collect()
+    }
+
+    #[test]
+    fn healthy_has_no_findings_and_all_profiles_reported() {
+        let s = classify(&healthy());
+        let FirewallStatus::Checked(states) = &s else {
+            panic!()
+        };
+        assert_eq!(states.len(), 3);
+        assert!(events(&s).is_empty());
+    }
+
+    #[test]
+    fn disabled_public_is_high_private_is_medium() {
+        let mut r = healthy();
+        r[2] = row("Public", 0, 4);
+        r[1] = row("Private", 0, 4);
+        assert_eq!(
+            events(&classify(&r)),
+            [
+                (Severity::Medium, Some("Private".into())),
+                (Severity::High, Some("Public".into()))
+            ]
+        );
+    }
+
+    #[test]
+    fn inbound_allow_on_enabled_profile_is_medium_once() {
+        let mut r = healthy();
+        r[0] = row("domain", 1, 2); // регистр имени не важен
+        assert_eq!(
+            events(&classify(&r)),
+            [(Severity::Medium, Some("Domain".into()))]
+        );
+        r[0] = row("Domain", 0, 2); // выключен — одна находка, а не две
+        assert_eq!(events(&classify(&r)).len(), 1);
+    }
+
+    #[test]
+    fn missing_profiles_and_unset_values_are_not_findings() {
+        assert!(events(&classify(&[])).is_empty());
+        let r = [row("Public", 2, 0)];
+        assert!(events(&classify(&r)).is_empty());
+    }
+
+    #[test]
+    fn untrusted_names_are_ignored() {
+        let r = [row("Public\u{202e}evil", 0, 2), row("\u{0}", 0, 2)];
+        assert!(events(&classify(&r)).is_empty());
+    }
+
+    #[test]
+    fn unavailable_is_info_not_an_error() {
+        for u in [Unavailable::AccessDenied, Unavailable::Failed] {
+            assert_eq!(
+                events(&FirewallStatus::Unavailable(u)),
+                [(Severity::Info, None)]
+            );
+        }
+    }
+
+    #[test]
+    fn bad_timestamp_is_rejected_by_schema() {
+        let s = FirewallStatus::Unavailable(Unavailable::Failed);
+        assert!(s.to_events("вчера", || "x".into()).is_err());
+    }
+
+    /// Живой запрос только на чтение; брандмауэр не меняется. Любой исход, кроме паники, допустим.
+    #[cfg(windows)]
+    #[test]
+    fn live_read_only_smoke() {
+        match super::collect() {
+            FirewallStatus::Checked(s) => assert_eq!(s.len(), 3),
+            FirewallStatus::Unavailable(_) => {}
+        }
+    }
+}
