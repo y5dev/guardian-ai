@@ -185,12 +185,32 @@ pub struct Analysis {
     pub unverified: bool,
 }
 
-/// Каталоги, куда обычный пользователь без прав администратора писать не может. `\windows\temp\` — исключение:
-/// писать туда можно.
+/// Подкаталоги `Windows`, куда по умолчанию могут писать обычные пользователи или службы без прав администратора:
+/// файл оттуда доверенным не считается. Список неполный (права могут быть изменены), проверка прав записи по DACL —
+/// отдельная задача.
+// ponytail: чёрный список известных каталогов; точнее — читать DACL каталога и всех его родителей.
+const WRITABLE_UNDER_WINDOWS: [&str; 10] = [
+    r"\windows\temp\",
+    r"\windows\tasks\",
+    r"\windows\tracing\",
+    r"\windows\registration\crmlog\",
+    r"\windows\debug\wia\",
+    r"\windows\system32\tasks\",
+    r"\windows\system32\spool\drivers\color\",
+    r"\windows\system32\microsoft\crypto\rsa\machinekeys\",
+    r"\windows\system32\catroot2\",
+    r"\windows\syswow64\tasks\",
+];
+
+/// Каталоги, куда обычный пользователь без прав администратора писать не может (`Program Files`, `Windows` за
+/// вычетом известных записываемых подкаталогов). Путь уже нормализован: `..`, переменные и регистр разобраны.
 fn in_trusted_dir(path: &str, system_drive: char) -> bool {
     let p = path.to_lowercase();
     let sd = system_drive.to_ascii_lowercase();
-    if p.starts_with(&format!("{sd}:\\windows\\temp\\")) {
+    if WRITABLE_UNDER_WINDOWS
+        .iter()
+        .any(|d| p.starts_with(&format!("{sd}:{d}")))
+    {
         return false;
     }
     [r"\program files\", r"\program files (x86)\", r"\windows\"]
@@ -217,57 +237,67 @@ pub fn untrusted(t: &FileTrust) -> Option<bool> {
 
 /// Находит необычные соединения. `trust(соединение)` — проверка подписи процесса; вызывается не чаще раза на PID и
 /// только для кандидатов (исходящее на публичный адрес по нестандартному порту).
+///
+/// Кандидат, о котором судить нельзя (процесса нет в списке, путь не прочитан), даёт `unverified`, а не молчаливый
+/// пропуск: «чисто» там, где не смотрели, утверждать нельзя.
+// ponytail: подпись относится к файлу по пути на момент проверки; подмену образа уже запущенного процесса
+// (hollowing, замена файла после запуска) этот признак не ловит. Сверка с образом в памяти — отдельная задача.
 pub fn analyze(
     conns: &[Connection],
     system_drive: char,
     mut trust: impl FnMut(&Connection) -> Option<bool>,
 ) -> Analysis {
-    let listening: HashSet<u16> = conns
+    // Слушающие порты — по паре (PID, порт): входящим считается только соединение на порт, который слушает тот же
+    // процесс; чужой слушатель на том же номере порта исходящее соединение не прячет.
+    let listening: HashSet<(u32, u16)> = conns
         .iter()
         .filter(|c| c.proto == Proto::Tcp && c.state == State::Listen)
-        .map(|c| c.local_port)
+        .map(|c| (c.pid, c.local_port))
         .collect();
     let mut out = Analysis::default();
     let mut seen = HashSet::new();
     let mut verdicts: HashMap<u32, Option<bool>> = HashMap::new();
     for c in conns.iter().filter(|c| c.pid > 4) {
-        let Some(p) = &c.process else { continue };
+        let listener = c.proto == Proto::Tcp && c.state == State::Listen && c.all_interfaces;
+        let outbound = match (c.proto, c.state, c.remote) {
+            (Proto::Tcp, State::Active, Some(r))
+                if r.scope == Scope::Public
+                    && !STANDARD_PORTS.contains(&r.port)
+                    && !listening.contains(&(c.pid, c.local_port)) =>
+            {
+                Some(r)
+            }
+            _ => None,
+        };
+        if !listener && outbound.is_none() {
+            continue;
+        }
+        let Some(p) = &c.process else {
+            out.unverified = true;
+            continue;
+        };
         let path = p.subject.path();
-        let (label, detail) =
-            if c.proto == Proto::Tcp && c.state == State::Listen && c.all_interfaces {
-                // Путь не прочитан (нет прав) — судить нельзя; это отражает неполнота списка процессов. Отброшенный
-                // нормализатором путь — «нестандартный или скрыт», как и путь вне доверенных каталогов.
-                let outside = match path {
-                    Some(p) => !in_trusted_dir(p, system_drive),
-                    None => p.path_dropped,
-                };
-                if !outside {
-                    continue;
-                }
-                (Label::ListensAllInterfaces, format!("l{}", c.local_port))
-            } else if let (Proto::Tcp, State::Active, Some(r)) = (c.proto, c.state, c.remote) {
-                if r.scope != Scope::Public
-                || STANDARD_PORTS.contains(&r.port)
-                // Входящее соединение на наш слушающий порт — не исходящее.
-                || listening.contains(&c.local_port)
-                {
-                    continue;
-                }
-                let verdict = *verdicts.entry(c.pid).or_insert_with(|| {
-                    // Без пути проверять нечего: «не проверено», а не «подписан».
-                    path.and(trust(c))
-                });
-                match verdict {
-                    Some(true) => (Label::UnsignedUnusualOutbound, format!("o{}", r.port)),
-                    Some(false) => continue,
-                    None => {
-                        out.unverified = true;
-                        continue;
-                    }
-                }
-            } else {
+        // Путь не прочитан (нет прав) — судить нельзя. Отброшенный нормализатором путь — «нестандартный или скрыт».
+        if path.is_none() && !(listener && p.path_dropped) {
+            out.unverified = true;
+            continue;
+        }
+        let (label, detail) = if listener {
+            if path.is_some_and(|p| in_trusted_dir(p, system_drive)) {
                 continue;
-            };
+            }
+            (Label::ListensAllInterfaces, format!("l{}", c.local_port))
+        } else {
+            let r = outbound.expect("кандидат: слушатель или исходящее");
+            match *verdicts.entry(c.pid).or_insert_with(|| trust(c)) {
+                Some(true) => (Label::UnsignedUnusualOutbound, format!("o{}", r.port)),
+                Some(false) => continue,
+                None => {
+                    out.unverified = true;
+                    continue;
+                }
+            }
+        };
         let key = format!(
             "{label:?}|{}|{detail}",
             path.unwrap_or("<no-path>").to_lowercase()
@@ -639,7 +669,6 @@ mod tests {
                 raw(Proto::Tcp, State::Listen, "127.0.0.1", 8001, None, 100), // только локально
                 raw(Proto::Udp, State::Other, "0.0.0.0", 5353, None, 100), // UDP не слушатель в этом смысле
                 raw(Proto::Tcp, State::Listen, "0.0.0.0", 445, None, 4),   // System
-                raw(Proto::Tcp, State::Listen, "0.0.0.0", 9002, None, 500), // путь не виден — это неполнота списка процессов
             ],
             None,
         );
@@ -649,6 +678,36 @@ mod tests {
             Some(r"%USERPROFILE%\Downloads\app.exe")
         );
         assert!(!a.unverified);
+    }
+
+    #[test]
+    fn candidate_without_process_or_path_is_unverified_not_clean() {
+        // Слушатель с непрочитанным путём и слушатель процесса, которого нет в списке, — «не проверено».
+        for pid in [500, 999] {
+            let a = run(
+                vec![raw(Proto::Tcp, State::Listen, "0.0.0.0", 9002, None, pid)],
+                None,
+            );
+            assert!(a.unusual.is_empty() && a.unverified, "{pid}");
+        }
+        // Не кандидат (loopback) — вопросов нет.
+        let a = run(
+            vec![raw(Proto::Tcp, State::Listen, "127.0.0.1", 9002, None, 500)],
+            None,
+        );
+        assert!(!a.unverified);
+    }
+
+    #[test]
+    fn foreign_listener_on_same_port_number_does_not_hide_outbound() {
+        let a = run(
+            vec![
+                raw(Proto::Tcp, State::Listen, "127.0.0.1", 50000, None, 200),
+                out(("203.0.113.9", 4444), 50000, 100),
+            ],
+            Some(true),
+        );
+        assert_eq!(labels(&a), [Label::UnsignedUnusualOutbound]);
     }
 
     #[test]
@@ -672,6 +731,8 @@ mod tests {
             (r"c:\program files (x86)\a\a.exe", true),
             (r"C:\Windows\System32\a.exe", true),
             (r"C:\Windows\Temp\a.exe", false),
+            (r"C:\Windows\Tasks\a.exe", false),
+            (r"c:\windows\system32\spool\drivers\color\a.exe", false),
             (r"C:\Program Files\", false),
             (r"C:\Program Files Evil\a.exe", false),
             (r"D:\Program Files\a.exe", false),
