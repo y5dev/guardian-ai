@@ -12,6 +12,7 @@ const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention
 const LEAVES = {
   never: 'нет, никогда — даже при включённом облаке',
   on_consent: 'по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя',
+  credential_to_cloud: 'да, как учётные данные: при каждом запросе к облаку, только когда облако включено (по умолчанию выключено)',
 };
 const err = (what, why, fix) => `ERROR: ${what}\n  WHY: ${why}\n  FIX: ${fix}`;
 
@@ -32,27 +33,29 @@ export function checkInventory(inv) {
       if (typeof x[k] !== 'string' || !x[k].trim()) out.push(err(`${id}: нет поля ${k}`, 'для каждого элемента данных нужно знать что, откуда, зачем, где, сколько и кто видит', `заполни ${k}`));
     }
     if (!(x.leaves_device in LEAVES)) {
-      out.push(err(`${id}: leaves_device «${x.leaves_device}»`, `допустимы: ${Object.keys(LEAVES).join(', ')}`, 'по умолчанию ничего не уходит с устройства'));
+      out.push(err(`${id}: leaves_device «${x.leaves_device}»`, `допустимы: ${Object.keys(LEAVES).join(', ')}`, 'по умолчанию ничего не уходит с устройства; credential_to_cloud — только для учётных данных облака'));
     }
   }
   return out;
 }
 
 // Файл — сборщик, если лежит в agent/src/collectors/ или читает систему штатными API (реестр, WMI, журналы, центр
-// безопасности, брандмауэр, службы, планировщик, Windows Update, подпись) — в Rust или через PowerShell/reg.exe.
+// безопасности, брандмауэр, службы, планировщик, Windows Update, подпись, процессы) — в Rust или через PowerShell/reg.exe.
 // ponytail: эвристика по именам API; сборщик через нестандартный API пройдёт — ловит ревью, расширяй список.
 const COLLECTOR_DIR = /^agent\/src\/collectors\//i;
-const SYSTEM_READ = new RegExp([
-  String.raw`Win32::System::(Registry|Wmi|SecurityCenter|Services|TaskScheduler|UpdateAgent|ApplicationInstallationAndServicing)`,
-  // Журнал событий: только чтение (EvtQuery и т. п.); запись своего журнала (ReportEventW) — не сбор.
-  String.raw`\b(EvtQuery|EvtSubscribe|EvtNext|OpenEventLogW?|ReadEventLogW?)\b`,
-  String.raw`Win32::NetworkManagement::WindowsFirewall`,
-  String.raw`Win32::Security::WinTrust`,
-  String.raw`\b(winreg|wmi)::`,
-  String.raw`\bGet-(Mp[A-Za-z]+|NetFirewall[A-Za-z]+|CimInstance|WmiObject|WinEvent|EventLog|ItemProperty|ScheduledTask|AuthenticodeSignature)\b`,
-  String.raw`\b(wevtutil|schtasks)\b`,
+const DESKTOP = /^apps\/desktop\//i;
+// Модули windows/windows-sys в любой форме импорта: `Win32::System::Registry`, `{Registry::*, Wmi::*}`, `, ToolHelp`.
+// Только вместе с Win32 в файле: иначе `, Registry` в обычном TS-импорте — ложное срабатывание.
+const WIN32_MODULE = /(::|\{|,)\s*(Registry|Wmi|SecurityCenter|Services|TaskScheduler|UpdateAgent|ApplicationInstallationAndServicing|ToolHelp|Threading|ProcessStatus|WindowsFirewall|WinTrust)\b/;
+// Имена функций и интерфейсов — не зависят от формы импорта. Журнал событий: только чтение; запись своего
+// журнала (ReportEventW) — не сбор.
+const READ_FN = /\b(RegOpenKeyEx|RegQueryValueEx|RegEnumKeyEx|CreateToolhelp32Snapshot|EnumProcesses|QueryFullProcessImageName|IWbemLocator|WinVerifyTrust|OpenSCManager|EnumServicesStatusEx|ITaskService|IUpdateSession|INetFwPolicy2|EvtQuery|EvtSubscribe|EvtNext|OpenEventLog|ReadEventLog)|\b(winreg|wmi)::/;
+const SHELL = new RegExp([
+  String.raw`\bGet-(Mp[A-Za-z]+|NetFirewall[A-Za-z]+|CimInstance|WmiObject|WinEvent|EventLog|ItemProperty|ScheduledTask|AuthenticodeSignature|Process)\b`,
+  String.raw`\b(wevtutil|schtasks|tasklist)\b`,
   String.raw`\breg(\.exe)?\s+query\b`,
 ].join('|'), 'i');
+const readsSystem = (text) => SHELL.test(text) || READ_FN.test(text) || (/\bWin32\b/.test(text) && WIN32_MODULE.test(text));
 const CODE = /\.(rs|ts|tsx|js|mjs|cjs|ps1|psm1)$/i;
 // Тестовый код не попадает к пользователю: интеграционные тесты вправе читать систему (например, журнал своей службы).
 const TEST = /(^|\/)tests?\/|\.test\.[a-z]+$/i;
@@ -61,7 +64,12 @@ const MARKER = /data-inventory:\s*(DI-\d{3}(?:\s*,\s*DI-\d{3})*)/g;
 export function checkCollectors(files, ids) {
   const out = [];
   for (const { path, text } of files) {
-    if (!COLLECTOR_DIR.test(path) && !(CODE.test(path) && !TEST.test(path) && SYSTEM_READ.test(text))) continue;
+    // Десктоп данных не собирает (ARCHITECTURE): там любое чтение системы — ошибка, маркер не помогает.
+    if (DESKTOP.test(path) && CODE.test(path) && readsSystem(text)) {
+      out.push(err(`${path}: десктоп читает систему`, 'собирает только служба; данные из десктопа для службы недоверенные', 'перенеси чтение в службу (agent/) и запроси результат по IPC'));
+      continue;
+    }
+    if (!COLLECTOR_DIR.test(path) && !(CODE.test(path) && !TEST.test(path) && readsSystem(text))) continue;
     const refs = [...text.matchAll(MARKER)].flatMap((m) => m[1].split(/\s*,\s*/));
     if (!refs.length) {
       out.push(err(`${path}: сборщик без ссылки на каталог`, 'каждый собираемый элемент данных описан в docs/DATA_INVENTORY.md', 'добавь запись в docs/data-inventory.json и комментарий «data-inventory: DI-NNN» в файл'));

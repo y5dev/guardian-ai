@@ -1,0 +1,212 @@
+//! Сборщик: список процессов (PID, имя, путь образа, родитель). Только чтение штатными API Windows
+//! (ToolHelp-снимок + `QueryFullProcessImageNameW` с правом `PROCESS_QUERY_LIMITED_INFORMATION`): без повышения
+//! привилегий, без внедрения в процессы, без чтения их памяти, без завершения. Командные строки и окружение
+//! процессов не собираются. Имена и пути — недоверенные строки: проходят `Subject::new` (проверка схемы T-0004).
+// data-inventory: DI-016 (docs/DATA_INVENTORY.md)
+
+use guardian_shared_types::Subject;
+
+/// Метка вместо имени, не прошедшего проверку схемы (управляющие/невидимые символы и т. п.).
+const BAD_NAME: &str = "<invalid>";
+const MAX_NAME_CHARS: usize = 256;
+
+/// Сырые данные процесса до нормализации (недоверенные).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawProcess {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    /// `None` — путь недоступен (нет прав на открытие процесса, системный процесс).
+    pub image_path: Option<String>,
+}
+
+/// Процесс в формате схемы: `subject` — проверенный `Subject` (имя, обезличенный путь).
+/// `parent_pid` может указывать на уже завершённый процесс (PID переиспользуются) — это не ошибка.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub subject: Subject,
+    /// Путь был отброшен (не абсолютный диск-путь или не прошёл проверку схемы).
+    pub path_dropped: bool,
+}
+
+/// Точка вызова нормализатора и обезличивания путей.
+// TODO(#78, T-0062): заменить на общий нормализатор (регистр диска, `\\?\`, UNC, замена имени пользователя на
+// заглушку). До него — отказ по умолчанию: оставляем только абсолютный путь `X:\…` без профиля пользователя
+// (это проверяет схема в `Subject::new`), всё остальное отбрасываем. Свой нормализатор здесь не делаем.
+fn sanitize_path(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let drive_abs = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    drive_abs.then(|| raw.to_owned())
+}
+
+/// Приводит сырые данные к `ProcessInfo`; недопустимые строки не роняют сборку, а заменяются/отбрасываются.
+pub fn normalize(raw: RawProcess) -> ProcessInfo {
+    let name: String = raw.name.chars().take(MAX_NAME_CHARS).collect();
+    let path = raw.image_path.as_deref().and_then(sanitize_path);
+    let had_path = raw.image_path.is_some();
+
+    let build = |n: &str, p: Option<String>| Subject::new(n.to_owned(), None, p);
+    let (subject, path_dropped) = match build(&name, path.clone()) {
+        Ok(s) => (s, had_path && path.is_none()),
+        // Путь не прошёл схему (например, профиль пользователя) — оставляем только имя.
+        Err(_) => match build(&name, None) {
+            Ok(s) => (s, had_path),
+            Err(_) => (
+                build(BAD_NAME, None).expect("константа проходит схему"),
+                had_path,
+            ),
+        },
+    };
+    ProcessInfo {
+        pid: raw.pid,
+        parent_pid: raw.parent_pid,
+        subject,
+        path_dropped,
+    }
+}
+
+#[cfg(windows)]
+pub use win::collect;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::io;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    fn from_wide(w: &[u16]) -> String {
+        let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..n])
+    }
+
+    /// Путь образа; любая ошибка (нет доступа, защищённый процесс) — `None`, права не повышаются.
+    fn image_path(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: OpenProcess с минимальным правом; handle закрывается ниже.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 32768];
+        let mut len = buf.len() as u32;
+        // SAFETY: buf и len валидны; флаг 0 — Win32-формат пути.
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+        // SAFETY: h получен от OpenProcess и не закрыт.
+        unsafe { CloseHandle(h) };
+        (ok != 0).then(|| from_wide(&buf[..len as usize]))
+    }
+
+    /// Список процессов текущей системы. Ошибка — только если не удалось получить снимок.
+    pub fn collect() -> io::Result<Vec<ProcessInfo>> {
+        // SAFETY: снимок процессов, 0 — без привязки к конкретному PID.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut out = Vec::new();
+        // SAFETY: структура нулевая, dwSize задан до первого вызова, как требует API.
+        let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        // SAFETY: snap валиден, e инициализирована.
+        let mut more = unsafe { Process32FirstW(snap, &mut e) } != 0;
+        while more {
+            out.push(normalize(RawProcess {
+                pid: e.th32ProcessID,
+                parent_pid: e.th32ParentProcessID,
+                name: from_wide(&e.szExeFile),
+                image_path: image_path(e.th32ProcessID),
+            }));
+            // SAFETY: как выше.
+            more = unsafe { Process32NextW(snap, &mut e) } != 0;
+        }
+        // SAFETY: snap получен от CreateToolhelp32Snapshot.
+        unsafe { CloseHandle(snap) };
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(name: &str, path: Option<&str>) -> RawProcess {
+        RawProcess {
+            pid: 42,
+            parent_pid: 4,
+            name: name.into(),
+            image_path: path.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn normal_process_keeps_name_and_path() {
+        let p = normalize(raw("svchost.exe", Some(r"C:\Windows\System32\svchost.exe")));
+        assert_eq!((p.pid, p.parent_pid), (42, 4));
+        assert_eq!(p.subject.name(), "svchost.exe");
+        assert_eq!(p.subject.path(), Some(r"C:\Windows\System32\svchost.exe"));
+        assert!(!p.path_dropped);
+    }
+
+    #[test]
+    fn inaccessible_path_is_not_an_error() {
+        let p = normalize(raw("System", None));
+        assert_eq!(p.subject.path(), None);
+        assert!(!p.path_dropped);
+    }
+
+    #[test]
+    fn user_profile_and_odd_paths_are_dropped() {
+        for path in [
+            r"C:\Users\Ivan\AppData\x.exe",
+            r"\\host\c$\Users\Ivan\x.exe",
+            r"\\?\C:\Users\Ivan\x.exe",
+            r"Users\Ivan\x.exe",
+            r"C:Users\Ivan\x.exe",
+            "C:\\a\u{202E}b.exe",
+        ] {
+            let p = normalize(raw("x.exe", Some(path)));
+            assert_eq!(p.subject.path(), None, "{path}");
+            assert!(p.path_dropped, "{path}");
+            assert_eq!(p.subject.name(), "x.exe");
+        }
+    }
+
+    #[test]
+    fn hostile_name_is_replaced_and_long_name_truncated() {
+        for n in ["", "a\u{0}b", "evil\u{202E}exe", "line\nbreak"] {
+            assert_eq!(normalize(raw(n, None)).subject.name(), BAD_NAME, "{n:?}");
+        }
+        let p = normalize(raw(&"я".repeat(1000), None));
+        assert_eq!(p.subject.name().chars().count(), 256);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_smoke() {
+        let list = super::collect().expect("снимок процессов");
+        assert!(list.len() > 5);
+        let me = std::process::id();
+        let mine = list
+            .iter()
+            .find(|p| p.pid == me)
+            .expect("свой процесс в списке");
+        assert!(mine.subject.name().to_ascii_lowercase().ends_with(".exe"));
+        // Все записи уже прошли Subject::new; повторная проверка + нет сырых профильных путей.
+        for p in &list {
+            p.subject.validate().unwrap();
+            let l = p.subject.path().unwrap_or("").to_ascii_lowercase();
+            assert!(!l.starts_with(r"c:\users\"), "{l}");
+        }
+    }
+}

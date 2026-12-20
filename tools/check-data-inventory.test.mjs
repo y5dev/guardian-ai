@@ -7,7 +7,7 @@ const e = (o) => ({ id: 'DI-001', leaves_device: 'never', ...Object.fromEntries(
 const inv = (entries, not_collected = ['пароли']) => ({ entries, not_collected });
 
 test('valid inventory passes', () => {
-  assert.deepStrictEqual(checkInventory(inv([e(), e({ id: 'DI-002', leaves_device: 'on_consent' })])), []);
+  assert.deepStrictEqual(checkInventory(inv([e(), e({ id: 'DI-002', leaves_device: 'on_consent' }), e({ id: 'DI-003', leaves_device: 'credential_to_cloud' })])), []);
 });
 
 test('rejects missing field, bad id, duplicate, unknown leaves_device, empty not_collected', () => {
@@ -38,14 +38,28 @@ test('collectors: system read APIs anywhere need a marker', () => {
     f('apps/desktop/src/d.ts', "exec('reg query HKLM\\\\Software')"),
     f('agent/src/e.rs', 'use windows::Win32::NetworkManagement::WindowsFirewall::INetFwPolicy2;'),
     f('agent/src/g.rs', 'use windows_sys::Win32::System::EventLog::{EvtQuery, EvtNext};'),
+    // групповой импорт модулей
+    f('agent/src/h.rs', 'use windows::Win32::System::{Registry::*, Wmi::*};'),
+    // сборщик процессов вне collectors/ (как agent/src/process.rs из PR #85)
+    f('agent/src/process.rs', 'use windows_sys::Win32::System::Diagnostics::ToolHelp::{\n    CreateToolhelp32Snapshot, Process32FirstW,\n};\nuse windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};'),
+    // имя функции без пути модуля
+    f('agent/src/i.rs', 'let h = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, k, 0, KEY_READ, &mut out) };'),
   ];
   assert.strictEqual(checkCollectors(bad, ids).length, bad.length);
   assert.deepStrictEqual(checkCollectors([f('agent/src/lib.rs', '// data-inventory: DI-001\nuse winreg::RegKey;')], ids), []);
   // тестовый код к пользователю не попадает
-  assert.deepStrictEqual(checkCollectors([f('agent/tests/service_lifecycle.rs', 'Command::new("wevtutil.exe")'), f('apps/desktop/src/x.test.ts', 'Get-MpComputerStatus')], ids), []);
+  assert.deepStrictEqual(checkCollectors([f('agent/tests/service_lifecycle.rs', 'Command::new("wevtutil.exe")'), f('services/cloud/x.test.ts', 'Get-MpComputerStatus')], ids), []);
+  // обычный TS-импорт с похожим именем — не сбор (нет Win32)
+  assert.deepStrictEqual(checkCollectors([f('apps/desktop/src/a.tsx', "import { Page, Registry } from './pages';")], ids), []);
   // запись своего журнала событий — не сбор
   assert.deepStrictEqual(checkCollectors([f('agent/src/log.rs', 'use windows_sys::Win32::System::EventLog::{RegisterEventSourceW, ReportEventW};')], ids), []);
   assert.deepStrictEqual(checkCollectors([f('agent/src/main.rs', 'fn main() {}'), f('README.md', 'Get-MpComputerStatus')], ids), []);
+});
+
+test('desktop never collects: system read is an error even with a marker, tests included', () => {
+  assert.strictEqual(checkCollectors([f('apps/desktop/src-tauri/src/lib.rs', '// data-inventory: DI-001\nuse windows::Win32::System::Registry::RegOpenKeyExW;')], ids).length, 1);
+  assert.strictEqual(checkCollectors([f('apps/desktop/src/x.test.ts', "spawn('powershell', ['Get-Process'])")], ids).length, 1);
+  assert.deepStrictEqual(checkCollectors([f('apps/desktop/src/App.tsx', 'export default function App() {}')], ids), []);
 });
 
 test('doc block is generated from inventory and must be in sync', () => {
