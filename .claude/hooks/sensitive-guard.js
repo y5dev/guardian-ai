@@ -298,20 +298,41 @@ if (isShell) {
   const ghApiSeen = (flat.match(GH_API_RE) || []).length;
   const ghApi = ghApiSeen > 0;
   const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
-  if (
-    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete|remove)|alias\s+(?:set|import)|(?:ssh|gpg)-key\s+(?:add|delete)|auth\s+(?:token|refresh|login|logout|setup-git)|extension\s+(?:install|exec|upgrade|remove))\b/i.test(flat)
-  ) {
+  // Между словами подкоманды cobra допускает флаги (`gh secret --repo o/r set`) — F пропускает флаг с необязательным
+  // значением. Алиасы gh: ext/extensions. `gh auth status -t/--show-token` печатает токен.
+  // ponytail: список запретов подкоманд, а не allowlist — перевод всех подкоманд gh в allowlist заведён отдельным тикетом.
+  const F = String.raw`(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+`;
+  const GH_DENY = new RegExp(
+    String.raw`(?:^|[\s(/])gh(?:\.exe)?${F}(?:` +
+      [
+        `repo${F}(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key${F}(?:add|delete))`,
+        `secret${F}(?:set|delete|remove)`,
+        `variable${F}(?:set|delete|remove)`,
+        `alias${F}(?:set|import)`,
+        `(?:ssh|gpg)-key${F}(?:add|delete)`,
+        `auth${F}(?:token|refresh|login|logout|setup-git)`,
+        `ext(?:ension)?s?${F}(?:install|exec|upgrade|remove)`,
+        `release${F}(?:create|upload|edit|delete)`,
+        `workflow${F}(?:run|enable)`,
+      ].join('|') +
+      String.raw`)\b`,
+    'i'
+  );
+  const GH_SHOW_TOKEN = new RegExp(String.raw`(?:^|[\s(/])gh(?:\.exe)?${F}auth${F}status\b[^\n;|&]*(?:\s-[a-zA-Z]*t\b|--show-token)`, 'i');
+  if (GH_DENY.test(flat) || GH_SHOW_TOKEN.test(flat)) {
     deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable, alias set, ssh-key/gpg-key ' +
-      'add/delete, auth token/refresh/login/logout/setup-git и extension install/exec/upgrade/remove запрещены. ' + OWNER_ONLY);
+      'add/delete, auth token/refresh/login/logout/setup-git, extension install/exec/upgrade/remove, ' +
+      'release create/upload/edit/delete, workflow run/enable и auth status --show-token запрещены. ' + OWNER_ONLY);
   }
 
   // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
-  // только POST; метки issue — POST/PUT/DELETE. Всё остальное (защита веток, rulesets, keys, collaborators, PATCH репо,
-  // actions, hooks, secrets, merge, git/contents) — нет.
+  // только POST; метки issue — POST (добавить) в labels и DELETE одной метки labels/<имя>. PUT (заменить все метки) и
+  // DELETE labels (снять все) — нет. Всё остальное (защита веток, rulesets, keys, collaborators, PATCH репо, actions,
+  // hooks, secrets, merge, git/contents) — нет.
   const ISSUE = String.raw`^\/?repos\/(?:y5dev\/guardian-ai|\{owner\}\/\{repo\})\/issues\/\d+\/`;
   const WRITE_ALLOW = [
-    [new RegExp(ISSUE + '(?:comments|sub_issues|dependencies/blocked_by)$', 'i'), /^post$/i],
-    [new RegExp(ISSUE + String.raw`labels(?:\/\w[\w-]*)?$`, 'i'), /^(?:post|put|delete)$/i],
+    [new RegExp(ISSUE + '(?:comments|sub_issues|dependencies/blocked_by|labels)$', 'i'), /^post$/i],
+    [new RegExp(ISSUE + String.raw`labels\/\w[\w-]*$`, 'i'), /^delete$/i],
   ];
   // Раскроет ли shell токен: вне кавычек — $ ` ( * ? [ ~ { } @, в "…" — $ и `, в '…' — ничего.
   // Из плейсхолдеров gh доверяется только repos/{owner}/{repo} (имена из remote без «/»); {branch} — имя ветки («5/merge»).
