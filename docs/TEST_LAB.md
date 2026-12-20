@@ -89,3 +89,41 @@
 - Совместимость со сторонним АВ: Guardian не конфликтует и показывает, кто защищает (L05).
 - Реакция на «защита выключена» (L06) — только совет пользователю, без самостоятельного включения.
 - По необходимости — EICAR по правилу 3 политики (строку набирают вручную в ВМ с GuardianLab): Guardian не мешает реакции антивируса.
+
+## Ручные проверки службы
+
+### S1. Запасной журнал службы (Event Log), ВМ L01
+
+Каталога журналов нет → служба пишет события жизненного цикла в журнал Windows **Application**, источник `GuardianAI`
+не зарегистрирован. Тот же сценарий автоматически идёт в CI (`agent/tests/service_lifecycle.rs`, одноразовый
+GitHub-hosted раннер); в ВМ его подтверждают один раз на чистом образе Windows 11. Сборка — по шагу 7 (ISO),
+PowerShell в госте — от администратора, каталог с `guardian-agent.exe` и скриптами — `E:\` (DVD).
+
+1. Вернуть снимок `golden`, запустить ВМ, проверить коммутатор `GuardianLab`.
+2. Установить и запустить службу, убедиться, что пишется файловый журнал:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File E:\install-service.ps1 -Exe E:\guardian-agent.exe -Start
+   sc.exe qsidtype GuardianAI          # SERVICE_SID_TYPE:  RESTRICTED
+   Stop-Service GuardianAI
+   Get-Content C:\ProgramData\GuardianAI\logs\agent.log   # строки «service: started» и «service: stopped»
+   ```
+3. Удалить каталог журналов (только известные файлы и пустой каталог) и запустить службу снова:
+   ```powershell
+   $l = 'C:\ProgramData\GuardianAI\logs'
+   Remove-Item "$l\agent.log", "$l\agent.log.old" -ErrorAction SilentlyContinue; Remove-Item $l
+   $t = Get-Date
+   Start-Service GuardianAI; Stop-Service GuardianAI
+   Test-Path $l                        # False: служба каталог не создаёт
+   ```
+4. Найти события:
+   ```powershell
+   wevtutil qe Application "/q:*[System[Provider[@Name='GuardianAI']]]" /f:text /rd:true /c:4
+   ```
+   **Ожидается** (в любом порядке, время — после `$t`): два события, журнал `Application`, источник `GuardianAI`,
+   код события `0`, уровень «Сведения», текст (вставляемая строка) `service: started` и `service: stopped`. Просмотр
+   событий покажет «Не найдено описание для события с кодом 0…» — это ожидаемо (источник не зарегистрирован), строка
+   сообщения идёт следом. Других данных в событии нет. Отсутствие событий или ошибка запуска службы — провал.
+5. Удалить службу (`E:\uninstall-service.ps1 -PurgeLogs`), выключить ВМ, вернуть `golden`.
+
+Результат записать в журнал прогона (issue или PR): ID ВМ, сборка Windows гостя, коммит Guardian, вывод шага 4 без
+имени машины, «пройдено/не пройдено».
