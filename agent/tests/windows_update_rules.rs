@@ -13,6 +13,7 @@ fn healthy() -> RawUpdate {
         edition: Some("Core".into()),
         policy_no_auto_update: None,
         policy_au_options: None,
+        policy_unknown: false,
         service_start: Some(3),
         last_install_day: Some(TODAY - 3),
         reboot_pending: Some(false),
@@ -52,6 +53,16 @@ fn windows_update_fixtures_give_expected_findings() {
     assert_eq!(ids(&r), ["WU-004"]);
     // Не определилось — «не проверено», а не «здоров».
     assert_eq!(ids(&RawUpdate::default()), ["CHK-004"]);
+    // Политику прочитать не удалось (отказ в доступе) — «не проверено», а не пустой список.
+    r = healthy();
+    r.policy_unknown = true;
+    assert_eq!(ids(&r), ["CHK-004"]);
+    r = healthy();
+    r.build = Some(19044);
+    r.edition = Some("IoTEnterpriseS".into());
+    assert_eq!(ids(&r), ["CHK-004"]);
+    r.build = Some(19045);
+    r.edition = Some("Professional".into());
     // Несколько находок сразу, от более серьёзных.
     r.service_start = Some(4);
     r.reboot_pending = Some(true);

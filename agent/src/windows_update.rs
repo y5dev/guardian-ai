@@ -137,6 +137,9 @@ pub enum Edition {
     Ltsc,
     /// Не определена или нестандартная: берём самый поздний срок — предупреждаем только когда уверены.
     Unknown,
+    /// Срок известен только из других источников (IoT Enterprise LTSC, серверные редакции): ни «поддерживается»,
+    /// ни «не поддерживается» не утверждаем — вердикт «срок неизвестен» (`check_failed`).
+    NoTerm,
 }
 
 /// По `EditionID` из реестра. Недоверенная строка: любое неизвестное значение — `Unknown`.
@@ -144,7 +147,14 @@ pub fn edition_from_id(id: Option<&str>) -> Edition {
     let Some(id) = id else {
         return Edition::Unknown;
     };
-    if id.starts_with("EnterpriseS") {
+    // Enterprise multi-session (`ServerRdsh`) — клиентская Windows, сроки как у Enterprise (release health).
+    if id.starts_with("IoTEnterpriseS")
+        || (id.starts_with("Server") && !id.starts_with("ServerRdsh"))
+    {
+        Edition::NoTerm
+    } else if id.starts_with("ServerRdsh") {
+        Edition::Enterprise
+    } else if id.starts_with("EnterpriseS") {
         Edition::Ltsc
     } else if id.starts_with("Enterprise") || id.starts_with("Education") {
         Edition::Enterprise
@@ -166,6 +176,8 @@ pub struct RawUpdate {
     pub policy_no_auto_update: Option<u32>,
     /// Политика `AUOptions` (1 — «никогда не проверять»).
     pub policy_au_options: Option<u32>,
+    /// Политику прочитать не удалось (отказ в доступе, неверный тип): «не задана» — это `None` выше, а не это.
+    pub policy_unknown: bool,
     /// Тип запуска службы `wuauserv` (4 — отключена). `None` — не прочитано.
     pub service_start: Option<u32>,
     /// День (с 1970-01-01) последней успешной установки пакета обновления. `None` — не найдено.
@@ -192,6 +204,7 @@ fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
         return OsSupport::Unknown;
     };
     let end = match edition_from_id(raw.edition.as_deref()) {
+        Edition::NoTerm => return OsSupport::Unknown,
         Edition::HomePro => row.home_pro,
         Edition::Enterprise => row.enterprise,
         Edition::Ltsc => row.ltsc.unwrap_or(row.enterprise),
@@ -239,6 +252,7 @@ impl RawUpdate {
             OsSupport::Supported => {}
         }
 
+        unknown |= self.policy_unknown;
         match self.service_start {
             None => unknown = true,
             Some(start) => {
@@ -439,6 +453,36 @@ mod win {
         v
     }
 
+    /// Политика: `Ok(None)` — не задана (нет раздела или значения), `Ok(Some)` — DWORD, `Err` — отказ в доступе,
+    /// неверный тип или иной сбой («неизвестно», а не «не задана»).
+    fn policy_dword(name: &str) -> Result<Option<u32>, ()> {
+        let k = match open(POLICY_AU) {
+            Ok(k) => k,
+            Err(ERROR_FILE_NOT_FOUND_RC) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let (mut v, mut size, mut ty) = (0u32, 4u32, 0u32);
+        let n = wide(name);
+        // SAFETY: v — буфер на 4 байта.
+        let rc = unsafe {
+            RegQueryValueExW(
+                k,
+                n.as_ptr(),
+                null_mut(),
+                &mut ty,
+                (&mut v as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        // SAFETY: k открыт выше.
+        unsafe { RegCloseKey(k) };
+        match rc {
+            ERROR_SUCCESS if ty == REG_DWORD => Ok(Some(v)),
+            ERROR_FILE_NOT_FOUND_RC => Ok(None),
+            _ => Err(()),
+        }
+    }
+
     /// Есть ли раздел: `Some(false)` — его нет (штатно), `None` — не удалось определить (например, нет доступа).
     fn key_exists(path: &str) -> Option<bool> {
         match open(path) {
@@ -462,8 +506,9 @@ mod win {
         (status >= 0).then_some((v.dwMajorVersion, v.dwBuildNumber))
     }
 
-    /// День последней установки среди установленных пакетов CBS `Package_for_*` (накопительные обновления,
-    /// .NET, стек обслуживания). `None` — раздела нет или подходящих пакетов не найдено.
+    /// День последней установки ежемесячного накопительного обновления: установленные пакеты CBS
+    /// `Package_for_RollupFix*`. Пакеты .NET и стека обслуживания не считаются: свежий .NET не должен делать
+    /// проверку «зелёной». `None` — раздела нет или подходящих пакетов не найдено.
     fn last_install_day() -> Option<i64> {
         let k = open(CBS_PACKAGES).ok()?;
         let mut best: Option<u64> = None;
@@ -490,7 +535,7 @@ mod win {
                 continue;
             }
             let sub = from_wide(&name[..len as usize]);
-            if !sub.starts_with("Package_for_") {
+            if !sub.starts_with("Package_for_RollupFix") {
                 continue;
             }
             let Ok(pk) = open(&format!("{CBS_PACKAGES}\\{sub}")) else {
@@ -530,12 +575,15 @@ mod win {
             key_exists(&format!("{AUTO_UPDATE}\\RebootRequired")),
             key_exists(&format!("{CBS}\\RebootPending")),
         ];
+        let no_auto = policy_dword("NoAutoUpdate");
+        let au_options = policy_dword("AUOptions");
         Ok(RawUpdate {
             major: version.map(|v| v.0),
             build: version.map(|v| v.1),
             edition,
-            policy_no_auto_update: dword_at(POLICY_AU, "NoAutoUpdate"),
-            policy_au_options: dword_at(POLICY_AU, "AUOptions"),
+            policy_no_auto_update: no_auto.unwrap_or(None),
+            policy_au_options: au_options.unwrap_or(None),
+            policy_unknown: no_auto.is_err() || au_options.is_err(),
             service_start,
             last_install_day: last_install_day(),
             reboot_pending: if reboot.contains(&Some(true)) {
@@ -568,6 +616,7 @@ mod tests {
             edition: Some("Professional".into()),
             policy_no_auto_update: None,
             policy_au_options: None,
+            policy_unknown: false,
             service_start: Some(3),
             last_install_day: Some(today() - 5),
             reboot_pending: Some(false),
@@ -725,6 +774,37 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
         assert_eq!(ev[0].component(), Component::WindowsUpdate);
+    }
+
+    #[test]
+    fn unreadable_policy_is_check_failed_not_healthy() {
+        let mut r = healthy();
+        r.policy_unknown = true;
+        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        // «Не задана» (None без policy_unknown) — штатно, находок нет.
+        r.policy_unknown = false;
+        assert!(events(&r).is_empty());
+    }
+
+    #[test]
+    fn iot_ltsc_and_server_editions_have_unknown_term() {
+        let mut r = healthy();
+        r.build = Some(19044);
+        for e in [
+            "IoTEnterpriseS",
+            "ServerStandard",
+            "ServerDatacenter",
+            "ServerRdsh1",
+        ] {
+            r.edition = Some(e.into());
+            let expect = if e == "ServerRdsh1" {
+                // Enterprise multi-session: срок как у Enterprise (2024-06-11) — уже в прошлом.
+                vec![SUBJECT_OS_UNSUPPORTED]
+            } else {
+                vec![SUBJECT_CHECK_FAILED]
+            };
+            assert_eq!(subjects(&r), expect, "{e}");
+        }
     }
 
     #[test]
