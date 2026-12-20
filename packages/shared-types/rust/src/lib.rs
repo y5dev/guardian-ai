@@ -15,6 +15,12 @@ pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
 pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
 /// Defender не установлен или его WMI-провайдера нет.
 pub const SUBJECT_DEFENDER_ABSENT: &str = "defender_absent";
+/// Автоматические обновления Windows выключены (политикой или отключённой службой).
+pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
+/// Windows ждёт перезагрузки, чтобы завершить установку обновлений.
+pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
+/// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
+pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
 
 #[cfg(test)]
 mod tests {

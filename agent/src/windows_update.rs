@@ -1,0 +1,709 @@
+//! Проверка состояния Windows Update. Только чтение: реестр и `RtlGetVersion` — без COM, без запуска поиска и
+//! установки обновлений, без сети и сторонних процессов. Модуль ничего не меняет в настройках.
+//! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `windows_update`.
+//! Версию Windows и конец её поддержки определяем по номеру сборки из ядра (`RtlGetVersion`), а не по строке
+//! `ProductName` (её можно подделать); редакция из реестра лишь выбирает срок и никогда не «ужесточает» вердикт.
+// data-inventory: DI-004 (docs/DATA_INVENTORY.md)
+// TODO(#78): после слияния T-0062 (PR #87) выпускать события через anonymize::event; сейчас в событиях нет путей
+// и имён, обезличивать нечего (anonymized = true).
+
+use guardian_shared_types::{
+    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
+    SUBJECT_CHECK_FAILED, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+};
+
+/// Последняя успешная установка обновлений старше стольких дней — «давно». Microsoft выпускает накопительные
+/// обновления безопасности ежемесячно (второй вторник месяца, «Patch Tuesday»); 60 дней — два пропущенных цикла.
+const STALE_UPDATE_DAYS: i64 = 60;
+
+/// Дни с 1970-01-01 для даты григорианского календаря (алгоритм days_from_civil, H. Hinnant).
+const fn ymd(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Срок поддержки сборки: окончание обычной поддержки для разных линеек.
+struct Support {
+    build: u32,
+    /// Home/Pro; `Enterprise/Education`; LTSC (если у сборки есть такая линейка).
+    home_pro: i64,
+    enterprise: i64,
+    ltsc: Option<i64>,
+}
+
+const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Support {
+    Support {
+        build,
+        home_pro,
+        enterprise,
+        ltsc,
+    }
+}
+
+/// Окончание обычной поддержки по номеру сборки (последнее обновление безопасности). Источник — Microsoft Lifecycle:
+/// learn.microsoft.com/lifecycle/products/windows-10-home-and-pro, …/windows-10-enterprise-and-education,
+/// …/windows-11-home-and-pro, …/windows-11-enterprise-and-education, …/windows-10-enterprise-ltsc-2019,
+/// …/windows-10-enterprise-ltsc-2021, …/windows-10-enterprise-2016-ltsb, …/windows-11-enterprise-ltsc-2024.
+/// Платные программы расширенных обновлений (ESU) здесь не учитываются: их наличие службой не определяется.
+/// Дату нужно сверять с первоисточником при добавлении сборки; новых сборок в таблице нет — для них вердикт «не
+/// удалось определить», а не «поддерживается».
+const SUPPORT: &[Support] = &[
+    s(
+        10240,
+        ymd(2017, 5, 9),
+        ymd(2017, 5, 9),
+        Some(ymd(2025, 10, 14)),
+    ),
+    s(10586, ymd(2017, 10, 10), ymd(2018, 4, 10), None),
+    s(
+        14393,
+        ymd(2018, 4, 10),
+        ymd(2019, 4, 9),
+        Some(ymd(2026, 10, 13)),
+    ),
+    s(15063, ymd(2018, 10, 9), ymd(2019, 10, 8), None),
+    s(16299, ymd(2019, 4, 9), ymd(2020, 10, 13), None),
+    s(17134, ymd(2019, 11, 12), ymd(2021, 5, 11), None),
+    s(
+        17763,
+        ymd(2020, 11, 10),
+        ymd(2021, 5, 11),
+        Some(ymd(2029, 1, 9)),
+    ),
+    s(18362, ymd(2020, 12, 8), ymd(2020, 12, 8), None),
+    s(18363, ymd(2021, 5, 11), ymd(2022, 5, 10), None),
+    s(19041, ymd(2021, 12, 14), ymd(2021, 12, 14), None),
+    s(19042, ymd(2022, 5, 10), ymd(2023, 5, 9), None),
+    s(19043, ymd(2022, 12, 13), ymd(2022, 12, 13), None),
+    s(
+        19044,
+        ymd(2023, 6, 13),
+        ymd(2024, 6, 11),
+        Some(ymd(2027, 1, 12)),
+    ),
+    s(19045, ymd(2025, 10, 14), ymd(2025, 10, 14), None),
+    s(22000, ymd(2023, 10, 10), ymd(2024, 10, 8), None),
+    s(22621, ymd(2024, 10, 8), ymd(2025, 10, 14), None),
+    s(22631, ymd(2025, 11, 11), ymd(2026, 11, 10), None),
+    s(
+        26100,
+        ymd(2026, 10, 13),
+        ymd(2027, 10, 12),
+        Some(ymd(2029, 10, 9)),
+    ),
+    s(26200, ymd(2027, 10, 12), ymd(2028, 10, 10), None),
+];
+
+/// Линейка редакции — только чтобы выбрать срок поддержки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edition {
+    HomePro,
+    Enterprise,
+    Ltsc,
+    /// Не определена или нестандартная: берём самый поздний срок — предупреждаем только когда уверены.
+    Unknown,
+}
+
+/// По `EditionID` из реестра. Недоверенная строка: любое неизвестное значение — `Unknown`.
+pub fn edition_from_id(id: Option<&str>) -> Edition {
+    let Some(id) = id else {
+        return Edition::Unknown;
+    };
+    if id.starts_with("EnterpriseS") {
+        Edition::Ltsc
+    } else if id.starts_with("Enterprise") || id.starts_with("Education") {
+        Edition::Enterprise
+    } else if id.starts_with("Core") || id.starts_with("Professional") {
+        Edition::HomePro
+    } else {
+        Edition::Unknown
+    }
+}
+
+/// Сырые данные (недоверенные: любое поле может не прочитаться).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawUpdate {
+    /// `RtlGetVersion`: старшая версия (10 — Windows 10 и 11) и номер сборки.
+    pub major: Option<u32>,
+    pub build: Option<u32>,
+    pub edition: Option<String>,
+    /// Политика `NoAutoUpdate` = 1.
+    pub policy_no_auto_update: Option<u32>,
+    /// Политика `AUOptions` (1 — «никогда не проверять»).
+    pub policy_au_options: Option<u32>,
+    /// Тип запуска службы `wuauserv` (4 — отключена). `None` — не прочитано.
+    pub service_start: Option<u32>,
+    /// День (с 1970-01-01) последней успешной установки пакета обновления. `None` — не найдено.
+    pub last_install_day: Option<i64>,
+    /// Ждёт ли система перезагрузки. `None` — не удалось определить.
+    pub reboot_pending: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OsSupport {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
+    let (Some(major), Some(build)) = (raw.major, raw.build) else {
+        return OsSupport::Unknown;
+    };
+    if major < 10 {
+        return OsSupport::Unsupported; // Windows 7 / 8.1 и старше: поддержка закончилась давно.
+    }
+    let Some(row) = SUPPORT.iter().find(|r| r.build == build) else {
+        return OsSupport::Unknown;
+    };
+    let end = match edition_from_id(raw.edition.as_deref()) {
+        Edition::HomePro => row.home_pro,
+        Edition::Enterprise => row.enterprise,
+        Edition::Ltsc => row.ltsc.unwrap_or(row.enterprise),
+        Edition::Unknown => row.ltsc.unwrap_or(0).max(row.enterprise).max(row.home_pro),
+    };
+    if today >= end {
+        OsSupport::Unsupported
+    } else {
+        OsSupport::Supported
+    }
+}
+
+/// День с начала эпохи из метки `YYYY-MM-DDT…Z`.
+fn day_of(ts: &str) -> Option<i64> {
+    let b = ts.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some(ymd(y, m, d))
+}
+
+impl RawUpdate {
+    /// Находки в формате схемы. Исправное состояние — пустой список. `now` — метка `…Z`; `new_id` даёт UUID
+    /// события (оба — от вызывающего: модуль сам не ходит за временем и случайностью).
+    pub fn to_events(
+        &self,
+        now: &str,
+        mut new_id: impl FnMut() -> String,
+    ) -> Result<Vec<SecurityEvent>, Error> {
+        let today = day_of(now);
+        let mut found: Vec<(EventKind, Severity, Option<&str>)> = Vec::new();
+        // Хоть одно не определившееся поле — это «не проверено», а не «всё в порядке».
+        let mut unknown = false;
+
+        let support = today.map_or(OsSupport::Unknown, |t| os_support(self, t));
+        match support {
+            OsSupport::Unsupported => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::High,
+                Some(SUBJECT_OS_UNSUPPORTED),
+            )),
+            OsSupport::Unknown => unknown = true,
+            OsSupport::Supported => {}
+        }
+
+        match self.service_start {
+            None => unknown = true,
+            Some(start) => {
+                let off = start == 4
+                    || self.policy_no_auto_update == Some(1)
+                    || self.policy_au_options == Some(1);
+                if off {
+                    found.push((
+                        EventKind::ProtectionStateChanged,
+                        Severity::High,
+                        Some(SUBJECT_UPDATES_DISABLED),
+                    ));
+                }
+            }
+        }
+
+        match (self.last_install_day, today) {
+            (Some(last), Some(t)) if t - last >= STALE_UPDATE_DAYS => {
+                found.push((EventKind::UpdateMissing, Severity::Medium, None))
+            }
+            (Some(_), Some(_)) => {}
+            _ => unknown = true,
+        }
+
+        match self.reboot_pending {
+            Some(true) => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Low,
+                Some(SUBJECT_REBOOT_PENDING),
+            )),
+            Some(false) => {}
+            None => unknown = true,
+        }
+
+        if unknown {
+            found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Info,
+                Some(SUBJECT_CHECK_FAILED),
+            ));
+        }
+        found
+            .into_iter()
+            .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
+            .collect()
+    }
+}
+
+fn event(
+    kind: EventKind,
+    sev: Severity,
+    subject: Option<&str>,
+    now: &str,
+    id: String,
+) -> Result<SecurityEvent, Error> {
+    let subject = subject
+        .map(|n| Subject::new(n.to_owned(), None, None))
+        .transpose()?;
+    SecurityEvent::new(
+        SchemaVersion::V10,
+        id,
+        now.to_owned(),
+        kind,
+        Component::WindowsUpdate,
+        sev,
+        subject,
+        true, // в событии нет путей и имён — обезличивать нечего
+    )
+}
+
+/// Результат чтения → события. Сбой чтения не теряется: вместо пустого списка — событие «не удалось проверить»
+/// (текст ошибки в событие не попадает).
+pub fn events_from_check<E>(
+    result: Result<RawUpdate, E>,
+    now: &str,
+    mut new_id: impl FnMut() -> String,
+) -> Result<Vec<SecurityEvent>, Error> {
+    match result {
+        Ok(r) => r.to_events(now, new_id),
+        Err(_) => Ok(vec![event(
+            EventKind::ProtectionStateChanged,
+            Severity::Info,
+            Some(SUBJECT_CHECK_FAILED),
+            now,
+            new_id(),
+        )?]),
+    }
+}
+
+#[cfg(windows)]
+pub use win::collect;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::io;
+    use std::mem::zeroed;
+    use std::ptr::null_mut;
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_SZ,
+    };
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    const NT_CURRENT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    const POLICY_AU: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+    const WUAUSERV: &str = r"SYSTEM\CurrentControlSet\Services\wuauserv";
+    const AUTO_UPDATE: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update";
+    const CBS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing";
+    const CBS_PACKAGES: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages";
+    /// Верхняя граница числа пакетов CBS при обходе (на обычной системе — несколько тысяч).
+    const MAX_KEYS: u32 = 50_000;
+    /// `CurrentState` пакета CBS «установлен».
+    const CBS_INSTALLED: u32 = 112;
+    /// Дней между 1601-01-01 (эпоха FILETIME) и 1970-01-01.
+    const FILETIME_DAYS_TO_UNIX: i64 = 134_774;
+    const ERROR_FILE_NOT_FOUND_RC: u32 = 2;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn from_wide(w: &[u16]) -> String {
+        let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        String::from_utf16_lossy(&w[..n])
+    }
+
+    /// Открывает раздел HKLM на чтение; `Err(код)` — код ошибки Win32.
+    fn open(path: &str) -> Result<HKEY, u32> {
+        let p = wide(path);
+        let mut k: HKEY = null_mut();
+        // SAFETY: p заканчивается нулём, k — выходной параметр; ключ закрывается вызывающим.
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                p.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut k,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(k)
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn dword(key: HKEY, name: &str) -> Option<u32> {
+        let (mut v, mut size, mut ty) = (0u32, 4u32, 0u32);
+        let n = wide(name);
+        // SAFETY: v — буфер на 4 байта.
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                n.as_ptr(),
+                null_mut(),
+                &mut ty,
+                (&mut v as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (rc == ERROR_SUCCESS && ty == REG_DWORD).then_some(v)
+    }
+
+    fn string(key: HKEY, name: &str) -> Option<String> {
+        let mut buf = [0u16; 128];
+        let mut size = (buf.len() * 2) as u32;
+        let mut ty = 0u32;
+        let n = wide(name);
+        // SAFETY: buf/size/ty валидны, size — размер buf в байтах.
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                n.as_ptr(),
+                null_mut(),
+                &mut ty,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        (rc == ERROR_SUCCESS && ty == REG_SZ)
+            .then(|| from_wide(&buf[..(size as usize / 2).min(buf.len())]))
+    }
+
+    /// Значение DWORD из раздела; нет раздела или значения — `None`.
+    fn dword_at(path: &str, name: &str) -> Option<u32> {
+        let k = open(path).ok()?;
+        let v = dword(k, name);
+        // SAFETY: k открыт выше.
+        unsafe { RegCloseKey(k) };
+        v
+    }
+
+    /// Есть ли раздел: `Some(false)` — его нет (штатно), `None` — не удалось определить (например, нет доступа).
+    fn key_exists(path: &str) -> Option<bool> {
+        match open(path) {
+            Ok(k) => {
+                // SAFETY: k открыт выше.
+                unsafe { RegCloseKey(k) };
+                Some(true)
+            }
+            Err(ERROR_FILE_NOT_FOUND_RC) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    /// `(старшая версия, сборка)` из ядра.
+    fn os_version() -> Option<(u32, u32)> {
+        // SAFETY: структура обнулена, размер указан; RtlGetVersion только заполняет её.
+        let mut v: OSVERSIONINFOW = unsafe { zeroed() };
+        v.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+        // SAFETY: v валидна на время вызова.
+        let status = unsafe { RtlGetVersion(&mut v) };
+        (status >= 0).then_some((v.dwMajorVersion, v.dwBuildNumber))
+    }
+
+    /// День последней установки среди установленных пакетов CBS `Package_for_*` (накопительные обновления,
+    /// .NET, стек обслуживания). `None` — раздела нет или подходящих пакетов не найдено.
+    fn last_install_day() -> Option<i64> {
+        let k = open(CBS_PACKAGES).ok()?;
+        let mut best: Option<u64> = None;
+        for i in 0..MAX_KEYS {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            // SAFETY: name/len валидны; остальные выходные параметры не нужны.
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    k,
+                    i,
+                    name.as_mut_ptr(),
+                    &mut len,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc != ERROR_SUCCESS {
+                continue;
+            }
+            let sub = from_wide(&name[..len as usize]);
+            if !sub.starts_with("Package_for_") {
+                continue;
+            }
+            let Ok(pk) = open(&format!("{CBS_PACKAGES}\\{sub}")) else {
+                continue;
+            };
+            if dword(pk, "CurrentState") == Some(CBS_INSTALLED) {
+                if let (Some(hi), Some(lo)) =
+                    (dword(pk, "InstallTimeHigh"), dword(pk, "InstallTimeLow"))
+                {
+                    best = best.max(Some((u64::from(hi) << 32) | u64::from(lo)));
+                }
+            }
+            // SAFETY: pk открыт выше.
+            unsafe { RegCloseKey(pk) };
+        }
+        // SAFETY: k открыт выше.
+        unsafe { RegCloseKey(k) };
+        // FILETIME — 100-нс интервалы с 1601 г.; в сутках 864·10⁹ таких интервалов.
+        best.map(|t| (t / 864_000_000_000) as i64 - FILETIME_DAYS_TO_UNIX)
+    }
+
+    /// Читает состояние Windows Update. Ошибка — только если не прочиталось вообще ничего осмысленного;
+    /// отдельные нечитаемые поля остаются `None` и дают событие «не удалось проверить».
+    pub fn collect() -> io::Result<RawUpdate> {
+        let version = os_version();
+        let nt = open(NT_CURRENT).ok();
+        let edition = nt.and_then(|k| string(k, "EditionID"));
+        if let Some(k) = nt {
+            // SAFETY: k открыт выше.
+            unsafe { RegCloseKey(k) };
+        }
+        let service_start = dword_at(WUAUSERV, "Start");
+        if version.is_none() && service_start.is_none() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let reboot = [
+            key_exists(&format!("{AUTO_UPDATE}\\RebootRequired")),
+            key_exists(&format!("{CBS}\\RebootPending")),
+        ];
+        Ok(RawUpdate {
+            major: version.map(|v| v.0),
+            build: version.map(|v| v.1),
+            edition,
+            policy_no_auto_update: dword_at(POLICY_AU, "NoAutoUpdate"),
+            policy_au_options: dword_at(POLICY_AU, "AUOptions"),
+            service_start,
+            last_install_day: last_install_day(),
+            reboot_pending: if reboot.contains(&Some(true)) {
+                Some(true)
+            } else if reboot.contains(&None) {
+                None
+            } else {
+                Some(false)
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-12-20T10:00:00Z";
+
+    fn today() -> i64 {
+        day_of(NOW).unwrap()
+    }
+
+    /// Здоровая Windows 11 24H2 Home/Pro (поддержка до 2026-10-13 — на «сегодня» уже закончилась, поэтому берём
+    /// 25H2, 26200, до 2027-10-12).
+    fn healthy() -> RawUpdate {
+        RawUpdate {
+            major: Some(10),
+            build: Some(26200),
+            edition: Some("Professional".into()),
+            policy_no_auto_update: None,
+            policy_au_options: None,
+            service_start: Some(3),
+            last_install_day: Some(today() - 5),
+            reboot_pending: Some(false),
+        }
+    }
+
+    fn events(r: &RawUpdate) -> Vec<(EventKind, Severity, Option<String>)> {
+        let mut n = 0u32;
+        r.to_events(NOW, || {
+            n += 1;
+            format!("00000000-0000-4000-8000-{n:012}")
+        })
+        .expect("события проходят схему")
+        .iter()
+        .map(|e| {
+            (
+                e.kind(),
+                e.severity(),
+                e.subject().map(|s| s.name().to_owned()),
+            )
+        })
+        .collect()
+    }
+
+    fn subjects(r: &RawUpdate) -> Vec<String> {
+        events(r).into_iter().filter_map(|e| e.2).collect()
+    }
+
+    #[test]
+    fn ymd_matches_known_dates() {
+        assert_eq!(ymd(1970, 1, 1), 0);
+        assert_eq!(ymd(2000, 3, 1), 11_017);
+        assert_eq!(ymd(2026, 12, 20), 20_807);
+        assert_eq!(day_of(NOW), Some(20_807));
+        assert_eq!(day_of("вчера"), None);
+    }
+
+    #[test]
+    fn healthy_has_no_findings() {
+        assert!(events(&healthy()).is_empty());
+    }
+
+    #[test]
+    fn disabled_by_policy_or_service() {
+        for f in [
+            |r: &mut RawUpdate| r.policy_no_auto_update = Some(1),
+            |r: &mut RawUpdate| r.policy_au_options = Some(1),
+            |r: &mut RawUpdate| r.service_start = Some(4),
+        ] {
+            let mut r = healthy();
+            f(&mut r);
+            assert_eq!(subjects(&r), [SUBJECT_UPDATES_DISABLED]);
+        }
+        // Политика «уведомлять» (2) и NoAutoUpdate=0 — не выключено.
+        let mut r = healthy();
+        r.policy_au_options = Some(2);
+        r.policy_no_auto_update = Some(0);
+        assert!(events(&r).is_empty());
+    }
+
+    #[test]
+    fn stale_after_threshold() {
+        let mut r = healthy();
+        r.last_install_day = Some(today() - (STALE_UPDATE_DAYS - 1));
+        assert!(events(&r).is_empty());
+        r.last_install_day = Some(today() - STALE_UPDATE_DAYS);
+        assert_eq!(
+            events(&r),
+            [(EventKind::UpdateMissing, Severity::Medium, None)]
+        );
+    }
+
+    #[test]
+    fn reboot_pending_is_low() {
+        let mut r = healthy();
+        r.reboot_pending = Some(true);
+        assert_eq!(
+            events(&r),
+            [(
+                EventKind::ProtectionStateChanged,
+                Severity::Low,
+                Some(SUBJECT_REBOOT_PENDING.into())
+            )]
+        );
+    }
+
+    #[test]
+    fn unsupported_by_build_not_by_product_name() {
+        // Windows 10 22H2, поддержка закончилась 2025-10-14; строка ProductName в расчёте не участвует.
+        let mut r = healthy();
+        r.build = Some(19045);
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+        // Windows 7 / 8.1.
+        r.major = Some(6);
+        r.build = Some(7601);
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+    }
+
+    #[test]
+    fn edition_selects_the_term_and_unknown_never_over_claims() {
+        let mut r = healthy();
+        // 22631 (23H2): Home/Pro закончилась 2025-11-11, Enterprise — 2026-11-10: обе уже в прошлом.
+        r.build = Some(22631);
+        for e in ["Professional", "Enterprise", "Education", "Foo"] {
+            r.edition = Some(e.into());
+            assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED], "{e}");
+        }
+        // 26100 (24H2): Home/Pro закончилась 2026-10-13, Enterprise ещё поддерживается до 2027-10-12.
+        r.build = Some(26100);
+        r.edition = Some("Core".into());
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+        for e in ["Enterprise", "EnterpriseS", "IoTEnterpriseS", "Unknown?"] {
+            r.edition = Some(e.into());
+            assert!(events(&r).is_empty(), "{e}");
+        }
+        r.edition = None;
+        assert!(events(&r).is_empty());
+        // LTSC 2019 (17763) поддерживается дольше обычных редакций.
+        r.build = Some(17763);
+        r.edition = Some("EnterpriseS".into());
+        assert!(events(&r).is_empty());
+        r.edition = Some("Professional".into());
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+    }
+
+    #[test]
+    fn unknown_inputs_are_check_failed_once() {
+        let check = |r: &RawUpdate| {
+            let ev = events(r);
+            assert_eq!(ev.len(), 1, "{ev:?}");
+            assert_eq!(ev[0].1, Severity::Info);
+            assert_eq!(ev[0].2.as_deref(), Some(SUBJECT_CHECK_FAILED));
+        };
+        check(&RawUpdate::default());
+        let mut r = healthy();
+        r.build = Some(30000); // сборка новее таблицы
+        check(&r);
+        r = healthy();
+        r.last_install_day = None;
+        check(&r);
+        r = healthy();
+        r.service_start = None;
+        check(&r);
+        r = healthy();
+        r.reboot_pending = None;
+        check(&r);
+    }
+
+    #[test]
+    fn read_failure_becomes_check_failed_event() {
+        let ev = events_from_check::<()>(Err(()), NOW, || {
+            "00000000-0000-4000-8000-000000000001".into()
+        })
+        .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].component(), Component::WindowsUpdate);
+    }
+
+    #[test]
+    fn bad_timestamp_is_rejected_by_schema() {
+        assert!(healthy().to_events("вчера", || "x".into()).is_err());
+    }
+
+    /// Живое чтение только на чтение; ничего не меняет и не обращается к сети.
+    #[cfg(windows)]
+    #[test]
+    fn live_read_only_smoke() {
+        let r = super::collect().expect("чтение состояния Windows Update");
+        assert!(r.build.is_some_and(|b| b >= 10240));
+        assert!(r.service_start.is_some());
+    }
+}

@@ -362,11 +362,15 @@ mod tests {
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
         };
         let known = [
             SUBJECT_CHECK_FAILED,
             SUBJECT_DEFENDER_ABSENT,
             SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_OS_UNSUPPORTED,
+            SUBJECT_REBOOT_PENDING,
+            SUBJECT_UPDATES_DISABLED,
         ];
         let mut used = HashSet::new();
         for r in &Engine::builtin().rules {
