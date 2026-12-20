@@ -609,9 +609,9 @@ mod win {
         match query(path, name, &mut b) {
             Ok(None) => Val::Unset,
             Ok(Some((REG_SZ, size))) => {
-                let w: Vec<u16> = b[..(size as usize).min(b.len())]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                let n = (size as usize).min(b.len()) / 2;
+                let w: Vec<u16> = (0..n)
+                    .map(|i| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))
                     .collect();
                 day_of(&from_wide(&w)).map_or(Val::Unknown, Val::Set)
             }
