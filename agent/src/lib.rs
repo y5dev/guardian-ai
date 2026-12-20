@@ -5,6 +5,9 @@ pub mod log;
 pub mod process;
 #[cfg(windows)]
 pub mod service;
+pub mod signature;
+#[cfg(windows)]
+mod trust_ffi;
 
 /// Имя компонента для логов и диагностики.
 pub fn name() -> &'static str {
