@@ -14,6 +14,7 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба
 # SID вместо имён — не зависит от локализации Windows: SYSTEM, Администраторы, LocalService, Пользователи.
 $progDir = Join-Path $env:ProgramFiles 'GuardianAI'
 $logDir = Join-Path $env:ProgramData 'GuardianAI\logs'
+$reportDir = Join-Path $env:ProgramData 'GuardianAI\reports'
 
 # Предпроверка (до любых изменений): %ProgramData%\GuardianAI не должен существовать — его мог создать заранее обычный
 # пользователь (подмена/ссылка). Проверять чужое дерево и доверять ему нельзя, поэтому отказ; удалите вручную
@@ -70,9 +71,12 @@ $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcS
 if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
 [IO.Directory]::CreateDirectory($dataDir, $sec) | Out-Null
 [IO.Directory]::CreateDirectory($logDir, $sec) | Out-Null
+# Каталог отчётов (T-0011): тот же защищённый ACL; обычным пользователям доступа нет — отчёт им покажет приложение.
+[IO.Directory]::CreateDirectory($reportDir, $sec) | Out-Null
 # Проверка результата: оба каталога — не ссылки и принадлежат SYSTEM/администраторам.
 Assert-Trusted $dataDir
 Assert-Trusted $logDir
+Assert-Trusted $reportDir
 
 if ($Start) { Start-Service -Name $name }
 Write-Host "Служба $name установлена."

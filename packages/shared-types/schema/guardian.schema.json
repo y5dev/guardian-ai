@@ -98,17 +98,46 @@
         "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" }
       }
     },
-    "ScanReport": {
+    "SubjectLabel": {
+      "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
+      "type": "string",
+      "enum": ["check_failed", "defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported"]
+    },
+    "InfectionAssessment": {
+      "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",
+      "type": "string",
+      "enum": ["not_assessed", "indicators_found"]
+    },
+    "ReportFinding": {
+      "description": "Находка движка правил и вычет баллов за неё (Security Score v0). Текста из событий (имена, пути, издатели) здесь нет: только id правила, ссылка на событие и наша метка subject.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events"],
+      "required": ["rule_id", "severity", "points"],
+      "properties": {
+        "rule_id": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 16 },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "component": { "description": "К какому компоненту относится находка (у находок «не проверен» и «неполный результат» события нет, компонент есть).", "$ref": "#/$defs/Component" },
+        "event_id": { "description": "Событие, из-за которого сработало правило; у находки «компонент не проверен» события нет.", "$ref": "#/$defs/Uuid" },
+        "subject_label": { "$ref": "#/$defs/SubjectLabel" },
+        "points": { "description": "Сколько баллов снято за находку.", "type": "integer", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "ScanReport": {
+      "description": "Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events", "checked_components", "incomplete_components", "findings", "infection_assessment"],
       "properties": {
         "schema_version": { "$ref": "#/$defs/SchemaVersion" },
         "report_id": { "$ref": "#/$defs/Uuid" },
         "generated_at": { "$ref": "#/$defs/Timestamp" },
         "score": { "type": "integer", "minimum": 0, "maximum": 100 },
         "status": { "$ref": "#/$defs/ReportStatus" },
-        "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } }
+        "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } },
+        "checked_components": { "description": "Компоненты, проверка которых завершилась. Без отметки «проверен» компонент считается непроверенным, даже если событий по нему нет.", "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/Component" } },
+        "incomplete_components": { "description": "Компоненты, чей сборщик вернул неполный результат (часть источников не прочитана): «чисто» по ним утверждать нельзя.", "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/Component" } },
+        "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
+        "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" }
       }
     },
     "ModelAdvice": {

@@ -1,0 +1,222 @@
+//! Локальное хранение отчётов (`ScanReport`): `report-<report_id>.json` в каталоге данных службы.
+// data-inventory: DI-011 (docs/DATA_INVENTORY.md)
+//!
+//! Каталог (`%ProgramData%\GuardianAI\reports`) создаёт установщик сразу с защищённым ACL: SYSTEM и администраторы —
+//! полный доступ, служба (её service SID, нужен write-restricted токену) — изменение; остальным, включая обычных
+//! пользователей, доступа нет. Служба каталог не создаёт и не меняет его ACL: нет каталога или это ссылка — отказ.
+//! Запись атомарна: данные пишутся во временный файл рядом (`create_new`, не следует ссылкам), сбрасываются на диск
+//! и переименовываются поверх; читатель видит либо старый файл, либо новый целиком. Сеть не используется:
+//! отчёт с устройства не уходит (отправка — отдельное решение владельца).
+//! История: файлы старше [`RETENTION_DAYS`] удаляет [`ReportStore::prune`] (срок — решение владельца, DI-011).
+
+use guardian_shared_types::ScanReport;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Срок хранения истории снимков (решение владельца).
+pub const RETENTION_DAYS: u64 = 90;
+
+pub struct ReportStore {
+    dir: PathBuf,
+}
+
+fn bad(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+/// `report-<uuid>.json`: только наши файлы; чужие в каталоге не трогаем.
+fn is_ours(name: &str) -> bool {
+    name.strip_prefix("report-")
+        .and_then(|n| n.strip_suffix(".json"))
+        .is_some_and(|id| {
+            id.len() == 36
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase() || b == b'-')
+        })
+}
+
+impl ReportStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Стандартный каталог данных службы: `%ProgramData%\GuardianAI\reports`.
+    pub fn default_dir() -> PathBuf {
+        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
+            .join("GuardianAI")
+            .join("reports")
+    }
+
+    /// Каталог должен существовать и не быть ссылкой (symlink/junction): иначе запись ушла бы не туда.
+    fn check_dir(&self) -> io::Result<()> {
+        let m = fs::symlink_metadata(&self.dir)?;
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(bad("каталог отчётов — не обычный каталог"));
+        }
+        Ok(())
+    }
+
+    /// Атомарно сохраняет отчёт; возвращает путь файла. Отчёт уже проверен схемой (`ScanReport` собрать
+    /// непроверенным нельзя).
+    pub fn save(&self, report: &ScanReport) -> io::Result<PathBuf> {
+        self.check_dir()?;
+        let name = format!("report-{}.json", report.report_id());
+        if !is_ours(&name) {
+            return Err(bad("неверный report_id"));
+        }
+        let (tmp, dest) = (self.dir.join(format!("{name}.tmp")), self.dir.join(&name));
+        let json = serde_json::to_vec_pretty(report).map_err(|_| bad("сериализация"))?;
+        // create_new: чужой или остаточный временный файл не перезаписывается, ссылка не открывается.
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let done = f
+            .write_all(&json)
+            .and_then(|()| f.sync_all())
+            .and_then(|()| {
+                drop(f);
+                fs::rename(&tmp, &dest)
+            });
+        match done {
+            Ok(()) => Ok(dest),
+            Err(e) => {
+                // Удаляем только свой временный файл (он создан выше).
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Удаляет отчёты старше [`RETENTION_DAYS`] (по времени изменения). Возвращает число удалённых.
+    pub fn prune(&self, now: SystemTime) -> io::Result<usize> {
+        self.check_dir()?;
+        let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
+        let mut n = 0;
+        for e in fs::read_dir(&self.dir)? {
+            let e = e?;
+            let old = e.file_name().to_str().is_some_and(is_ours)
+                && e.metadata()?.is_file()
+                && e.metadata()?
+                    .modified()?
+                    .checked_add(limit)
+                    .is_some_and(|t| t < now);
+            if old && fs::remove_file(e.path()).is_ok() {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guardian_shared_types::{
+        parse_scan_report, InfectionAssessment, ReportStatus, SchemaVersion,
+    };
+
+    fn report(id: &str) -> ScanReport {
+        ScanReport::new(
+            SchemaVersion::V10,
+            id.into(),
+            "2026-12-20T10:05:00Z".into(),
+            100,
+            ReportStatus::Ok,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            InfectionAssessment::NotAssessed,
+        )
+        .unwrap()
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("guardian-store-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const ID: &str = "22222222-2222-4222-8222-222222222222";
+
+    #[test]
+    fn save_is_atomic_and_valid() {
+        let d = tmp("save");
+        let s = ReportStore::new(&d);
+        let p = s.save(&report(ID)).unwrap();
+        assert_eq!(p.file_name().unwrap(), format!("report-{ID}.json").as_str());
+        assert_eq!(
+            parse_scan_report(&fs::read_to_string(&p).unwrap()).unwrap(),
+            report(ID)
+        );
+        // Повторная запись заменяет файл; временных файлов не остаётся.
+        s.save(&report(ID)).unwrap();
+        let names: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn missing_dir_is_not_created() {
+        let d = tmp("missing").join("nope");
+        assert!(ReportStore::new(&d).save(&report(ID)).is_err());
+        assert!(!d.exists());
+    }
+
+    #[test]
+    fn leftover_tmp_is_not_overwritten() {
+        let d = tmp("tmpfile");
+        let t = d.join(format!("report-{ID}.json.tmp"));
+        fs::write(&t, "чужое").unwrap();
+        assert!(ReportStore::new(&d).save(&report(ID)).is_err());
+        assert_eq!(fs::read_to_string(&t).unwrap(), "чужое");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_only_old_own_reports() {
+        let d = tmp("prune");
+        let s = ReportStore::new(&d);
+        let old = s.save(&report(ID)).unwrap();
+        let new = s
+            .save(&report("33333333-3333-4333-8333-333333333333"))
+            .unwrap();
+        let other = d.join("notes.json");
+        fs::write(&other, "x").unwrap();
+        let now = SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(now - Duration::from_secs((RETENTION_DAYS + 1) * 86_400))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(now - Duration::from_secs((RETENTION_DAYS + 1) * 86_400))
+            .unwrap();
+        assert_eq!(s.prune(now).unwrap(), 1);
+        assert!(!old.exists() && new.exists() && other.exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dir_is_refused() {
+        let real = tmp("real");
+        let link = tmp("link").join("l");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(ReportStore::new(&link).save(&report(ID)).is_err());
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+}

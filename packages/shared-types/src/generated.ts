@@ -45,6 +45,23 @@ export interface SecurityEvent {
   anonymized: boolean;
 }
 
+/** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
+export type SubjectLabel = "check_failed" | "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported";
+
+/** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
+export type InfectionAssessment = "not_assessed" | "indicators_found";
+
+/** Находка движка правил и вычет баллов за неё (Security Score v0). Текста из событий (имена, пути, издатели) здесь нет: только id правила, ссылка на событие и наша метка subject. */
+export interface ReportFinding {
+  rule_id: string;
+  severity: Severity;
+  component?: Component;
+  event_id?: string;
+  subject_label?: SubjectLabel;
+  points: number;
+}
+
+/** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
   report_id: string;
@@ -52,6 +69,10 @@ export interface ScanReport {
   score: number;
   status: ReportStatus;
   events: SecurityEvent[];
+  checked_components: Component[];
+  incomplete_components: Component[];
+  findings: ReportFinding[];
+  infection_assessment: InfectionAssessment;
 }
 
 /** Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние). */

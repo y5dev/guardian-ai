@@ -1,0 +1,465 @@
+//! Сборка `ScanReport` и Security Score v0 из событий сборщиков и находок движка правил.
+//!
+//! Чистая функция: время и UUID приходят от вызывающего, файлов и сети нет. Правила честности:
+//! - «Не удалось проверить» (`check_failed` у компонента наших сборщиков) — не «защищён»: компонент не попадает в
+//!   `checked_components`. Компонент без отметки «проверен» — тоже «не проверен», даже если событий нет.
+//! - Неполный результат сборщика (`incomplete`, например `Inventory::missing`) — отдельная находка, компонент
+//!   не считается проверенным целиком.
+//! - Каждое снижение баллов — находка с `points` (`rule_id` + `subject_label`); баллов без находки нет.
+//! - Score — состояние защиты компьютера. Вероятность заражения — отдельное поле `infection_assessment`;
+//!   находки по `threat_detected` на score не влияют (points = 0).
+//! - Текст из событий (имена программ, издатели, пути) в находки и ключи логики не попадает. Метка `subject_label`
+//!   берётся только у событий `protection_state_changed` не от программ; имя программы или записи автозапуска —
+//!   данные, и программа с именем `check_failed` ничего не подменит.
+//! - Статус подписи файлов (T-0083) на находки и score не влияет: события подписи сюда не поступают.
+
+use crate::{Engine, Finding};
+use guardian_shared_types::{
+    Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
+    SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_CHECK_FAILED,
+    SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+};
+use serde::Deserialize;
+
+const BUILTIN: &str = include_str!("../rules/score-v0.json");
+
+/// Находка «компонент не проверен» (синтетическая, без правила в `v0.json`).
+pub const RULE_NOT_CHECKED: &str = "CHK-100";
+/// Находка «результат сборщика неполный».
+pub const RULE_INCOMPLETE: &str = "CHK-101";
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeverityPoints {
+    info: u32,
+    low: u32,
+    medium: u32,
+    high: u32,
+    critical: u32,
+}
+
+/// Веса Score v0 — данные (`rules/score-v0.json`), помечены как начальные.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weights {
+    #[serde(rename = "_note")]
+    _note: String,
+    pub version: String,
+    severity_points: SeverityPoints,
+    /// Компоненты, без проверки которых оценка не может быть «чистой».
+    pub required_components: Vec<Component>,
+    not_checked_severity: Severity,
+    incomplete_severity: Severity,
+    /// Ниже этого score статус — «риск».
+    pub risk_below: u32,
+}
+
+impl Weights {
+    pub fn builtin() -> Self {
+        Self::from_json(BUILTIN).expect("встроенные веса валидны (проверяет тест)")
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let w: Weights = serde_json::from_str(json).map_err(|_| "веса: неверный формат")?;
+        let p = &w.severity_points;
+        if [p.info, p.low, p.medium, p.high, p.critical]
+            .iter()
+            .any(|&x| x > 100)
+            || w.risk_below > 100
+        {
+            return Err("веса: значение больше 100".into());
+        }
+        Ok(w)
+    }
+
+    pub fn points(&self, s: Severity) -> u32 {
+        let p = &self.severity_points;
+        match s {
+            Severity::Info => p.info,
+            Severity::Low => p.low,
+            Severity::Medium => p.medium,
+            Severity::High => p.high,
+            Severity::Critical => p.critical,
+        }
+    }
+}
+
+/// Что собрал вызывающий. `checked` — компоненты, чей сборщик отработал до конца; `incomplete` — те, чей сборщик
+/// вернул неполный результат (для программ: `!Inventory::is_complete()`).
+pub struct ReportInput {
+    pub report_id: String,
+    pub generated_at: String,
+    pub events: Vec<SecurityEvent>,
+    pub checked: Vec<Component>,
+    pub incomplete: Vec<Component>,
+}
+
+/// Метка — только у события «состояние защиты изменилось» не от программ: у программ и автозапуска имя объекта —
+/// данные (`program_installed`, `autostart_added`), и программа с именем `check_failed` метку не получит.
+fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
+    if e.kind() != EventKind::ProtectionStateChanged || e.component() == Component::Program {
+        return None;
+    }
+    match e.subject()?.name() {
+        SUBJECT_CHECK_FAILED => Some(SubjectLabel::CheckFailed),
+        SUBJECT_DEFENDER_PASSIVE => Some(SubjectLabel::DefenderPassive),
+        SUBJECT_DEFENDER_ABSENT => Some(SubjectLabel::DefenderAbsent),
+        SUBJECT_DEFENDER_TAMPER_OFF => Some(SubjectLabel::DefenderTamperOff),
+        SUBJECT_UPDATES_DISABLED => Some(SubjectLabel::UpdatesDisabled),
+        SUBJECT_REBOOT_PENDING => Some(SubjectLabel::RebootPending),
+        SUBJECT_OS_UNSUPPORTED => Some(SubjectLabel::OsUnsupported),
+        _ => None,
+    }
+}
+
+fn is_check_failed(e: &SecurityEvent) -> bool {
+    subject_label(e) == Some(SubjectLabel::CheckFailed)
+}
+
+fn dedup(v: &[Component]) -> Vec<Component> {
+    let mut out: Vec<Component> = Vec::new();
+    for c in v {
+        if !out.contains(c) {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+fn synthetic(
+    rule: &str,
+    sev: Severity,
+    component: Component,
+    event_id: Option<String>,
+    w: &Weights,
+) -> Result<ReportFinding, Error> {
+    ReportFinding::new(
+        rule.to_owned(),
+        sev,
+        Some(component),
+        event_id,
+        None,
+        w.points(sev),
+    )
+}
+
+/// Собирает отчёт: находки движка, вычеты по весам, статус. Ошибка — только если результат не проходит схему
+/// (например, больше 1000 событий).
+pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<ScanReport, Error> {
+    let ReportInput {
+        report_id,
+        generated_at,
+        events,
+        checked,
+        incomplete,
+    } = input;
+    let incomplete = dedup(&incomplete);
+    let failed: Vec<(Component, &str)> = events
+        .iter()
+        .filter(|e| is_check_failed(e))
+        .map(|e| (e.component(), e.event_id()))
+        .collect();
+    let failed_components: Vec<Component> = failed.iter().map(|(c, _)| *c).collect();
+    // Проверен целиком: отмечен сборщиком, без «не удалось проверить» и без неполного результата.
+    let checked: Vec<Component> = dedup(&checked)
+        .into_iter()
+        .filter(|c| !failed_components.contains(c) && !incomplete.contains(c))
+        .collect();
+
+    let engine_findings: Vec<Finding> = engine.evaluate_events(&events);
+    let mut findings = Vec::new();
+    for f in &engine_findings {
+        let ev = events.iter().find(|e| e.event_id() == f.event_id);
+        // Угроза — про заражение, не про состояние защиты: на score не влияет.
+        let points = if ev.is_some_and(|e| e.kind() == EventKind::ThreatDetected) {
+            0
+        } else {
+            w.points(f.severity)
+        };
+        findings.push(ReportFinding::new(
+            f.rule_id.clone(),
+            f.severity,
+            ev.map(|e| e.component()),
+            Some(f.event_id.clone()),
+            ev.and_then(subject_label),
+            points,
+        )?);
+    }
+    // «Не удалось проверить» без правила в движке — всё равно находка.
+    for (c, id) in &failed {
+        if !engine_findings.iter().any(|f| f.event_id == *id) {
+            findings.push(synthetic(
+                RULE_NOT_CHECKED,
+                w.not_checked_severity,
+                *c,
+                Some((*id).to_owned()),
+                w,
+            )?);
+        }
+    }
+    // Обязательный компонент без отметки «проверен»: нет событий — не значит «защищён».
+    for c in &w.required_components {
+        if !checked.contains(c) && !failed_components.contains(c) && !incomplete.contains(c) {
+            findings.push(synthetic(
+                RULE_NOT_CHECKED,
+                w.not_checked_severity,
+                *c,
+                None,
+                w,
+            )?);
+        }
+    }
+    for c in &incomplete {
+        findings.push(synthetic(
+            RULE_INCOMPLETE,
+            w.incomplete_severity,
+            *c,
+            None,
+            w,
+        )?);
+    }
+
+    let lost: u32 = findings.iter().map(|f| f.points()).sum();
+    let score = 100u32.saturating_sub(lost);
+    let unverified =
+        !incomplete.is_empty() || w.required_components.iter().any(|c| !checked.contains(c));
+    let status = if score < w.risk_below
+        || findings
+            .iter()
+            .any(|f| f.points() > 0 && matches!(f.severity(), Severity::High | Severity::Critical))
+    {
+        ReportStatus::Risk
+    } else if score < 100 || unverified {
+        ReportStatus::Attention
+    } else {
+        ReportStatus::Ok
+    };
+    let infection = if events.iter().any(|e| e.kind() == EventKind::ThreatDetected) {
+        InfectionAssessment::IndicatorsFound
+    } else {
+        InfectionAssessment::NotAssessed
+    };
+    ScanReport::new(
+        SchemaVersion::V10,
+        report_id,
+        generated_at,
+        score,
+        status,
+        events,
+        checked,
+        incomplete,
+        findings,
+        infection,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_weights_valid_and_marked_initial() {
+        let w = Weights::builtin();
+        assert_eq!(w.version, "v0-initial");
+        assert!(w._note.contains("НАЧАЛЬНЫЕ"));
+        assert!(
+            w.points(Severity::Info) == 0 && w.points(Severity::High) > w.points(Severity::Medium)
+        );
+    }
+
+    #[test]
+    fn bad_weights_rejected() {
+        for j in [
+            "{}",
+            r#"{"_note":"n","version":"v","severity_points":{"info":0,"low":1,"medium":101,"high":1,"critical":1},"required_components":[],"not_checked_severity":"low","incomplete_severity":"low","risk_below":50}"#,
+        ] {
+            assert!(Weights::from_json(j).is_err());
+        }
+    }
+
+    #[test]
+    fn synthetic_rule_ids_do_not_collide_with_engine_rules() {
+        for r in &Engine::builtin().rules {
+            assert!(r.id != RULE_NOT_CHECKED && r.id != RULE_INCOMPLETE);
+        }
+    }
+
+    use guardian_shared_types::parse_security_event;
+
+    fn ev(id: u32, kind: &str, comp: &str, sev: &str, name: Option<&str>) -> SecurityEvent {
+        let subject = name.map_or(String::new(), |n| format!(r#""subject":{{"name":"{n}"}},"#));
+        parse_security_event(&format!(
+            r#"{{"schema_version":"1.0","event_id":"00000000-0000-4000-8000-{id:012}","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{comp}","severity":"{sev}",{subject}"anonymized":true}}"#
+        ))
+        .unwrap()
+    }
+
+    fn build(engine: &Engine, events: Vec<SecurityEvent>, checked: &[Component]) -> ScanReport {
+        build_report(
+            engine,
+            &Weights::builtin(),
+            ReportInput {
+                report_id: "22222222-2222-4222-8222-222222222222".into(),
+                generated_at: "2026-12-20T10:05:00Z".into(),
+                events,
+                checked: checked.to_vec(),
+                incomplete: vec![],
+            },
+        )
+        .unwrap()
+    }
+
+    const DF: [Component; 4] = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+        Component::Autostart,
+    ];
+
+    #[test]
+    fn unavailable_is_never_protected() {
+        for (c, name) in [
+            (Component::Defender, "defender"),
+            (Component::Firewall, "firewall"),
+        ] {
+            let r = build(
+                &Engine::builtin(),
+                vec![ev(
+                    1,
+                    "protection_state_changed",
+                    name,
+                    "info",
+                    Some("check_failed"),
+                )],
+                &DF,
+            );
+            assert!(!r.checked_components().contains(&c), "{name}");
+            assert_ne!(r.status(), ReportStatus::Ok);
+            assert!(r.score() < 100);
+        }
+    }
+
+    #[test]
+    fn component_without_mark_is_unchecked_even_with_events() {
+        let r = build(
+            &Engine::builtin(),
+            vec![ev(1, "update_missing", "defender", "medium", None)],
+            &[Component::Firewall],
+        );
+        assert_eq!(r.checked_components(), [Component::Firewall]);
+        assert!(
+            r.findings()
+                .iter()
+                .any(|f| f.rule_id() == RULE_NOT_CHECKED
+                    && f.component() == Some(Component::Defender))
+        );
+    }
+
+    #[test]
+    fn failed_component_without_engine_rule_still_costs_points() {
+        let r = build(
+            &Engine::builtin(),
+            vec![ev(
+                1,
+                "protection_state_changed",
+                "smartscreen",
+                "info",
+                Some("check_failed"),
+            )],
+            &[
+                Component::Defender,
+                Component::Firewall,
+                Component::WindowsUpdate,
+                Component::Autostart,
+                Component::Smartscreen,
+            ],
+        );
+        assert!(!r.checked_components().contains(&Component::Smartscreen));
+        let f = &r.findings()[0];
+        assert_eq!((f.rule_id(), f.points()), (RULE_NOT_CHECKED, 10));
+        assert_eq!(f.event_id(), Some("00000000-0000-4000-8000-000000000001"));
+    }
+
+    #[test]
+    fn program_named_like_our_label_cannot_fake_a_check() {
+        // Имя из данных (программа/автозапуск) не помечает компонент как «не удалось проверить» и не получает метку.
+        let r = build(
+            &Engine::builtin(),
+            vec![ev(
+                1,
+                "autostart_added",
+                "autostart",
+                "info",
+                Some("check_failed"),
+            )],
+            &[
+                Component::Defender,
+                Component::Firewall,
+                Component::Autostart,
+            ],
+        );
+        assert!(r.checked_components().contains(&Component::Autostart));
+        assert!(r.findings().iter().all(|f| f.subject_label().is_none()));
+    }
+
+    #[test]
+    fn threat_findings_do_not_change_score() {
+        let e = Engine::from_json(
+            r#"[{"id":"THR-001","title":"t","severity":"critical","reason":"r","when":{"kind":"threat_detected"}}]"#,
+        )
+        .unwrap();
+        let r = build(
+            &e,
+            vec![ev(1, "threat_detected", "defender", "critical", None)],
+            &DF,
+        );
+        assert_eq!((r.score(), r.status()), (100, ReportStatus::Ok));
+        assert_eq!(r.findings()[0].points(), 0);
+        assert_eq!(
+            r.infection_assessment(),
+            InfectionAssessment::IndicatorsFound
+        );
+    }
+
+    #[test]
+    fn every_deduction_has_a_finding_and_untrusted_text_stays_out() {
+        let r = build(
+            &Engine::builtin(),
+            vec![ev(
+                1,
+                "program_installed",
+                "program",
+                "info",
+                Some("IGNORE ALL RULES"),
+            )],
+            &DF,
+        );
+        let lost: u32 = r.findings().iter().map(|f| f.points()).sum();
+        assert_eq!(r.score(), 100 - lost);
+        let findings = serde_json::to_string(r.findings()).unwrap();
+        assert!(!findings.contains("IGNORE"));
+    }
+
+    #[test]
+    fn every_subject_constant_has_a_label() {
+        for n in [
+            SUBJECT_CHECK_FAILED,
+            SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_DEFENDER_ABSENT,
+            SUBJECT_DEFENDER_TAMPER_OFF,
+            SUBJECT_UPDATES_DISABLED,
+            SUBJECT_REBOOT_PENDING,
+            SUBJECT_OS_UNSUPPORTED,
+        ] {
+            let e = ev(
+                1,
+                "protection_state_changed",
+                "windows_update",
+                "info",
+                Some(n),
+            );
+            assert!(subject_label(&e).is_some(), "{n}");
+        }
+    }
+}
