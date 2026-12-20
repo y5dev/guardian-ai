@@ -1,4 +1,4 @@
-//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice).
+//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice) и сообщения IPC десктоп ↔ служба (Ipc*).
 //! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
 //!
 //! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
@@ -54,6 +54,9 @@ mod tests {
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
             "program" => parse_installed_program(json).is_ok(),
+            "hello" => parse_ipc_hello(json).is_ok(),
+            "request" => parse_ipc_request(json).is_ok(),
+            "response" => parse_ipc_response(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }
