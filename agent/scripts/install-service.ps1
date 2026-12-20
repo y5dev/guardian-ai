@@ -1,4 +1,4 @@
-# Устанавливает службу GuardianAI. Требует прав администратора. Использование:
+﻿# Устанавливает службу GuardianAI. Требует прав администратора. Использование:
 #   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start]
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
