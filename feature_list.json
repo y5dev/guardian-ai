@@ -75,7 +75,7 @@
       "verification": ["bash init.sh", "node --test tools/check-data-inventory.test.mjs"],
       "depends_on": ["F001"],
       "status": "passing",
-      "evidence": "2026-12-20 @2b0fce5: bash init.sh — node 126 pass, shared-types 50 pass, check-data-inventory OK (15 записей), тесты гейта ловят сборщик без маркера и рассинхрон MD/JSON; CI на PR #81 — agent-windows pass (59 с), check pass (21 с).",
+      "evidence": "2026-12-20 @7026681: bash init.sh — node 126 pass, shared-types 50 pass, check-data-inventory OK (15 записей), тесты гейта ловят сборщик без маркера и рассинхрон MD/JSON; CI на PR #81 (run 50656359862) — agent-windows pass (48 с), check pass (24 с).",
       "notes": "Записи каталога — planned до появления сборщиков (F003, F004)."
     }
   ]
