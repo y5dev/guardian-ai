@@ -1,6 +1,7 @@
 //! Интеграционный тест жизненного цикла службы на Windows: install → start → stop → uninstall.
 //! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1`
-//! (включено в CI на windows-latest; локально без этого тест пропускается).
+//! (включено в CI на windows-latest; локально без этого тест пропускается). В CI пропуск запрещён: без флага на
+//! GitHub-hosted раннере тест падает — проверку restricted sidtype и IPC на настоящей службе не отключить молча.
 #![cfg(windows)]
 
 use std::path::Path;
@@ -135,7 +136,9 @@ fn set_image_path(args: &str) {
 /// IPC (граница Г2) на настоящей службе: канал создан службой под LocalService с restricted SID, DACL — только
 /// SYSTEM и пользователь консоли, клиент проверяет сервер по SCM, служба проверяет клиента, токен не повторить.
 fn ipc_checks() {
-    use guardian_ipc::pipe::{current_user, is_guardian_service, request, sddl_trustee, Conn};
+    use guardian_ipc::pipe::{
+        current_user, is_guardian_service, request, sddl_trustee, service_link, Conn, Link, Server,
+    };
     use guardian_ipc::PIPE_NAME;
     use guardian_shared_types::{
         parse_ipc_hello, parse_ipc_response, IpcCommand, IpcError, IpcRequest, SchemaVersion,
@@ -162,13 +165,19 @@ fn ipc_checks() {
     wait_state("STOPPED");
 
     // 2. Debug-сборка с явным флагом: путь и подпись не проверяются, сессия и пользователь — да.
+    //    Сначала имя канала занято до старта службы (УГ-02): служба пишет об этом в журнал, десктоп видит тревогу,
+    //    а не «служба недоступна». Захватчик ушёл — служба занимает канал сама.
     set_image_path("service --dev-any-client");
+    let squatter = Server::create(PIPE_NAME, Some(&me.user_sid)).expect("занять имя канала");
     assert!(Command::new("sc.exe")
         .args(["start", NAME])
         .status()
         .unwrap()
         .success());
     wait_state("RUNNING");
+    wait_log("ipc: pipe name taken or unavailable");
+    assert_eq!(service_link(), Link::Foreign);
+    drop(squatter);
     wait_log("ipc: dev mode");
     // Сервер ждёт запрос (dev-политика), поэтому DACL канала можно прочитать, пока соединение открыто.
     // Канал появляется чуть позже строки «dev mode» — ждём его.
@@ -197,6 +206,7 @@ fn ipc_checks() {
     let r =
         request(PIPE_NAME, IpcCommand::ServiceStatus, is_guardian_service).expect("ответ службы");
     assert_eq!(r.service_state(), Some(ServiceState::Running));
+    assert_eq!(service_link(), Link::Running);
     // Чужой «сервер» клиент не принимает.
     assert!(request(PIPE_NAME, IpcCommand::ServiceStatus, |_| false).is_err());
     // Токен из одного соединения в другом не работает.
@@ -227,13 +237,18 @@ fn ipc_checks() {
 
 #[test]
 fn install_start_stop_uninstall() {
-    if std::env::var("GUARDIAN_SERVICE_IT").as_deref() != Ok("1") {
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let ci = env("CI") == "true" && env("RUNNER_ENVIRONMENT") == "github-hosted";
+    if env("GUARDIAN_SERVICE_IT") != "1" {
+        assert!(
+            !ci,
+            "в CI тест службы обязателен: задайте GUARDIAN_SERVICE_IT=1 (см. .github/workflows/ci.yml)"
+        );
         eprintln!("пропуск: GUARDIAN_SERVICE_IT != 1");
         return;
     }
-    let env = |k: &str| std::env::var(k).unwrap_or_default();
     assert!(
-        env("CI") == "true" && env("RUNNER_ENVIRONMENT") == "github-hosted",
+        ci,
         "GUARDIAN_SERVICE_IT=1 допустим только на одноразовом GitHub-hosted раннере; службу не ставлю"
     );
     let _cleanup = Cleanup;

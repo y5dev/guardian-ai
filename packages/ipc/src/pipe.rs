@@ -4,34 +4,40 @@
 //! занять имя раньше службы нельзя незаметно (создание падает), а после старта второй экземпляр не создать.
 //! DACL: SYSTEM + интерактивный пользователь активной консольной сессии, без Everyone/Authenticated Users/
 //! Interactive; пользователю — только чтение/запись данных, без `FILE_CREATE_PIPE_INSTANCE`. Удалённые клиенты
-//! отклоняются. Клиент проверяется до первого сообщения: сессия, PID, а в релизе — путь установки и подпись exe.
-//! Клиенты обслуживаются по одному, каждая операция с таймаутом — мусор и зависшие клиенты не роняют службу.
+//! отклоняются. Клиент проверяется до первого сообщения: сессия, SID пользователя из токена клиента, PID, а в
+//! релизе — путь установки и подпись exe. Клиенты обслуживаются по одному, каждая операция с таймаутом — мусор и
+//! зависшие клиенты не роняют службу.
 //!
 //! Клиент: проверяет, что сервер канала — процесс нашей службы (PID из канала = PID службы `GuardianAI` в SCM), и
 //! разрешает серверу только идентификацию (`SECURITY_IDENTIFICATION`), а не действия от имени пользователя.
+//! Канал есть, но его держит не служба — [`Link::Foreign`] (тревога в UI), а не «служба недоступна».
 //!
-//! data-inventory: DI-018 (сессия, PID, путь и подпись exe клиента; SID пользователя консоли — только в памяти).
+//! data-inventory: DI-018 (сессия, SID, PID, путь и подпись exe клиента; SID загруженных профилей — только в
+//! памяти, для выбора пользователя консоли).
 
 use crate::{Session, IO_TIMEOUT, MAX_MESSAGE, PIPE_NAME, SERVICE_NAME};
 use guardian_shared_types::{
     parse_ipc_hello, parse_ipc_response, IpcCommand, IpcRequest, IpcResponse, SchemaVersion,
     ServiceState,
 };
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
@@ -40,8 +46,8 @@ use windows_sys::Win32::Security::WinTrust::{
     WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, LookupAccountNameW,
-    TokenUser, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, LookupAccountSidW,
+    RevertToSelf, TokenUser, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     TOKEN_QUERY, TOKEN_USER,
 };
@@ -53,20 +59,22 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, SetNamedPipeHandleState,
-    WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
-    PIPE_WAIT,
+    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+    SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Registry::{RegEnumKeyExW, HKEY_USERS};
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSDomainName, WTSFreeMemory, WTSGetActiveConsoleSessionId,
     WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
-    SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+    SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcessToken,
+    OpenThreadToken, WaitForSingleObject,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -125,7 +133,17 @@ pub struct Peer {
     pub user_sid: String,
 }
 
-/// Интерактивный пользователь активной консольной сессии; `None` — никто не вошёл.
+/// Интерактивный пользователь активной консольной сессии; `None` — никто не вошёл или его не определить однозначно.
+///
+/// SID не выводится из имени: `LookupAccountName` не находит учётные записи Microsoft, Entra ID и доменные без связи с
+/// контроллером. Токен сессии (`WTSQueryUserToken`) требует `SeTcbPrivilege`, которой у LocalService нет; процессы
+/// пользователя служба открыть не может, а `WTSEnumerateProcessesEx` не отдаёт ей SID процессов чужой сессии.
+/// Поэтому кандидаты — загруженные профили: при входе Windows загружает куст пользователя в `HKEY_USERS\<SID>`
+/// (перечислять разделы может любой, создавать — только система). Учётная запись (`S-1-5-21-…` — локальная, доменная,
+/// Microsoft; `S-1-12-1-…` — Entra ID) обычно одна — это вошедший пользователь, имена не нужны. Если загружено
+/// несколько профилей (быстрое переключение, runas, задачи от имени пользователя) — берём тот, чьё имя по SID
+/// (`LookupAccountSid`: LSA разрешает SID вошедших пользователей локально, без контроллера) совпадает с именем
+/// пользователя консольной сессии по WTS; не однозначно — `None`, клиента не пускаем.
 // ponytail: только консольная сессия; RDP-сессии не обслуживаются — добавить, если появится такой сценарий.
 pub fn console_user() -> Option<Peer> {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
@@ -133,12 +151,97 @@ pub fn console_user() -> Option<Peer> {
         return None;
     }
     let user = wts_string(session, WTSUserName)?;
-    let domain = wts_string(session, WTSDomainName)?;
     if user.is_empty() {
         return None;
     }
-    let user_sid = account_sid(&format!("{domain}\\{user}"))?;
+    let name = || Some(format!("{}\\{user}", wts_string(session, WTSDomainName)?));
+    let user_sid = pick_user(loaded_account_sids(), name, account_name)?;
     Some(Peer { session, user_sid })
+}
+
+/// Учётная запись пользователя (а не SYSTEM, службы, DWM/UMFD и т. п.): локальная/доменная/Microsoft или Entra ID.
+fn is_account_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
+}
+
+/// Выбор пользователя консоли из SID учётных записей с загруженным профилем: единственный — он; несколько — тот, чьё
+/// имя (`домен\имя`) совпадает с именем пользователя сессии; иначе — `None` (клиента не пускаем).
+fn pick_user(
+    sids: Vec<String>,
+    session_name: impl FnOnce() -> Option<String>,
+    name_of: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if sids.len() == 1 {
+        return sids.into_iter().next();
+    }
+    let want = session_name()?;
+    let mut hit = sids
+        .into_iter()
+        .filter(|s| name_of(s).is_some_and(|n| n.eq_ignore_ascii_case(&want)));
+    match (hit.next(), hit.next()) {
+        (Some(s), None) => Some(s),
+        _ => None,
+    }
+}
+
+/// SID учётных записей пользователей с загруженным профилем (разделы `HKEY_USERS`, без `…_Classes`).
+fn loaded_account_sids() -> Vec<String> {
+    let mut sids = Vec::new();
+    for i in 0.. {
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        let r = unsafe {
+            RegEnumKeyExW(
+                HKEY_USERS,
+                i,
+                buf.as_mut_ptr(),
+                &mut n,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if r != 0 {
+            break; // ERROR_NO_MORE_ITEMS или ошибка — дальше не читаем
+        }
+        let s = String::from_utf16_lossy(&buf[..n as usize]);
+        if is_account_sid(&s) && is_sid_text(&s) {
+            sids.push(s);
+        }
+    }
+    sids
+}
+
+/// Строка вида `S-1-…` без посторонних символов (пойдёт в SDDL).
+fn is_sid_text(s: &str) -> bool {
+    s.starts_with("S-1-")
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || c == b'-' || c == b'S')
+}
+
+/// `домен\имя` учётной записи по SID (только для выбора среди нескольких учётных записей сессии).
+fn account_name(sid: &str) -> Option<String> {
+    let mut bin: PSID = null_mut();
+    if unsafe { ConvertStringSidToSidW(wide(sid).as_ptr(), &mut bin) } == 0 {
+        return None;
+    }
+    let _bin = Local(bin);
+    let (mut name, mut name_len) = (vec![0u16; 256], 256u32);
+    let (mut dom, mut dom_len) = (vec![0u16; 256], 256u32);
+    let mut use_ = 0;
+    let ok = unsafe {
+        LookupAccountSidW(
+            null(),
+            bin,
+            name.as_mut_ptr(),
+            &mut name_len,
+            dom.as_mut_ptr(),
+            &mut dom_len,
+            &mut use_,
+        )
+    };
+    (ok != 0).then(|| format!("{}\\{}", from_wide(dom.as_ptr()), from_wide(name.as_ptr())))
 }
 
 /// Пользователь и сессия текущего процесса (тесты: сервер и клиент в одном процессе).
@@ -152,11 +255,19 @@ pub fn current_user() -> Option<Peer> {
         return None;
     }
     let tok = Handle(tok);
+    Some(Peer {
+        session,
+        user_sid: token_user(tok.0)?,
+    })
+}
+
+/// SID пользователя токена (`TokenUser`).
+fn token_user(tok: HANDLE) -> Option<String> {
     let mut buf = vec![0u64; 64]; // TOKEN_USER + SID, выровнено
     let mut n = 0;
     let ok = unsafe {
         GetTokenInformation(
-            tok.0,
+            tok,
             TokenUser,
             buf.as_mut_ptr().cast(),
             (buf.len() * 8) as u32,
@@ -167,10 +278,36 @@ pub fn current_user() -> Option<Peer> {
         return None;
     }
     let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    Some(Peer {
-        session,
-        user_sid: sid_string(user.User.Sid)?,
-    })
+    sid_string(user.User.Sid)
+}
+
+/// Возврат потока к собственному токену при выходе из области — на любом пути, включая ошибки и панику.
+/// Не вернулись — процесс завершается: продолжать под чужим токеном нельзя.
+struct Revert;
+impl Drop for Revert {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
+/// SID пользователя клиента канала — из его токена: имперсонация на уровне, который разрешил клиент
+/// (`SECURITY_IDENTIFICATION`: только узнать, кто это, без действий от его имени), `OpenThreadToken(TOKEN_QUERY)`
+/// с проверкой доступа от имени самой службы (`OpenAsSelf`), затем `TokenUser`.
+fn client_user(h: HANDLE) -> Option<String> {
+    let tok = {
+        let _revert = Revert;
+        if unsafe { ImpersonateNamedPipeClient(h) } == 0 {
+            return None;
+        }
+        let mut t = null_mut();
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut t) } == 0 {
+            return None;
+        }
+        Handle(t)
+    };
+    token_user(tok.0)
 }
 
 fn wts_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
@@ -187,28 +324,6 @@ fn wts_string(session: u32, class: WTS_INFO_CLASS) -> Option<String> {
     Some(s)
 }
 
-fn account_sid(account: &str) -> Option<String> {
-    let name = wide(account);
-    let (mut sid, mut sid_len) = (vec![0u64; 16], 128u32);
-    let (mut dom, mut dom_len) = (vec![0u16; 256], 256u32);
-    let mut use_ = 0;
-    let ok = unsafe {
-        LookupAccountNameW(
-            null(),
-            name.as_ptr(),
-            sid.as_mut_ptr().cast(),
-            &mut sid_len,
-            dom.as_mut_ptr(),
-            &mut dom_len,
-            &mut use_,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    sid_string(sid.as_mut_ptr().cast())
-}
-
 fn sid_string(sid: PSID) -> Option<String> {
     let mut p = null_mut();
     if unsafe { ConvertSidToStringSidW(sid, &mut p) } == 0 {
@@ -217,10 +332,7 @@ fn sid_string(sid: PSID) -> Option<String> {
     let _free = Local(p.cast());
     let s = from_wide(p);
     // Строка уйдёт в SDDL: только вид S-1-…, без символов разметки SDDL.
-    (s.starts_with("S-1-")
-        && s.bytes()
-            .all(|c| c.is_ascii_digit() || c == b'-' || c == b'S'))
-    .then_some(s)
+    is_sid_text(&s).then_some(s)
 }
 
 /// Как SID выглядит в SDDL от Windows: встроенные администратор и гость — псевдонимы `LA`/`LG`, остальные — как есть.
@@ -453,6 +565,10 @@ impl Server {
         log: &dyn Fn(&'static str),
     ) -> io::Result<()> {
         let h = self.h.0;
+        if policy == ClientPolicy::Installed {
+            // Подпись exe службы — один раз при старте, дальше из кэша (см. `own_signer`).
+            let _ = own_signer();
+        }
         let mut acl = self.acl.clone();
         while !stop.load(Ordering::Relaxed) {
             let peer = expect();
@@ -494,6 +610,9 @@ fn serve_one(
     if unsafe { GetNamedPipeClientSessionId(h, &mut session) } == 0 || session != peer.session {
         return Err("ipc: client rejected: session");
     }
+    if client_user(h).as_deref() != Some(peer.user_sid.as_str()) {
+        return Err("ipc: client rejected: user");
+    }
     if unsafe { GetNamedPipeClientProcessId(h, &mut pid) } == 0 || pid == 0 {
         return Err("ipc: client rejected: pid");
     }
@@ -527,13 +646,20 @@ fn check_installed(pid: u32) -> Result<(), &'static str> {
         return Err("ipc: client rejected: path");
     }
     // Клиент — ровно `<каталог службы>\guardian-desktop.exe`: подпись проверяем у этого файла.
+    let own_signer = own_signer().ok_or("ipc: client rejected: service unsigned")?;
     let own_exe = std::env::current_exe().map_err(|_| "ipc: client rejected: internal")?;
-    let desktop = own_exe.with_file_name(DESKTOP_EXE);
-    let own_signer = signer(&own_exe).ok_or("ipc: client rejected: service unsigned")?;
-    if signer(&desktop).as_deref() != Some(own_signer.as_slice()) {
+    if signer(&own_exe.with_file_name(DESKTOP_EXE)).as_deref() != Some(own_signer) {
         return Err("ipc: client rejected: signature");
     }
     Ok(())
+}
+
+/// Подписавший exe службы: проверяется один раз за жизнь процесса (при старте сервера) и кэшируется.
+/// Неподписанная служба — `None` навсегда: клиентов не пускаем (fail closed).
+fn own_signer() -> Option<&'static [u8]> {
+    static OWN: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    OWN.get_or_init(|| std::env::current_exe().ok().and_then(|p| signer(&p)))
+        .as_deref()
 }
 
 /// Клиент — `guardian-desktop.exe` в том же каталоге, что и exe службы (без учёта регистра).
@@ -711,12 +837,13 @@ pub fn request(
     parse_ipc_response(std::str::from_utf8(&resp).map_err(bad)?).map_err(bad)
 }
 
-/// PID принадлежит запущенной службе `GuardianAI` (SCM; создать или перенастроить службу может только администратор).
-pub fn is_guardian_service(pid: u32) -> bool {
+/// PID процесса службы `GuardianAI` по SCM (служба запущена, запускается или останавливается); `None` — процесса
+/// службы нет. Создать или перенастроить службу может только администратор.
+pub fn service_pid() -> Option<u32> {
     unsafe {
         let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return false;
+            return None;
         }
         let svc = OpenServiceW(scm, wide(SERVICE_NAME).as_ptr(), SERVICE_QUERY_STATUS);
         let mut st: SERVICE_STATUS_PROCESS = std::mem::zeroed();
@@ -733,16 +860,82 @@ pub fn is_guardian_service(pid: u32) -> bool {
             CloseServiceHandle(svc);
         }
         CloseServiceHandle(scm);
-        ok && st.dwCurrentState == SERVICE_RUNNING && pid != 0 && st.dwProcessId == pid
+        (ok && st.dwProcessId != 0).then_some(st.dwProcessId)
     }
 }
 
-/// Служба запущена и ответила по каналу по умолчанию (сервер проверен по SCM, ответ — по схеме).
-pub fn service_running() -> bool {
-    matches!(
-        request(PIPE_NAME, IpcCommand::ServiceStatus, is_guardian_service),
-        Ok(r) if r.service_state() == Some(ServiceState::Running)
-    )
+/// PID принадлежит процессу службы `GuardianAI` (SCM).
+pub fn is_guardian_service(pid: u32) -> bool {
+    pid != 0 && service_pid() == Some(pid)
+}
+
+/// Что десктоп видит на месте службы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Служба ответила по каналу (сервер проверен по SCM, ответ — по схеме).
+    Running,
+    /// Службы нет или она не ответила — состояние неизвестно.
+    Unavailable,
+    /// Канал есть, но держит его не служба: имя захвачено (УГ-02). Тревога, а не «недоступна».
+    Foreign,
+}
+
+/// Дольше этого наш сервер одного клиента не держит (hello, запрос, ожидание закрытия — по `IO_TIMEOUT`).
+const SERVER_HOLD: Duration = Duration::from_secs(10);
+
+/// Состояние службы по каналу по умолчанию.
+pub fn service_link() -> Link {
+    link(PIPE_NAME, service_pid, in_console_session(), SERVER_HOLD)
+}
+
+/// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
+fn in_console_session() -> bool {
+    let mut s = u32::MAX;
+    unsafe {
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut s) != 0
+            && s == WTSGetActiveConsoleSessionId()
+    }
+}
+
+/// Классификация: канала нет — `Unavailable`; сервер канала — не процесс службы, или канал есть, а процесса службы
+/// нет — `Foreign`. Канал есть, служба запущена, но канал недоступен (занят или DACL не пускает пользователя консоли)
+/// дольше, чем наш сервер держит одного клиента, — тоже `Foreign`: имя держит кто-то другой (или поток соединений
+/// забивает канал). Вне консольной сессии отказ в доступе ожидаем (DACL), это `Unavailable`.
+fn link(name: &str, service_pid: impl Fn() -> Option<u32>, console: bool, hold: Duration) -> Link {
+    let end = Instant::now() + hold;
+    loop {
+        let server = Cell::new(None);
+        let r = request(name, IpcCommand::ServiceStatus, |pid| {
+            server.set(Some(pid));
+            pid != 0 && service_pid() == Some(pid)
+        });
+        let e = match r {
+            Ok(r) if r.service_state() == Some(ServiceState::Running) => return Link::Running,
+            Ok(_) => return Link::Unavailable,
+            Err(_) if server.get().is_some() => {
+                return if server.get() == service_pid() {
+                    Link::Unavailable
+                } else {
+                    Link::Foreign
+                };
+            }
+            Err(e) => e.raw_os_error().map_or(0, |c| c as u32),
+        };
+        if e == ERROR_FILE_NOT_FOUND || e == 0 {
+            return Link::Unavailable;
+        }
+        // Канал существует, но открыть его не вышло.
+        if service_pid().is_none() {
+            return Link::Foreign;
+        }
+        if e == ERROR_ACCESS_DENIED && !console {
+            return Link::Unavailable;
+        }
+        if Instant::now() >= end {
+            return Link::Foreign;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
 }
 
 #[cfg(test)]
@@ -930,6 +1123,120 @@ mod tests {
         let srv = spawn(&n, current_user, ClientPolicy::Installed);
         assert!(request(&n, IpcCommand::ServiceStatus, me).is_err());
         assert_eq!(stop(srv), vec!["ipc: client rejected: path"]);
+    }
+
+    #[test]
+    fn console_user_choice() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let names = |s: &str| {
+            Some(str::to_owned(match s {
+                "S-1-5-21-1-2-3-1001" => r"PC\alice",
+                "S-1-12-1-5-6-7-8" => r"AzureAD\Bob",
+                _ => return None, // не разрешается (нет связи с контроллером)
+            }))
+        };
+        let bob = || Some(r"azuread\bob".to_owned());
+        let none = || None;
+        // Один пользователь в сессии — он, имена не нужны (Entra ID, домен без контроллера).
+        assert_eq!(
+            pick_user(v(&["S-1-12-1-5-6-7-8"]), none, |_| None).as_deref(),
+            Some("S-1-12-1-5-6-7-8")
+        );
+        // Несколько — по имени пользователя сессии.
+        assert_eq!(
+            pick_user(v(&["S-1-5-21-1-2-3-1001", "S-1-12-1-5-6-7-8"]), bob, names).as_deref(),
+            Some("S-1-12-1-5-6-7-8")
+        );
+        // Не однозначно, нет имён или никого — None (fail closed).
+        assert_eq!(
+            pick_user(
+                v(&["S-1-5-21-1-2-3-1001", "S-1-5-21-9-9-9-1002"]),
+                bob,
+                names
+            ),
+            None
+        );
+        assert_eq!(
+            pick_user(v(&["S-1-5-21-1-2-3-1001", "S-1-12-1-5-6-7-8"]), none, names),
+            None
+        );
+        assert_eq!(pick_user(v(&[]), bob, names), None);
+        assert!(is_account_sid("S-1-5-21-1-2-3-500") && is_account_sid("S-1-12-1-5-6-7-8"));
+        for s in ["S-1-5-18", "S-1-5-19", "S-1-5-90-0-1", "S-1-5-96-0-1"] {
+            assert!(!is_account_sid(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn console_user_is_me_when_in_console_session() {
+        if !in_console_session() {
+            eprintln!("пропуск: тест не в консольной сессии");
+            return;
+        }
+        assert_eq!(console_user(), current_user());
+    }
+
+    #[test]
+    fn server_checks_user_from_client_token() {
+        // DACL пускает Everyone, но ожидается «пользователь» S-1-1-0: SID из токена клиента — другой → отказ.
+        fn everyone() -> Option<Peer> {
+            current_user().map(|p| Peer {
+                user_sid: "S-1-1-0".into(),
+                ..p
+            })
+        }
+        let n = name();
+        let srv = spawn(&n, everyone, ClientPolicy::DevAnyPath);
+        assert!(request(&n, IpcCommand::ServiceStatus, me).is_err());
+        assert_eq!(stop(srv), vec!["ipc: client rejected: user"]);
+        // Совпадение SID из токена со своим — `round_trip_and_acl`.
+    }
+
+    #[test]
+    fn unsigned_service_admits_nobody() {
+        assert_eq!(own_signer(), None, "тестовый exe не подписан");
+    }
+
+    #[test]
+    fn link_tells_foreign_server_from_absent_service() {
+        let hold = Duration::from_millis(800);
+        let pid = std::process::id();
+        // Канала нет — служба недоступна, не тревога.
+        assert_eq!(link(&name(), || None, true, hold), Link::Unavailable);
+        assert_eq!(link(&name(), || Some(pid), true, hold), Link::Unavailable);
+
+        // Сервер канала — процесс службы → работает; чей-то ещё → тревога.
+        let n = name();
+        let srv = spawn(&n, current_user, ClientPolicy::DevAnyPath);
+        assert_eq!(link(&n, || Some(pid), true, hold), Link::Running);
+        assert_eq!(link(&n, || None, true, hold), Link::Foreign);
+        assert_eq!(link(&n, || Some(pid + 1), true, hold), Link::Foreign);
+        stop(srv);
+
+        // Захватчик держит единственный экземпляр занятым (никого не пускает).
+        let n = name();
+        let squat = Server::create(&n, current_user().map(|p| p.user_sid).as_deref()).unwrap();
+        let held = Conn::open(&n, me).unwrap();
+        assert_eq!(
+            link(&n, || None, true, hold),
+            Link::Foreign,
+            "службы нет, а канал есть"
+        );
+        let t = Instant::now();
+        assert_eq!(
+            link(&n, || Some(pid + 1), true, hold),
+            Link::Foreign,
+            "служба есть, канал не её"
+        );
+        assert!(t.elapsed() >= hold);
+        drop((held, squat));
+
+        // Захватчик не пускает пользователя (DACL только SYSTEM).
+        let n = name();
+        let _squat = Server::create(&n, None).unwrap();
+        assert_eq!(link(&n, || Some(pid + 1), true, hold), Link::Foreign);
+        // Вне консольной сессии отказ DACL службы ожидаем — не тревога.
+        assert_eq!(link(&n, || Some(pid + 1), false, hold), Link::Unavailable);
     }
 
     #[test]
