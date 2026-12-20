@@ -298,32 +298,61 @@ if (isShell) {
   const ghApiSeen = (flat.match(GH_API_RE) || []).length;
   const ghApi = ghApiSeen > 0;
   const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
-  // Между словами подкоманды cobra допускает флаги (`gh secret --repo o/r set`) — F пропускает флаг с необязательным
-  // значением. Алиасы gh: ext/extensions. `gh auth status -t/--show-token` печатает токен.
+  // Подкоманды gh, меняющие репо или аккаунт владельца: [группа, …действия] — слова по порядку, флаги между ними
+  // (cobra допускает `gh secret --repo o/r set`) пропускаются. Алиасы gh: ext/extensions.
   // ponytail: список запретов подкоманд, а не allowlist — перевод всех подкоманд gh в allowlist заведён отдельным тикетом.
-  const F = String.raw`(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+`;
-  const GH_DENY = new RegExp(
-    String.raw`(?:^|[\s(/])gh(?:\.exe)?${F}(?:` +
-      [
-        `repo${F}(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key${F}(?:add|delete))`,
-        `secret${F}(?:set|delete|remove)`,
-        `variable${F}(?:set|delete|remove)`,
-        `alias${F}(?:set|import)`,
-        `(?:ssh|gpg)-key${F}(?:add|delete)`,
-        `auth${F}(?:token|refresh|login|logout|setup-git)`,
-        `ext(?:ension)?s?${F}(?:install|exec|upgrade|remove)`,
-        `release${F}(?:create|upload|edit|delete)`,
-        `workflow${F}(?:run|enable)`,
-      ].join('|') +
+  const GH_DENY_CMDS = [
+    [['repo'], ['edit', 'delete', 'rename', 'archive', 'unarchive', 'sync', 'set-default']],
+    [['repo'], ['deploy-key'], ['add', 'delete']],
+    [['secret'], ['set', 'delete', 'remove']],
+    [['variable'], ['set', 'delete', 'remove']],
+    [['alias'], ['set', 'import']],
+    [['ssh-key', 'gpg-key'], ['add', 'delete']],
+    [['auth'], ['token', 'refresh', 'login', 'logout', 'setup-git']],
+    [['ext', 'extension', 'extensions'], ['install', 'exec', 'upgrade', 'remove']],
+    [['release'], ['create', 'upload', 'edit', 'delete']],
+    [['workflow'], ['run', 'enable', 'disable']],
+    [['run'], ['cancel', 'delete']],
+  ];
+  const GH_DENY_MSG =
+    'Запрещены подкоманды gh, меняющие репо или аккаунт владельца: repo edit/delete/rename/archive/sync/set-default, ' +
+    'deploy-key, secret, variable, alias set, ssh-key/gpg-key, auth token/refresh/login/logout/setup-git и ' +
+    'auth status --show-token, extension install/exec/upgrade/remove, release create/upload/edit/delete, ' +
+    'workflow run/enable/disable, run cancel/delete. ' + OWNER_ONLY;
+  const ghWord = (t) => t.replace(/['"`\\]/g, '').toLowerCase();
+  // Подсеть 1 — по токенам: первое не-флаговое слово после gh — группа, действия ищутся дальше по порядку среди
+  // не-флаговых слов (значения флагов тоже попадают в список — это только строже). Разделители ; & | { — через tokenize.
+  for (const seg of tokenize(String(target)) || []) {
+    for (let i = 0; i < seg.length; i++) {
+      const prog = seg[i].replace(/['"]/g, '');
+      if (!/(?:^|[(/\\`{])gh(?:\.exe)?$/i.test(prog) && !/^gh(?:\.exe)?$/i.test(ghWord(seg[i]))) continue;
+      const rest = seg.slice(i + 1);
+      const words = rest.map(ghWord).filter((w) => w && !w.startsWith('-'));
+      const hit = GH_DENY_CMDS.some(([group, ...steps]) => {
+        if (!group.includes(words[0])) return false;
+        let k = 1;
+        return steps.every((alts) => {
+          while (k < words.length && !alts.includes(words[k])) k++;
+          return k++ < words.length;
+        });
+      });
+      // gh auth status -t/--show-token печатает токен; флаг может стоять где угодно после gh.
+      const showToken = words[0] === 'auth' && words.includes('status') &&
+        rest.map(ghWord).some((t) => /^(?:-[a-z]*t|--show-token(?:=.*)?)$/.test(t));
+      if (hit || showToken) deny(GH_DENY_MSG);
+    }
+  }
+  // Подсеть 2 — по тексту команды: ловит gh внутри строк для sh -c / pwsh -c, которые токенизатор не разбирает.
+  const F = String.raw`(?:[ \t]+[^\s;&|]+)*?[ \t]+`; // слова в пределах одной команды
+  const GH_DENY_RE = new RegExp(
+    String.raw`(?:^|[\s(/;&|{])gh(?:\.exe)?\s+(?:` +
+      GH_DENY_CMDS.map(([group, ...steps]) => `(?:${group.join('|')})` + steps.map((a) => `${F}(?:${a.join('|')})`).join(''))
+        .join('|') +
       String.raw`)\b`,
     'i'
   );
-  const GH_SHOW_TOKEN = new RegExp(String.raw`(?:^|[\s(/])gh(?:\.exe)?${F}auth${F}status\b[^\n;|&]*(?:\s-[a-zA-Z]*t\b|--show-token)`, 'i');
-  if (GH_DENY.test(flat) || GH_SHOW_TOKEN.test(flat)) {
-    deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable, alias set, ssh-key/gpg-key ' +
-      'add/delete, auth token/refresh/login/logout/setup-git, extension install/exec/upgrade/remove, ' +
-      'release create/upload/edit/delete, workflow run/enable и auth status --show-token запрещены. ' + OWNER_ONLY);
-  }
+  const GH_TOKEN_RE = /(?:^|[\s(/;&|{])gh(?:\.exe)?[ \t]+auth\b[^\n;&|]*[ \t](?:-[a-z]*t\b|--show-token)/i;
+  if (GH_DENY_RE.test(flat) || GH_TOKEN_RE.test(flat)) deny(GH_DENY_MSG);
 
   // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
   // только POST; метки issue — POST (добавить) в labels и DELETE одной метки labels/<имя>. PUT (заменить все метки) и
