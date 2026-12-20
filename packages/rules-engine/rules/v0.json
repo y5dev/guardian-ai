@@ -12,7 +12,14 @@
     "title": "Defender не основной антивирус",
     "severity": "medium",
     "reason": "Defender работает в пассивном режиме. Это не норма, пока не подтверждено, что другой антивирус включён и актуален.",
-    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"] }
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_passive" }
+  },
+  {
+    "id": "DEF-004",
+    "title": "Defender не найден",
+    "severity": "medium",
+    "reason": "Состояние Defender получить не удалось, потому что он не установлен или заменён. Пока не подтверждено, что другой антивирус включён и актуален, компьютер считается недостаточно защищённым.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_absent" }
   },
   {
     "id": "DEF-003",
@@ -29,6 +36,27 @@
     "reason": "Брандмауэр Windows выключен: входящие подключения не фильтруются.",
     "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["high", "critical"] },
     "action": "enable_firewall"
+  },
+  {
+    "id": "FW-002",
+    "title": "Брандмауэр защищает не полностью",
+    "severity": "medium",
+    "reason": "Один из профилей брандмауэра (частный или доменный) выключен или разрешает входящие подключения.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"] }
+  },
+  {
+    "id": "CHK-001",
+    "title": "Не удалось проверить Defender",
+    "severity": "medium",
+    "reason": "Состояние Defender прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "subject_name": "check_failed" }
+  },
+  {
+    "id": "CHK-002",
+    "title": "Не удалось проверить брандмауэр",
+    "severity": "medium",
+    "reason": "Состояние брандмауэра прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "subject_name": "check_failed" }
   },
   {
     "id": "PRG-001",

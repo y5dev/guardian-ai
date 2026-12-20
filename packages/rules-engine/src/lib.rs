@@ -6,12 +6,18 @@
 //! Издатель и родительский процесс сигналом доверия не считаются; нет пути у программы — это «нестандартно».
 //! Рекомендуемое действие — только из закрытого перечня [`ALLOWED_ACTIONS`] (усиливающие защиту); движок
 //! его не выполняет.
+#![forbid(unsafe_code)]
+
 use guardian_shared_types::{Component, EventKind, ScanReport, SecurityEvent, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
 /// Закрытый перечень действий, которые правило вправе рекомендовать. Только усиление защиты.
+///
+/// Исполнитель берёт параметры действия только из состояния, наблюдённого самой службой, — не из `Finding`,
+/// не из события и не из ответа модели. Единый источник перечня — будущий `ActionId` в shared-types; этот список
+/// временный и должен совпасть с ним.
 pub const ALLOWED_ACTIONS: &[&str] = &[
     "enable_defender_realtime",
     "update_defender_signatures",
@@ -40,6 +46,8 @@ pub struct When {
     pub event_severity: Option<Vec<Severity>>,
     #[serde(default)]
     pub subject: SubjectCond,
+    /// Точное имя объекта; допустимо только для меток нашего кода (`SUBJECT_*` в сборщиках), не для чужих имён.
+    pub subject_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,7 +107,7 @@ impl Engine {
 
     /// Разбирает и проверяет правила: уникальный id, непустые тексты без управляющих символов,
     /// действие — только из [`ALLOWED_ACTIONS`].
-    pub fn from_json(json: &str) -> Result<Self, RuleError> {
+    pub(crate) fn from_json(json: &str) -> Result<Self, RuleError> {
         let rules: Vec<Rule> =
             serde_json::from_str(json).or_else(|_| bad("правила: неверный формат"))?;
         let mut ids = HashSet::new();
@@ -133,6 +141,9 @@ impl Engine {
             && w.event_severity
                 .as_ref()
                 .is_none_or(|l| l.contains(&e.severity()))
+            && w.subject_name
+                .as_deref()
+                .is_none_or(|n| e.subject().is_some_and(|s| s.name() == n))
             && match w.subject {
                 SubjectCond::Any => true,
                 SubjectCond::NoPath => e.subject().is_some_and(|s| s.path().is_none()),
@@ -207,7 +218,7 @@ mod tests {
             "protection_state_changed",
             "defender",
             "medium",
-            "",
+            r#""subject":{"name":"defender_passive"},"#,
         )]);
         assert_eq!(
             (f[0].rule_id.as_str(), f[0].severity),
@@ -217,8 +228,35 @@ mod tests {
     }
 
     #[test]
+    fn absent_firewall_medium_and_check_failed_rules() {
+        let n = |c: &str, sev: &str, name: &str| {
+            ids(&[ev(
+                "protection_state_changed",
+                c,
+                sev,
+                &format!(r#""subject":{{"name":"{name}"}},"#),
+            )])
+        };
+        assert_eq!(n("defender", "medium", "defender_absent"), ["DEF-004"]);
+        assert_eq!(n("defender", "info", "check_failed"), ["CHK-001"]);
+        assert_eq!(n("firewall", "info", "check_failed"), ["CHK-002"]);
+        assert_eq!(
+            ids(&[ev("protection_state_changed", "firewall", "medium", "")]),
+            ["FW-002"]
+        );
+    }
+
+    #[test]
     fn healthy_or_unrelated_events_give_nothing() {
         assert!(ids(&[ev("protection_state_changed", "defender", "info", "")]).is_empty());
+        // Имя из чужих данных под метки нашего кода не подходит (компонент program, не defender).
+        assert!(ids(&[ev(
+            "program_installed",
+            "program",
+            "info",
+            r#""subject":{"name":"check_failed","path":"C:\\a.exe"},"#
+        )])
+        .is_empty());
         assert!(ids(&[ev("protection_state_changed", "smartscreen", "high", "")]).is_empty());
     }
 
@@ -331,7 +369,7 @@ mod tests {
         assert_eq!(deps, ["guardian-shared-types", "serde", "serde_json"]);
         let src = include_str!("lib.rs");
         let code = src.split("#[cfg(test)]").next().unwrap();
-        for banned in ["std::net", "std::fs", "std::process", "std::env", "unsafe"] {
+        for banned in ["std::net", "std::fs", "std::process", "std::env"] {
             assert!(!code.contains(banned), "{banned}");
         }
     }
