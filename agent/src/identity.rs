@@ -85,7 +85,7 @@ impl Identity {
                         path = replace_ci(&path, "%USERNAME%", user);
                     }
                     // `%USERPROFILE%\…` уже покрыт корнем профиля; прочие переменные не раскрываем.
-                    if !path.contains('%') {
+                    if !path.contains('%') && redirect_ok(&path, id.system_drive) {
                         id.folders.push((path, format!(r"%USERPROFILE%\{label}")));
                     }
                 }
@@ -210,6 +210,24 @@ fn lookup_account(sid: &str) -> Option<(String, String)> {
     })
 }
 
+/// Значения `User Shell Folders` пишет сам пользователь (и любой его процесс): `Personal = C:\Windows\System32`
+/// выдал бы системные файлы за «Документы». Принимаем только UNC или несистемный диск и не его корень.
+fn redirect_ok(path: &str, system_drive: char) -> bool {
+    let p = path.replace('/', "\\");
+    if let Some(r) = p.strip_prefix(r"\\") {
+        return !(r.starts_with("?\\") || r.starts_with(".\\"));
+    }
+    let b = p.as_bytes();
+    b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && !b[0].eq_ignore_ascii_case(&(system_drive as u8))
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && p[3..]
+            .split('\\')
+            .any(|s| !s.trim_matches(['.', ' ']).is_empty())
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -224,6 +242,29 @@ fn replace_ci(s: &str, from: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::anonymize::{normalize_path, redact, Identity};
+
+    #[test]
+    fn redirect_to_system_location_is_rejected() {
+        for ok in [
+            r"\\fs01\home$\ivan\Documents",
+            r"E:\Docs",
+            r"d:/Users/ivan/Docs",
+        ] {
+            assert!(super::redirect_ok(ok, 'C'), "{ok}");
+        }
+        for bad in [
+            r"C:\Windows\System32",
+            r"c:\Program Files",
+            r"C:\ProgramData\x",
+            r"D:\",
+            r"D:\.\",
+            r"\\?\C:\Windows",
+            r"\\.\C:\Windows",
+            r"Documents",
+        ] {
+            assert!(!super::redirect_ok(bad, 'C'), "{bad}");
+        }
+    }
 
     // Сообщения об ошибке без значений: журнал CI публичный.
     #[test]
