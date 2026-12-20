@@ -32,12 +32,13 @@ const TOP: usize = 5;
 const MAX_TEXT: usize = 60;
 
 /// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
-const SHOWN: [(Component, &str); 5] = [
+const SHOWN: [(Component, &str); 6] = [
     (Component::Defender, "Защитник Windows (Defender)"),
     (Component::Firewall, "Брандмауэр"),
     (Component::WindowsUpdate, "Обновления Windows"),
     (Component::Autostart, "Автозагрузка"),
     (Component::Program, "Установленные программы"),
+    (Component::Process, "Запущенные процессы"),
 ];
 
 /// Недоверенный текст (имена, издатели, пути) — как данные: без управляющих и форматирующих символов, с лимитом.
@@ -297,7 +298,7 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
 #[cfg(windows)]
 fn collect(now: &str) -> Result<ReportInput, String> {
     use guardian_agent::{
-        anonymize::Identity, autostart, defender, firewall, programs, windows_update,
+        anonymize::Identity, autostart, defender, firewall, process, programs, windows_update,
     };
     let com =
         guardian_agent::com::init().map_err(|_| "не удалось включить защиту COM".to_owned())?;
@@ -328,13 +329,14 @@ fn collect(now: &str) -> Result<ReportInput, String> {
         autostart::diff_events(None, &snap, now, &Identity::from_system(), uuid_v4).map_err(err)?,
     );
 
-    // Список программ нужен для полноты; событий по нему сборка пока не строит.
-    if let Ok(inv) = programs::collect() {
-        checked.push(Component::Program);
-        if !inv.is_complete() {
-            incomplete.push(Component::Program);
-        }
-    }
+    // Программы и процессы: `Err` → check_failed, неполный перечень → «неполно» (общая логика — agent::part).
+    let (e, c, i) = (&mut events, &mut checked, &mut incomplete);
+    programs::report_part(programs::collect(), now, uuid_v4)
+        .map_err(err)?
+        .merge_into(e, c, i);
+    process::report_part(process::collect(&Identity::from_system()), now, uuid_v4)
+        .map_err(err)?
+        .merge_into(e, c, i);
     Ok(ReportInput {
         report_id: uuid_v4(),
         generated_at: now.to_owned(),

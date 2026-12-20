@@ -6,7 +6,8 @@
 // data-inventory: DI-016 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{normalize_path, redact, Identity};
-use guardian_shared_types::Subject;
+use crate::part::{self, ReportPart};
+use guardian_shared_types::{Component, Subject};
 
 /// Метка вместо имени, не прошедшего проверку схемы (управляющие/невидимые символы и т. п.).
 const BAD_NAME: &str = "<invalid>";
@@ -70,6 +71,38 @@ pub fn normalize(raw: RawProcess, id: &Identity) -> ProcessInfo {
         parent_pid: raw.parent_pid,
         subject,
         path_dropped,
+    }
+}
+
+/// Путь образа не получен (нет прав на открытие процесса) — не то же самое, что путь отброшен (`path_dropped`).
+fn path_unreadable(p: &ProcessInfo) -> bool {
+    // PID 0 и 4 (Idle, System) пути не имеют никогда.
+    p.subject.path().is_none() && !p.path_dropped && p.pid > 4
+}
+
+/// Список неполный, если пути не видны у большей части процессов. Под ограниченной службой (LocalService) чужие
+/// сеансы недоступны — это «неполно», а не «чисто». Часть защищённых системных процессов закрыта всегда и
+/// неполнотой не считается.
+// ponytail: порог «больше половины» — эвристика; точнее — различать защищённые процессы по списку имён.
+pub fn is_incomplete(list: &[ProcessInfo]) -> bool {
+    let all = list.iter().filter(|p| p.pid > 4).count();
+    list.iter().filter(|p| path_unreadable(p)).count() * 2 > all
+}
+
+/// Результат сбора → вклад в отчёт. `Err` (нет снимка) — `check_failed` и компонент не «проверен». Событий по
+/// самим процессам нет: в схеме нет такого вида события.
+pub fn report_part<E>(
+    result: Result<Vec<ProcessInfo>, E>,
+    now: &str,
+    new_id: impl FnOnce() -> String,
+) -> Result<ReportPart, guardian_shared_types::Error> {
+    match result {
+        Err(_) => part::failed(Component::Process, now, new_id()),
+        Ok(list) => Ok(ReportPart {
+            checked: Some(Component::Process),
+            incomplete: is_incomplete(&list).then_some(Component::Process),
+            ..ReportPart::default()
+        }),
     }
 }
 

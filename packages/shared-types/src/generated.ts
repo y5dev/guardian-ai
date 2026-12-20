@@ -7,7 +7,7 @@ export type SchemaVersion = "2.0";
 export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected" | "check_failed";
 
 /** Встроенный компонент защиты Windows, к которому относится событие. */
-export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program";
+export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program" | "process";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
