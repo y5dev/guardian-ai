@@ -285,16 +285,22 @@ if (isShell) {
   //     чтение через `gh api` с флагами из списка ниже (-X/--method — только GET/HEAD). Любой другой флаг (-f/-F/--input —
   //     неявный POST, слитные -iX…), curl, Invoke-RestMethod — запрет. Проверяется вся команда, а не строка: перенос
   //     (\, `) или многострочный литерал не разрывают проверку; heredoc у `gh api` не снимается (TEXT_CMD).
+  //     Кавычки и экранирование (' " ` \) снимаются до проверки: в shell они склеивают токены (""-XPUT, me''rge).
+  //     Токен с $ или @ (переменная, splatting) и xargs/eval/интерпретаторы — тоже запрет: флаги не видны.
   // ponytail: путь из переменной (gh api -X PUT "$url") не виден — остаются правило AGENTS.md и защита веток на сервере.
-  if (/repos\/\S*(?:merge|\/git\/|\/contents|%)/i.test(cmd)) {
+  const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
+  const flat = raw.replace(/['"`\\]/g, '');
+  if (/pulls\/\S*merge|\/merges\b|(?:repos|repositories)\/\S*(?:\/git\/|\/contents|%)/i.test(flat)) {
     const READ_FLAG = /^(?:-[iqtH]|--(?:include|jq|template|header|paginate|slurp|silent|verbose|hostname|cache))(?:=|$)/;
-    const toks = cmd.split(/\s+/).map((t) => t.replace(/^['"]|['"]$/g, ''));
+    const toks = flat.split(/\s+/);
     const readOnly =
-      /\bgh(?:\.exe)?\s+api\b/.test(cmd) &&
+      /\bgh(?:\.exe)?\s+api\b/.test(flat) &&
+      !INTERP.test(flat) &&
       toks.every((t, k) => {
+        if (/[$@]/.test(t)) return false;
         if (!/^-./.test(t)) return true;
         const m = /^(?:-X|--method)(?:=?(.+))?$/.exec(t);
-        if (m) return /^(?:get|head)$/i.test((m[1] ?? toks[k + 1] ?? '').replace(/^['"]|['"]$/g, ''));
+        if (m) return /^(?:get|head)$/i.test(m[1] ?? toks[k + 1] ?? '');
         return READ_FLAG.test(t);
       });
     if (!readOnly) {
@@ -302,14 +308,12 @@ if (isShell) {
         'только чтение через gh api. Мерж — владелец после зелёного CI и ревью безопасности.');
     }
   }
-  // GraphQL: мутации слияния и записи в ветки; запрос из файла (-F query=@f, --input) не проверить — тоже запрет.
-  if (
-    /\bgraphql\b/i.test(cmd) &&
-    (/\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch|updateRefs?|createRef|deleteRef|createCommitOnBranch|revertPullRequest)\b/i.test(cmd) ||
-      /=@|(?:^|\s)--input\b/.test(cmd))
-  ) {
-    deny('GraphQL-мутации слияния и записи в ветки (mergePullRequest, createCommitOnBranch, updateRef…) и запрос из ' +
-      'файла запрещены. Мерж — владелец после зелёного CI и ревью безопасности.');
+  // GraphQL через API — только чтение: любая mutation (mergePullRequest, createCommitOnBranch, updateRef…) запрещена,
+  // как и запрос, которого хук не видит (из файла -F query=@f / --input, из переменной query=$q).
+  // Поля Project меняются через `gh project item-edit`, связи issues — через REST (AGENTS.md).
+  if (/\bgraphql\b/i.test(flat) && (/\bmutation\b/i.test(flat) || /=@|query=\$|(?:^|\s)--input\b/i.test(flat))) {
+    deny('GraphQL-мутации через API и запрос из файла/переменной запрещены (слияние и запись в ветки мимо правил). ' +
+      'Project — gh project item-edit, связи issues — REST из AGENTS.md.');
   }
 }
 

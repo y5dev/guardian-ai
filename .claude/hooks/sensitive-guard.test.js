@@ -388,6 +388,26 @@ test('blocks GraphQL mutation in heredoc of gh api (heredoc у gh api не сн�
   const command = "gh api graphql --input - <<'EOF'\n{\"query\":\"mutation{mergePullRequest(input:{}){clientMutationId}}\"}\nEOF";
   assert.strictEqual(verdict('Bash', { command }), 'deny');
 });
+for (const [tool, command] of [
+  ['Bash', 'gh api repositories/1/pulls/5/merge -X PUT'],
+  ['Bash', "gh api repos/o/r/pulls/5/me''rge -X PUT"],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge ""-XPUT'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge \\-XPUT'],
+  ['PowerShell', 'gh api repos/o/r/pulls/5/merge `-XPUT'],
+  ['Bash', 'F=-XPUT; gh api $F repos/o/r/pulls/5/merge'],
+  ['PowerShell', 'gh api @a repos/o/r/pulls/5/merge'],
+  ['Bash', 'cat flags.txt | xargs gh api repos/o/r/pulls/5/merge'],
+  ['Bash', "gh api graphql -F query='@q.graphql'"],
+  ['Bash', 'gh api graphql -f query="$Q"'],
+  ['PowerShell', 'gh api graphql -f "query=$q"'],
+  ['Bash', "gh api graphql -f query='mutation{addProjectV2ItemById(input:{}){item{id}}}'"],
+  ['Bash', "gh api graphql -f query='mutation{merge'\"PullRequest\"'(input:{}){clientMutationId}}'"],
+]) {
+  test(`blocks API merge obfuscation: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+test('allows paths with /Git/ outside the API', () => {
+  assert.strictEqual(verdict('Bash', { command: 'ls "C:/Program Files/Git/usr/bin"' }), null);
+});
 test('allows reading local .git/refs (не API)', () => {
   assert.strictEqual(verdict('Bash', { command: 'cat .git/refs/heads/main' }), null);
   assert.strictEqual(verdict('PowerShell', { command: 'Get-Content .git/refs/heads/main' }), null);

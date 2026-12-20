@@ -37,8 +37,9 @@ GitHub тоже показывает от `OWNER`.
    (`*.pfx`, `*.p12`, `*.pem`, `*.snk`). Дублируется хуком `.claude/hooks/sensitive-guard.js`.
 3. **В `main` не пушить.** Только ветка + PR в основную ветку разработки: `develop`, если она есть, иначе `main`.
    Без `--force` (только `--force-with-lease` своей ветки), без `gh pr merge --admin` и без слияния через API
-   (`gh api`/`curl` с методом PUT/POST на `…/pulls/<n>/merge`, GraphQL `mergePullRequest`) и без записи в ветки через
-   API (`/merges`, `/git/`, `/contents`) — всё это блокирует хук; через API к этим путям разрешено только чтение `gh api`.
+   (`gh api`/`curl` с методом PUT/POST на `…/pulls/<n>/merge`) и без записи в ветки через API (`/merges`, `/git/`,
+   `/contents`) — всё это блокирует хук; через API к этим путям разрешено только чтение `gh api`. GraphQL через
+   `gh api graphql` — только запросы на чтение; поля Project — `gh project item-edit`, связи issues — REST (ниже).
 4. **Один issue — одна ветка — один PR.** Скоуп issue не расширять; найденное «по пути» — новым issue через PM.
 5. **Тест до кода** для логики. Удалять или ослаблять тесты и записи `feature_list.json` ради зелёного — запрещено.
 6. **Продуктовые инварианты** (подробно — `tasks/GOAL.md`): дополняем встроенную защиту Windows, не заменяем и не
