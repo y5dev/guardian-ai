@@ -7,10 +7,9 @@
 mod generated;
 pub use generated::*;
 
-/// Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики
-/// пишут их в события, правила движка (`subject_name`) сверяют по точному совпадению.
-/// «Не удалось проверить»: состояние получить не вышло — это не «исправно».
-pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
+// Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики
+// пишут их в события, правила движка (`subject_name`) сверяют по точному совпадению. Сбой проверки — не метка,
+// а kind события `check_failed`.
 /// Defender в пассивном режиме (основной антивирус — сторонний).
 pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
 /// Defender не установлен или его WMI-провайдера нет.
@@ -89,7 +88,7 @@ mod tests {
 
     #[test]
     fn plain_serde_also_validates() {
-        let j = r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"x; rm -rf /"}"#;
+        let j = r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"x; rm -rf /"}"#;
         assert!(serde_json::from_str::<ModelAdvice>(j).is_err());
     }
 
@@ -101,10 +100,10 @@ mod tests {
     #[test]
     fn error_does_not_quote_input() {
         for j in [
-            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","SECRET-FIELD":1}"#,
+            r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","SECRET-FIELD":1}"#,
             r#"{"schema_version":"SECRET-VALUE","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok"}"#,
-            r#"{"schema_version":"1.0","event_id":"SECRET-VALUE","explanation":"ok"}"#,
-            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"SECRET; VALUE"}"#,
+            r#"{"schema_version":"2.0","event_id":"SECRET-VALUE","explanation":"ok"}"#,
+            r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"SECRET; VALUE"}"#,
         ] {
             let msg = parse_model_advice(j).unwrap_err().to_string();
             assert!(!msg.contains("SECRET"), "ошибка цитирует вход: {msg}");

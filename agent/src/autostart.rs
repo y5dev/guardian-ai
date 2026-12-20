@@ -12,9 +12,7 @@
 // data-inventory: DI-005 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
-use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, Subject, SUBJECT_CHECK_FAILED,
-};
+use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity, Subject};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -205,17 +203,13 @@ pub fn diff_events(
         }
     }
     if !cur.failed.is_empty() {
-        let s = RawSubject {
-            name: SUBJECT_CHECK_FAILED.to_owned(),
-            publisher: None,
-            path: None,
-        };
-        out.push(event(
-            EventKind::ProtectionStateChanged,
-            Severity::Info,
-            s,
-            now,
+        out.push(anonymize::event(
             new_id(),
+            now.to_owned(),
+            EventKind::CheckFailed,
+            Component::Autostart,
+            Severity::Info,
+            None,
             ident,
         )?);
     }
@@ -660,7 +654,8 @@ mod tests {
         let cur = normalize(vec![], vec![Source::Tasks]);
         let ev = run(Some(&prev), &cur);
         assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
         assert_eq!(ev[0].component(), Component::Autostart);
         // Без базовой линии сбой тоже виден.
         assert_eq!(run(None, &cur).len(), 1);
@@ -701,7 +696,7 @@ mod tests {
     #[test]
     fn name_spoofing_a_label_is_still_just_data() {
         // Запись с именем «check_failed» — обычная новая запись (autostart_added), а не метка сборщика.
-        let cur = snap(vec![raw(Source::RunHklm32, SUBJECT_CHECK_FAILED, None)]);
+        let cur = snap(vec![raw(Source::RunHklm32, "check_failed", None)]);
         let ev = run(Some(&snap(vec![])), &cur);
         assert_eq!(ev[0].kind(), EventKind::AutostartAdded);
     }
@@ -815,8 +810,8 @@ mod tests {
         // Предел → check_failed в диффе, а не «чисто».
         let cur = normalize(vec![], vec![Source::StartupCommon]);
         assert_eq!(
-            run(Some(&snap(vec![])), &cur)[0].subject().unwrap().name(),
-            SUBJECT_CHECK_FAILED
+            run(Some(&snap(vec![])), &cur)[0].kind(),
+            EventKind::CheckFailed
         );
         // Нет папки — штатно пусто.
         assert!(

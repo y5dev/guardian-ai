@@ -21,6 +21,10 @@ const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
 const EXIT_PARTIAL: i32 = 2;
 const EXIT_USAGE: i32 = 3;
+/// Отчёт получен, но статус «риск» или есть признаки заражения: скрипт не должен читать это как «безопасно».
+const EXIT_RISK: i32 = 4;
+/// Запущено с повышенным токеном: CLI повышение не нужно, работать отказывается.
+const EXIT_ELEVATED: i32 = 5;
 
 /// Сколько главных проблем показывать; остальные — только в JSON.
 const TOP: usize = 5;
@@ -222,7 +226,11 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
         ReportStatus::Attention => "Есть, на что обратить внимание.",
         ReportStatus::Risk => "Защита компьютера под риском.",
     };
-    let _ = writeln!(o, "Guardian AI — диагностика защиты Windows\n\n{verdict}");
+    let _ = writeln!(o, "Guardian AI — диагностика защиты Windows\n");
+    if infected {
+        let _ = writeln!(o, "ВНИМАНИЕ: найдены признаки заражения.");
+    }
+    let _ = writeln!(o, "{verdict}");
     let _ = writeln!(
         o,
         "Оценка состояния защиты: {} из 100 (начальная версия оценки).",
@@ -379,6 +387,10 @@ fn run(args: &[String]) -> i32 {
             _ => return usage(),
         }
     }
+    if let Some((code, msg)) = elevation_gate(is_elevated()) {
+        eprintln!("Ошибка: {msg}");
+        return code;
+    }
     let dir = match out_dir(out) {
         Ok(d) => d,
         Err(e) => return fail(&e),
@@ -393,6 +405,10 @@ fn run(args: &[String]) -> i32 {
         Err(e) => return fail(&e),
     };
     let saved = std::fs::create_dir_all(&dir).and_then(|()| ReportStore::new(&dir).save(&report));
+    // Срок хранения — 90 дней (DI-011): удаляются только наши `report-<uuid>.json` старше срока.
+    if saved.is_ok() {
+        let _ = ReportStore::new(&dir).prune(SystemTime::now());
+    }
     let shown = saved
         .as_ref()
         .map_or_else(|_| "не сохранён".to_owned(), |p| p.display().to_string());
@@ -401,14 +417,64 @@ fn run(args: &[String]) -> i32 {
         eprintln!("Ошибка: не удалось сохранить JSON-отчёт.");
         return EXIT_ERROR;
     }
-    if is_partial(&report) {
+    exit_code(&report)
+}
+
+/// Код по отчёту: «риск» и признаки заражения важнее неполноты — их нельзя прочитать как «безопасно».
+fn exit_code(r: &ScanReport) -> i32 {
+    if r.status() == ReportStatus::Risk
+        || r.infection_assessment() == InfectionAssessment::IndicatorsFound
+    {
+        EXIT_RISK
+    } else if is_partial(r) {
         EXIT_PARTIAL
     } else {
         EXIT_OK
     }
 }
 
-const HELP: &str = "guardian [--out <каталог>]\n  Диагностика защиты Windows; ничего не изменяет.\n  --out  куда сохранить JSON (по умолчанию %LOCALAPPDATA%\\GuardianAI\\cli)\nКоды возврата: 0 — готово, 1 — ошибка, 2 — частичный результат, 3 — неверные аргументы.";
+/// Решение по токену: `None` — не удалось определить (отказ, как и при повышенном).
+fn elevation_gate(elevated: Option<bool>) -> Option<(i32, &'static str)> {
+    match elevated {
+        Some(false) => None,
+        Some(true) => Some((EXIT_ELEVATED, "запущено с правами администратора. Диагностике они не нужны и отчёт получился бы не таким, как у обычного пользователя. Запустите её в обычном окне.")),
+        None => Some((EXIT_ERROR, "не удалось определить, с какими правами запущена программа.")),
+    }
+}
+
+#[cfg(windows)]
+fn is_elevated() -> Option<bool> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: токен открывается на чтение для своего процесса и закрывается; буфер — структура нужного размера.
+    unsafe {
+        let mut tok = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return None;
+        }
+        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            (&mut e as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(tok);
+        (ok != 0).then_some(e.TokenIsElevated != 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn is_elevated() -> Option<bool> {
+    Some(false)
+}
+
+const HELP: &str = "guardian [--out <каталог>]\n  Диагностика защиты Windows; ничего не изменяет.\n  --out  куда сохранить JSON (по умолчанию %LOCALAPPDATA%\\GuardianAI\\cli)\nКоды возврата: 0 — готово, 1 — ошибка, 2 — частичный результат, 3 — неверные аргументы, 4 — риск или признаки заражения, 5 — запущено с правами администратора.";
 
 fn usage() -> i32 {
     eprintln!("{HELP}");
@@ -551,6 +617,45 @@ mod tests {
         let svc = ReportStore::default_dir().to_string_lossy().to_uppercase() + "\\";
         assert!(out_dir(Some(svc)).is_err());
         assert!(out_dir(Some("C:\\tmp\\x".into())).is_ok());
+    }
+
+    #[test]
+    fn elevated_token_is_refused_with_own_code() {
+        assert!(elevation_gate(Some(false)).is_none());
+        assert_eq!(elevation_gate(Some(true)).unwrap().0, EXIT_ELEVATED);
+        assert_eq!(elevation_gate(None).unwrap().0, EXIT_ERROR);
+    }
+
+    #[test]
+    fn risk_and_infection_are_not_zero() {
+        let infected = build(
+            vec![ev(
+                EventKind::ThreatDetected,
+                Component::Defender,
+                Severity::High,
+                "T",
+            )],
+            all(),
+        );
+        assert_eq!(exit_code(&infected), EXIT_RISK);
+        assert!(render(&infected, &Engine::builtin(), "x")
+            .contains("ВНИМАНИЕ: найдены признаки заражения."));
+        let risk = build(
+            vec![ev(
+                EventKind::ProtectionStateChanged,
+                Component::Defender,
+                Severity::High,
+                "x",
+            )],
+            all(),
+        );
+        assert_eq!(risk.status(), ReportStatus::Risk);
+        assert_eq!(exit_code(&risk), EXIT_RISK);
+        assert_eq!(exit_code(&build(vec![], all())), EXIT_OK);
+        assert_eq!(
+            exit_code(&build(vec![], vec![Component::Defender])),
+            EXIT_PARTIAL
+        );
     }
 
     #[test]

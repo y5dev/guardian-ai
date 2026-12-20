@@ -3,15 +3,12 @@
   "generated_at": "2026-12-20T10:05:00Z",
   "events": [
     {
-      "schema_version": "1.0",
+      "schema_version": "2.0",
       "event_id": "00000000-0000-4000-8000-000000000001",
       "occurred_at": "2026-12-20T10:00:00Z",
-      "kind": "protection_state_changed",
+      "kind": "check_failed",
       "component": "defender",
       "severity": "info",
-      "subject": {
-        "name": "check_failed"
-      },
       "anonymized": true
     }
   ],

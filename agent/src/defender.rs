@@ -7,9 +7,8 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::security_center::ThirdParty;
 use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
-    SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-    SUBJECT_THIRD_PARTY_AV_ACTIVE,
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_DEFENDER_ABSENT,
+    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_THIRD_PARTY_AV_ACTIVE,
 };
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
@@ -128,11 +127,7 @@ impl DefenderStatus {
                 if (self.antivirus_enabled.is_none() && self.realtime_enabled.is_none())
                     || self.tamper_protected.is_none()
                 {
-                    found.push((
-                        EventKind::ProtectionStateChanged,
-                        Severity::Info,
-                        Some(SUBJECT_CHECK_FAILED),
-                    ));
+                    found.push((EventKind::CheckFailed, Severity::Info, None));
                 }
                 if self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false) {
                     found.push((EventKind::ProtectionStateChanged, Severity::High, None));
@@ -194,9 +189,9 @@ pub fn events_from_check<E>(
     match result {
         Ok(s) => s.to_events(now, new_id),
         Err(_) => Ok(vec![event(
-            EventKind::ProtectionStateChanged,
+            EventKind::CheckFailed,
             Severity::Info,
-            Some(SUBJECT_CHECK_FAILED),
+            None,
             now,
             new_id(),
         )?]),
@@ -362,7 +357,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
         assert_eq!(ev[0].component(), Component::Defender);
     }
 
@@ -376,7 +372,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
         // Известна хотя бы одна из двух величин (и защита от подделки) — это уже проверенное состояние.
         let r = RawDefender {
             realtime_enabled: Some(true),
@@ -407,7 +404,8 @@ mod tests {
             .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
             .unwrap();
         assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
         // Всё неизвестно — по-прежнему одно событие «не удалось проверить», а не два.
         assert_eq!(events(Some(RawDefender::default())).len(), 1);
         // Пассивному Defender защита от подделки не оценивается: находка одна — пассивный режим.
