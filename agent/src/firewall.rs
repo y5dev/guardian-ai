@@ -5,6 +5,8 @@
 //! политики), а не `PersistentStore`. «Неизвестно» не равно «исправно»: оно даёт событие с subject `check_failed`.
 //! Строки из WMI недоверенные: используются только для выбора профиля, в события не попадают.
 
+// data-inventory: DI-002 (docs/DATA_INVENTORY.md)
+
 use guardian_shared_types::{
     Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
 };
