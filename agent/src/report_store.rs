@@ -7,6 +7,8 @@
 //! Запись атомарна: данные пишутся во временный файл рядом (`create_new`, не следует ссылкам), сбрасываются на диск
 //! и переименовываются поверх; читатель видит либо старый файл, либо новый целиком. Сеть не используется:
 //! отчёт с устройства не уходит (отправка — отдельное решение владельца).
+//! Содержимое файлов хранилище не разбирает: отчёт старой версии схемы (1.0) не мешает ни `save`, ни `prune` — он не
+//! читается (отклоняется `parse_scan_report`) и удаляется по сроку как обычный. Миграции нет: релиза не было.
 //! История: файлы старше [`RETENTION_DAYS`] удаляет [`ReportStore::prune`] (срок — решение владельца, DI-011).
 
 use guardian_shared_types::ScanReport;
@@ -180,6 +182,31 @@ mod tests {
         fs::write(&t, "чужое").unwrap();
         assert!(ReportStore::new(&d).save(&report(ID)).is_err());
         assert_eq!(fs::read_to_string(&t).unwrap(), "чужое");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn old_schema_report_is_skipped_and_pruned_not_fatal() {
+        let d = tmp("old-schema");
+        let s = ReportStore::new(&d);
+        let old_json =
+            r#"{"schema_version":"1.0","report_id":"44444444-4444-4444-8444-444444444444"}"#;
+        assert!(parse_scan_report(old_json).is_err());
+        let old = d.join("report-44444444-4444-4444-8444-444444444444.json");
+        let fresh = d.join("report-55555555-5555-4555-8555-555555555555.json");
+        fs::write(&old, old_json).unwrap();
+        fs::write(&fresh, old_json).unwrap();
+        let now = SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(now - Duration::from_secs((RETENTION_DAYS + 1) * 86_400))
+            .unwrap();
+        // Сохранение нового отчёта и prune не падают из-за файлов версии 1.0.
+        s.save(&report(ID)).unwrap();
+        assert_eq!(s.prune(now).unwrap(), 1);
+        assert!(!old.exists() && fresh.exists());
         fs::remove_dir_all(d).unwrap();
     }
 
