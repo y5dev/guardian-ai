@@ -48,3 +48,15 @@
 командные строки и окружение не читаются, процессы не завершаются. Имя и путь — недоверенные строки: проходят
 `Subject::new` из shared-types; недопустимое имя заменяется на `<invalid>`, недопустимый путь отбрасывается
 (`path_dropped`). Обезличивание путей — точка `sanitize_path`, пока консервативная (TODO #78, T-0062).
+
+## Проверка Microsoft Defender (`agent/src/defender.rs`)
+
+Только чтение: WMI-класс `MSFT_MpComputerStatus` (`ROOT\Microsoft\Windows\Defender`) через COM, крейт `wmi`; PowerShell и
+другие процессы не запускаются, настройки Defender, исключения, сканирование и обновление сигнатур не трогаются.
+Результат — `SecurityEvent` (`component: defender`) по схеме отчёта: защита в реальном времени или антивирус выключены —
+`protection_state_changed`/high; сигнатуры старше 7 дней — `update_missing`/medium; пассивный режим (сторонний антивирус,
+`SxS Passive mode`, `EDR Block Mode`) — `protection_state_changed`/info, не ошибка; Defender отсутствует (нет
+пространства имён WMI) — `protection_state_changed`/medium, не ошибка. Отсутствующие поля — «неизвестно», не находка.
+Сбой чтения (нет прав, ошибка WMI) возвращается ошибкой — вызывающий решает, что показать. Определение стороннего
+антивируса через Центр безопасности — отдельная задача. Тесты на фикстурах, Defender на машине не выключают
+([TEST_POLICY](../docs/TEST_POLICY.md)).

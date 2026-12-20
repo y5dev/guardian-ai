@@ -37,7 +37,7 @@
       "depends_on": ["F002"],
       "status": "not_started",
       "evidence": "",
-      "notes": ""
+      "notes": "T-0008 (PR по issue #13): модуль чтения Defender agent/src/defender.rs, юнит-тесты на фикстурах; брандмауэр и SmartScreen — отдельные тикеты, статус не меняется."
     },
     {
       "id": "F004",
