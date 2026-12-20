@@ -108,6 +108,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guardian-rules-engine"
+version = "0.0.0"
+dependencies = [
+ "guardian-shared-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "guardian-shared-types"
 version = "0.0.0"
 dependencies = [
