@@ -99,6 +99,8 @@ struct Entry {
 }
 
 /// Кэш по пути (без учёта регистра) и версии файла (размер + время изменения). Только в памяти.
+// ponytail: время изменения подделывается тем, кто уже может писать в файл; это кэш производительности, не граница
+// доверия. Усилить (FileId + ChangeTime / USN), когда результат начнёт влиять на автоматические решения.
 /// Сбои не кэшируются (файл мог быть временно занят); успешные записи живут сутки (срок сертификата истекает).
 #[derive(Default)]
 pub struct TrustCache(HashMap<String, Entry>);
@@ -123,6 +125,10 @@ pub fn inspect_with(
     limits: &Limits,
     verify: Verifier,
 ) -> FileTrust {
+    // Только локальные диск-пути: UNC, \\.\ (устройства, каналы) и \\?\ не открываем — чтение может зависнуть.
+    if !local_drive_path(path) {
+        return FileTrust::failed(HashStatus::Failed);
+    }
     let Ok(file) = open_shared(path) else {
         return FileTrust::failed(HashStatus::Failed);
     };
@@ -145,6 +151,12 @@ pub fn inspect_with(
         }
     }
     let value = compute(&file, path, meta.len(), limits, verify);
+    // Файл менялся во время хеширования/проверки (общий доступ на запись разрешён намеренно) — хеш и подпись могли
+    // относиться к разным версиям: результат не отдаём и не кэшируем.
+    let same = file.metadata().is_ok_and(|m| m.len() == meta.len() && m.modified().ok() == modified);
+    if !same {
+        return FileTrust::failed(HashStatus::Failed);
+    }
     if value.hash == HashStatus::Ok
         && value.signature != SignatureStatus::Failed
         && modified.is_some()
@@ -163,6 +175,16 @@ pub fn inspect_with(
         );
     }
     value
+}
+
+#[cfg(windows)]
+fn local_drive_path(p: &Path) -> bool {
+    let b = p.as_os_str().as_encoded_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+#[cfg(not(windows))]
+fn local_drive_path(_: &Path) -> bool {
+    true
 }
 
 fn open_shared(path: &Path) -> std::io::Result<File> {
@@ -203,6 +225,8 @@ fn compute(file: &File, path: &Path, len: u64, limits: &Limits, verify: Verifier
     }
 }
 
+// ponytail: таймаут проверяется между чтениями; зависшее блокирующее чтение он не прервёт — вызывающий код гоняет сборщик
+// в рабочем потоке (локальные диск-пути уже отсечены выше), CancelSynchronousIo — если появятся жалобы.
 fn hash_stream(mut file: &File, limits: &Limits) -> Result<String, HashStatus> {
     let start = Instant::now();
     let mut h = Sha256::new();
@@ -306,6 +330,10 @@ mod tests {
         );
         let t = inspect_with(&std::env::temp_dir(), c, &Limits::default(), &v);
         assert_eq!(t.signature, SignatureStatus::Failed);
+        #[cfg(windows)]
+        for bad in [r"\\.\pipe\x", r"\\?\C:\Windows\win.ini", r"\\srv\share\a.exe", r"relative.exe"] {
+            assert_eq!(inspect_with(Path::new(bad), c, &Limits::default(), &v).hash, HashStatus::Failed, "{bad}");
+        }
         assert!(
             !called.get(),
             "проверка подписи не вызывается, если хеш не получен"
