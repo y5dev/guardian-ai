@@ -2,18 +2,40 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { Dashboard, Report, Settings } from "./pages";
+import { describeService } from "./service";
+
+const view = (text: string) => ({ text, alarm: false });
 
 describe("страницы-заглушки", () => {
   it("рендерят заголовки", () => {
-    expect(renderToStaticMarkup(<Dashboard serviceStatus="x" />)).toContain("Dashboard");
+    expect(renderToStaticMarkup(<Dashboard service={view("x")} />)).toContain("Dashboard");
     expect(renderToStaticMarkup(<Report />)).toContain("Отчёт");
     expect(renderToStaticMarkup(<Settings />)).toContain("Настройки");
   });
 
   it("недоверенная строка выводится как текст, не как HTML", () => {
-    const html = renderToStaticMarkup(<Dashboard serviceStatus={'<img src=x onerror=alert(1)>'} />);
+    const html = renderToStaticMarkup(<Dashboard service={view("<img src=x onerror=alert(1)>")} />);
     expect(html).not.toContain("<img");
     expect(html).toContain("&lt;img");
+  });
+});
+
+describe("состояние службы", () => {
+  it("захват канала (УГ-02) — тревога, а не «недоступна»", () => {
+    const foreign = describeService("foreign");
+    expect(foreign.alarm).toBe(true);
+    expect(foreign.text).toMatch(/^тревога/);
+    const html = renderToStaticMarkup(<Dashboard service={foreign} />);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('class="alarm"');
+  });
+
+  it("служба не запущена или неизвестный код — нейтрально, без тревоги", () => {
+    for (const code of ["unavailable", "", "FOREIGN", null, undefined, 1, {}]) {
+      expect(describeService(code)).toEqual({ text: "недоступна — состояние неизвестно", alarm: false });
+    }
+    expect(describeService("running")).toEqual({ text: "работает", alarm: false });
+    expect(renderToStaticMarkup(<Dashboard service={describeService("unavailable")} />)).not.toContain("alert");
   });
 });
 

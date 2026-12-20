@@ -1,10 +1,14 @@
+import type { ServiceView } from "./service";
+
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
-export function Dashboard({ serviceStatus }: { serviceStatus: string }) {
+export function Dashboard({ service }: { service: ServiceView }) {
   return (
     <section>
       <h1>Dashboard</h1>
       <p>Состояние защиты появится здесь. Заглушка.</p>
-      <p>Служба: {serviceStatus}</p>
+      <p role={service.alarm ? "alert" : undefined} className={service.alarm ? "alarm" : undefined}>
+        Служба: {service.text}
+      </p>
     </section>
   );
 }

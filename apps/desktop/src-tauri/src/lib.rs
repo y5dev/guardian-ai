@@ -4,18 +4,27 @@ use tauri::webview::NewWindowResponse;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 /// Состояние службы по защищённому каналу (`guardian_ipc`): сервер проверяется по SCM, ответ — по схеме.
-/// Параметров нет; в UI уходит только строка из фиксированного набора. `async` — не блокировать главный поток.
+/// Параметров нет; в UI уходит только код из фиксированного набора (текст — в `src/service.ts`):
+/// `running`, `unavailable`, `foreign` — канал держит не служба (захват имени, УГ-02), это тревога.
+/// `async` — не блокировать главный поток.
 #[tauri::command(async)]
 fn service_status() -> &'static str {
-    #[cfg(windows)]
-    let up = guardian_ipc::pipe::service_running();
-    #[cfg(not(windows))]
-    let up = false;
-    if up {
-        "работает"
-    } else {
-        "недоступна — состояние неизвестно"
+    link_code()
+}
+
+#[cfg(windows)]
+fn link_code() -> &'static str {
+    use guardian_ipc::pipe::{service_link, Link};
+    match service_link() {
+        Link::Running => "running",
+        Link::Unavailable => "unavailable",
+        Link::Foreign => "foreign",
     }
+}
+
+#[cfg(not(windows))]
+fn link_code() -> &'static str {
+    "unavailable"
 }
 
 pub fn run() {
