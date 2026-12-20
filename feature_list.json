@@ -64,6 +64,19 @@
       "status": "not_started",
       "evidence": "",
       "notes": "Model: Opus (изменения системы)."
+    },
+    {
+      "id": "F006",
+      "priority": 6,
+      "area": "core",
+      "title": "Каталог собираемых данных и гейт сборщиков",
+      "behavior": "docs/DATA_INVENTORY.md и docs/data-inventory.json описывают каждый собираемый элемент данных (что, откуда, зачем, где и сколько хранится, уходит ли с устройства, обезличивание, доступ) и что не собирается; bash init.sh падает, если сборщик не ссылается на запись каталога или документ расходится с JSON.",
+      "source": "Issue #19 (T-0014).",
+      "verification": ["bash init.sh", "node --test tools/check-data-inventory.test.mjs"],
+      "depends_on": ["F001"],
+      "status": "in_progress",
+      "evidence": "",
+      "notes": "Записи каталога — planned до появления сборщиков (F003, F004)."
     }
   ]
 }

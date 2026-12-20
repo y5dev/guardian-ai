@@ -40,3 +40,6 @@
   нет каталога — пишет в Event Log. Файл журнала не открывается, если это ссылка или у него >1 жёсткой ссылки.
 - Токен службы — write-restricted (`sc sidtype restricted`): писать она может только туда, куда явно пущен её service SID.
 - Если у службы появятся собственные control-коды, их нужно учесть в [модели угроз](../docs/THREAT_MODEL.md) (граница Г2).
+
+Сборщики состояния — в `src/collectors/`; каждый ссылается на запись каталога данных комментарием
+`// data-inventory: DI-NNN` ([docs/DATA_INVENTORY.md](../docs/DATA_INVENTORY.md)), иначе `bash init.sh` падает.

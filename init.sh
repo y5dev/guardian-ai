@@ -15,6 +15,9 @@ echo "== shared-types: типы актуальны, примеры схемы"
 node packages/shared-types/gen.mjs --check
 (cd packages/shared-types && npm ci --ignore-scripts --no-audit --no-fund --silent && npm test)
 
+echo "== каталог данных: каждый сборщик ссылается на docs/data-inventory.json"
+node tools/check-data-inventory.mjs
+
 echo "== агент (Rust): fmt, clippy, тесты"
 if command -v cargo >/dev/null 2>&1; then
   cargo fmt --all --check
