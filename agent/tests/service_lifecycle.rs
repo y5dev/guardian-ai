@@ -107,6 +107,124 @@ impl Drop for Cleanup {
     }
 }
 
+fn agent_log() -> String {
+    std::fs::read_to_string(r"C:\ProgramData\GuardianAI\logs\agent.log").unwrap_or_default()
+}
+
+fn wait_log(line: &str) -> String {
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        let log = agent_log();
+        if log.contains(line) {
+            return log;
+        }
+        sleep(Duration::from_millis(300));
+    }
+    panic!("нет строки «{line}» в журнале службы:\n{}", agent_log());
+}
+
+fn set_image_path(args: &str) {
+    let bin = format!("\"C:\\Program Files\\GuardianAI\\guardian-agent.exe\" {args}");
+    assert!(Command::new("sc.exe")
+        .args(["config", NAME, "binPath=", &bin])
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// IPC (граница Г2) на настоящей службе: канал создан службой под LocalService с restricted SID, DACL — только
+/// SYSTEM и пользователь консоли, клиент проверяет сервер по SCM, служба проверяет клиента, токен не повторить.
+fn ipc_checks() {
+    use guardian_ipc::pipe::{current_user, is_guardian_service, request, sddl_trustee, Conn};
+    use guardian_ipc::PIPE_NAME;
+    use guardian_shared_types::{
+        parse_ipc_hello, parse_ipc_response, IpcCommand, IpcError, IpcRequest, SchemaVersion,
+        ServiceState,
+    };
+
+    let me = current_user().expect("пользователь теста");
+    // 1. Релизная политика (без флага): тестовый exe не guardian-desktop.exe из каталога установки → отказ по пути.
+    //    Строка «path» (а не «process») доказывает, что служба под своим токеном читает путь exe клиента.
+    assert!(Command::new("sc.exe")
+        .args(["start", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("RUNNING");
+    wait_log("ipc: listening (restricted token)");
+    assert!(request(PIPE_NAME, IpcCommand::ServiceStatus, is_guardian_service).is_err());
+    wait_log("ipc: client rejected: path");
+    assert!(Command::new("sc.exe")
+        .args(["stop", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("STOPPED");
+
+    // 2. Debug-сборка с явным флагом: путь и подпись не проверяются, сессия и пользователь — да.
+    set_image_path("service --dev-any-client");
+    assert!(Command::new("sc.exe")
+        .args(["start", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("RUNNING");
+    wait_log("ipc: dev mode");
+    // Сервер ждёт запрос (dev-политика), поэтому DACL канала можно прочитать, пока соединение открыто.
+    // Канал появляется чуть позже строки «dev mode» — ждём его.
+    let end = Instant::now() + Duration::from_secs(15);
+    let c = loop {
+        match Conn::open(PIPE_NAME, is_guardian_service) {
+            Ok(c) => break c,
+            Err(e) if Instant::now() > end => {
+                panic!("канал службы; сервер — служба GuardianAI: {e}")
+            }
+            Err(_) => sleep(Duration::from_millis(300)),
+        }
+    };
+    let sd = c.security().unwrap();
+    // Владелец — LocalService: канал создан службой под её (restricted) токеном.
+    assert!(sd.starts_with("O:LS"), "{sd}");
+    let dacl = &sd[sd.find("D:").unwrap()..];
+    assert!(dacl.starts_with("D:P"), "{sd}");
+    assert_eq!(dacl.matches("(A;").count(), 2, "{sd}");
+    assert!(dacl.contains(";;;SY)"), "{sd}");
+    assert!(
+        dacl.contains(&format!("(A;;0x120183;;;{})", sddl_trustee(&me.user_sid))),
+        "{sd}"
+    );
+    drop(c);
+    let r =
+        request(PIPE_NAME, IpcCommand::ServiceStatus, is_guardian_service).expect("ответ службы");
+    assert_eq!(r.service_state(), Some(ServiceState::Running));
+    // Чужой «сервер» клиент не принимает.
+    assert!(request(PIPE_NAME, IpcCommand::ServiceStatus, |_| false).is_err());
+    // Токен из одного соединения в другом не работает.
+    let c1 = Conn::open(PIPE_NAME, is_guardian_service).unwrap();
+    let h1 = parse_ipc_hello(std::str::from_utf8(&c1.recv().unwrap()).unwrap()).unwrap();
+    drop(c1);
+    let c2 = Conn::open(PIPE_NAME, is_guardian_service).unwrap();
+    c2.recv().unwrap();
+    let replay = IpcRequest::new(
+        SchemaVersion::V10,
+        h1.token().into(),
+        h1.snapshot_id().into(),
+        IpcCommand::ServiceStatus,
+    )
+    .unwrap();
+    c2.send(&serde_json::to_vec(&replay).unwrap()).unwrap();
+    let r = parse_ipc_response(std::str::from_utf8(&c2.recv().unwrap()).unwrap()).unwrap();
+    assert_eq!(r.error(), Some(IpcError::BadToken));
+    drop(c2);
+    assert!(Command::new("sc.exe")
+        .args(["stop", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("STOPPED");
+    set_image_path("service");
+}
+
 #[test]
 fn install_start_stop_uninstall() {
     if std::env::var("GUARDIAN_SERVICE_IT").as_deref() != Ok("1") {
@@ -155,6 +273,8 @@ fn install_start_stop_uninstall() {
         log.contains("service: started") && log.contains("service: stopped"),
         "{log}"
     );
+
+    ipc_checks();
 
     // Запасной путь: каталога журналов нет → служба (write-restricted, LocalService) пишет в Event Log, Application.
     // Каталог — собственный, созданный установщиком; удаляем только известные файлы и пустой каталог.

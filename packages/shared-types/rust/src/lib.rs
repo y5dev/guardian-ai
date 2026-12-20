@@ -1,4 +1,4 @@
-//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice).
+//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice) и сообщения IPC десктоп ↔ служба (Ipc*).
 //! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
 //!
 //! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
@@ -15,6 +15,12 @@ pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
 pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
 /// Defender не установлен или его WMI-провайдера нет.
 pub const SUBJECT_DEFENDER_ABSENT: &str = "defender_absent";
+/// Автоматические обновления Windows выключены (политикой или отключённой службой).
+pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
+/// Windows ждёт перезагрузки, чтобы завершить установку обновлений.
+pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
+/// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
+pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
 /// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
 pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 
@@ -48,6 +54,9 @@ mod tests {
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
             "program" => parse_installed_program(json).is_ok(),
+            "hello" => parse_ipc_hello(json).is_ok(),
+            "request" => parse_ipc_request(json).is_ok(),
+            "response" => parse_ipc_response(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }

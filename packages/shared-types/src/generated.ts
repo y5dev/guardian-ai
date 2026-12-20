@@ -61,3 +61,34 @@ export interface ModelAdvice {
   explanation: string;
   action_id?: string;
 }
+
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. */
+export type IpcCommand = "service_status";
+
+/** Отказ службы: только фиксированный код, без входных данных. */
+export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
+
+export type ServiceState = "running";
+
+/** Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния. */
+export interface IpcHello {
+  schema_version: SchemaVersion;
+  token: string;
+  snapshot_id: string;
+}
+
+/** Команда десктопа. Действительна один раз: только с токеном и снимком из IpcHello этого же соединения. */
+export interface IpcRequest {
+  schema_version: SchemaVersion;
+  token: string;
+  snapshot_id: string;
+  command: IpcCommand;
+}
+
+/** Ответ службы: результат команды (service_state) либо код отказа (error). */
+export interface IpcResponse {
+  schema_version: SchemaVersion;
+  snapshot_id: string;
+  service_state?: ServiceState;
+  error?: IpcError;
+}
