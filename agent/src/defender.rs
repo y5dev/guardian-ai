@@ -4,7 +4,10 @@
 //! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `defender`.
 // data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
-use guardian_shared_types::{Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity};
+use guardian_shared_types::{
+    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
+    SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+};
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
 const STALE_SIGNATURE_DAYS: u32 = 7;
@@ -77,35 +80,82 @@ impl DefenderStatus {
     ) -> Result<Vec<SecurityEvent>, Error> {
         let mut found = Vec::new();
         match self.mode {
-            Mode::Absent => found.push((EventKind::ProtectionStateChanged, Severity::Medium)),
-            Mode::Passive => found.push((EventKind::ProtectionStateChanged, Severity::Info)),
+            Mode::Absent => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Medium,
+                Some(SUBJECT_DEFENDER_ABSENT),
+            )),
+            // Пассивный режим — не норма, пока нет проверки стороннего антивируса.
+            Mode::Passive => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Medium,
+                Some(SUBJECT_DEFENDER_PASSIVE),
+            )),
             Mode::Active => {
+                // Ни антивирус, ни защита в реальном времени не определены — это не «здоров», а «не проверено».
+                if self.antivirus_enabled.is_none() && self.realtime_enabled.is_none() {
+                    found.push((
+                        EventKind::ProtectionStateChanged,
+                        Severity::Info,
+                        Some(SUBJECT_CHECK_FAILED),
+                    ));
+                }
                 if self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false) {
-                    found.push((EventKind::ProtectionStateChanged, Severity::High));
+                    found.push((EventKind::ProtectionStateChanged, Severity::High, None));
                 }
                 if self
                     .signature_age_days
                     .is_some_and(|d| d >= STALE_SIGNATURE_DAYS)
                 {
-                    found.push((EventKind::UpdateMissing, Severity::Medium));
+                    found.push((EventKind::UpdateMissing, Severity::Medium, None));
                 }
             }
         }
         found
             .into_iter()
-            .map(|(kind, sev)| {
-                SecurityEvent::new(
-                    SchemaVersion::V10,
-                    new_id(),
-                    now.to_owned(),
-                    kind,
-                    Component::Defender,
-                    sev,
-                    None,
-                    true, // в событии нет путей и имён — обезличивать нечего
-                )
-            })
+            .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
             .collect()
+    }
+}
+
+fn event(
+    kind: EventKind,
+    sev: Severity,
+    subject: Option<&str>,
+    now: &str,
+    id: String,
+) -> Result<SecurityEvent, Error> {
+    let subject = subject
+        .map(|n| Subject::new(n.to_owned(), None, None))
+        .transpose()?;
+    SecurityEvent::new(
+        SchemaVersion::V10,
+        id,
+        now.to_owned(),
+        kind,
+        Component::Defender,
+        sev,
+        subject,
+        true, // в событии нет путей и имён — обезличивать нечего
+    )
+}
+
+/// Результат проверки → события. Сбой чтения не теряется: вместо пустого списка — событие «не удалось проверить»
+/// (текст ошибки в событие не попадает).
+pub fn events_from_check<E>(
+    result: Result<DefenderStatus, E>,
+    now: &str,
+    mut new_id: impl FnMut() -> String,
+) -> Result<Vec<SecurityEvent>, Error> {
+    match result {
+        Ok(s) => s.to_events(now, new_id),
+        Err(_) => Ok(vec![event(
+            EventKind::ProtectionStateChanged,
+            Severity::Info,
+            Some(SUBJECT_CHECK_FAILED),
+            now,
+            new_id(),
+        )?]),
     }
 }
 
@@ -222,12 +272,12 @@ mod tests {
     }
 
     #[test]
-    fn passive_mode_is_info_and_not_a_failure() {
+    fn passive_mode_is_medium_not_normal() {
         for m in ["Passive", "SxS Passive mode", "EDR Block Mode", "passive"] {
-            // В пассивном режиме защита реального времени у Defender выключена — это не проблема.
+            // Защита реального времени у пассивного Defender выключена штатно — отдельной находки «выключен» нет.
             assert_eq!(
                 events(Some(raw(false, m, 30))),
-                [(EventKind::ProtectionStateChanged, Severity::Info)],
+                [(EventKind::ProtectionStateChanged, Severity::Medium)],
                 "{m}"
             );
         }
@@ -243,8 +293,49 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_are_not_findings() {
-        assert!(events(Some(RawDefender::default())).is_empty());
+    fn passive_and_absent_are_distinguished_by_our_subject() {
+        let sub = |r| {
+            classify(r)
+                .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+                .unwrap()[0]
+                .subject()
+                .map(|s| s.name().to_owned())
+        };
+        assert_eq!(
+            sub(Some(raw(true, "Passive", 0))).as_deref(),
+            Some(SUBJECT_DEFENDER_PASSIVE)
+        );
+        assert_eq!(sub(None).as_deref(), Some(SUBJECT_DEFENDER_ABSENT));
+    }
+
+    #[test]
+    fn read_failure_becomes_check_failed_event() {
+        let ev = events_from_check::<()>(Err(()), NOW, || {
+            "00000000-0000-4000-8000-000000000001".into()
+        })
+        .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].component(), Component::Defender);
+    }
+
+    #[test]
+    fn unknown_state_is_check_failed_not_healthy() {
+        let mut n = 0u32;
+        let ev = classify(Some(RawDefender::default()))
+            .to_events(NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        // Известна хотя бы одна из двух величин — это уже проверенное состояние.
+        let r = RawDefender {
+            realtime_enabled: Some(true),
+            ..Default::default()
+        };
+        assert!(events(Some(r)).is_empty());
     }
 
     #[test]

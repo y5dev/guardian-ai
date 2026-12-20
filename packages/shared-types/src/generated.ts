@@ -19,6 +19,13 @@ export interface Subject {
   path?: string;
 }
 
+/** Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются. */
+export interface InstalledProgram {
+  name: string;
+  publisher?: string;
+  version?: string;
+}
+
 export interface SecurityEvent {
   schema_version: SchemaVersion;
   event_id: string;

@@ -150,12 +150,22 @@ dependencies = [
 name = "guardian-agent"
 version = "0.0.0"
 dependencies = [
+ "guardian-rules-engine",
  "guardian-shared-types",
  "serde",
  "sha2",
  "windows-service",
  "windows-sys",
  "wmi",
+]
+
+[[package]]
+name = "guardian-rules-engine"
+version = "0.0.0"
+dependencies = [
+ "guardian-shared-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

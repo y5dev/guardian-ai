@@ -1,0 +1,115 @@
+//! Фикстуры профилей брандмауэра → `firewall::classify` → `to_events` → встроенные правила → находки.
+use guardian_agent::firewall::{classify, FirewallStatus, RawProfile, Unavailable};
+use guardian_rules_engine::Engine;
+
+const NOW: &str = "2026-12-20T10:00:00Z";
+
+fn row(name: &str, enabled: u32, inbound: u32) -> RawProfile {
+    RawProfile {
+        name: name.into(),
+        enabled: Some(enabled),
+        default_inbound: Some(inbound),
+    }
+}
+
+fn ids(s: &FirewallStatus) -> Vec<String> {
+    let mut n = 0u32;
+    let ev = s
+        .to_events(NOW, || {
+            n += 1;
+            format!("00000000-0000-4000-8000-{n:012}")
+        })
+        .unwrap();
+    Engine::builtin()
+        .evaluate_events(&ev)
+        .into_iter()
+        .map(|f| f.rule_id)
+        .collect()
+}
+
+fn with(domain: RawProfile, private: RawProfile, public: RawProfile) -> Vec<String> {
+    ids(&classify(&[domain, private, public]))
+}
+
+#[test]
+fn healthy_firewall_gives_nothing() {
+    assert!(with(
+        row("Domain", 1, 4),
+        row("Private", 1, 4),
+        row("Public", 1, 4)
+    )
+    .is_empty());
+}
+
+#[test]
+fn public_off_is_fw001_private_or_domain_off_is_fw002() {
+    assert_eq!(
+        with(
+            row("Domain", 1, 4),
+            row("Private", 1, 4),
+            row("Public", 0, 4)
+        ),
+        ["FW-001"]
+    );
+    assert_eq!(
+        with(
+            row("Domain", 1, 4),
+            row("Private", 0, 4),
+            row("Public", 1, 4)
+        ),
+        ["FW-002"]
+    );
+    assert_eq!(
+        with(
+            row("Domain", 0, 4),
+            row("Private", 1, 4),
+            row("Public", 1, 4)
+        ),
+        ["FW-002"]
+    );
+}
+
+#[test]
+fn inbound_allowed_is_fw002() {
+    assert_eq!(
+        with(
+            row("Domain", 1, 4),
+            row("Private", 1, 2),
+            row("Public", 1, 4)
+        ),
+        ["FW-002"]
+    );
+}
+
+#[test]
+fn unknown_state_is_chk002_not_healthy() {
+    // Профиль не вернулся.
+    assert_eq!(
+        ids(&classify(&[row("Domain", 1, 4), row("Private", 1, 4)])),
+        ["CHK-002"]
+    );
+    // «Не задано».
+    assert_eq!(
+        with(
+            row("Domain", 1, 4),
+            row("Private", 2, 4),
+            row("Public", 1, 4)
+        ),
+        ["CHK-002"]
+    );
+    // Чтение не удалось.
+    assert_eq!(
+        ids(&FirewallStatus::Unavailable(Unavailable::AccessDenied)),
+        ["CHK-002"]
+    );
+}
+
+#[test]
+fn off_profile_and_unknown_give_both() {
+    let got = with(
+        row("Domain", 1, 4),
+        row("Private", 2, 4),
+        row("Public", 0, 4),
+    );
+    assert_eq!(got, ["FW-001", "CHK-002"]);
+}
