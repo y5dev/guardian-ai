@@ -1,5 +1,5 @@
 //! Фикстуры состояния Windows Update → `RawUpdate::to_events` → встроенные правила → ожидаемые находки.
-use guardian_agent::windows_update::{events_from_check, RawUpdate};
+use guardian_agent::windows_update::{events_from_check, RawUpdate, Val};
 use guardian_rules_engine::Engine;
 
 const NOW: &str = "2026-12-20T10:00:00Z";
@@ -14,6 +14,13 @@ fn healthy() -> RawUpdate {
         policy_no_auto_update: None,
         policy_au_options: None,
         policy_unknown: false,
+        use_wu_server: Val::Unset,
+        wu_server_set: Val::Unset,
+        wu_status_server_set: Val::Unset,
+        disable_wu_access: Val::Unset,
+        uso_start: Val::Set(3),
+        waas_medic_start: Val::Set(3),
+        pause_end_day: Val::Unset,
         service_start: Some(3),
         last_install_day: Some(TODAY - 3),
         reboot_pending: Some(false),
@@ -78,4 +85,32 @@ fn read_failure_is_a_finding_not_silence() {
     let f = Engine::builtin().evaluate_events(&ev);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].rule_id, "CHK-004");
+}
+
+#[test]
+fn update_tampering_fixtures_give_expected_findings() {
+    let mut r = healthy();
+    r.use_wu_server = Val::Set(1);
+    r.wu_server_set = Val::Set(true);
+    assert_eq!(ids(&r), ["WU-005"]);
+    r = healthy();
+    r.disable_wu_access = Val::Set(1);
+    assert_eq!(ids(&r), ["WU-006"]);
+    r = healthy();
+    r.waas_medic_start = Val::Set(4);
+    assert_eq!(ids(&r), ["WU-007"]);
+    r = healthy();
+    r.pause_end_day = Val::Set(TODAY + 7);
+    assert_eq!(ids(&r), ["WU-008"]);
+    // Нечитаемое значение — «не проверено», а не «здоров».
+    for f in [
+        |r: &mut RawUpdate| r.use_wu_server = Val::Unknown,
+        |r: &mut RawUpdate| r.disable_wu_access = Val::Unknown,
+        |r: &mut RawUpdate| r.uso_start = Val::Unknown,
+        |r: &mut RawUpdate| r.pause_end_day = Val::Unknown,
+    ] {
+        let mut r = healthy();
+        f(&mut r);
+        assert_eq!(ids(&r), ["CHK-004"]);
+    }
 }
