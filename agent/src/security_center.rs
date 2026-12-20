@@ -454,6 +454,33 @@ mod tests {
         }
     }
 
+    /// Правило DI-007: `Failed` (любая причина, в т. ч. ошибка чтения из-за содержимого файла) доверия не прибавляет —
+    /// продукт подтверждается не легче, чем с неподписанным файлом.
+    #[test]
+    fn failed_signature_gives_no_more_trust_than_unsigned() {
+        use crate::signature::HashStatus;
+        let rows = [av("Acme", EXE, ON)];
+        let running = [proc(EXE)];
+        let verdict =
+            |t: FileTrust| verdicts(&classify(&rows, &running, &id(), &mut |_| Some(t.clone())));
+        let unsigned = verdict(trust(SignatureStatus::Unsigned, None));
+        assert_eq!(unsigned, [Verdict::BadSignature]);
+        for hash in [
+            HashStatus::Ok,
+            HashStatus::Failed,
+            HashStatus::TooLarge,
+            HashStatus::TimedOut,
+            HashStatus::NotFixedDrive,
+        ] {
+            // Издатель у `Failed` не выставляется, но и подделанный не должен помочь.
+            for publisher in [None, Some("Acme Ltd")] {
+                let mut t = trust(SignatureStatus::Failed, publisher);
+                t.hash = hash;
+                assert_eq!(verdict(t), unsigned, "{hash:?} {publisher:?}");
+            }
+        }
+    }
+
     #[test]
     fn forged_registration_cannot_borrow_defender_process() {
         // MsMpEng.exe работает и при пассивном Defender: подделка с этим путём не подтверждается.
