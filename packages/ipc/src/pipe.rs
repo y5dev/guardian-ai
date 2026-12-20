@@ -700,7 +700,7 @@ pub fn request(
     let hello = c.recv()?;
     let hello = parse_ipc_hello(std::str::from_utf8(&hello).map_err(bad)?).map_err(bad)?;
     let req = IpcRequest::new(
-        SchemaVersion::V10,
+        SchemaVersion::V20,
         hello.token().to_owned(),
         hello.snapshot_id().to_owned(),
         command,
@@ -969,7 +969,7 @@ mod tests {
         let c2 = Conn::open(&n, me).unwrap();
         c2.recv().unwrap();
         let replay = IpcRequest::new(
-            SchemaVersion::V10,
+            SchemaVersion::V20,
             h1.token().into(),
             h1.snapshot_id().into(),
             IpcCommand::ServiceStatus,

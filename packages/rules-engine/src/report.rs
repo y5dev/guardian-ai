@@ -1,7 +1,7 @@
 //! Сборка `ScanReport` и Security Score v0 из событий сборщиков и находок движка правил.
 //!
 //! Чистая функция: время и UUID приходят от вызывающего, файлов и сети нет. Правила честности:
-//! - «Не удалось проверить» (`check_failed` у компонента наших сборщиков) — не «защищён»: компонент не попадает в
+//! - «Не удалось проверить» (событие kind `check_failed` у компонента) — не «защищён»: компонент не попадает в
 //!   `checked_components`. Компонент без отметки «проверен» — тоже «не проверен», даже если событий нет.
 //! - Неполный результат сборщика (`incomplete`, например `Inventory::missing`) — отдельная находка, компонент
 //!   не считается проверенным целиком.
@@ -10,15 +10,15 @@
 //!   находки по `threat_detected` на score не влияют (points = 0).
 //! - Текст из событий (имена программ, издатели, пути) в находки и ключи логики не попадает. Метка `subject_label`
 //!   берётся только у событий `protection_state_changed` не от программ; имя программы или записи автозапуска —
-//!   данные, и программа с именем `check_failed` ничего не подменит.
+//!   данные, и программа с именем `check_failed` ничего не подменит (сбой проверки — kind события, а не имя).
 //! - Статус подписи файлов (T-0083) на находки и score не влияет: события подписи сюда не поступают.
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
-    SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_CHECK_FAILED,
-    SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+    SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
+    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_OS_UNSUPPORTED,
+    SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
 };
 use serde::Deserialize;
 
@@ -102,7 +102,6 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         return None;
     }
     match e.subject()?.name() {
-        SUBJECT_CHECK_FAILED => Some(SubjectLabel::CheckFailed),
         SUBJECT_DEFENDER_PASSIVE => Some(SubjectLabel::DefenderPassive),
         SUBJECT_DEFENDER_ABSENT => Some(SubjectLabel::DefenderAbsent),
         SUBJECT_DEFENDER_TAMPER_OFF => Some(SubjectLabel::DefenderTamperOff),
@@ -114,7 +113,7 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
 }
 
 fn is_check_failed(e: &SecurityEvent) -> bool {
-    subject_label(e) == Some(SubjectLabel::CheckFailed)
+    e.kind() == EventKind::CheckFailed
 }
 
 fn dedup(v: &[Component]) -> Vec<Component> {
@@ -241,7 +240,7 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         InfectionAssessment::NotAssessed
     };
     ScanReport::new(
-        SchemaVersion::V10,
+        SchemaVersion::V20,
         report_id,
         generated_at,
         score,
@@ -290,7 +289,7 @@ mod tests {
     fn ev(id: u32, kind: &str, comp: &str, sev: &str, name: Option<&str>) -> SecurityEvent {
         let subject = name.map_or(String::new(), |n| format!(r#""subject":{{"name":"{n}"}},"#));
         parse_security_event(&format!(
-            r#"{{"schema_version":"1.0","event_id":"00000000-0000-4000-8000-{id:012}","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{comp}","severity":"{sev}",{subject}"anonymized":true}}"#
+            r#"{{"schema_version":"2.0","event_id":"00000000-0000-4000-8000-{id:012}","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{comp}","severity":"{sev}",{subject}"anonymized":true}}"#
         ))
         .unwrap()
     }
@@ -325,13 +324,7 @@ mod tests {
         ] {
             let r = build(
                 &Engine::builtin(),
-                vec![ev(
-                    1,
-                    "protection_state_changed",
-                    name,
-                    "info",
-                    Some("check_failed"),
-                )],
+                vec![ev(1, "check_failed", name, "info", None)],
                 &DF,
             );
             assert!(!r.checked_components().contains(&c), "{name}");
@@ -360,13 +353,7 @@ mod tests {
     fn failed_component_without_engine_rule_still_costs_points() {
         let r = build(
             &Engine::builtin(),
-            vec![ev(
-                1,
-                "protection_state_changed",
-                "smartscreen",
-                "info",
-                Some("check_failed"),
-            )],
+            vec![ev(1, "check_failed", "smartscreen", "info", None)],
             &[
                 Component::Defender,
                 Component::Firewall,
@@ -444,7 +431,6 @@ mod tests {
     #[test]
     fn every_subject_constant_has_a_label() {
         for n in [
-            SUBJECT_CHECK_FAILED,
             SUBJECT_DEFENDER_PASSIVE,
             SUBJECT_DEFENDER_ABSENT,
             SUBJECT_DEFENDER_TAMPER_OFF,

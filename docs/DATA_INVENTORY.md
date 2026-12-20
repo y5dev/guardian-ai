@@ -64,7 +64,7 @@
 - **Уходит ли с устройства:** по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя
 - **Обезличивание:** Персональных данных нет. Имена продуктов — недоверенный текст: санитизация перед показом и перед запросом к модели.
 - **Кто имеет доступ:** Служба — чтение и запись; текущий пользователь — чтение через приложение.
-- **Схема событий:** SecurityEvent: component=defender, kind=protection_state_changed (выключена защита; subject defender_passive — пассивный режим, defender_absent — Defender отсутствует, defender_tamper_off — выключена защита от подделки, check_failed — состояние не удалось прочитать или оно неизвестно) или update_missing (базы старше 7 дней)
+- **Схема событий:** SecurityEvent: component=defender, kind=protection_state_changed (выключена защита; subject defender_passive — пассивный режим, defender_absent — Defender отсутствует, defender_tamper_off — выключена защита от подделки), check_failed (состояние не удалось прочитать или оно неизвестно) или update_missing (базы старше 7 дней)
 - **Статус:** implemented частично: Defender через WMI; центр безопасности Windows — planned
 
 ### DI-002. Состояние брандмауэра
@@ -103,7 +103,7 @@
 - **Уходит ли с устройства:** по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя
 - **Обезличивание:** Персональных данных нет.
 - **Кто имеет доступ:** Служба — чтение и запись; текущий пользователь — чтение через приложение.
-- **Схема событий:** SecurityEvent: component=windows_update, kind=update_missing (давно не ставились обновления; порог 60 дней) или protection_state_changed (метки updates_disabled, reboot_pending, os_unsupported, updates_redirected, updates_access_disabled, update_service_disabled, updates_paused, check_failed)
+- **Схема событий:** SecurityEvent: component=windows_update, kind=update_missing (давно не ставились обновления; порог 60 дней) или protection_state_changed (метки updates_disabled, reboot_pending, os_unsupported, updates_redirected, updates_access_disabled, update_service_disabled, updates_paused) или check_failed (состояние не удалось определить)
 - **Статус:** implemented частично: состояние и срок поддержки через реестр; список отсутствующих обновлений planned
 
 ### DI-005. Программы в автозапуске

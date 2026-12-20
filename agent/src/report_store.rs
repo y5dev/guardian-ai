@@ -122,7 +122,7 @@ mod tests {
 
     fn report(id: &str) -> ScanReport {
         ScanReport::new(
-            SchemaVersion::V10,
+            SchemaVersion::V20,
             id.into(),
             "2026-12-20T10:05:00Z".into(),
             100,

@@ -5,13 +5,14 @@
   "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, ScanReport, ModelAdvice; IPC десктоп ↔ служба: IpcHello, IpcRequest, IpcResponse. Любое поле вне схемы — ошибка.",
   "$defs": {
     "SchemaVersion": {
-      "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение.",
+      "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed.",
       "type": "string",
-      "enum": ["1.0"]
+      "enum": ["2.0"]
     },
     "EventKind": {
+      "description": "check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным.",
       "type": "string",
-      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected"]
+      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected", "check_failed"]
     },
     "Component": {
       "description": "Встроенный компонент защиты Windows, к которому относится событие.",
@@ -46,8 +47,9 @@
       "pattern": "^(?![\\s\\S]*[\\p{Cc}\\p{Cf}\\p{Co}\\p{Zl}\\p{Zp}])(?![Ff][Ii][Ll][Ee]:)(?![\\\\/]\\?\\?[\\\\/])(?![\\s\\S]*[\\\\/]{2})(?!(?:[A-Za-z]:)?[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/])"
     },
     "ActionId": {
+      "description": "Закрытый перечень действий, которые можно рекомендовать (только усиление защиты). Единый источник для движка правил, исполнителя исправлений и проверки ModelAdvice: идентификатор вне перечня отклоняется при разборе. Параметры действия берутся только из состояния, наблюдённого службой.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      "enum": ["enable_defender_realtime", "update_defender_signatures", "enable_firewall"]
     },
     "Subject": {
       "description": "Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>).",
@@ -101,7 +103,7 @@
     "SubjectLabel": {
       "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
       "type": "string",
-      "enum": ["check_failed", "defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported"]
+      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported"]
     },
     "InfectionAssessment": {
       "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",

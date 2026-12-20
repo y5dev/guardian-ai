@@ -48,13 +48,6 @@ fn check_timestamp(s: &str) -> bool {
         }
 }
 
-fn check_action_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=64).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-}
-
 fn check_ipc_token(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
@@ -91,13 +84,14 @@ fn check_path(s: &str) -> bool {
     }
 }
 
-/// Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение.
+/// Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchemaVersion {
-    #[serde(rename = "1.0")]
-    V10,
+    #[serde(rename = "2.0")]
+    V20,
 }
 
+/// check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     #[serde(rename = "protection_state_changed")]
@@ -110,6 +104,8 @@ pub enum EventKind {
     ProgramInstalled,
     #[serde(rename = "threat_detected")]
     ThreatDetected,
+    #[serde(rename = "check_failed")]
+    CheckFailed,
 }
 
 /// Встроенный компонент защиты Windows, к которому относится событие.
@@ -151,6 +147,17 @@ pub enum ReportStatus {
     Attention,
     #[serde(rename = "risk")]
     Risk,
+}
+
+/// Закрытый перечень действий, которые можно рекомендовать (только усиление защиты). Единый источник для движка правил, исполнителя исправлений и проверки ModelAdvice: идентификатор вне перечня отклоняется при разборе. Параметры действия берутся только из состояния, наблюдённого службой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionId {
+    #[serde(rename = "enable_defender_realtime")]
+    EnableDefenderRealtime,
+    #[serde(rename = "update_defender_signatures")]
+    UpdateDefenderSignatures,
+    #[serde(rename = "enable_firewall")]
+    EnableFirewall,
 }
 
 /// Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>).
@@ -469,8 +476,6 @@ pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
 /// Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubjectLabel {
-    #[serde(rename = "check_failed")]
-    CheckFailed,
     #[serde(rename = "defender_passive")]
     DefenderPassive,
     #[serde(rename = "defender_absent")]
@@ -749,7 +754,7 @@ pub struct ModelAdvice {
     event_id: String,
     explanation: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    action_id: Option<String>,
+    action_id: Option<ActionId>,
 }
 
 #[derive(Deserialize)]
@@ -759,7 +764,7 @@ struct ModelAdviceRaw {
     event_id: String,
     explanation: String,
     #[serde(default)]
-    action_id: Option<String>,
+    action_id: Option<ActionId>,
 }
 
 impl TryFrom<ModelAdviceRaw> for ModelAdvice {
@@ -779,7 +784,7 @@ impl TryFrom<ModelAdviceRaw> for ModelAdvice {
 
 impl ModelAdvice {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, event_id: String, explanation: String, action_id: Option<String>) -> Result<Self, Error> {
+    pub fn new(schema_version: SchemaVersion, event_id: String, explanation: String, action_id: Option<ActionId>) -> Result<Self, Error> {
         let v = Self { schema_version, event_id, explanation, action_id };
         v.validate()?;
         Ok(v)
@@ -797,9 +802,6 @@ if v.chars().count() < 1 { return Err(err("explanation", "короче 1 сим�
 if v.chars().count() > 2000 { return Err(err("explanation", "длиннее 2000 символов")); }
 if !check_safe_text(v) { return Err(err("explanation", "не соответствует шаблону")); }
         }
-        if let Some(v) = &self.action_id {
-if !check_action_id(v) { return Err(err("action_id", "не соответствует шаблону")); }
-        }
         Ok(())
     }
 
@@ -815,8 +817,8 @@ if !check_action_id(v) { return Err(err("action_id", "не соответств�
         &self.explanation
     }
 
-    pub fn action_id(&self) -> Option<&str> {
-        self.action_id.as_deref()
+    pub fn action_id(&self) -> Option<ActionId> {
+        self.action_id
     }
 }
 
