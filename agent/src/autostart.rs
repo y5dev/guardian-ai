@@ -1,5 +1,5 @@
-//! Сборщик: элементы автозагрузки — разделы реестра Run/RunOnce (HKLM 64/32-бит, HKCU), папки «Автозагрузка»
-//! (общая и пользователя) и запланированные задачи (каталог `System32\Tasks`, XML-файлы только читаются).
+//! Сборщик: элементы автозагрузки — разделы реестра Run/RunOnce (HKLM 64/32-бит; HKCU не читается, см. `USER_SOURCES_COLLECTED`), папки «Автозагрузка»
+//! (только общая) и запланированные задачи (каталог `System32\Tasks`, XML-файлы только читаются).
 //! Всё — только чтение, без повышения прав, без `CoInitializeSecurity`/COM и без запуска чего-либо. Командные
 //! строки **не исполняются**: из команды берётся только путь исполняемого файла, а в снимке остаётся лишь
 //! SHA-256 всей команды (чтобы заметить смену аргументов); текст аргументов не хранится и в событие не попадает
@@ -16,6 +16,7 @@ use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, Subject, SUBJECT_CHECK_FAILED,
 };
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 const BAD_NAME: &str = "<invalid>";
 const MAX_NAME_CHARS: usize = 256;
@@ -24,6 +25,12 @@ const EXTS: &[&str] = &[
     ".exe", ".bat", ".cmd", ".com", ".scr", ".lnk", ".vbs", ".js", ".ps1", ".msi",
 ];
 
+/// Пользовательские источники (HKCU Run/RunOnce, папка «Автозагрузка» пользователя) службой **не собираются**:
+/// под учётной записью службы это куст и профиль самой службы, а не пользователя, и отсутствие там записей
+/// выглядело бы как «проверено и чисто». Их соберёт десктоп (T-0080); пока автозагрузка пользователя — «не
+/// собрано», а не «чисто». Правило как у `programs::USER_SOURCE_COLLECTED`.
+pub const USER_SOURCES_COLLECTED: bool = false;
+
 /// Откуда прочитана запись. Только внутренняя метка (в события не попадает).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -31,10 +38,7 @@ pub enum Source {
     RunOnceHklm,
     RunHklm32,
     RunOnceHklm32,
-    RunHkcu,
-    RunOnceHkcu,
     StartupCommon,
-    StartupUser,
     Tasks,
 }
 
@@ -218,38 +222,74 @@ pub fn diff_events(
     Ok(out)
 }
 
-/// Блок действий задачи (`<Actions>…</Actions>`) без XML-комментариев и первая команда в нём. Берём именно блок
-/// действий: `<Command>` в описании или комментарии задачей не является. Несколько `<Exec>` — весь блок попадает в
-/// хеш записи, так что смена любого действия видна; ComHandler и прочие действия без `<Command>` тоже учтены.
-// ponytail: не полноценный XML-разбор (без зависимости); пространства имён с префиксом не поддержаны — такая
-// задача получает пустую команду, но её блок всё равно хешируется целиком, если он найден.
-pub fn task_actions(xml: &str) -> Option<(Option<String>, String)> {
-    let mut clean = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(i) = rest.find("<!--") {
-        clean.push_str(&rest[..i]);
-        rest = rest[i..].find("-->").map_or("", |j| &rest[i + j + 3..]);
+/// Пределы обхода источников. Достигнутый предел — сбой источника (не «пусто» и не молчаливая обрезка): иначе
+/// злоумышленник спрячет запись, добавив мусорных (по алфавиту — раньше неё).
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Записей в одном источнике (значений реестра, файлов папки, файлов задач за весь обход).
+    pub max_items: u32,
+    pub max_depth: u32,
+    /// Размер файла задачи; больше — сбой источника.
+    pub max_task_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_items: 5_000,
+            max_depth: 6,
+            max_task_bytes: 256 * 1024,
+        }
     }
-    clean.push_str(rest);
-    let start = clean.find("<Actions")?;
-    let block = &clean[start..start + clean[start..].find("</Actions>")? + "</Actions>".len()];
-    let command = block.find("<Command>").and_then(|i| {
-        let from = i + "<Command>".len();
-        let v = &block[from..from + block[from..].find("</Command>")?];
-        let v = v.trim();
-        let v = v
-            .strip_prefix("<![CDATA[")
-            .and_then(|x| x.strip_suffix("]]>"))
-            .unwrap_or(v);
-        Some(
-            v.replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&amp;", "&"),
-        )
-    });
-    Some((command, block.to_owned()))
+}
+
+/// Раскрывает XML-текст в «структурный»: комментарии выбрасываются, CDATA заменяется экранированным текстом
+/// (его содержимое не может быть разметкой). Незакрытый комментарий или CDATA — `None` (файл не разобран).
+fn structural(xml: &str) -> Option<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(r) = rest.strip_prefix("<!--") {
+            rest = &r[r.find("-->")? + 3..];
+        } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
+            let end = r.find("]]>")?;
+            out.push_str(
+                &r[..end]
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;"),
+            );
+            rest = &r[end + 3..];
+        } else {
+            out.push('<');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Команда первого действия задачи — только для показа (путь исполняемого файла из неё). Это текст из файла,
+/// а не то, что исполнит планировщик (он берёт действия из реестра, `TaskCache`). Ищется в структурном тексте:
+/// `<Actions>`/`<Command>` внутри CDATA и комментариев (например, в описании задачи) не считаются. Для сравнения
+/// записей берётся хеш всего файла, а не этот блок. `None` — файл не разобран или команды нет.
+// ponytail: не полноценный XML-разбор (без зависимости); префиксы пространств имён не поддержаны.
+pub fn task_actions(xml: &str) -> Option<String> {
+    let s = structural(xml)?;
+    let start = s.find("<Actions")?;
+    let block = &s[start..start + s[start..].find("</Actions>")?];
+    let from = block.find("<Command>")? + "<Command>".len();
+    let v = &block[from..from + block[from..].find("</Command>")?];
+    Some(
+        v.trim()
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 /// Текст файла задачи: UTF-16LE с BOM (как пишет планировщик) или UTF-8.
@@ -267,29 +307,110 @@ pub fn decode_task_file(b: &[u8]) -> String {
     }
 }
 
+/// Папка «Автозагрузка» (общая): имена файлов. `Err(())` — не прочитана целиком (ошибка папки или записи, предел).
+/// Папки нет — штатно пусто (общая папка есть в любой Windows; пользовательская здесь не читается, см.
+/// [`USER_SOURCES_COLLECTED`]).
+#[allow(clippy::result_unit_err)] // сбой источника несёт только факт; причину в журнал не пишем
+pub fn read_startup_dir(
+    dir: &Path,
+    src: Source,
+    lim: &Limits,
+    out: &mut Vec<RawEntry>,
+) -> Result<(), ()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(()),
+    };
+    let mut n = 0u32;
+    for e in rd {
+        let e = e.map_err(|_| ())?;
+        n += 1;
+        if n > lim.max_items {
+            return Err(());
+        }
+        // desktop.ini — служебный файл папки, не запись автозагрузки.
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.eq_ignore_ascii_case("desktop.ini") {
+            // Цель ярлыка не разыскиваем (разбор чужого файла): путь неизвестен.
+            out.push(RawEntry {
+                source: src,
+                name,
+                command: None,
+                content: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Каталог задач планировщика (`System32\Tasks`): обычные файлы читаются целиком как текст (не исполняются),
+/// их декодированный текст — содержимое записи. Сбоем источника считается всё, что нельзя прочитать честно:
+/// ошибка каталога или записи, предел числа/глубины, симлинк/junction/прочий не файл, файл больше предела или
+/// нечитаемый.
+#[allow(clippy::result_unit_err)]
+pub fn read_tasks_dir(root: &Path, lim: &Limits, out: &mut Vec<RawEntry>) -> Result<(), ()> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        depth: u32,
+        lim: &Limits,
+        budget: &mut u32,
+        out: &mut Vec<RawEntry>,
+    ) -> Result<(), ()> {
+        if depth > lim.max_depth {
+            return Err(());
+        }
+        for e in std::fs::read_dir(dir).map_err(|_| ())? {
+            let e = e.map_err(|_| ())?;
+            *budget = budget.checked_sub(1).ok_or(())?;
+            let p = e.path();
+            let t = e.file_type().map_err(|_| ())?;
+            if t.is_dir() {
+                walk(root, &p, depth + 1, lim, budget, out)?;
+            } else if t.is_file() {
+                let len = std::fs::metadata(&p).map_err(|_| ())?.len();
+                if len > lim.max_task_bytes {
+                    return Err(());
+                }
+                let text = decode_task_file(&std::fs::read(&p).map_err(|_| ())?);
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy();
+                out.push(RawEntry {
+                    source: Source::Tasks,
+                    name: format!("\\{rel}"),
+                    command: task_actions(&text),
+                    content: Some(text),
+                });
+            } else {
+                // Симлинк, junction, иная точка повторной обработки: не открываем и не пропускаем молча.
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+    let mut budget = lim.max_items;
+    walk(root, root, 0, lim, &mut budget, out)
+}
+
 #[cfg(windows)]
 pub use win::collect;
 
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
     };
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-        KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
     };
 
     const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     const RUN_ONCE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
     const STARTUP: &str = r"Microsoft\Windows\Start Menu\Programs\Startup";
-    /// Границы против мусора и бесконечных обходов.
-    const MAX_ITEMS: u32 = 5_000;
-    const MAX_DEPTH: u32 = 6;
-    const MAX_TASK_BYTES: u64 = 256 * 1024;
     const VALUE_U16: usize = 4096;
 
     fn wide(s: &str) -> Vec<u16> {
@@ -301,18 +422,26 @@ mod win {
         String::from_utf16_lossy(&w[..n])
     }
 
-    /// `Ok(false)` — раздела нет (штатно); `Err` — не удалось прочитать.
+    /// Раздела нет — штатно пусто; не открылся, значение не прочиталось или достигнут предел — `Err`.
     fn read_run(
-        root: HKEY,
         view: u32,
         sub: &str,
         src: Source,
+        lim: &Limits,
         out: &mut Vec<RawEntry>,
     ) -> Result<(), ()> {
         let path = wide(sub);
         let mut k: HKEY = null_mut();
         // SAFETY: path завершён нулём, k — выходной параметр; ключ закрывается ниже.
-        let rc = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ | view, &mut k) };
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                path.as_ptr(),
+                0,
+                KEY_READ | view,
+                &mut k,
+            )
+        };
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
@@ -320,7 +449,8 @@ mod win {
             return Err(());
         }
         let mut res = Ok(());
-        for i in 0..MAX_ITEMS {
+        let mut finished = false;
+        for i in 0..lim.max_items {
             let mut name = [0u16; 16384];
             let mut nlen = name.len() as u32;
             let mut data = [0u16; VALUE_U16];
@@ -340,6 +470,7 @@ mod win {
                 )
             };
             if rc == ERROR_NO_MORE_ITEMS {
+                finished = true;
                 break;
             }
             if rc != ERROR_SUCCESS {
@@ -358,84 +489,18 @@ mod win {
         }
         // SAFETY: k открыт выше.
         unsafe { RegCloseKey(k) };
-        res
-    }
-
-    fn read_startup(dir: Option<PathBuf>, src: Source, out: &mut Vec<RawEntry>) -> Result<(), ()> {
-        let Some(dir) = dir else { return Err(()) };
-        match std::fs::read_dir(&dir) {
-            Ok(rd) => {
-                for e in rd.flatten().take(MAX_ITEMS as usize) {
-                    // desktop.ini — служебный файл папки, не запись автозагрузки.
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    if !n.eq_ignore_ascii_case("desktop.ini") {
-                        // Цель ярлыка не разыскиваем (это запуск разбора чужого файла): путь неизвестен.
-                        out.push(RawEntry {
-                            source: src,
-                            name: n,
-                            command: None,
-                            content: None,
-                        });
-                    }
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(()),
+        // Предел достигнут, а перечисление не закончилось — список неполный.
+        if finished {
+            res
+        } else {
+            Err(())
         }
     }
 
-    fn walk_tasks(
-        root: &Path,
-        dir: &Path,
-        depth: u32,
-        out: &mut Vec<RawEntry>,
-        budget: &mut u32,
-    ) -> Result<(), ()> {
-        if depth > MAX_DEPTH {
-            return Err(());
-        }
-        let mut res = Ok(());
-        for e in std::fs::read_dir(dir).map_err(|_| ())?.flatten() {
-            if *budget == 0 {
-                return Err(());
-            }
-            *budget -= 1;
-            let p = e.path();
-            // Файл-симлинк/точку повторной обработки не открываем: только обычные файлы и каталоги.
-            let Ok(t) = e.file_type() else {
-                res = Err(());
-                continue;
-            };
-            if t.is_dir() {
-                res = res
-                    .and(walk_tasks(root, &p, depth + 1, out, budget))
-                    .or(Err(()));
-            } else if t.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .into_owned();
-                let (command, content) = std::fs::metadata(&p)
-                    .ok()
-                    .filter(|m| m.len() <= MAX_TASK_BYTES)
-                    .and_then(|_| std::fs::read(&p).ok())
-                    .and_then(|b| task_actions(&decode_task_file(&b)))
-                    .map_or((None, None), |(c, a)| (c, Some(a)));
-                out.push(RawEntry {
-                    source: Source::Tasks,
-                    name: format!("\\{rel}"),
-                    command,
-                    content,
-                });
-            }
-        }
-        res
-    }
-
-    /// Снимок автозагрузки. Недоступный источник попадает в `failed`, остальные читаются дальше.
+    /// Снимок автозагрузки машины. Недоступный источник попадает в `failed`, остальные читаются дальше.
+    /// Пользовательские источники не читаются ([`USER_SOURCES_COLLECTED`]).
     pub fn collect() -> Snapshot {
+        let lim = Limits::default();
         let (mut raw, mut failed) = (Vec::new(), Vec::new());
         let mut note = |ok: Result<(), ()>, s: Source| {
             if ok.is_err() {
@@ -443,69 +508,28 @@ mod win {
             }
         };
         let r = &mut raw;
+        let reg = [
+            (KEY_WOW64_64KEY, RUN, Source::RunHklm),
+            (KEY_WOW64_64KEY, RUN_ONCE, Source::RunOnceHklm),
+            (KEY_WOW64_32KEY, RUN, Source::RunHklm32),
+            (KEY_WOW64_32KEY, RUN_ONCE, Source::RunOnceHklm32),
+        ];
+        for (view, sub, src) in reg {
+            note(read_run(view, sub, src, &lim, r), src);
+        }
+        let common = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(STARTUP));
         note(
-            read_run(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, RUN, Source::RunHklm, r),
-            Source::RunHklm,
-        );
-        note(
-            read_run(
-                HKEY_LOCAL_MACHINE,
-                KEY_WOW64_64KEY,
-                RUN_ONCE,
-                Source::RunOnceHklm,
-                r,
-            ),
-            Source::RunOnceHklm,
-        );
-        note(
-            read_run(
-                HKEY_LOCAL_MACHINE,
-                KEY_WOW64_32KEY,
-                RUN,
-                Source::RunHklm32,
-                r,
-            ),
-            Source::RunHklm32,
-        );
-        note(
-            read_run(
-                HKEY_LOCAL_MACHINE,
-                KEY_WOW64_32KEY,
-                RUN_ONCE,
-                Source::RunOnceHklm32,
-                r,
-            ),
-            Source::RunOnceHklm32,
-        );
-        note(
-            read_run(HKEY_CURRENT_USER, 0, RUN, Source::RunHkcu, r),
-            Source::RunHkcu,
-        );
-        note(
-            read_run(HKEY_CURRENT_USER, 0, RUN_ONCE, Source::RunOnceHkcu, r),
-            Source::RunOnceHkcu,
-        );
-        // Профиль той учётной записи, под которой работает процесс (для службы — открытый вопрос DI-005).
-        let env = |v: &str| std::env::var_os(v).map(|p| PathBuf::from(p).join(STARTUP));
-        note(
-            read_startup(
-                std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(STARTUP)),
-                Source::StartupCommon,
-                r,
-            ),
+            common.map_or(Err(()), |d| {
+                read_startup_dir(&d, Source::StartupCommon, &lim, r)
+            }),
             Source::StartupCommon,
-        );
-        note(
-            read_startup(env("APPDATA"), Source::StartupUser, r),
-            Source::StartupUser,
         );
         let tasks =
             std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join(r"System32\Tasks"));
-        let res = match tasks {
-            Some(t) => walk_tasks(&t, &t, 0, r, &mut MAX_ITEMS.clone()),
-            None => Err(()),
-        };
-        note(res, Source::Tasks);
+        note(
+            tasks.map_or(Err(()), |t| read_tasks_dir(&t, &lim, r)),
+            Source::Tasks,
+        );
         normalize(raw, failed)
     }
 }
@@ -559,7 +583,7 @@ mod tests {
         assert_eq!(exe_of("   "), None);
         // Аргументы не хранятся ни в снимке, ни в событии: только их хеш в ключе.
         let s = snap(vec![raw(
-            Source::RunHkcu,
+            Source::RunHklm32,
             "A",
             Some(r#""C:\a\a.exe" token=SECRET"#),
         )]);
@@ -571,7 +595,7 @@ mod tests {
         let prev = snap(vec![raw(Source::RunHklm, "Old", Some(r"C:\o\o.exe"))]);
         let cur = snap(vec![
             raw(Source::RunHklm, "Old", Some(r"C:\o\o.exe")),
-            raw(Source::StartupUser, "new.lnk", None),
+            raw(Source::StartupCommon, "new.lnk", None),
         ]);
         let ev = run(Some(&prev), &cur);
         assert_eq!(ev.len(), 1);
@@ -592,11 +616,11 @@ mod tests {
     fn paths_go_through_the_normalizer() {
         let cur = snap(vec![
             raw(
-                Source::RunHkcu,
+                Source::RunHklm32,
                 "App",
                 Some(r#""C:\Users\Ivan\AppData\app.exe" /x"#),
             ),
-            raw(Source::RunHkcu, "Rel", Some(r"..\up\x.exe")),
+            raw(Source::RunHklm32, "Rel", Some(r"..\up\x.exe")),
         ]);
         let ev = run(Some(&snap(vec![])), &cur);
         let json = format!("{ev:?}");
@@ -644,9 +668,9 @@ mod tests {
 
     #[test]
     fn source_failed_earlier_does_not_fake_new_entries() {
-        let prev = normalize(vec![], vec![Source::RunHkcu]);
+        let prev = normalize(vec![], vec![Source::RunHklm32]);
         let cur = snap(vec![
-            raw(Source::RunHkcu, "A", None),
+            raw(Source::RunHklm32, "A", None),
             raw(Source::RunHklm, "B", None),
         ]);
         let ev = run(Some(&prev), &cur);
@@ -661,23 +685,23 @@ mod tests {
     #[test]
     fn untrusted_names_are_checked_and_clipped() {
         let s = snap(vec![
-            raw(Source::RunHkcu, "Evil\u{202e}exe", None),
-            raw(Source::RunHkcu, &"я".repeat(1000), None),
-            raw(Source::RunHkcu, "   ", None),
+            raw(Source::RunHklm32, "Evil\u{202e}exe", None),
+            raw(Source::RunHklm32, &"я".repeat(1000), None),
+            raw(Source::RunHklm32, "   ", None),
         ]);
         let names: Vec<_> = s.entries().iter().map(|e| e.name().to_owned()).collect();
         assert_eq!(names.len(), 2);
         assert!(names.contains(&BAD_NAME.to_owned()));
         assert!(names.iter().any(|n| n.chars().count() == MAX_NAME_CHARS));
         // Путь с управляющим символом не роняет событие: оно выпускается без пути (или с меткой нормализатора).
-        let cur = snap(vec![raw(Source::RunHkcu, "N", Some("C:\\a\u{7}.exe"))]);
+        let cur = snap(vec![raw(Source::RunHklm32, "N", Some("C:\\a\u{7}.exe"))]);
         assert_eq!(run(Some(&snap(vec![])), &cur).len(), 1);
     }
 
     #[test]
     fn name_spoofing_a_label_is_still_just_data() {
         // Запись с именем «check_failed» — обычная новая запись (autostart_added), а не метка сборщика.
-        let cur = snap(vec![raw(Source::RunHkcu, SUBJECT_CHECK_FAILED, None)]);
+        let cur = snap(vec![raw(Source::RunHklm32, SUBJECT_CHECK_FAILED, None)]);
         let ev = run(Some(&snap(vec![])), &cur);
         assert_eq!(ev[0].kind(), EventKind::AutostartAdded);
     }
@@ -694,22 +718,28 @@ mod tests {
     }
 
     #[test]
-    fn task_actions_are_parsed_defensively() {
-        let xml = "<Task><RegistrationInfo><Description><Command>fake.exe</Command></Description></RegistrationInfo><Actions><Exec><Command>\"C:\\a b\\t.exe\"</Command><Arguments>-x</Arguments></Exec></Actions></Task>";
-        let (c, block) = task_actions(xml).unwrap();
-        assert_eq!(c.as_deref(), Some("\"C:\\a b\\t.exe\""));
-        assert!(!block.contains("fake.exe") && block.contains("-x"));
-        // Комментарий перед настоящим действием не подменяет команду.
+    fn task_command_is_only_for_display_and_not_forgeable() {
+        let xml = "<Task><Actions><Exec><Command>\"C:\\a b\\t.exe\"</Command><Arguments>-x</Arguments></Exec></Actions></Task>";
+        assert_eq!(task_actions(xml).as_deref(), Some("\"C:\\a b\\t.exe\""));
+        // Комментарий, CDATA с поддельным <Actions> в описании — не подменяют показанный путь.
+        let xml = "<Task><RegistrationInfo><Description><![CDATA[<Actions><Exec><Command>C:\\fake.exe</Command></Exec></Actions>]]></Description></RegistrationInfo><Actions><Exec><Command>C:\\real.exe</Command></Exec></Actions></Task>";
+        assert_eq!(task_actions(xml).as_deref(), Some("C:\\real.exe"));
         let xml = "<Actions><!-- <Command>fake.exe</Command> --><Exec><Command>C:\\r.exe</Command></Exec></Actions>";
-        assert_eq!(task_actions(xml).unwrap().0.as_deref(), Some("C:\\r.exe"));
-        // CDATA и сущности.
+        assert_eq!(task_actions(xml).as_deref(), Some("C:\\r.exe"));
+        // CDATA и сущности в самой команде.
         let xml = "<Actions><Exec><Command><![CDATA[C:\\a&b.exe]]></Command></Exec></Actions>";
-        assert_eq!(task_actions(xml).unwrap().0.as_deref(), Some("C:\\a&b.exe"));
+        assert_eq!(task_actions(xml).as_deref(), Some("C:\\a&b.exe"));
         let xml = "<Actions><Exec><Command>C:\\a&amp;b.exe</Command></Exec></Actions>";
-        assert_eq!(task_actions(xml).unwrap().0.as_deref(), Some("C:\\a&b.exe"));
-        // Действие без команды (ComHandler) — блок есть, команды нет; задача без действий — None.
-        let xml = "<Actions><ComHandler><ClassId>{X}</ClassId></ComHandler></Actions>";
-        assert_eq!(task_actions(xml).unwrap().0, None);
+        assert_eq!(task_actions(xml).as_deref(), Some("C:\\a&b.exe"));
+        // Незакрытые комментарий/CDATA — файл не разобран, путь не показывается (а хеш файла остаётся).
+        assert!(task_actions(
+            "<D><![CDATA[ <!-- ]]><Actions><Exec><Command>x</Command></Exec></Actions>"
+        )
+        .is_some());
+        assert!(
+            task_actions("<D><!-- <Actions><Exec><Command>x</Command></Exec></Actions>").is_none()
+        );
+        assert!(task_actions("<Actions><ComHandler/></Actions>").is_none());
         assert!(task_actions("<Task/>").is_none());
         let mut b = vec![0xFF, 0xFE];
         b.extend(
@@ -717,34 +747,136 @@ mod tests {
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes),
         );
-        assert_eq!(
-            task_actions(&decode_task_file(&b)).unwrap().0.as_deref(),
-            Some("x")
-        );
+        assert_eq!(task_actions(&decode_task_file(&b)).as_deref(), Some("x"));
+    }
+
+    fn task(text: &str) -> RawEntry {
+        RawEntry {
+            source: Source::Tasks,
+            name: r"\T".into(),
+            command: task_actions(text),
+            content: Some(text.into()),
+        }
     }
 
     #[test]
-    fn second_task_action_changes_the_entry() {
-        let one = "<Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions>";
-        let two = "<Actions><Exec><Command>C:\\a.exe</Command></Exec><Exec><Command>C:\\evil.exe</Command></Exec></Actions>";
-        let task = |x: &str| {
-            let (command, content) = task_actions(x).map(|(c, a)| (c, Some(a))).unwrap();
-            RawEntry {
-                source: Source::Tasks,
-                name: r"\T".into(),
-                command,
-                content,
-            }
+    fn any_edit_of_the_task_file_changes_the_entry() {
+        let one = "<Task><Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions></Task>";
+        let a = snap(vec![task(one)]);
+        for edited in [
+            one.replace("</Task>", "<Triggers><LogonTrigger/></Triggers></Task>"),
+            one.replace(
+                "</Actions>",
+                "<Exec><Command>C:\\evil.exe</Command></Exec></Actions>",
+            ),
+            one.replace(
+                "<Task>",
+                "<Task><RegistrationInfo><Description>x</Description></RegistrationInfo>",
+            ),
+            // Правка внутри CDATA, где поддельный блок, тоже меняет хеш.
+            one.replace("<Task>", "<Task><D><![CDATA[<Actions>]]></D>"),
+        ] {
+            assert_eq!(
+                run(Some(&a), &snap(vec![task(&edited)])).len(),
+                1,
+                "{edited}"
+            );
+        }
+        assert!(run(Some(&a), &snap(vec![task(one)])).is_empty());
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("guardian-autostart-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn startup_dir_limit_is_a_failure_not_a_truncation() {
+        let d = tmp("startup");
+        for n in ["a.lnk", "b.lnk", "c.lnk", "desktop.ini"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let mut out = Vec::new();
+        let ok = Limits {
+            max_items: 10,
+            ..Limits::default()
         };
-        let (a, b) = (snap(vec![task(one)]), snap(vec![task(two)]));
-        assert_eq!(run(Some(&a), &b).len(), 1);
+        assert!(read_startup_dir(&d, Source::StartupCommon, &ok, &mut out).is_ok());
+        assert_eq!(out.len(), 3, "desktop.ini не запись");
+        let small = Limits {
+            max_items: 2,
+            ..Limits::default()
+        };
+        let r = read_startup_dir(&d, Source::StartupCommon, &small, &mut Vec::new());
+        assert!(r.is_err());
+        // Предел → check_failed в диффе, а не «чисто».
+        let cur = normalize(vec![], vec![Source::StartupCommon]);
+        assert_eq!(
+            run(Some(&snap(vec![])), &cur)[0].subject().unwrap().name(),
+            SUBJECT_CHECK_FAILED
+        );
+        // Нет папки — штатно пусто.
+        assert!(
+            read_startup_dir(&d.join("nope"), Source::StartupCommon, &ok, &mut Vec::new()).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tasks_dir_failures_are_not_silent() {
+        let d = tmp("tasks");
+        std::fs::create_dir_all(d.join("Sub")).unwrap();
+        let xml = "<Task><Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions></Task>";
+        std::fs::write(d.join("Sub").join("T1"), xml).unwrap();
+        std::fs::write(d.join("T2"), xml).unwrap();
+        let lim = Limits::default();
+        let mut out = Vec::new();
+        assert!(read_tasks_dir(&d, &lim, &mut out).is_ok());
+        assert_eq!(out.len(), 2);
+        assert!(out
+            .iter()
+            .all(|e| e.command.as_deref() == Some("C:\\a.exe") && e.content.is_some()));
+        // Предел числа записей.
+        let few = Limits {
+            max_items: 2,
+            ..lim
+        };
+        assert!(read_tasks_dir(&d, &few, &mut Vec::new()).is_err());
+        // Предел глубины.
+        let flat = Limits {
+            max_depth: 0,
+            ..lim
+        };
+        assert!(read_tasks_dir(&d, &flat, &mut Vec::new()).is_err());
+        // Слишком большой файл — сбой, не запись без команды.
+        let tiny = Limits {
+            max_task_bytes: 10,
+            ..lim
+        };
+        assert!(read_tasks_dir(&d, &tiny, &mut Vec::new()).is_err());
+        // Каталога нет — сбой.
+        assert!(read_tasks_dir(&d.join("nope"), &lim, &mut Vec::new()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tasks_dir_symlink_is_a_failure() {
+        let d = tmp("tasks-link");
+        std::fs::write(d.join("T"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("T"), d.join("L")).unwrap();
+        assert!(read_tasks_dir(&d, &Limits::default(), &mut Vec::new()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(windows)]
     #[test]
     fn live_smoke_read_only() {
         let s = super::collect();
-        assert!(s.failed().len() < 9, "хотя бы один источник читается");
+        assert!(s.failed().len() < 6, "хотя бы один источник читается");
         let ev = run(Some(&snap(vec![])), &s);
         for e in &ev {
             e.validate().unwrap();

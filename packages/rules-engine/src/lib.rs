@@ -364,6 +364,17 @@ mod tests {
     }
 
     #[test]
+    fn builtin_rule_ids_are_unique() {
+        let ids: Vec<_> = Engine::builtin()
+            .rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let set: HashSet<_> = ids.iter().collect();
+        assert_eq!(ids.len(), set.len(), "{ids:?}");
+    }
+
+    #[test]
     fn rule_added_as_data_only() {
         let e = Engine::from_json(
             r#"[{"id":"X-001","title":"t","severity":"low","reason":"r","when":{"kind":"threat_detected"}}]"#,
