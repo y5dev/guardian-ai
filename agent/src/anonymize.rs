@@ -109,11 +109,13 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
         .max();
 
     // Сегмент после каталога профилей — имя пользователя, даже если службе оно не известно.
+    let mut homes = vec![];
     for i in 1..segs.len() {
         if (PROFILE_DIRS.contains(&keys[i - 1].as_str()) || profiles_dir == Some(i))
             && keys[i] != "public"
         {
             segs[i] = "<USER>".into();
+            homes.push(i + 1);
         }
     }
 
@@ -129,6 +131,16 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
         None if profile && keys[1] != "public" => Some(2),
         None => profiles_dir.map(|i| i + 1),
     };
+    // Нынешний клиент OneDrive: `<профиль>\<Организация>\<Сайт> - <Библиотека>`, библиотека — любое имя
+    // («Documents», «Общие документы»). Лишняя замена безвредна, утечка — нет.
+    homes.extend(profile_child);
+    for &h in &homes {
+        let lib = keys.get(h + 1).and_then(|k| k.split_once(" - "));
+        if lib.is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()) {
+            segs[h] = "<ORG>".into();
+            segs[h + 1] = "<SITE>".into();
+        }
+    }
     for (i, s) in segs.iter_mut().enumerate() {
         let k = key(s);
         let org = |p: &str| k.strip_prefix(p).is_some_and(|o| !o.is_empty());
@@ -538,6 +550,39 @@ mod tests {
 
     const CASES: &[(&str, &str)] = &[
         // Организация в папках синхронизации OneDrive/SharePoint (T-0079)
+        // Нынешний клиент OneDrive: %USERPROFILE%\<Организация>\<Сайт> - <Библиотека> (ревью #127)
+        (
+            r"C:\Users\ivan\Contoso\Marketing - Documents\x",
+            r"%USERPROFILE%\<ORG>\<SITE>\x",
+        ),
+        (
+            r"C:\Users\ivan\Contoso\Отдел - Документы\x",
+            r"%USERPROFILE%\<ORG>\<SITE>\x",
+        ),
+        (
+            r"C:\Users\Petr\Contoso\Отдел - Общие документы",
+            r"%USERPROFILE%\<ORG>\<SITE>",
+        ),
+        (
+            r"D:\Profiles\ivan\Contoso\Sales - Shared Documents\x",
+            r"%USERPROFILE%\<ORG>\<SITE>\x",
+        ),
+        (
+            r"D:\Profiles\Petr\Contoso\Sales - Shared Documents\x",
+            r"D:\Profiles\<USER>\<ORG>\<SITE>\x",
+        ),
+        (
+            r"\\fs\share\Users\Petr\Contoso\Sales - Docs\x",
+            r"<COMPUTER>\share\Users\<USER>\<ORG>\<SITE>\x",
+        ),
+        (
+            r"C:\Users\Petr\Contoso\x - y",
+            r"%USERPROFILE%\<ORG>\<SITE>",
+        ),
+        (
+            r"C:\Program Files\Acme\Sales - Docs\x",
+            r"C:\Program Files\Acme\Sales - Docs\x",
+        ),
         (
             r"C:\Users\Petr\OneDrive - Fabrikam Ltd\x",
             r"%USERPROFILE%\OneDrive - <ORG>\x",
@@ -889,6 +934,14 @@ mod tests {
                     "SecurityEvent::new",
                     "SecurityEvent>::new",
                     "SecurityEventas",
+                    // Событие с `anonymized: true` можно получить и десериализацией, минуя `anonymize::event`.
+                    "SecurityEventRaw",
+                    "from_str::<SecurityEvent",
+                    "from_slice::<SecurityEvent",
+                    "from_value::<SecurityEvent",
+                    "from_reader::<SecurityEvent",
+                    "SecurityEvent=serde_json::",
+                    "SecurityEvent>=serde_json::",
                 ]
                 .iter()
                 .any(|b| code.contains(b))
