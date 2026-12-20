@@ -87,7 +87,7 @@
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "os_unsupported" }
   },
   {
-    "id": "CHK-003",
+    "id": "CHK-004",
     "title": "Не удалось проверить Windows Update",
     "severity": "medium",
     "reason": "Состояние обновлений Windows или срок поддержки версии определить не удалось. Это не значит, что всё в порядке: проверка не выполнена.",

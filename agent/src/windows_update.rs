@@ -42,58 +42,90 @@ const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Sup
     }
 }
 
-/// Окончание обычной поддержки по номеру сборки (последнее обновление безопасности). Источник — Microsoft Lifecycle:
-/// learn.microsoft.com/lifecycle/products/windows-10-home-and-pro, …/windows-10-enterprise-and-education,
-/// …/windows-11-home-and-pro, …/windows-11-enterprise-and-education, …/windows-10-enterprise-ltsc-2019,
-/// …/windows-10-enterprise-ltsc-2021, …/windows-10-enterprise-2016-ltsb, …/windows-11-enterprise-ltsc-2024.
-/// Платные программы расширенных обновлений (ESU) здесь не учитываются: их наличие службой не определяется.
-/// Дату нужно сверять с первоисточником при добавлении сборки; новых сборок в таблице нет — для них вердикт «не
-/// удалось определить», а не «поддерживается».
+/// Окончание обычной поддержки по номеру сборки: **последний день**, когда выходят обновления безопасности
+/// (вторник обновлений); со следующего дня сборка не поддерживается. Сверено 2026-12-20 с официальными страницами:
+/// - Home/Pro (и Pro Education, Pro for Workstations): [W10-HP] learn.microsoft.com/lifecycle/products/windows-10-home-and-pro,
+///   [W11-HP] …/windows-11-home-and-pro;
+/// - Enterprise/Education (и IoT Enterprise): [W10-EE] …/windows-10-enterprise-and-education,
+///   [W11-EE] …/windows-11-enterprise-and-education;
+/// - LTSC/LTSB: [LTSB15] …/windows-10-2015-ltsb (Extended End), [LTSB16] …/windows-10-2016-ltsb (Extended End),
+///   [LTSC19] …/windows-10-enterprise-ltsc-2019 (Extended End), [LTSC21] …/windows-10-enterprise-ltsc-2021,
+///   [LTSC24] …/windows-11-enterprise-ltsc-2024;
+/// - сопоставление «версия → сборка» и даты Windows 11 перекрёстно: Windows release health,
+///   learn.microsoft.com/windows/release-health/windows11-release-information и …/release-information (Windows 10).
+/// Страницы Lifecycle отдают конец суток как «следующий день 06:59:59 UTC» (полночь по тихоокеанскому времени), поэтому
+/// в таблице стоит предыдущая календарная дата. Столбцы: Home/Pro, Enterprise/Education, LTSC/LTSB. Расширенные
+/// обновления (ESU) здесь не учитываются: их наличие службой не определяется. Сборки вне таблицы не считаются ни
+/// поддерживаемыми, ни нет — вердикт «срок неизвестен» (`check_failed`); новую сборку добавляют только вместе со
+/// ссылкой на первоисточник.
 const SUPPORT: &[Support] = &[
+    // 1507: W10-HP 2017-05-09, W10-EE 2017-05-09, LTSB15 2025-10-14.
     s(
         10240,
         ymd(2017, 5, 9),
         ymd(2017, 5, 9),
         Some(ymd(2025, 10, 14)),
     ),
-    s(10586, ymd(2017, 10, 10), ymd(2018, 4, 10), None),
+    // 1511: W10-HP 2017-10-10, W10-EE 2017-10-10.
+    s(10586, ymd(2017, 10, 10), ymd(2017, 10, 10), None),
+    // 1607: W10-HP 2018-04-10, W10-EE 2019-04-09, LTSB16 2026-10-13.
     s(
         14393,
         ymd(2018, 4, 10),
         ymd(2019, 4, 9),
         Some(ymd(2026, 10, 13)),
     ),
+    // 1703: W10-HP 2018-10-09, W10-EE 2019-10-08.
     s(15063, ymd(2018, 10, 9), ymd(2019, 10, 8), None),
+    // 1709: W10-HP 2019-04-09, W10-EE 2020-10-13.
     s(16299, ymd(2019, 4, 9), ymd(2020, 10, 13), None),
+    // 1803: W10-HP 2019-11-12, W10-EE 2021-05-11.
     s(17134, ymd(2019, 11, 12), ymd(2021, 5, 11), None),
+    // 1809: W10-HP 2020-11-10, W10-EE 2021-05-11, LTSC19 2029-01-09.
     s(
         17763,
         ymd(2020, 11, 10),
         ymd(2021, 5, 11),
         Some(ymd(2029, 1, 9)),
     ),
+    // 1903: W10-HP 2020-12-08, W10-EE 2020-12-08.
     s(18362, ymd(2020, 12, 8), ymd(2020, 12, 8), None),
+    // 1909: W10-HP 2021-05-11, W10-EE 2022-05-10.
     s(18363, ymd(2021, 5, 11), ymd(2022, 5, 10), None),
+    // 2004: W10-HP 2021-12-14, W10-EE 2021-12-14.
     s(19041, ymd(2021, 12, 14), ymd(2021, 12, 14), None),
+    // 20H2: W10-HP 2022-05-10, W10-EE 2023-05-09.
     s(19042, ymd(2022, 5, 10), ymd(2023, 5, 9), None),
+    // 21H1: W10-HP 2022-12-13, W10-EE 2022-12-13.
     s(19043, ymd(2022, 12, 13), ymd(2022, 12, 13), None),
+    // 21H2: W10-HP 2023-06-13, W10-EE 2024-06-11, LTSC21 2027-01-12.
     s(
         19044,
         ymd(2023, 6, 13),
         ymd(2024, 6, 11),
         Some(ymd(2027, 1, 12)),
     ),
+    // 22H2: W10-HP 2025-10-14, W10-EE 2025-10-14.
     s(19045, ymd(2025, 10, 14), ymd(2025, 10, 14), None),
+    // Windows 11 21H2: W11-HP 2023-10-10, W11-EE 2024-10-08.
     s(22000, ymd(2023, 10, 10), ymd(2024, 10, 8), None),
+    // 22H2: W11-HP 2024-10-08, W11-EE 2025-10-14.
     s(22621, ymd(2024, 10, 8), ymd(2025, 10, 14), None),
+    // 23H2: W11-HP 2025-11-11, W11-EE 2026-11-10.
     s(22631, ymd(2025, 11, 11), ymd(2026, 11, 10), None),
+    // 24H2: W11-HP 2026-10-13, W11-EE 2027-10-12, LTSC24 2029-10-09.
     s(
         26100,
         ymd(2026, 10, 13),
         ymd(2027, 10, 12),
         Some(ymd(2029, 10, 9)),
     ),
+    // 25H2: W11-HP 2027-10-12, W11-EE 2028-10-10.
     s(26200, ymd(2027, 10, 12), ymd(2028, 10, 10), None),
+    // 26H2: W11-HP 2028-10-10, W11-EE 2029-10-09 (release health).
+    s(26300, ymd(2028, 10, 10), ymd(2029, 10, 9), None),
+    // 26H1: W11-HP 2028-03-14, W11-EE 2029-03-13 (release health).
+    s(28000, ymd(2028, 3, 14), ymd(2029, 3, 13), None),
 ];
 
 /// Линейка редакции — только чтобы выбрать срок поддержки.
@@ -164,7 +196,7 @@ fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
         Edition::Ltsc => row.ltsc.unwrap_or(row.enterprise),
         Edition::Unknown => row.ltsc.unwrap_or(0).max(row.enterprise).max(row.home_pro),
     };
-    if today >= end {
+    if today > end {
         OsSupport::Unsupported
     } else {
         OsSupport::Supported
@@ -692,6 +724,21 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
         assert_eq!(ev[0].component(), Component::WindowsUpdate);
+    }
+
+    #[test]
+    fn last_supported_day_is_still_supported() {
+        // Windows 10 22H2: последний день обновлений 2025-10-14 (W10-HP).
+        let mut r = healthy();
+        r.build = Some(19045);
+        let at = |r: &RawUpdate, day: i64| os_support(r, day);
+        assert_eq!(at(&r, ymd(2025, 10, 14)), OsSupport::Supported);
+        assert_eq!(at(&r, ymd(2025, 10, 15)), OsSupport::Unsupported);
+        // Новейшие сборки из release health поддерживаются, а не «неизвестны».
+        for b in [26200, 26300, 28000] {
+            r.build = Some(b);
+            assert_eq!(at(&r, today()), OsSupport::Supported, "{b}");
+        }
     }
 
     #[test]

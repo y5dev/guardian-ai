@@ -51,7 +51,7 @@ fn windows_update_fixtures_give_expected_findings() {
     r.edition = Some("Professional".into());
     assert_eq!(ids(&r), ["WU-004"]);
     // Не определилось — «не проверено», а не «здоров».
-    assert_eq!(ids(&RawUpdate::default()), ["CHK-003"]);
+    assert_eq!(ids(&RawUpdate::default()), ["CHK-004"]);
     // Несколько находок сразу, от более серьёзных.
     r.service_start = Some(4);
     r.reboot_pending = Some(true);
@@ -66,5 +66,5 @@ fn read_failure_is_a_finding_not_silence() {
     .unwrap();
     let f = Engine::builtin().evaluate_events(&ev);
     assert_eq!(f.len(), 1);
-    assert_eq!(f[0].rule_id, "CHK-003");
+    assert_eq!(f[0].rule_id, "CHK-004");
 }
