@@ -4,7 +4,9 @@ use guardian_agent::anonymize::Identity;
 use guardian_agent::defender::{self, RawDefender};
 use guardian_agent::firewall::{self, RawProfile};
 use guardian_agent::process::{normalize, RawProcess};
-use guardian_agent::security_center::{classify, Kind, RawProduct, SecurityCenter, ThirdParty};
+use guardian_agent::security_center::{
+    classify, Host, Kind, RawProduct, SecurityCenter, ThirdParty,
+};
 use guardian_rules_engine::Engine;
 use guardian_shared_types::SecurityEvent;
 
@@ -55,6 +57,10 @@ fn wsc(kind: Kind, name: &str, exe: &str, state: u32, running: &[&str]) -> Secur
 }
 
 fn passive_defender(av: ThirdParty) -> Vec<String> {
+    passive_on(av, Host::Client)
+}
+
+fn passive_on(av: ThirdParty, host: Host) -> Vec<String> {
     let raw = RawDefender {
         service_enabled: Some(true),
         antivirus_enabled: Some(true),
@@ -64,7 +70,14 @@ fn passive_defender(av: ThirdParty) -> Vec<String> {
         tamper_protected: Some(true),
     };
     let ev = defender::classify(Some(raw))
-        .to_events_with(av, NOW, ids_counter())
+        .to_events_with(av, host, NOW, ids_counter())
+        .unwrap();
+    ids(&ev)
+}
+
+fn absent_on(av: ThirdParty, host: Host) -> Vec<String> {
+    let ev = defender::classify(None)
+        .to_events_with(av, host, NOW, ids_counter())
         .unwrap();
     ids(&ev)
 }
@@ -86,11 +99,32 @@ fn confirmed_third_party_av_replaces_def002() {
         passive_defender(s.third_party(Kind::Antivirus)),
         ["DEF-006"]
     );
-    // Центр безопасности не прочитан — прежняя оценка «не норма, пока не подтверждено».
-    assert_eq!(
-        passive_defender(SecurityCenter::Unavailable.third_party(Kind::Antivirus)),
-        ["DEF-002"]
-    );
+    // Центр безопасности не прочитан. Клиентская Windows: не мягче, чем «не подтверждён» (запрет доступа к Центру
+    // не должен смягчать оценку). Серверная без Центра: «не норма, пока не подтверждено».
+    let unknown = SecurityCenter::Unavailable.third_party(Kind::Antivirus);
+    assert_eq!(passive_on(unknown, Host::Client), ["DEF-001"]);
+    assert_eq!(passive_on(unknown, Host::Server), ["DEF-002"]);
+}
+
+#[test]
+fn absent_defender_is_not_milder_than_passive() {
+    for av in [
+        ThirdParty::None,
+        ThirdParty::Unconfirmed,
+        ThirdParty::Unknown,
+    ] {
+        assert_eq!(
+            absent_on(av, Host::Client),
+            passive_on(av, Host::Client),
+            "{av:?}"
+        );
+        assert_eq!(absent_on(av, Host::Client), ["DEF-001"], "{av:?}");
+    }
+    assert_eq!(absent_on(ThirdParty::Unknown, Host::Server), ["DEF-004"]);
+    assert_eq!(absent_on(ThirdParty::None, Host::Server), ["DEF-001"]);
+    for host in [Host::Client, Host::Server] {
+        assert_eq!(absent_on(ThirdParty::Confirmed, host), ["DEF-006"]);
+    }
 }
 
 #[test]

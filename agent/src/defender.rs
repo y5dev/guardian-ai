@@ -5,7 +5,7 @@
 // data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
-use crate::security_center::ThirdParty;
+use crate::security_center::{Host, ThirdParty};
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_DEFENDER_ABSENT,
     SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_THIRD_PARTY_AV_ACTIVE,
@@ -85,20 +85,29 @@ impl DefenderStatus {
         now: &str,
         new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
-        self.to_events_with(ThirdParty::Unknown, now, new_id)
+        self.to_events_with(ThirdParty::Unknown, Host::Client, now, new_id)
     }
 
-    /// То же с учётом стороннего антивируса из Центра безопасности (`security_center`). Пассивный или отсутствующий
-    /// Defender при подтверждённом стороннем антивирусе — отдельное состояние (info, subject
-    /// `third_party_av_active`). Пассивный Defender, когда сторонний не подтверждён или не зарегистрирован, — как
-    /// выключенная защита (high). Центр безопасности не прочитан (`Unknown`) — прежняя оценка «не норма, пока не
-    /// подтверждено» (medium).
+    /// То же с учётом стороннего антивируса из Центра безопасности (`security_center`) и типа Windows (`host`).
+    /// Пассивный или отсутствующий Defender при подтверждённом стороннем антивирусе — отдельное состояние (info,
+    /// subject `third_party_av_active`). Иначе — как выключенная защита (high), в том числе когда Центр безопасности
+    /// не прочитан (`Unknown`): иначе вредонос с правами администратора, запретив службе доступ к Центру, смягчил бы
+    /// оценку. Исключение — серверная Windows без Центра безопасности (`Host::Server` + `Unknown`): там пассивный
+    /// Defender при стороннем антивирусе — норма, оценка medium («не норма, пока не подтверждено»).
+    /// `to_events` — это `Unknown` на клиентской Windows (строже).
     pub fn to_events_with(
         &self,
         av: ThirdParty,
+        host: Host,
         now: &str,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
+        let lenient = host == Host::Server && av == ThirdParty::Unknown;
+        let not_confirmed = if lenient {
+            Severity::Medium
+        } else {
+            Severity::High
+        };
         let mut found = Vec::new();
         match self.mode {
             Mode::Absent | Mode::Passive if av == ThirdParty::Confirmed => found.push((
@@ -106,19 +115,15 @@ impl DefenderStatus {
                 Severity::Info,
                 Some(SUBJECT_THIRD_PARTY_AV_ACTIVE),
             )),
+            // Отсутствующий Defender не мягче пассивного: оба — не норма, пока сторонний антивирус не подтверждён.
             Mode::Absent => found.push((
                 EventKind::ProtectionStateChanged,
-                Severity::Medium,
+                not_confirmed,
                 Some(SUBJECT_DEFENDER_ABSENT),
             )),
-            // Пассивный режим — не норма, пока сторонний антивирус не подтверждён.
             Mode::Passive => found.push((
                 EventKind::ProtectionStateChanged,
-                if av == ThirdParty::Unknown {
-                    Severity::Medium
-                } else {
-                    Severity::High
-                },
+                not_confirmed,
                 Some(SUBJECT_DEFENDER_PASSIVE),
             )),
             Mode::Active => {
@@ -314,12 +319,13 @@ mod tests {
     }
 
     #[test]
-    fn passive_mode_is_medium_not_normal() {
+    fn passive_mode_is_not_normal() {
         for m in ["Passive", "SxS Passive mode", "EDR Block Mode", "passive"] {
             // Защита реального времени у пассивного Defender выключена штатно — отдельной находки «выключен» нет.
+            // Без подтверждённого стороннего антивируса на клиентской Windows — high (ветки — в `…_matrix`).
             assert_eq!(
                 events(Some(raw(false, m, 30))),
-                [(EventKind::ProtectionStateChanged, Severity::Medium)],
+                [(EventKind::ProtectionStateChanged, Severity::High)],
                 "{m}"
             );
         }
@@ -330,7 +336,7 @@ mod tests {
         assert_eq!(classify(None).mode, Mode::Absent);
         assert_eq!(
             events(None),
-            [(EventKind::ProtectionStateChanged, Severity::Medium)]
+            [(EventKind::ProtectionStateChanged, Severity::High)]
         );
     }
 
@@ -418,36 +424,70 @@ mod tests {
         assert!(classify(None).to_events("вчера", || "x".into()).is_err());
     }
 
+    /// Все ветки: режим (пассивный / отсутствует) × сторонний антивирус × тип Windows.
     #[test]
-    fn third_party_av_changes_passive_and_absent_only_when_confirmed() {
-        let ev = |r: Option<RawDefender>, av| {
+    fn third_party_av_and_host_matrix() {
+        let ev = |r: Option<RawDefender>, av, host| {
             classify(r)
-                .to_events_with(av, NOW, || "00000000-0000-4000-8000-000000000001".into())
+                .to_events_with(av, host, NOW, || {
+                    "00000000-0000-4000-8000-000000000001".into()
+                })
                 .unwrap()
                 .iter()
                 .map(|e| (e.severity(), e.subject().map(|s| s.name().to_owned())))
                 .collect::<Vec<_>>()
         };
         let passive = Some(raw(false, "Passive", 0));
-        let ok = [(
+        let ok = vec![(
             Severity::Info,
             Some(SUBJECT_THIRD_PARTY_AV_ACTIVE.to_owned()),
         )];
-        assert_eq!(ev(passive.clone(), ThirdParty::Confirmed), ok);
-        assert_eq!(ev(None, ThirdParty::Confirmed), ok);
-        let off = [(Severity::High, Some(SUBJECT_DEFENDER_PASSIVE.to_owned()))];
-        assert_eq!(ev(passive.clone(), ThirdParty::Unconfirmed), off);
-        assert_eq!(ev(passive.clone(), ThirdParty::None), off);
-        assert_eq!(
-            ev(passive, ThirdParty::Unknown),
-            [(Severity::Medium, Some(SUBJECT_DEFENDER_PASSIVE.to_owned()))]
-        );
-        assert_eq!(
-            ev(None, ThirdParty::Unconfirmed),
-            [(Severity::Medium, Some(SUBJECT_DEFENDER_ABSENT.to_owned()))]
-        );
-        // Активный Defender от стороннего антивируса не зависит.
-        assert!(ev(Some(raw(true, "Normal", 0)), ThirdParty::Confirmed).is_empty());
+        for (r, subject) in [
+            (passive.clone(), SUBJECT_DEFENDER_PASSIVE),
+            (None, SUBJECT_DEFENDER_ABSENT),
+        ] {
+            let sev = |s| vec![(s, Some(subject.to_owned()))];
+            for host in [Host::Client, Host::Server] {
+                assert_eq!(
+                    ev(r.clone(), ThirdParty::Confirmed, host),
+                    ok,
+                    "{subject} {host:?}"
+                );
+                // Не подтверждён или не зарегистрирован — как выключенная защита на любой Windows.
+                for av in [ThirdParty::Unconfirmed, ThirdParty::None] {
+                    assert_eq!(
+                        ev(r.clone(), av, host),
+                        sev(Severity::High),
+                        "{subject} {av:?} {host:?}"
+                    );
+                }
+            }
+            // Центр не прочитан: на клиенте не мягче, чем «не подтверждён»; на сервере без WSC — medium.
+            assert_eq!(
+                ev(r.clone(), ThirdParty::Unknown, Host::Client),
+                sev(Severity::High),
+                "{subject}"
+            );
+            assert_eq!(
+                ev(r.clone(), ThirdParty::Unknown, Host::Server),
+                sev(Severity::Medium),
+                "{subject}"
+            );
+        }
+        // `to_events` — Центр не прочитан на клиентской Windows (строже).
+        let def = |r: Option<RawDefender>| {
+            classify(r)
+                .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+                .unwrap()[0]
+                .severity()
+        };
+        assert_eq!(def(passive), Severity::High);
+        assert_eq!(def(None), Severity::High);
+        // Активный Defender от стороннего антивируса и типа Windows не зависит.
+        for host in [Host::Client, Host::Server] {
+            assert!(ev(Some(raw(true, "Normal", 0)), ThirdParty::Confirmed, host).is_empty());
+            assert!(ev(Some(raw(true, "Normal", 0)), ThirdParty::Unknown, host).is_empty());
+        }
     }
 
     /// Живой запрос только на чтение; ничего не меняет. Окружение без Defender (Absent) — тоже допустимый результат.
