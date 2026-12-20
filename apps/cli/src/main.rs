@@ -297,23 +297,37 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
 #[cfg(windows)]
 fn collect(now: &str) -> Result<ReportInput, String> {
     use guardian_agent::{
-        anonymize::Identity, autostart, defender, firewall, programs, windows_update,
+        anonymize::Identity, autostart, defender, firewall, programs, security_center,
+        windows_update,
     };
+    use security_center::Kind;
     let com =
         guardian_agent::com::init().map_err(|_| "не удалось включить защиту COM".to_owned())?;
     let mut events = Vec::new();
     let (mut checked, mut incomplete) = (Vec::new(), Vec::new());
     let err = |_| "не удалось собрать событие".to_owned();
 
+    // Сторонние антивирус и брандмауэр засчитываются только с подтверждённой активностью (оценка — в агенте).
+    let wsc = security_center::collect(com, &Identity::from_system());
+    let host = security_center::host();
     let d = defender::collect(com);
     if d.is_ok() {
         checked.push(Component::Defender);
     }
-    events.extend(defender::events_from_check(d, now, uuid_v4).map_err(err)?);
+    events.extend(
+        match d {
+            Ok(s) => s.to_events_with(wsc.third_party(Kind::Antivirus), host, now, uuid_v4),
+            Err(e) => defender::events_from_check(Err(e), now, uuid_v4),
+        }
+        .map_err(err)?,
+    );
 
     let f = firewall::collect(com);
     checked.push(Component::Firewall);
-    events.extend(f.to_events(now, uuid_v4).map_err(err)?);
+    events.extend(
+        f.to_events_with(wsc.third_party(Kind::Firewall), now, uuid_v4)
+            .map_err(err)?,
+    );
 
     let u = windows_update::collect();
     if u.is_ok() {

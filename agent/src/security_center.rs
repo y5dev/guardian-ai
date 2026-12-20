@@ -84,6 +84,23 @@ pub enum ThirdParty {
     Confirmed,
 }
 
+/// Тип Windows. На серверных редакциях Центра безопасности нет, и пассивный Defender при стороннем антивирусе там
+/// норма; на клиентских «Центр не прочитан» оценивается не мягче, чем «сторонний не подтверждён».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    Client,
+    Server,
+}
+
+/// `wProductType` из ядра (`RtlGetVersion`, `OSVERSIONINFOEXW`): 1 — рабочая станция, 2 — контроллер домена,
+/// 3 — сервер. Не определён или неизвестное значение — клиентская Windows (строже).
+pub fn host_from_product_type(t: Option<u8>) -> Host {
+    match t {
+        Some(2 | 3) => Host::Server,
+        _ => Host::Client,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecurityCenter {
     Checked(Vec<Product>),
@@ -206,7 +223,7 @@ pub fn classify(
 }
 
 #[cfg(windows)]
-pub use win::collect;
+pub use win::{collect, host};
 
 #[cfg(windows)]
 mod win {
@@ -223,6 +240,21 @@ mod win {
         path_to_signed_product_exe: Option<String>,
         path_to_signed_reporting_exe: Option<String>,
         product_state: Option<u32>,
+    }
+
+    /// Тип Windows по `wProductType` из ядра, а не по строке редакции из реестра (её подделать проще).
+    pub fn host() -> Host {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+        use windows_sys::Win32::System::SystemInformation::{OSVERSIONINFOEXW, OSVERSIONINFOW};
+        // SAFETY: структура обнулена, размер указан как у расширенной; RtlGetVersion только заполняет её и по
+        // dwOSVersionInfoSize понимает, что ей передан OSVERSIONINFOEXW.
+        let mut v: OSVERSIONINFOEXW = unsafe { zeroed() };
+        v.dwOSVersionInfoSize = size_of::<OSVERSIONINFOEXW>() as u32;
+        // SAFETY: v валидна на время вызова; OSVERSIONINFOEXW начинается с полей OSVERSIONINFOW.
+        let status =
+            unsafe { RtlGetVersion((&mut v as *mut OSVERSIONINFOEXW).cast::<OSVERSIONINFOW>()) };
+        host_from_product_type((status >= 0).then_some(v.wProductType))
     }
 
     const FIELDS: &str =
@@ -533,6 +565,45 @@ mod tests {
         // Раздутая регистрация не разбирается целиком.
         let many: Vec<_> = (0..100).map(|_| av("x", EXE, ON)).collect();
         assert_eq!(verdicts(&run(&many, &[])).len(), MAX_PRODUCTS);
+    }
+
+    #[test]
+    fn host_is_client_unless_kernel_says_server() {
+        for (t, want) in [
+            (None, Host::Client),
+            (Some(0), Host::Client),
+            (Some(1), Host::Client),
+            (Some(2), Host::Server),
+            (Some(3), Host::Server),
+            (Some(4), Host::Client),
+            (Some(255), Host::Client),
+        ] {
+            assert_eq!(host_from_product_type(t), want, "{t:?}");
+        }
+    }
+
+    /// Тип Windows из ядра совпадает с `InstallationType` из реестра (только сверка в тесте).
+    #[cfg(windows)]
+    #[test]
+    fn live_host_matches_installation_type() {
+        let out = std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "/v",
+                "InstallationType",
+            ])
+            .output();
+        let Some(out) = out.ok().filter(|o| o.status.success()) else {
+            return; // эталон недоступен — сверку пропускаем
+        };
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        let want = if text.contains("server") {
+            Host::Server
+        } else {
+            Host::Client
+        };
+        assert_eq!(super::host(), want, "{text}");
     }
 
     /// Живой запрос только на чтение. Без WSC (сервер) или без прав — `Unavailable`, это допустимо.
