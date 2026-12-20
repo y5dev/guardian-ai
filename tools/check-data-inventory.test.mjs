@@ -41,6 +41,8 @@ test('collectors: system read APIs anywhere need a marker', () => {
   ];
   assert.strictEqual(checkCollectors(bad, ids).length, bad.length);
   assert.deepStrictEqual(checkCollectors([f('agent/src/lib.rs', '// data-inventory: DI-001\nuse winreg::RegKey;')], ids), []);
+  // тестовый код к пользователю не попадает
+  assert.deepStrictEqual(checkCollectors([f('agent/tests/service_lifecycle.rs', 'Command::new("wevtutil.exe")'), f('apps/desktop/src/x.test.ts', 'Get-MpComputerStatus')], ids), []);
   // запись своего журнала событий — не сбор
   assert.deepStrictEqual(checkCollectors([f('agent/src/log.rs', 'use windows_sys::Win32::System::EventLog::{RegisterEventSourceW, ReportEventW};')], ids), []);
   assert.deepStrictEqual(checkCollectors([f('agent/src/main.rs', 'fn main() {}'), f('README.md', 'Get-MpComputerStatus')], ids), []);

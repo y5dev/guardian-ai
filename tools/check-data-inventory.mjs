@@ -54,12 +54,14 @@ const SYSTEM_READ = new RegExp([
   String.raw`\breg(\.exe)?\s+query\b`,
 ].join('|'), 'i');
 const CODE = /\.(rs|ts|tsx|js|mjs|cjs|ps1|psm1)$/i;
+// Тестовый код не попадает к пользователю: интеграционные тесты вправе читать систему (например, журнал своей службы).
+const TEST = /(^|\/)tests?\/|\.test\.[a-z]+$/i;
 const MARKER = /data-inventory:\s*(DI-\d{3}(?:\s*,\s*DI-\d{3})*)/g;
 
 export function checkCollectors(files, ids) {
   const out = [];
   for (const { path, text } of files) {
-    if (!COLLECTOR_DIR.test(path) && !(CODE.test(path) && SYSTEM_READ.test(text))) continue;
+    if (!COLLECTOR_DIR.test(path) && !(CODE.test(path) && !TEST.test(path) && SYSTEM_READ.test(text))) continue;
     const refs = [...text.matchAll(MARKER)].flatMap((m) => m[1].split(/\s*,\s*/));
     if (!refs.length) {
       out.push(err(`${path}: сборщик без ссылки на каталог`, 'каждый собираемый элемент данных описан в docs/DATA_INVENTORY.md', 'добавь запись в docs/data-inventory.json и комментарий «data-inventory: DI-NNN» в файл'));
