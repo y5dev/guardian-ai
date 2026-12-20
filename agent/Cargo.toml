@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 guardian-shared-types = { path = "../packages/shared-types/rust" }
 
+[dev-dependencies]
+guardian-rules-engine = { path = "../packages/rules-engine" }
+
 [target."cfg(windows)".dependencies]
 windows-service = "0.8.1"
 wmi = { version = "0.18", default-features = false }
