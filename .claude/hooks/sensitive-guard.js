@@ -247,8 +247,11 @@ if (denyRe.test(checkedPaths)) {
   );
 }
 
-// 1a. Хранилища токена GitHub: ~/.git-credentials (git credential store) и hosts.yml gh (токен, если не в keyring).
-if (/(?:^|[^A-Za-z0-9._-])\.git-credentials(?![A-Za-z0-9_-])|(?:^|\/)(?:gh|GitHub CLI)\/hosts\.ya?ml/i.test(checkedPaths)) {
+// 1a. Хранилища токена GitHub: ~/.git-credentials (git credential store) и папка настроек gh с hosts.yml (токен, если
+//     не в keyring). Запрещён префикс и папка целиком, а не литеральный путь: глоб (~/.git-cred*, ~/.config/gh/h*)
+//     иначе прошёл бы. Исключение — сам gh.exe в «GitHub CLI/». ponytail: глоб по короче (~/.g*) не виден — надёжная
+//     защита на уровне ОС (keyring для токена gh, агент без доступа к профилю).
+if (/\.git-cred|(?:^|\/)git\/credentials|\.config\/gh(?![\w.-])|GitHub CLI\/(?!gh(?:\.exe)?(?![\w.-]))|hosts\.y/i.test(checkedPaths)) {
   deny('Хранилища токена GitHub (.git-credentials, gh/hosts.yml) читать и трогать запрещено.');
 }
 
