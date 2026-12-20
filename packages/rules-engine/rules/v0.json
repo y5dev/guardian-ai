@@ -22,6 +22,13 @@
     "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_absent" }
   },
   {
+    "id": "DEF-005",
+    "title": "Защита от подделки Defender выключена",
+    "severity": "medium",
+    "reason": "У Defender выключена защита от подделки: программа с правами администратора может незаметно отключить антивирус или ослабить его настройки.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_tamper_off" }
+  },
+  {
     "id": "DEF-003",
     "title": "Сигнатуры Defender устарели",
     "severity": "medium",
