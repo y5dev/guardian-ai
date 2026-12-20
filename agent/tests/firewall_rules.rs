@@ -128,9 +128,9 @@ fn with_active(active: Option<&[Profile]>) -> Vec<String> {
 }
 
 #[test]
-fn public_off_active_is_fw001_inactive_is_fw003_unknown_stays_fw001() {
+fn public_off_active_is_fw001_inactive_is_fw004_unknown_stays_fw001() {
     assert_eq!(with_active(Some(&[Profile::Public])), ["FW-001"]);
-    assert_eq!(with_active(Some(&[Profile::Domain])), ["FW-003"]);
+    assert_eq!(with_active(Some(&[Profile::Domain])), ["FW-004"]);
     assert_eq!(with_active(None), ["FW-001"]);
     assert_eq!(with_active(Some(&[])), ["FW-001"]);
 }
