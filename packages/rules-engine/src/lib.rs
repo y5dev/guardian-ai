@@ -357,6 +357,26 @@ mod tests {
     }
 
     #[test]
+    fn rule_subject_names_are_shared_constants() {
+        use guardian_shared_types::{
+            SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+        };
+        let known = [
+            SUBJECT_CHECK_FAILED,
+            SUBJECT_DEFENDER_ABSENT,
+            SUBJECT_DEFENDER_PASSIVE,
+        ];
+        let mut used = HashSet::new();
+        for r in &Engine::builtin().rules {
+            if let Some(n) = &r.when.subject_name {
+                assert!(known.contains(&n.as_str()), "{}: {n}", r.id);
+                used.insert(n.clone());
+            }
+        }
+        assert_eq!(used.len(), known.len(), "константа без правила");
+    }
+
+    #[test]
     fn deps_are_pure() {
         let toml =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();

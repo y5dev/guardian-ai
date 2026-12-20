@@ -6,14 +6,8 @@
 
 use guardian_shared_types::{
     Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
+    SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
 };
-
-/// Метки `subject.name`, которые ставит только наш код (не данные из системы). Правила движка сверяют их по
-/// точному совпадению; сочетание с компонентом `defender` и видом `protection_state_changed` программы не создают.
-pub const SUBJECT_PASSIVE: &str = "defender_passive";
-pub const SUBJECT_ABSENT: &str = "defender_absent";
-/// «Не удалось проверить»: состояние получить не вышло — это не «всё в порядке».
-pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
 const STALE_SIGNATURE_DAYS: u32 = 7;
@@ -89,13 +83,13 @@ impl DefenderStatus {
             Mode::Absent => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Medium,
-                Some(SUBJECT_ABSENT),
+                Some(SUBJECT_DEFENDER_ABSENT),
             )),
             // Пассивный режим — не норма, пока нет проверки стороннего антивируса.
             Mode::Passive => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Medium,
-                Some(SUBJECT_PASSIVE),
+                Some(SUBJECT_DEFENDER_PASSIVE),
             )),
             Mode::Active => {
                 // Ни антивирус, ни защита в реальном времени не определены — это не «здоров», а «не проверено».
@@ -309,9 +303,9 @@ mod tests {
         };
         assert_eq!(
             sub(Some(raw(true, "Passive", 0))).as_deref(),
-            Some(SUBJECT_PASSIVE)
+            Some(SUBJECT_DEFENDER_PASSIVE)
         );
-        assert_eq!(sub(None).as_deref(), Some(SUBJECT_ABSENT));
+        assert_eq!(sub(None).as_deref(), Some(SUBJECT_DEFENDER_ABSENT));
     }
 
     #[test]
