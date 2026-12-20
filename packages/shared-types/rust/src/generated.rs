@@ -232,6 +232,28 @@ pub fn parse_subject(s: &str) -> Result<Subject, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramSource {
+    #[serde(rename = "machine")]
+    Machine,
+    #[serde(rename = "user")]
+    User,
+}
+
+/// Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HiddenReason {
+    #[serde(rename = "system_component")]
+    SystemComponent,
+    #[serde(rename = "child_entry")]
+    ChildEntry,
+    #[serde(rename = "kb_update")]
+    KbUpdate,
+    #[serde(rename = "release_type_update")]
+    ReleaseTypeUpdate,
+}
+
 /// Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "InstalledProgramRaw")]
@@ -239,6 +261,9 @@ pub struct InstalledProgram {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     publisher: Option<String>,
+    source: ProgramSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden: Option<HiddenReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
 }
@@ -249,6 +274,9 @@ struct InstalledProgramRaw {
     name: String,
     #[serde(default)]
     publisher: Option<String>,
+    source: ProgramSource,
+    #[serde(default)]
+    hidden: Option<HiddenReason>,
     #[serde(default)]
     version: Option<String>,
 }
@@ -260,6 +288,8 @@ impl TryFrom<InstalledProgramRaw> for InstalledProgram {
         let v = Self {
             name: r.name,
             publisher: r.publisher,
+            source: r.source,
+            hidden: r.hidden,
             version: r.version,
         };
         v.validate()?;
@@ -269,8 +299,8 @@ impl TryFrom<InstalledProgramRaw> for InstalledProgram {
 
 impl InstalledProgram {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(name: String, publisher: Option<String>, version: Option<String>) -> Result<Self, Error> {
-        let v = Self { name, publisher, version };
+    pub fn new(name: String, publisher: Option<String>, source: ProgramSource, hidden: Option<HiddenReason>, version: Option<String>) -> Result<Self, Error> {
+        let v = Self { name, publisher, source, hidden, version };
         v.validate()?;
         Ok(v)
     }
@@ -300,6 +330,14 @@ if !check_safe_text(v) { return Err(err("version", "не соответству�
 
     pub fn publisher(&self) -> Option<&str> {
         self.publisher.as_deref()
+    }
+
+    pub fn source(&self) -> ProgramSource {
+        self.source
+    }
+
+    pub fn hidden(&self) -> Option<HiddenReason> {
+        self.hidden
     }
 
     pub fn version(&self) -> Option<&str> {
