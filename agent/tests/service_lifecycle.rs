@@ -41,6 +41,49 @@ fn install_sddl() -> String {
     src[start..start + src[start..].find('\'').unwrap()].to_string()
 }
 
+/// Значение `SERVICE_SID_TYPE` из вывода `sc qsidtype` (точное: `UNRESTRICTED` ≠ `RESTRICTED`).
+fn sid_type(out: &str) -> &str {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("SERVICE_SID_TYPE:"))
+        .map_or("", str::trim)
+}
+
+/// Сколько раз служба записала `msg` в журнал Application (источник GuardianAI не зарегистрирован, поэтому
+/// читаем XML события: текст лежит в `EventData/Data`, без файла сообщений).
+fn app_events(msg: &str) -> usize {
+    let o = Command::new("wevtutil.exe")
+        .args([
+            "qe",
+            "Application",
+            "/q:*[System[Provider[@Name='GuardianAI']]]",
+            "/f:xml",
+        ])
+        .output()
+        .expect("wevtutil");
+    assert!(o.status.success(), "wevtutil: {o:?}");
+    String::from_utf8_lossy(&o.stdout)
+        .matches(&format!("<Data>{msg}</Data>"))
+        .count()
+}
+
+fn start_stop() {
+    for (cmd, state) in [("start", "RUNNING"), ("stop", "STOPPED")] {
+        assert!(Command::new("sc.exe")
+            .args([cmd, NAME])
+            .status()
+            .unwrap()
+            .success());
+        wait_state(state);
+    }
+}
+
+#[test]
+fn sid_type_is_exact() {
+    assert_eq!(sid_type("[SC] QueryServiceConfig2 SUCCESS\r\nSERVICE_NAME: GuardianAI\r\nSERVICE_SID_TYPE:  RESTRICTED\r\n"), "RESTRICTED");
+    assert_eq!(sid_type("SERVICE_SID_TYPE:  UNRESTRICTED"), "UNRESTRICTED");
+    assert_eq!(sid_type("[SC] OpenService FAILED 1060"), "");
+}
+
 fn wait_state(state: &str) {
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
@@ -93,6 +136,9 @@ fn install_start_stop_uninstall() {
         fail.contains("RESTART") && !fail.contains("RUN PROCESS"),
         "{fail}"
     );
+    // Токен службы write-restricted: откат на UNRESTRICTED/NONE должен ронять тест, а не проходить молча.
+    let sid = sc(&["qsidtype", NAME]);
+    assert_eq!(sid_type(&sid), "RESTRICTED", "{sid}");
     let sd = sc(&["sdshow", NAME]);
     let sd = sd.split("S:").next().unwrap().to_string(); // только DACL, без SACL аудита
     assert_eq!(
@@ -101,24 +147,30 @@ fn install_start_stop_uninstall() {
         "DACL службы должен совпадать с константой установщика"
     );
     wait_state("STOPPED");
-    assert!(Command::new("sc.exe")
-        .args(["start", NAME])
-        .status()
-        .unwrap()
-        .success());
-    wait_state("RUNNING");
-    assert!(Command::new("sc.exe")
-        .args(["stop", NAME])
-        .status()
-        .unwrap()
-        .success());
-    wait_state("STOPPED");
+    start_stop();
 
     // Журнал: события жизненного цикла есть, и это только фиксированные сообщения.
     let log = std::fs::read_to_string(r"C:\ProgramData\GuardianAI\logs\agent.log").expect("журнал");
     assert!(
         log.contains("service: started") && log.contains("service: stopped"),
         "{log}"
+    );
+
+    // Запасной путь: каталога журналов нет → служба (write-restricted, LocalService) пишет в Event Log, Application.
+    // Каталог — собственный, созданный установщиком; удаляем только известные файлы и пустой каталог.
+    let dir = Path::new(r"C:\ProgramData\GuardianAI\logs");
+    for f in ["agent.log", "agent.log.old"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    std::fs::remove_dir(dir).expect("удалить каталог журналов");
+    let msgs = ["service: started", "service: stopped"];
+    let before = msgs.map(app_events);
+    start_stop();
+    assert!(!dir.exists(), "служба не должна создавать каталог журналов");
+    let after = msgs.map(app_events);
+    assert!(
+        after[0] > before[0] && after[1] > before[1],
+        "нет событий GuardianAI в журнале Application: до {before:?}, после {after:?}"
     );
 
     ps("uninstall-service.ps1", &[]);

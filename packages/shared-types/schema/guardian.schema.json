@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardian-ai.invalid/schema/guardian.schema.json",
+  "title": "Guardian shared contracts",
+  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, ScanReport, ModelAdvice. Любое поле вне схемы — ошибка.",
+  "$defs": {
+    "SchemaVersion": {
+      "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение.",
+      "type": "string",
+      "enum": ["1.0"]
+    },
+    "EventKind": {
+      "type": "string",
+      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected"]
+    },
+    "Component": {
+      "description": "Встроенный компонент защиты Windows, к которому относится событие.",
+      "type": "string",
+      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program"]
+    },
+    "Severity": {
+      "type": "string",
+      "enum": ["info", "low", "medium", "high", "critical"]
+    },
+    "ReportStatus": {
+      "type": "string",
+      "enum": ["ok", "attention", "risk"]
+    },
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "Timestamp": {
+      "description": "RFC 3339, UTC (суффикс Z).",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "SafeText": {
+      "description": "Текст без категорий Unicode Cc, Cf (невидимые, двунаправленные, теги), Co (частное использование), Zl, Zp.",
+      "type": "string",
+      "pattern": "^[^\\p{Cc}\\p{Cf}\\p{Co}\\p{Zl}\\p{Zp}]*$"
+    },
+    "Path": {
+      "description": "Обезличенный путь. Запрещены: управляющие символы, префиксы file: и \\??\\, повторные разделители (в т.ч. UNC), …\\Users\\… и …\\Documents and Settings\\… без учёта регистра, с диском и без.",
+      "type": "string",
+      "pattern": "^(?![\\s\\S]*[\\p{Cc}\\p{Cf}\\p{Co}\\p{Zl}\\p{Zp}])(?![Ff][Ii][Ll][Ee]:)(?![\\\\/]\\?\\?[\\\\/])(?![\\s\\S]*[\\\\/]{2})(?!(?:[A-Za-z]:)?[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/])"
+    },
+    "ActionId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "Subject": {
+      "description": "Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 256 },
+        "publisher": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 256 },
+        "path": { "type": "string", "$ref": "#/$defs/Path", "maxLength": 512 }
+      }
+    },
+    "SecurityEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "event_id", "occurred_at", "kind", "component", "severity", "anonymized"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "event_id": { "description": "Идентификатор для дедупликации (UUID, нижний регистр).", "$ref": "#/$defs/Uuid" },
+        "occurred_at": { "$ref": "#/$defs/Timestamp" },
+        "kind": { "$ref": "#/$defs/EventKind" },
+        "component": { "$ref": "#/$defs/Component" },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "subject": { "$ref": "#/$defs/Subject" },
+        "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" }
+      }
+    },
+    "ScanReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "report_id": { "$ref": "#/$defs/Uuid" },
+        "generated_at": { "$ref": "#/$defs/Timestamp" },
+        "score": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "status": { "$ref": "#/$defs/ReportStatus" },
+        "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } }
+      }
+    },
+    "ModelAdvice": {
+      "description": "Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "event_id", "explanation"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "event_id": { "description": "К какому наблюдённому событию относится совет.", "$ref": "#/$defs/Uuid" },
+        "explanation": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 2000 },
+        "action_id": { "$ref": "#/$defs/ActionId" }
+      }
+    }
+  }
+}

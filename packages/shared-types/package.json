@@ -1,0 +1,15 @@
+{
+  "name": "@guardian/shared-types",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Единая схема SecurityEvent/ScanReport/ModelAdvice и генерируемые типы для Rust и TypeScript",
+  "scripts": {
+    "gen": "node gen.mjs",
+    "check": "node gen.mjs --check",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1"
+  }
+}
