@@ -18,7 +18,9 @@ use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_CHECK_FAILED,
     SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED,
+    SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 use serde::Deserialize;
 
@@ -109,6 +111,10 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATES_DISABLED => Some(SubjectLabel::UpdatesDisabled),
         SUBJECT_REBOOT_PENDING => Some(SubjectLabel::RebootPending),
         SUBJECT_OS_UNSUPPORTED => Some(SubjectLabel::OsUnsupported),
+        SUBJECT_UPDATES_REDIRECTED => Some(SubjectLabel::UpdatesRedirected),
+        SUBJECT_UPDATES_ACCESS_DISABLED => Some(SubjectLabel::UpdatesAccessDisabled),
+        SUBJECT_UPDATE_SERVICE_DISABLED => Some(SubjectLabel::UpdateServiceDisabled),
+        SUBJECT_UPDATES_PAUSED => Some(SubjectLabel::UpdatesPaused),
         _ => None,
     }
 }
@@ -442,17 +448,18 @@ mod tests {
         assert!(!findings.contains("IGNORE"));
     }
 
+    /// Список констант берётся из исходника shared-types, а не пишется руками: новая `SUBJECT_*` без метки
+    /// (и без значения в `SubjectLabel`) роняет тест, и следующий сборщик её не забудет.
     #[test]
     fn every_subject_constant_has_a_label() {
-        for n in [
-            SUBJECT_CHECK_FAILED,
-            SUBJECT_DEFENDER_PASSIVE,
-            SUBJECT_DEFENDER_ABSENT,
-            SUBJECT_DEFENDER_TAMPER_OFF,
-            SUBJECT_UPDATES_DISABLED,
-            SUBJECT_REBOOT_PENDING,
-            SUBJECT_OS_UNSUPPORTED,
-        ] {
+        let src = include_str!("../../shared-types/rust/src/lib.rs");
+        let names: Vec<&str> = src
+            .lines()
+            .filter(|l| l.starts_with("pub const SUBJECT_"))
+            .filter_map(|l| l.split('"').nth(1))
+            .collect();
+        assert!(names.len() >= 11, "константы subject не найдены");
+        for n in names {
             let e = ev(
                 1,
                 "protection_state_changed",
@@ -460,7 +467,7 @@ mod tests {
                 "info",
                 Some(n),
             );
-            assert!(subject_label(&e).is_some(), "{n}");
+            assert!(subject_label(&e).is_some(), "{n}: нет метки в SubjectLabel");
         }
     }
 }
