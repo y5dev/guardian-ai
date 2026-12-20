@@ -60,6 +60,29 @@
         "path": { "type": "string", "$ref": "#/$defs/Path", "maxLength": 512 }
       }
     },
+    "ProgramSource": {
+      "description": "Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра.",
+      "type": "string",
+      "enum": ["machine", "user"]
+    },
+    "HiddenReason": {
+      "description": "Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений.",
+      "type": "string",
+      "enum": ["system_component", "child_entry", "kb_update", "release_type_update"]
+    },
+    "InstalledProgram": {
+      "description": "Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "source"],
+      "properties": {
+        "name": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 256 },
+        "publisher": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 256 },
+        "source": { "$ref": "#/$defs/ProgramSource" },
+        "hidden": { "$ref": "#/$defs/HiddenReason" },
+        "version": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 64 }
+      }
+    },
     "SecurityEvent": {
       "type": "object",
       "additionalProperties": false,

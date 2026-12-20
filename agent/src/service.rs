@@ -29,6 +29,12 @@ fn log_dir() -> PathBuf {
 
 fn service_main(_args: Vec<OsString>) {
     let log = Log::new(&log_dir());
+    // Безопасность COM — до любого WMI-запроса любого модуля (см. com.rs). Не вышло — служба не стартует:
+    // иначе `wmi` задаст процессу параметры по умолчанию, пускающие входящие вызовы от кого угодно.
+    if let Err(hr) = crate::com::init() {
+        log.line_code("fatal: com security init failed", hr);
+        return;
+    }
     if let Err(e) = serve(&log) {
         log_fatal(&log, &e);
     }

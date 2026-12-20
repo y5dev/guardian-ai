@@ -7,6 +7,17 @@
 mod generated;
 pub use generated::*;
 
+/// Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики
+/// пишут их в события, правила движка (`subject_name`) сверяют по точному совпадению.
+/// «Не удалось проверить»: состояние получить не вышло — это не «исправно».
+pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
+/// Defender в пассивном режиме (основной антивирус — сторонний).
+pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
+/// Defender не установлен или его WMI-провайдера нет.
+pub const SUBJECT_DEFENDER_ABSENT: &str = "defender_absent";
+/// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
+pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +47,7 @@ mod tests {
             "event" => parse_security_event(json).is_ok(),
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
+            "program" => parse_installed_program(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }

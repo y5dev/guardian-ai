@@ -232,6 +232,127 @@ pub fn parse_subject(s: &str) -> Result<Subject, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramSource {
+    #[serde(rename = "machine")]
+    Machine,
+    #[serde(rename = "user")]
+    User,
+}
+
+/// Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HiddenReason {
+    #[serde(rename = "system_component")]
+    SystemComponent,
+    #[serde(rename = "child_entry")]
+    ChildEntry,
+    #[serde(rename = "kb_update")]
+    KbUpdate,
+    #[serde(rename = "release_type_update")]
+    ReleaseTypeUpdate,
+}
+
+/// Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "InstalledProgramRaw")]
+pub struct InstalledProgram {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
+    source: ProgramSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden: Option<HiddenReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstalledProgramRaw {
+    name: String,
+    #[serde(default)]
+    publisher: Option<String>,
+    source: ProgramSource,
+    #[serde(default)]
+    hidden: Option<HiddenReason>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+impl TryFrom<InstalledProgramRaw> for InstalledProgram {
+    type Error = Error;
+
+    fn try_from(r: InstalledProgramRaw) -> Result<Self, Error> {
+        let v = Self {
+            name: r.name,
+            publisher: r.publisher,
+            source: r.source,
+            hidden: r.hidden,
+            version: r.version,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl InstalledProgram {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(name: String, publisher: Option<String>, source: ProgramSource, hidden: Option<HiddenReason>, version: Option<String>) -> Result<Self, Error> {
+        let v = Self { name, publisher, source, hidden, version };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.name;
+if v.chars().count() < 1 { return Err(err("name", "короче 1 символов")); }
+if v.chars().count() > 256 { return Err(err("name", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("name", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.publisher {
+if v.chars().count() > 256 { return Err(err("publisher", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("publisher", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.version {
+if v.chars().count() > 64 { return Err(err("version", "длиннее 64 символов")); }
+if !check_safe_text(v) { return Err(err("version", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn publisher(&self) -> Option<&str> {
+        self.publisher.as_deref()
+    }
+
+    pub fn source(&self) -> ProgramSource {
+        self.source
+    }
+
+    pub fn hidden(&self) -> Option<HiddenReason> {
+        self.hidden
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_installed_program(s: &str) -> Result<InstalledProgram, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "SecurityEventRaw")]
 pub struct SecurityEvent {
