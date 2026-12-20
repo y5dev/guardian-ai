@@ -40,6 +40,12 @@ Guardian AI — не ещё один антивирус. Это пользова
 
 Ранняя стадия разработки. Guardian AI — рабочее название.
 
+## Документация
+
+- [docs/VISION.md](docs/VISION.md) — видение и принципы.
+- [docs/PRD.md](docs/PRD.md) — функции MVP и что в него не входит.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — служба, десктоп, облако и границы доверия.
+
 ## Разработка
 
 Репо ведёт фабрика AI-агентов: правила — [AGENTS.md](AGENTS.md), цель и границы — [tasks/GOAL.md](tasks/GOAL.md), очередь — GitHub Issues. Проверка: `bash init.sh`.
