@@ -6,12 +6,35 @@ on:
     branches: [main, develop]
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+# Секретов, подписи и доступа к продуктивной инфраструктуре здесь нет и быть не должно.
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  # Rust-агент собираем и тестируем на Windows — целевой платформе продукта.
+  agent-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash init.sh
+  # Обязательная проверка защищённых веток (имя `check` не менять). Зависит от Windows-прогона.
+  check:
+    needs: agent-windows
+    # always(): иначе при падении agent-windows check будет skipped, а skipped обязательная проверка считается пройденной.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - if: needs.agent-windows.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash init.sh
