@@ -532,6 +532,46 @@ for (const [tool, command] of [
 ]) {
   test(`blocks gh api parse bypass (review 8): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
 }
+// Аккаунт владельца: ключи, токен, расширения gh. gh auth status — разрешён.
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh ssh-key add k.pub --title x',
+    'gh ssh-key delete 1 --yes',
+    'gh gpg-key add k.asc',
+    'gh gpg-key delete ABC --yes',
+    'gh auth token',
+    'gh auth refresh -s admin:org',
+    'gh auth login --with-token',
+    'gh auth logout',
+    'gh auth setup-git',
+    'gh extension install owner/gh-x',
+    'gh extension exec x',
+    'gh extension upgrade --all',
+    'gh extension remove x',
+  ]) {
+    test(`blocks gh account command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list']) {
+    test(`allows gh read command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+}
+// Fail-closed по каждому вхождению gh … api и регистр имени программы (Windows).
+for (const [tool, command] of [
+  ['Bash', "gh api repos/y5dev/guardian-ai/issues/5 --jq .id; sh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'"],
+  ['PowerShell', "gh api repos/y5dev/guardian-ai/issues/5 --jq .id; pwsh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'"],
+  ['Bash', 'GH api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'Gh.exe api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'GH API -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'GH repo edit --visibility public'],
+  ['PowerShell', 'Gh.exe auth token'],
+]) {
+  test(`blocks gh api hidden/case variant: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+test('allows two parsed gh api reads in one command', () => {
+  const command = 'gh api repos/y5dev/guardian-ai/issues/5 --jq .id && gh api repos/y5dev/guardian-ai/issues/6 --jq .id';
+  assert.strictEqual(verdict('Bash', { command }), null);
+  assert.strictEqual(verdict('PowerShell', { command }), null);
+});
 test('allows full path to gh.exe for allowlisted write', () => {
   const command = '"C:/Program Files/GitHub CLI/gh.exe" api repos/y5dev/guardian-ai/issues/5/comments -f body=x';
   assert.strictEqual(verdict('Bash', { command }), null);

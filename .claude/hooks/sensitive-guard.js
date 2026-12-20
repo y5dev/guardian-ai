@@ -293,12 +293,16 @@ if (isShell) {
   const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
   const flat = raw.replace(/['"`\\]/g, '');
   // gh … api, в том числе с опциями между ними (PowerShell `gh --% api …`).
-  const ghApi = /\bgh(?:\.exe)?(?:\s+-\S*)*\s+api\b/.test(flat);
+  // Регистр не важен: на Windows `GH api` и `Gh.exe api` запускают тот же gh.
+  const GH_API_RE = /\bgh(?:\.exe)?(?:\s+-\S*)*\s+api\b/gi;
+  const ghApiSeen = (flat.match(GH_API_RE) || []).length;
+  const ghApi = ghApiSeen > 0;
   const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
   if (
-    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete|remove)|alias\s+(?:set|import))\b/.test(flat)
+    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete|remove)|alias\s+(?:set|import)|(?:ssh|gpg)-key\s+(?:add|delete)|auth\s+(?:token|refresh|login|logout|setup-git)|extension\s+(?:install|exec|upgrade|remove))\b/i.test(flat)
   ) {
-    deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable и alias set запрещены. ' + OWNER_ONLY);
+    deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable, alias set, ssh-key/gpg-key ' +
+      'add/delete, auth token/refresh/login/logout/setup-git и extension install/exec/upgrade/remove запрещены. ' + OWNER_ONLY);
   }
 
   // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
@@ -369,7 +373,7 @@ if (isShell) {
     const allowed = endpoint && !unknown && WRITE_ALLOW.some(([path, verbs]) => path.test(endpoint) && verbs.test(verb));
     return !write || allowed ? 'ok' : 'write';
   }
-  if (ghApi || /\bgh\b/.test(flat)) {
+  if (ghApi || /\bgh\b/i.test(flat)) {
     const segs = tokenize(String(target));
     let calls = 0;
     for (const seg of segs || []) {
@@ -399,9 +403,10 @@ if (isShell) {
         }
       }
     }
-    // Fail-closed: `gh … api` виден, но вызов не разобран (незакрытая кавычка, $'…', `gh --% api`, строка для
-    // sh -c / iex / node -e) — не проверить. Цена: упоминание «gh api» в PowerShell-команде (не в --body/-m) — тоже запрет.
-    if (ghApi && (!segs || !calls)) {
+    // Fail-closed по каждому вхождению: `gh … api` в команде больше, чем разобранных вызовов (незакрытая кавычка, $'…',
+    // `gh --% api`, второй вызов в строке для sh -c / iex / node -e) — не проверить. Цена: упоминание «gh api» в
+    // команде вне --body/-m (например, echo 'gh api') — тоже запрет.
+    if (ghApi && (!segs || calls < ghApiSeen)) {
       deny('gh api, который хук не может разобрать (строка для интерпретатора, --%, незакрытая кавычка), запрещён.');
     }
   }
