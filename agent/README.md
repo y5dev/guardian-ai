@@ -154,8 +154,9 @@
 другие процессы не запускаются, настройки Defender, исключения, сканирование и обновление сигнатур не трогаются.
 Результат — `SecurityEvent` (`component: defender`) по схеме отчёта: защита в реальном времени или антивирус выключены —
 `protection_state_changed`/high; сигнатуры старше 7 дней — `update_missing`/medium; пассивный режим (сторонний антивирус,
-`SxS Passive mode`, `EDR Block Mode`) — `protection_state_changed`/medium, subject `defender_passive`; Defender
-отсутствует (нет пространства имён WMI) — medium, subject `defender_absent`; защита от подделки выключена
+`SxS Passive mode`, `EDR Block Mode`) — `protection_state_changed`, subject `defender_passive`; Defender
+отсутствует (нет пространства имён WMI) — subject `defender_absent` (серьёзность обоих — по таблице в разделе «Центр
+безопасности Windows»); защита от подделки выключена
 (`IsTamperProtected = false`) — medium, subject `defender_tamper_off`. Неизвестное состояние (не вернулись ни антивирус,
 ни защита в реальном времени, или неизвестна защита от подделки) и сбой чтения (`events_from_check`) — событие kind
 `check_failed` (без subject), а не «исправно». Сторонний антивирус учитывает `to_events_with` (см. «Центр безопасности Windows» ниже). Тесты на фикстурах, Defender на машине не выключают
@@ -230,14 +231,19 @@
 самого Defender узнаётся только по пути `windowsdefender://`, не по имени. Сбой WMI или списка процессов —
 `SecurityCenter::Unavailable` («не удалось проверить»), а не «стороннего продукта нет».
 
-Оценка — через `DefenderStatus::to_events_with` и `FirewallStatus::to_events_with` (прежние `to_events` = «Центр не
-прочитан»):
+Оценка — через `DefenderStatus::to_events_with(av, host, …)` и `FirewallStatus::to_events_with(fw, …)`. Прежние
+`to_events` означают «Центр не прочитан» (у Defender — на клиентской Windows). Тип Windows (`security_center::host`)
+берётся из `wProductType` ядра (`RtlGetVersion`), а не из строки редакции; не определён — клиентская (строже).
 
-| Состояние | Defender пассивен | Брандмауэр Windows выключен |
+| Сторонний продукт | Defender пассивен или отсутствует | Брандмауэр Windows выключен |
 |---|---|---|
-| сторонний подтверждён | info `third_party_av_active` → DEF-006 (и при отсутствующем Defender вместо DEF-004) | info `third_party_firewall_active` → FW-003 |
-| зарегистрирован, но не подтверждён / не зарегистрирован | high → DEF-001 (как выключенная защита) | FW-001 / FW-002 (как выключенный) |
-| Центр не прочитан | medium → DEF-002 (как раньше) | FW-001 / FW-002 |
+| подтверждён | info `third_party_av_active` → DEF-006 | info `third_party_firewall_active` → FW-003 |
+| не подтверждён / не зарегистрирован | high → DEF-001 (как выключенная защита) | FW-001 / FW-002 (как выключенный) |
+| Центр не прочитан, клиентская Windows | high → DEF-001: запрет доступа к Центру не смягчает оценку | FW-001 / FW-002 |
+| Центр не прочитан, серверная Windows (Центра там нет) | medium → DEF-002 (пассивен) / DEF-004 (отсутствует) | FW-001 / FW-002 |
+
+Отсутствующий Defender не мягче пассивного. CLI-прототип (`apps/cli`) передаёт сюда результат
+`security_center::collect` и `host()`.
 
 Имя продукта — недоверенный текст: обрезка до 128 символов, `redact`, проверка `SafeText`; путь — только через
 `anonymize::normalize_path`. Ни то ни другое не попадает в события и не служит subject правил. К службе, IPC и UI
