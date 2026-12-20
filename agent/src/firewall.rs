@@ -7,9 +7,9 @@
 
 // data-inventory: DI-002 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
-    SUBJECT_CHECK_FAILED,
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,16 +138,20 @@ impl FirewallStatus {
             .into_iter()
             .map(|(profile, sev)| {
                 let label = profile.map_or(SUBJECT_CHECK_FAILED, Profile::label);
-                let subject = Some(Subject::new(label.to_owned(), None, None)?);
-                SecurityEvent::new(
-                    SchemaVersion::V10,
+                let subject = Some(RawSubject {
+                    name: label.to_owned(),
+                    publisher: None,
+                    path: None,
+                });
+                // `anonymized: true` ставит только `anonymize::event`; имя профиля — наша константа.
+                anonymize::event(
                     new_id(),
                     now.to_owned(),
                     EventKind::ProtectionStateChanged,
                     Component::Firewall,
                     sev,
                     subject,
-                    true, // имя профиля — наша константа, личных данных нет
+                    &Identity::default(),
                 )
             })
             .collect()
