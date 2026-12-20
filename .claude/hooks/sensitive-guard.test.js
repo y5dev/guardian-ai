@@ -499,8 +499,11 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh repo set-default other/repo',
     "gh alias set m 'api -X PUT repos/o/r/pulls/5/merge'",
     "sh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'",
+    // T-0074: вне GH_ALLOW (раньше разрешались как чтение); чтение репо — через gh api.
+    'gh repo view y5dev/guardian-ai --json name',
+    'gh secret list',
   ]) {
-    test(`blocks repo settings write: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+    test(`blocks repo settings write:${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
   }
   for (const command of [
     "gh api repos/y5dev/guardian-ai/issues/5/comments -f body='Security review: OK'",
@@ -513,8 +516,6 @@ for (const tool of ['Bash', 'PowerShell']) {
     "gh api repos/y5dev/guardian-ai/rulesets --jq '.[].name'",
     "gh api repos/y5dev/guardian-ai/collaborators --jq '.[].login'",
     'gh api -X GET search/issues -f q=repo:y5dev/guardian-ai',
-    'gh repo view y5dev/guardian-ai --json name',
-    'gh secret list',
   ]) {
     test(`allows allowlisted gh api write / read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
   }
@@ -583,8 +584,120 @@ for (const tool of ['Bash', 'PowerShell']) {
   ]) {
     test(`blocks gh account command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
   }
-  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list', 'gh release list', 'gh release view v1.0.0', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh ext list', 'gh secret list --repo y5dev/guardian-ai', 'gh run rerun 123 --failed', 'gh run view 123 --log-failed', 'gh secret list; echo set']) {
+  for (const command of ['gh auth status', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh run rerun 123 --failed', 'gh run view 123 --log-failed', 'gh run list --branch t-1', 'gh run watch 123', 'gh pr edit 5 --body-file pr.md', 'gh issue comment 5 --body-file c.md', 'gh project item-add 3 --owner y5dev --url https://github.com/y5dev/guardian-ai/issues/5', 'gh --version', 'gh pr list; echo secret set', 'echo "$(gh pr list)"','git config --get credential.helper']) {
     test(`allows gh read command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+  // T-0074: allowlist подкоманд gh — всё, чего нет в GH_ALLOW, запрещено, в том числе чтение, которое циклу не нужно.
+  for (const command of [
+    'gh extension list',
+    'gh ext list',
+    'gh ssh-key list',
+    'gh release list',
+    'gh release view v1.0.0',
+    'gh secret list --repo y5dev/guardian-ai',
+    'gh secret list; echo set',
+    'gh label create x',
+    'gh issue delete 5 --yes',
+    'gh repo delete y5dev/guardian-ai --yes',
+    'gh pr merge 5',
+    'gh pr merge 5 --squash --delete-branch',
+    'gh pr review 5 --approve',
+    'gh codespace create',
+    'gh xyz',
+    'gh help secret',
+    // Флаги перед группой подкоманд.
+    'gh -R o/r secret set X',
+    'gh --repo o/r workflow run x',
+    'gh -R y5dev/guardian-ai pr merge 5',
+    'gh --repo=o/r secret set X',
+    // Токен и учётные данные.
+    'gh auth git-credential get',
+    'gh auth -h github.com git-credential get',
+    'git credential fill',
+    'printf "protocol=https\\nhost=github.com\\n" | git credential fill',
+    'git -c credential.helper= credential fill',
+    'git credential-manager get',
+    'git-credential-manager get',
+    'git "credential" fill',
+    // Обёртки.
+    "sh -c 'gh -R o/r secret set X'",
+    "bash -c 'git credential fill'",
+    'xargs gh secret set X',
+  ]) {
+    test(`blocks gh outside allowlist: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+}
+// Перенос строки внутри команды не разрывает проверку: \ + перевод строки (Bash), ` + перевод строки (PowerShell).
+for (const [tool, command] of [
+  ['Bash', 'gh secret \\\nset X'],
+  ['Bash', 'gh -R o/r \\\nsecret set X'],
+  ['Bash', 'gh pr \\\nmerge 5'],
+  ['Bash', 'git credential \\\nfill'],
+  ['Bash', 'git push origin \\\nmain'],
+  ['Bash', 'gh auth status \\\n--show-token'],
+  ['PowerShell', 'gh secret `\nset X'],
+  ['PowerShell', 'gh secret `\r\nset X'],
+  ['PowerShell', 'gh -R o/r `\nsecret set X'],
+  ['PowerShell', 'gh pr `\nmerge 5'],
+  ['PowerShell', 'git credential `\nfill'],
+  ['PowerShell', 'git push origin `\nmain'],
+  ['PowerShell', 'gh auth status `\n-t'],
+]) {
+  test(`blocks command split by line continuation: ${tool} ${JSON.stringify(command)}`, () =>
+    assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', 'gh pr view 5 \\\n  --repo y5dev/guardian-ai'],
+  ['PowerShell', 'gh pr view 5 `\n  --repo y5dev/guardian-ai'],
+]) {
+  test(`allows allowlisted gh split by line continuation: ${tool}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
+// Каждая команда gh из AGENTS.md и .claude/commands/loop/ проходит хук; упоминания запретов — блокируются.
+{
+  const fs = require('node:fs');
+  const root = path.join(__dirname, '..', '..');
+  const docs = ['AGENTS.md', ...fs.readdirSync(path.join(root, '.claude/commands/loop')).map((f) => `.claude/commands/loop/${f}`)];
+  // Упоминания в тексте правил: что запрещено. Хук обязан их блокировать.
+  const DOC_DENIED = new Set([
+    'gh pr merge',
+    'gh pr merge --admin',
+    'gh api',
+    'gh secret',
+    'gh ssh-key',
+    'gh auth token',
+    'gh auth status --show-token',
+    'gh extension install',
+    'gh release create',
+    'gh workflow run',
+  ]);
+  // «gh api …/pulls/<n>/merge» — упоминание PUT-слияния без метода; как написано (GET) это чтение статуса.
+  // «gh <группа> <действие> [аргументы]» — шаблон формы, не команда.
+  const DOC_PROSE = new Set(['gh api …/pulls/<n>/merge', 'gh <группа> <действие> [аргументы]']);
+  const fill = (c) =>
+    c
+      .replace(/<n>|\bN\b|\{n\}/g, '5')
+      .replace(/\{epic\}/g, '2')
+      .replace(/\bITEM\b/g, 'PVTI_x')
+      .replace(/<ID>/g, '52616a91')
+      .replace(/<основная ветка>/g, 'develop')
+      .replace(/<файл>/g, 'body.md')
+      .replace(/<область>/g, 'infra');
+  const cmds = new Set();
+  for (const f of docs) {
+    const text = fs.readFileSync(path.join(root, f), 'utf8');
+    for (const m of text.matchAll(/`(gh [^`]+)`/g)) cmds.add(m[1].replace(/\s*\n\s*/g, ' '));
+    for (const m of text.matchAll(/^[ \t]*(gh [^\n]+)$/gm)) cmds.add(m[1].trim());
+  }
+  test('docs mention every DOC_DENIED entry (list stays current)', () => {
+    for (const c of DOC_DENIED) assert.ok(cmds.has(c), `нет в документации: ${c}`);
+  });
+  for (const c of cmds) {
+    if (DOC_PROSE.has(c)) continue;
+    const want = DOC_DENIED.has(c) ? 'deny' : null;
+    for (const tool of ['Bash', 'PowerShell']) {
+      test(`docs gh command ${want ? 'blocked' : 'allowed'}: ${tool} ${c.slice(0, 80)}`, () =>
+        assert.strictEqual(verdict(tool, { command: fill(c) }), want));
+    }
   }
 }
 // Fail-closed по каждому вхождению gh … api и регистр имени программы (Windows).

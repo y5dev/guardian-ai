@@ -68,6 +68,9 @@ const stripHereString = (c) =>
 const psStrip = tool === 'PowerShell' && !/[\u2018-\u201E]/.test(String(target));
 if (tool === 'Bash') target = stripHeredoc(String(target));
 if (psStrip) target = stripHereString(String(target));
+// Перенос строки внутри команды (\ + перевод строки в Bash, ` + перевод строки в PowerShell) — та же команда:
+// склеиваем до всех проверок, иначе `gh secret \⏎set` и `git push origin `⏎main` выглядят как две строки.
+if (isShell) target = String(target).replace(tool === 'Bash' ? /\\\r?\n/g : /`\r?\n/g, ' ');
 
 // PowerShell проверяется целиком, но текст --body/--subject/--title/-m … у orca orchestration, gh, glab, git commit/tag —
 // сообщение, не команда: в нём легитимно встречаются push/main/.env. Вырезаем литералы '…' и "…" без $ и ` (подстановок)
@@ -287,7 +290,7 @@ if (isShell) {
   //       путям WRITE_ALLOW (то, что нужно по AGENTS.md); чтение — к любым путям;
   //     - любой токен вызова `gh api`, который shell раскроет (переменная, подстановка, glob, brace, splatting), — запрет:
   //       иначе хук не видит ни метод, ни путь. Подставляй литералы;
-  //     - подкоманды gh, меняющие настройки репо, ключи, секреты и алиасы, — запрет;
+  //     - подкоманды gh — только из GH_ALLOW (allowlist); git credential — запрет;
   //     - GraphQL — только чтение литеральным запросом; curl/wget/Invoke-* — без записи в GitHub.
   // ponytail: программа из переменной (PowerShell `& $gh api …`) не видна — остаются защита веток и настройки на сервере.
   const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
@@ -298,61 +301,54 @@ if (isShell) {
   const ghApiSeen = (flat.match(GH_API_RE) || []).length;
   const ghApi = ghApiSeen > 0;
   const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
-  // Подкоманды gh, меняющие репо или аккаунт владельца: [группа, …действия] — слова по порядку, флаги между ними
-  // (cobra допускает `gh secret --repo o/r set`) пропускаются. Алиасы gh: ext/extensions.
-  // ponytail: список запретов подкоманд, а не allowlist — перевод всех подкоманд gh в allowlist заведён отдельным тикетом.
-  const GH_DENY_CMDS = [
-    [['repo'], ['edit', 'delete', 'rename', 'archive', 'unarchive', 'sync', 'set-default']],
-    [['repo'], ['deploy-key'], ['add', 'delete']],
-    [['secret'], ['set', 'delete', 'remove']],
-    [['variable'], ['set', 'delete', 'remove']],
-    [['alias'], ['set', 'import']],
-    [['ssh-key', 'gpg-key'], ['add', 'delete']],
-    [['auth'], ['token', 'refresh', 'login', 'logout', 'setup-git']],
-    [['ext', 'extension', 'extensions'], ['install', 'exec', 'upgrade', 'remove']],
-    [['release'], ['create', 'upload', 'edit', 'delete']],
-    [['workflow'], ['run', 'enable', 'disable']],
-    [['run'], ['cancel', 'delete']],
+  // Подкоманды gh — allowlist (T-0074). GH_ALLOW — единственный перечень разрешённого, на него ссылается AGENTS.md:
+  // то, что используют AGENTS.md и команды цикла .claude/commands/loop/, плюс чтение CI и перезапуск упавшего прогона.
+  // Всё остальное (secret, ssh-key, auth token, extension, release, repo delete, pr merge, неизвестное) — запрет.
+  // Новая подкоманда — осознанная правка этого списка с тестом в sensitive-guard.test.js.
+  // Форма строгая: `gh <группа> <действие> …` — группа и действие сразу после gh, флаги только после них
+  // (`gh -R o/r secret set` хук не разбирает как gh: значение флага не отличить от группы — запрет).
+  // gh api проверяется отдельно ниже (WRITE_ALLOW, GraphQL); gh auth status — без -t/--show-token (печатает токен).
+  const GH_ALLOW = [
+    'api',
+    'auth status',
+    'issue list', 'issue view', 'issue create', 'issue comment',
+    'pr list', 'pr view', 'pr diff', 'pr checks', 'pr create', 'pr comment', 'pr edit',
+    'project item-list', 'project item-add', 'project item-edit',
+    'run list', 'run view', 'run watch', 'run rerun',
+    'workflow list', 'workflow view',
   ];
-  const GH_DENY_MSG =
-    'Запрещены подкоманды gh, меняющие репо или аккаунт владельца: repo edit/delete/rename/archive/sync/set-default, ' +
-    'deploy-key, secret, variable, alias set, ssh-key/gpg-key, auth token/refresh/login/logout/setup-git и ' +
-    'auth status --show-token, extension install/exec/upgrade/remove, release create/upload/edit/delete, ' +
-    'workflow run/enable/disable, run cancel/delete. ' + OWNER_ONLY;
-  const ghWord = (t) => t.replace(/['"`\\]/g, '').toLowerCase();
-  // Подсеть 1 — по токенам: первое не-флаговое слово после gh — группа, действия ищутся дальше по порядку среди
-  // не-флаговых слов (значения флагов тоже попадают в список — это только строже). Разделители ; & | { — через tokenize.
+  const GH_MSG =
+    'gh: разрешены только подкоманды из GH_ALLOW в .claude/hooks/sensitive-guard.js (' + GH_ALLOW.join(', ') +
+    ') в форме `gh <группа> <действие> [аргументы и флаги]`, без флагов между gh и подкомандой; gh auth status — ' +
+    'без -t/--show-token. Новая подкоманда — правка GH_ALLOW с тестом и согласием владельца. ' + OWNER_ONLY;
+  const ghWord = (t) => t.replace(/['"`\\]/g, '').replace(/\)+$/, '').toLowerCase(); // `$(gh pr list)` — без «)»
+  // words — аргументы после gh (без кавычек и экранирования), до конца команды.
+  const ghAllowed = (words) => {
+    const [group, action] = words;
+    if (group === undefined || (group === '--version' && words.length === 1)) return true;
+    if (group === 'api') return true; // путь и метод — ниже
+    if (!GH_ALLOW.includes(`${group} ${action}`)) return false;
+    return !(group === 'auth' && words.some((w) => /^(?:-[a-z]*t|--show-token(?:=.*)?)$/.test(w)));
+  };
+  // Подсеть 1 — по токенам команды (разделители ; & | { и перевод строки — через tokenize).
   for (const seg of tokenize(String(target)) || []) {
     for (let i = 0; i < seg.length; i++) {
       const prog = seg[i].replace(/['"]/g, '');
       if (!/(?:^|[(/\\`{])gh(?:\.exe)?$/i.test(prog) && !/^gh(?:\.exe)?$/i.test(ghWord(seg[i]))) continue;
-      const rest = seg.slice(i + 1);
-      const words = rest.map(ghWord).filter((w) => w && !w.startsWith('-'));
-      const hit = GH_DENY_CMDS.some(([group, ...steps]) => {
-        if (!group.includes(words[0])) return false;
-        let k = 1;
-        return steps.every((alts) => {
-          while (k < words.length && !alts.includes(words[k])) k++;
-          return k++ < words.length;
-        });
-      });
-      // gh auth status -t/--show-token печатает токен; флаг может стоять где угодно после gh.
-      const showToken = words[0] === 'auth' && words.includes('status') &&
-        rest.map(ghWord).some((t) => /^(?:-[a-z]*t|--show-token(?:=.*)?)$/.test(t));
-      if (hit || showToken) deny(GH_DENY_MSG);
+      if (!ghAllowed(seg.slice(i + 1).map(ghWord).filter(Boolean))) deny(GH_MSG);
     }
   }
-  // Подсеть 2 — по тексту команды: ловит gh внутри строк для sh -c / pwsh -c, которые токенизатор не разбирает.
-  const F = String.raw`(?:[ \t]+[^\s;&|]+)*?[ \t]+`; // слова в пределах одной команды
-  const GH_DENY_RE = new RegExp(
-    String.raw`(?:^|[\s(/;&|{])gh(?:\.exe)?\s+(?:` +
-      GH_DENY_CMDS.map(([group, ...steps]) => `(?:${group.join('|')})` + steps.map((a) => `${F}(?:${a.join('|')})`).join(''))
-        .join('|') +
-      String.raw`)\b`,
-    'i'
-  );
-  const GH_TOKEN_RE = /(?:^|[\s(/;&|{])gh(?:\.exe)?[ \t]+auth\b[^\n;&|]*[ \t](?:-[a-z]*t\b|--show-token)/i;
-  if (GH_DENY_RE.test(flat) || GH_TOKEN_RE.test(flat)) deny(GH_DENY_MSG);
+  // Подсеть 2 — по тексту: gh внутри строки для sh -c / pwsh -c, которую токенизатор не разбирает. Слова — до конца
+  // команды. Цена: упоминание «gh <не из списка>» в команде вне --body/-m (например, echo) — тоже запрет.
+  for (const m of flat.matchAll(/(?:^|[\s(/;&|{])gh(?:\.exe)?(?=[ \t]|$)/gim)) {
+    const tail = flat.slice(m.index + m[0].length).split(/[\n;&|)]/)[0];
+    if (!ghAllowed(tail.split(/[ \t]+/).filter(Boolean).map((w) => w.toLowerCase()))) deny(GH_MSG);
+  }
+  // git credential fill/approve и помощники git-credential-* выдают сохранённый токен GitHub (gh auth git-credential
+  // уже вне GH_ALLOW). Настройка credential.helper в git config — не совпадает (после слова идёт точка).
+  if (/(?:^|[\s(/;&|{])git(?:\.exe)?\b[^\n;&|]*?[ \t]credential(?:-[\w.-]+)?(?=[ \t]|$)|(?:^|[\s(/;&|{])git-credential-/im.test(flat)) {
+    deny('git credential и git-credential-* выдают сохранённый токен GitHub — запрещено. ' + OWNER_ONLY);
+  }
 
   // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
   // только POST; метки issue — POST (добавить) в labels и DELETE одной метки labels/<имя>. PUT (заменить все метки) и
