@@ -7,6 +7,7 @@
 use guardian_shared_types::{
     Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
     SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+    SUBJECT_DEFENDER_TAMPER_OFF,
 };
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
@@ -21,6 +22,8 @@ pub struct RawDefender {
     /// `AMRunningMode`: `Normal`, `Passive`, `SxS Passive mode`, `EDR Block Mode`; в старых версиях — пусто.
     pub running_mode: Option<String>,
     pub signature_age_days: Option<u32>,
+    /// `IsTamperProtected`: защита от подделки (запрет менять настройки Defender в обход его интерфейса).
+    pub tamper_protected: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,7 @@ pub struct DefenderStatus {
     pub antivirus_enabled: Option<bool>,
     pub realtime_enabled: Option<bool>,
     pub signature_age_days: Option<u32>,
+    pub tamper_protected: Option<bool>,
 }
 
 /// Чистая классификация сырого ответа; `None` — класс/пространство имён отсутствуют.
@@ -49,6 +53,7 @@ pub fn classify(raw: Option<RawDefender>) -> DefenderStatus {
             antivirus_enabled: None,
             realtime_enabled: None,
             signature_age_days: None,
+            tamper_protected: None,
         };
     };
     let m = r.running_mode.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -67,6 +72,7 @@ pub fn classify(raw: Option<RawDefender>) -> DefenderStatus {
         },
         realtime_enabled: r.realtime_enabled,
         signature_age_days: r.signature_age_days,
+        tamper_protected: r.tamper_protected,
     }
 }
 
@@ -92,8 +98,11 @@ impl DefenderStatus {
                 Some(SUBJECT_DEFENDER_PASSIVE),
             )),
             Mode::Active => {
-                // Ни антивирус, ни защита в реальном времени не определены — это не «здоров», а «не проверено».
-                if self.antivirus_enabled.is_none() && self.realtime_enabled.is_none() {
+                // Ни антивирус, ни защита в реальном времени не определены или неизвестна защита от подделки —
+                // это не «здоров», а «не проверено» (одно событие на модуль).
+                if (self.antivirus_enabled.is_none() && self.realtime_enabled.is_none())
+                    || self.tamper_protected.is_none()
+                {
                     found.push((
                         EventKind::ProtectionStateChanged,
                         Severity::Info,
@@ -102,6 +111,14 @@ impl DefenderStatus {
                 }
                 if self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false) {
                     found.push((EventKind::ProtectionStateChanged, Severity::High, None));
+                }
+                // Без защиты от подделки вредонос с правами администратора может тихо выключить Defender.
+                if self.tamper_protected == Some(false) {
+                    found.push((
+                        EventKind::ProtectionStateChanged,
+                        Severity::Medium,
+                        Some(SUBJECT_DEFENDER_TAMPER_OFF),
+                    ));
                 }
                 if self
                     .signature_age_days
@@ -183,11 +200,12 @@ mod win {
         #[serde(rename = "AMRunningMode")]
         am_running_mode: Option<String>,
         antivirus_signature_age: Option<u32>,
+        is_tamper_protected: Option<bool>,
     }
 
     /// Читает состояние Defender. Ошибка — только если состояние получить не удалось (нет прав, сбой WMI);
-    /// отсутствие Defender — штатный результат `Mode::Absent`.
-    pub fn collect() -> Result<DefenderStatus, WMIError> {
+    /// отсутствие Defender — штатный результат `Mode::Absent`. `ComSecurity` — безопасность COM уже задана.
+    pub fn collect(_com: &crate::com::ComSecurity) -> Result<DefenderStatus, WMIError> {
         let con = match WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Defender") {
             Ok(c) => c,
             Err(WMIError::HResultError { hres }) if hres == WBEM_E_INVALID_NAMESPACE => {
@@ -197,7 +215,7 @@ mod win {
         };
         let rows: Vec<Row> = match con.raw_query(
             "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, AMRunningMode, \
-             AntivirusSignatureAge FROM MSFT_MpComputerStatus",
+             AntivirusSignatureAge, IsTamperProtected FROM MSFT_MpComputerStatus",
         ) {
             Ok(r) => r,
             Err(WMIError::HResultError { hres }) if hres == WBEM_E_INVALID_CLASS => Vec::new(),
@@ -209,6 +227,7 @@ mod win {
             realtime_enabled: r.real_time_protection_enabled,
             running_mode: r.am_running_mode,
             signature_age_days: r.antivirus_signature_age,
+            tamper_protected: r.is_tamper_protected,
         })))
     }
 }
@@ -226,6 +245,7 @@ mod tests {
             realtime_enabled: Some(rt),
             running_mode: Some(mode.into()),
             signature_age_days: Some(age),
+            tamper_protected: Some(true),
         }
     }
 
@@ -330,12 +350,42 @@ mod tests {
             .unwrap();
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
-        // Известна хотя бы одна из двух величин — это уже проверенное состояние.
+        // Известна хотя бы одна из двух величин (и защита от подделки) — это уже проверенное состояние.
         let r = RawDefender {
             realtime_enabled: Some(true),
+            tamper_protected: Some(true),
             ..Default::default()
         };
         assert!(events(Some(r)).is_empty());
+    }
+
+    #[test]
+    fn tamper_protection_off_is_medium_with_own_subject() {
+        let mut r = raw(true, "Normal", 0);
+        r.tamper_protected = Some(false);
+        let ev = classify(Some(r))
+            .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind(), EventKind::ProtectionStateChanged);
+        assert_eq!(ev[0].severity(), Severity::Medium);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_DEFENDER_TAMPER_OFF);
+    }
+
+    #[test]
+    fn unknown_tamper_protection_is_check_failed_once() {
+        let mut r = raw(true, "Normal", 0);
+        r.tamper_protected = None;
+        let ev = classify(Some(r.clone()))
+            .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        // Всё неизвестно — по-прежнему одно событие «не удалось проверить», а не два.
+        assert_eq!(events(Some(RawDefender::default())).len(), 1);
+        // Пассивному Defender защита от подделки не оценивается: находка одна — пассивный режим.
+        r.running_mode = Some("Passive".into());
+        assert_eq!(events(Some(r)).len(), 1);
     }
 
     #[test]
@@ -347,9 +397,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_read_only_smoke() {
-        let s = super::collect().expect("чтение состояния Defender");
+        let com = crate::com::init().expect("безопасность COM");
+        let s = super::collect(com).expect("чтение состояния Defender");
         if s.mode == Mode::Active {
             assert!(s.realtime_enabled.is_some() || s.antivirus_enabled.is_some());
+            assert!(s.tamper_protected.is_some(), "IsTamperProtected читается");
         }
     }
 }

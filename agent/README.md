@@ -68,10 +68,11 @@
 другие процессы не запускаются, настройки Defender, исключения, сканирование и обновление сигнатур не трогаются.
 Результат — `SecurityEvent` (`component: defender`) по схеме отчёта: защита в реальном времени или антивирус выключены —
 `protection_state_changed`/high; сигнатуры старше 7 дней — `update_missing`/medium; пассивный режим (сторонний антивирус,
-`SxS Passive mode`, `EDR Block Mode`) — `protection_state_changed`/info, не ошибка; Defender отсутствует (нет
-пространства имён WMI) — `protection_state_changed`/medium, не ошибка. Отсутствующие поля — «неизвестно», не находка.
-Сбой чтения (нет прав, ошибка WMI) возвращается ошибкой — вызывающий решает, что показать. Определение стороннего
-антивируса через Центр безопасности — отдельная задача. Тесты на фикстурах, Defender на машине не выключают
+`SxS Passive mode`, `EDR Block Mode`) — `protection_state_changed`/medium, subject `defender_passive`; Defender
+отсутствует (нет пространства имён WMI) — medium, subject `defender_absent`; защита от подделки выключена
+(`IsTamperProtected = false`) — medium, subject `defender_tamper_off`. Неизвестное состояние (не вернулись ни антивирус,
+ни защита в реальном времени, или неизвестна защита от подделки) и сбой чтения (`events_from_check`) — событие с subject
+`check_failed`, а не «исправно». Определение стороннего антивируса через Центр безопасности — отдельная задача. Тесты на фикстурах, Defender на машине не выключают
 ([TEST_POLICY](../docs/TEST_POLICY.md)).
 
 Запись каталога данных — DI-001.
@@ -84,6 +85,16 @@
 `WTD_CACHE_ONLY_URL_RETRIEVAL`); `unsafe` — только в `trust_ffi.rs`. Издатель — недоверенный текст: обрезается и
 проходит проверку схемы, как идентификатор правил не используется. Кэш — в памяти, по пути и времени изменения.
 К хранилищу, IPC и модели не подключён: до нормализатора путей T-0062 (#78).
+
+## Безопасность COM (`agent/src/com.rs`)
+
+COM (MTA) и `CoInitializeSecurity` задаются один раз за процесс при старте службы, до первого WMI-запроса: сборщики
+WMI (`defender::collect`, `firewall::collect`) принимают `ComSecurity`, который выдаёт только `com::init()`. Иначе крейт
+`wmi` задал бы процессу параметры по умолчанию (`pSecDesc = NULL` — входящие вызовы от любого клиента). Наши параметры:
+входящие COM-вызовы — только от SYSTEM, аутентификация `PKT_PRIVACY`, имперсонация `IMPERSONATE` (минимум для WMI),
+`EOAC_SECURE_REFS | EOAC_DISABLE_AAA | EOAC_NO_CUSTOM_MARSHAL`; обоснование — в шапке модуля. Не удалось — служба
+не стартует (в журнал — только код HRESULT). Тест `com::tests::init_once_and_first` проверяет, что наш вызов первый
+и единственный.
 
 ## Проверка Windows Firewall (`agent/src/firewall.rs`)
 
