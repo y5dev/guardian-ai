@@ -483,6 +483,14 @@ pub enum SubjectLabel {
     RebootPending,
     #[serde(rename = "os_unsupported")]
     OsUnsupported,
+    #[serde(rename = "updates_redirected")]
+    UpdatesRedirected,
+    #[serde(rename = "updates_access_disabled")]
+    UpdatesAccessDisabled,
+    #[serde(rename = "update_service_disabled")]
+    UpdateServiceDisabled,
+    #[serde(rename = "updates_paused")]
+    UpdatesPaused,
     #[serde(rename = "fw_profile_inactive")]
     FwProfileInactive,
 }
