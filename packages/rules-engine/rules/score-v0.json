@@ -1,0 +1,9 @@
+{
+  "_note": "НАЧАЛЬНЫЕ веса Security Score v0 (T-0011): стартовая оценка, не откалиброванная на реальных данных. Менять только вместе с golden-тестами (packages/rules-engine/tests/golden/) и записью в changelog отчёта.",
+  "version": "v0-initial",
+  "severity_points": { "info": 0, "low": 3, "medium": 10, "high": 25, "critical": 40 },
+  "required_components": ["defender", "firewall"],
+  "not_checked_severity": "medium",
+  "incomplete_severity": "low",
+  "risk_below": 50
+}

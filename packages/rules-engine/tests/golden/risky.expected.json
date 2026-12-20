@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0",
+  "report_id": "22222222-2222-4222-8222-222222222222",
+  "generated_at": "2026-12-20T10:05:00Z",
+  "score": 30,
+  "status": "risk",
+  "events": [
+    {
+      "schema_version": "1.0",
+      "event_id": "00000000-0000-4000-8000-000000000005",
+      "occurred_at": "2026-12-20T10:00:00Z",
+      "kind": "protection_state_changed",
+      "component": "defender",
+      "severity": "high",
+      "anonymized": true
+    },
+    {
+      "schema_version": "1.0",
+      "event_id": "00000000-0000-4000-8000-000000000006",
+      "occurred_at": "2026-12-20T10:00:00Z",
+      "kind": "protection_state_changed",
+      "component": "firewall",
+      "severity": "high",
+      "anonymized": true
+    },
+    {
+      "schema_version": "1.0",
+      "event_id": "00000000-0000-4000-8000-000000000007",
+      "occurred_at": "2026-12-20T10:00:00Z",
+      "kind": "update_missing",
+      "component": "defender",
+      "severity": "medium",
+      "anonymized": true
+    },
+    {
+      "schema_version": "1.0",
+      "event_id": "00000000-0000-4000-8000-000000000008",
+      "occurred_at": "2026-12-20T10:00:00Z",
+      "kind": "protection_state_changed",
+      "component": "defender",
+      "severity": "medium",
+      "subject": {
+        "name": "defender_tamper_off"
+      },
+      "anonymized": true
+    }
+  ],
+  "checked_components": [
+    "defender",
+    "firewall"
+  ],
+  "incomplete_components": [],
+  "findings": [
+    {
+      "rule_id": "DEF-001",
+      "severity": "high",
+      "component": "defender",
+      "event_id": "00000000-0000-4000-8000-000000000005",
+      "points": 25
+    },
+    {
+      "rule_id": "FW-001",
+      "severity": "high",
+      "component": "firewall",
+      "event_id": "00000000-0000-4000-8000-000000000006",
+      "points": 25
+    },
+    {
+      "rule_id": "DEF-003",
+      "severity": "medium",
+      "component": "defender",
+      "event_id": "00000000-0000-4000-8000-000000000007",
+      "points": 10
+    },
+    {
+      "rule_id": "DEF-005",
+      "severity": "medium",
+      "component": "defender",
+      "event_id": "00000000-0000-4000-8000-000000000008",
+      "subject_label": "defender_tamper_off",
+      "points": 10
+    }
+  ],
+  "infection_assessment": "not_assessed"
+}

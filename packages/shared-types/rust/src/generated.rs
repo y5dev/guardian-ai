@@ -466,6 +466,134 @@ pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubjectLabel {
+    #[serde(rename = "check_failed")]
+    CheckFailed,
+    #[serde(rename = "defender_passive")]
+    DefenderPassive,
+    #[serde(rename = "defender_absent")]
+    DefenderAbsent,
+    #[serde(rename = "defender_tamper_off")]
+    DefenderTamperOff,
+}
+
+/// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfectionAssessment {
+    #[serde(rename = "not_assessed")]
+    NotAssessed,
+    #[serde(rename = "indicators_found")]
+    IndicatorsFound,
+}
+
+/// Находка движка правил и вычет баллов за неё (Security Score v0). Текста из событий (имена, пути, издатели) здесь нет: только id правила, ссылка на событие и наша метка subject.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ReportFindingRaw")]
+pub struct ReportFinding {
+    rule_id: String,
+    severity: Severity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    component: Option<Component>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_label: Option<SubjectLabel>,
+    points: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportFindingRaw {
+    rule_id: String,
+    severity: Severity,
+    #[serde(default)]
+    component: Option<Component>,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    subject_label: Option<SubjectLabel>,
+    points: u32,
+}
+
+impl TryFrom<ReportFindingRaw> for ReportFinding {
+    type Error = Error;
+
+    fn try_from(r: ReportFindingRaw) -> Result<Self, Error> {
+        let v = Self {
+            rule_id: r.rule_id,
+            severity: r.severity,
+            component: r.component,
+            event_id: r.event_id,
+            subject_label: r.subject_label,
+            points: r.points,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ReportFinding {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(rule_id: String, severity: Severity, component: Option<Component>, event_id: Option<String>, subject_label: Option<SubjectLabel>, points: u32) -> Result<Self, Error> {
+        let v = Self { rule_id, severity, component, event_id, subject_label, points };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.rule_id;
+if v.chars().count() < 1 { return Err(err("rule_id", "короче 1 символов")); }
+if v.chars().count() > 16 { return Err(err("rule_id", "длиннее 16 символов")); }
+if !check_safe_text(v) { return Err(err("rule_id", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.event_id {
+if !check_uuid(v) { return Err(err("event_id", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.points;
+if *v > 100 { return Err(err("points", "больше 100")); }
+        }
+        Ok(())
+    }
+
+    pub fn rule_id(&self) -> &str {
+        &self.rule_id
+    }
+
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub fn component(&self) -> Option<Component> {
+        self.component
+    }
+
+    pub fn event_id(&self) -> Option<&str> {
+        self.event_id.as_deref()
+    }
+
+    pub fn subject_label(&self) -> Option<SubjectLabel> {
+        self.subject_label
+    }
+
+    pub fn points(&self) -> u32 {
+        self.points
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_report_finding(s: &str) -> Result<ReportFinding, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ScanReportRaw")]
 pub struct ScanReport {
@@ -475,6 +603,10 @@ pub struct ScanReport {
     score: u32,
     status: ReportStatus,
     events: Vec<SecurityEvent>,
+    checked_components: Vec<Component>,
+    incomplete_components: Vec<Component>,
+    findings: Vec<ReportFinding>,
+    infection_assessment: InfectionAssessment,
 }
 
 #[derive(Deserialize)]
@@ -486,6 +618,10 @@ struct ScanReportRaw {
     score: u32,
     status: ReportStatus,
     events: Vec<SecurityEvent>,
+    checked_components: Vec<Component>,
+    incomplete_components: Vec<Component>,
+    findings: Vec<ReportFinding>,
+    infection_assessment: InfectionAssessment,
 }
 
 impl TryFrom<ScanReportRaw> for ScanReport {
@@ -499,6 +635,10 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             score: r.score,
             status: r.status,
             events: r.events,
+            checked_components: r.checked_components,
+            incomplete_components: r.incomplete_components,
+            findings: r.findings,
+            infection_assessment: r.infection_assessment,
         };
         v.validate()?;
         Ok(v)
@@ -507,8 +647,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, findings, infection_assessment };
         v.validate()?;
         Ok(v)
     }
@@ -530,6 +670,18 @@ if *v > 100 { return Err(err("score", "больше 100")); }
         {
             let v = &self.events;
 if v.len() > 1000 { return Err(err("events", "больше 1000 элементов")); }
+        }
+        {
+            let v = &self.checked_components;
+if v.len() > 6 { return Err(err("checked_components", "больше 6 элементов")); }
+        }
+        {
+            let v = &self.incomplete_components;
+if v.len() > 6 { return Err(err("incomplete_components", "больше 6 элементов")); }
+        }
+        {
+            let v = &self.findings;
+if v.len() > 1000 { return Err(err("findings", "больше 1000 элементов")); }
         }
         Ok(())
     }
@@ -556,6 +708,22 @@ if v.len() > 1000 { return Err(err("events", "больше 1000 элементо
 
     pub fn events(&self) -> &[SecurityEvent] {
         &self.events
+    }
+
+    pub fn checked_components(&self) -> &[Component] {
+        &self.checked_components
+    }
+
+    pub fn incomplete_components(&self) -> &[Component] {
+        &self.incomplete_components
+    }
+
+    pub fn findings(&self) -> &[ReportFinding] {
+        &self.findings
+    }
+
+    pub fn infection_assessment(&self) -> InfectionAssessment {
+        self.infection_assessment
     }
 }
 

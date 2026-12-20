@@ -21,10 +21,12 @@ if ($PurgeLogs) {
     $l = Join-Path $d 'logs'
     $top = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
     if ($top -and ($top.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$d — ссылка, очистка отменена." }
-    foreach ($dir in $l, $d) {
+    $r = Join-Path $d 'reports'
+    foreach ($dir in $l, $r, $d) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old') -Force -ErrorAction SilentlyContinue }
+        if ($dir -eq $r) { Get-ChildItem -LiteralPath $r -Force -File -Filter 'report-*.json' -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue  # непустой каталог не удалится
     }
 }
