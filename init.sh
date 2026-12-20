@@ -11,6 +11,10 @@ node --test ".claude/hooks/*.test.js" "tools/*.test.mjs"
 echo "== гейт фабрики"
 node tools/check-harness.mjs
 
+echo "== shared-types: типы актуальны, примеры схемы"
+node packages/shared-types/gen.mjs --check
+(cd packages/shared-types && npm ci --no-audit --no-fund --silent && npm test)
+
 echo "== агент (Rust): fmt, clippy, тесты"
 if command -v cargo >/dev/null 2>&1; then
   cargo fmt --all --check
