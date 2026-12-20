@@ -46,7 +46,9 @@ pub struct When {
     pub event_severity: Option<Vec<Severity>>,
     #[serde(default)]
     pub subject: SubjectCond,
-    /// Точное имя объекта; допустимо только для меток нашего кода (`SUBJECT_*` в сборщиках), не для чужих имён.
+    /// Точное имя объекта: только для констант своих сборщиков (`SUBJECT_*`), никогда для имён из данных
+    /// (программы, процессы, автозапуск) — иначе программа с именем `check_failed` или `defender_passive`
+    /// подменит смысл находки.
     pub subject_name: Option<String>,
 }
 

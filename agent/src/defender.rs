@@ -98,6 +98,14 @@ impl DefenderStatus {
                 Some(SUBJECT_PASSIVE),
             )),
             Mode::Active => {
+                // Ни антивирус, ни защита в реальном времени не определены — это не «здоров», а «не проверено».
+                if self.antivirus_enabled.is_none() && self.realtime_enabled.is_none() {
+                    found.push((
+                        EventKind::ProtectionStateChanged,
+                        Severity::Info,
+                        Some(SUBJECT_CHECK_FAILED),
+                    ));
+                }
                 if self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false) {
                     found.push((EventKind::ProtectionStateChanged, Severity::High, None));
                 }
@@ -318,8 +326,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_are_not_findings() {
-        assert!(events(Some(RawDefender::default())).is_empty());
+    fn unknown_state_is_check_failed_not_healthy() {
+        let mut n = 0u32;
+        let ev = classify(Some(RawDefender::default()))
+            .to_events(NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        // Известна хотя бы одна из двух величин — это уже проверенное состояние.
+        let r = RawDefender {
+            realtime_enabled: Some(true),
+            ..Default::default()
+        };
+        assert!(events(Some(r)).is_empty());
     }
 
     #[test]

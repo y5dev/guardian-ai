@@ -41,6 +41,8 @@ fn defender_fixtures_give_expected_findings() {
     assert_eq!(ids(Some(raw(true, "Passive", 0))), ["DEF-002"]);
     assert_eq!(ids(Some(raw(false, "SxS Passive mode", 30))), ["DEF-002"]);
     assert_eq!(ids(None), ["DEF-004"]);
+    // Active, но ни антивирус, ни защита в реальном времени не определены — «не проверено», не «здоров».
+    assert_eq!(ids(Some(RawDefender::default())), ["CHK-001"]);
 }
 
 #[test]
