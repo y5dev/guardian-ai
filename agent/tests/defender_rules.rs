@@ -39,9 +39,11 @@ fn defender_fixtures_give_expected_findings() {
     assert!(ids(Some(raw(true, "Normal", 0))).is_empty());
     assert_eq!(ids(Some(raw(false, "Normal", 0))), ["DEF-001"]);
     assert_eq!(ids(Some(raw(true, "Normal", 9))), ["DEF-003"]);
-    assert_eq!(ids(Some(raw(true, "Passive", 0))), ["DEF-002"]);
-    assert_eq!(ids(Some(raw(false, "SxS Passive mode", 30))), ["DEF-002"]);
-    assert_eq!(ids(None), ["DEF-004"]);
+    // Пассивный и отсутствующий Defender без проверки стороннего антивируса (клиентская Windows) — как выключенная
+    // защита; DEF-002/DEF-004 — только на серверной Windows без Центра безопасности (security_center_rules.rs).
+    assert_eq!(ids(Some(raw(true, "Passive", 0))), ["DEF-001"]);
+    assert_eq!(ids(Some(raw(false, "SxS Passive mode", 30))), ["DEF-001"]);
+    assert_eq!(ids(None), ["DEF-001"]);
     // Active, но ни антивирус, ни защита в реальном времени не определены — «не проверено», не «здоров».
     assert_eq!(ids(Some(RawDefender::default())), ["CHK-001"]);
     // Защита от подделки выключена — своя находка, без действия «включить защиту в реальном времени».
