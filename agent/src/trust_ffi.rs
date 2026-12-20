@@ -14,8 +14,10 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{
-    CERT_E_REVOCATION_FAILURE, CERT_E_REVOKED, CRYPT_E_REVOCATION_OFFLINE, CRYPT_E_REVOKED, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CERT_E_REVOCATION_FAILURE, CERT_E_REVOKED, CRYPT_E_FILE_ERROR, CRYPT_E_REVOCATION_OFFLINE,
+    CRYPT_E_REVOKED, CRYPT_E_SECURITY_SETTINGS, HANDLE, INVALID_HANDLE_VALUE, NTE_FAIL,
+    NTE_NO_MEMORY, NTE_PROVIDER_DLL_FAIL, NTE_PROV_DLL_NOT_FOUND, TRUST_E_ACTION_UNKNOWN,
+    TRUST_E_SYSTEM_ERROR,
 };
 use windows_sys::Win32::Security::Cryptography::Catalog::{
     CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
@@ -47,22 +49,35 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-/// HRESULT → статус и проверка отзыва. Подписи нет → `Unsigned`; ошибки Win32 (доступ, файл занят и т. п.) — «не
-/// удалось», а не «не подписан»; сертификат отозван или любая другая ошибка доверия (подмена, просрочка, ненадёжный
-/// корень) → `Invalid`. Нет данных об отзыве в локальном кэше (офлайн) — подпись в остальном действительна:
-/// `Signed` с `Revocation::Unchecked`, а не «подписан и проверен».
+/// HRESULT → статус и проверка отзыва. Подписи нет → `Unsigned`. Отказ проверки доверия или формата подписи
+/// (средства `CERT`/`SECURITY`: подмена, отзыв, просрочка, ненадёжный корень, битая подпись) → `Invalid`. Нет данных
+/// об отзыве в локальном кэше (офлайн) — подпись в остальном действительна: `Signed` с `Revocation::Unchecked`.
+/// Всё остальное — ввод-вывод, ресурсы, сбой провайдера, политика, неизвестный код — «не удалось» (`Failed`): это
+/// свойство машины в момент проверки, а не файла, и «подпись недействительна» о нём утверждать нельзя.
 fn classify(hr: i32) -> (SignatureStatus, Revocation) {
+    const NA: Revocation = Revocation::NotApplicable;
     match hr {
         0 => (SignatureStatus::Signed, Revocation::Checked),
         CRYPT_E_REVOCATION_OFFLINE | CERT_E_REVOCATION_FAILURE => {
             (SignatureStatus::Signed, Revocation::Unchecked)
         }
-        CRYPT_E_REVOKED | CERT_E_REVOKED => (SignatureStatus::Invalid, Revocation::NotApplicable),
+        CRYPT_E_REVOKED | CERT_E_REVOKED => (SignatureStatus::Invalid, NA),
         TRUST_E_NOSIGNATURE | TRUST_E_PROVIDER_UNKNOWN | TRUST_E_SUBJECT_FORM_UNKNOWN => {
-            (SignatureStatus::Unsigned, Revocation::NotApplicable)
+            (SignatureStatus::Unsigned, NA)
         }
-        h if (h as u32) >> 16 == 0x8007 => (SignatureStatus::Failed, Revocation::NotApplicable),
-        _ => (SignatureStatus::Invalid, Revocation::NotApplicable),
+        // Ошибки системы внутри средств доверия: чтение файла, память, провайдер, политика, сбой WinTrust.
+        CRYPT_E_FILE_ERROR
+        | CRYPT_E_SECURITY_SETTINGS
+        | TRUST_E_SYSTEM_ERROR
+        | TRUST_E_ACTION_UNKNOWN
+        | NTE_NO_MEMORY
+        | NTE_PROVIDER_DLL_FAIL
+        | NTE_PROV_DLL_NOT_FOUND
+        | NTE_FAIL => (SignatureStatus::Failed, NA),
+        // 0x800Bxxxx (CERT_E_*, TRUST_E_*) и 0x8009xxxx (CRYPT_E_*, TRUST_E_BAD_DIGEST, ASN.1) — отказ доверия.
+        h if matches!((h as u32) >> 16, 0x800B | 0x8009) => (SignatureStatus::Invalid, NA),
+        // 0x8007xxxx (Win32: доступ, занят, нет памяти), E_FAIL, NTSTATUS и всё неизвестное.
+        _ => (SignatureStatus::Failed, NA),
     }
 }
 
@@ -155,10 +170,96 @@ fn file_signature(file: &File, path: &[u16]) -> Verified {
     unsafe { verify(&mut data) }
 }
 
-/// Каталожная подпись (системные файлы Windows): ищем каталог по хешу файла и проверяем его.
+/// Лучший результат среди каталогов: действительная подпись хотя бы в одном каталоге — `Signed` (так же решает
+/// загрузчик Windows). Порядок: подписан и отзыв проверен, подписан без проверки отзыва, недействительна, не удалось,
+/// не подписан. Возвращает `true`, когда искать дальше незачем.
+fn keep_best(best: &mut Option<Verified>, v: Verified) -> bool {
+    fn rank(v: &Verified) -> u8 {
+        match v {
+            (SignatureStatus::Signed, Revocation::Checked, _) => 0,
+            (SignatureStatus::Signed, ..) => 1,
+            (SignatureStatus::Invalid, ..) => 2,
+            (SignatureStatus::Failed, ..) => 3,
+            (SignatureStatus::Unsigned, ..) => 4,
+        }
+    }
+    if best.as_ref().is_none_or(|b| rank(&v) < rank(b)) {
+        *best = Some(v);
+    }
+    best.as_ref().is_some_and(|b| rank(b) == 0)
+}
+
+/// Все каталоги, где есть этот хеш (их бывает несколько: у `cmd.exe` по 2–4 на алгоритм). `f` возвращает `true`, чтобы
+/// остановиться. Каждый контекст освобождается: предыдущий Windows забирает сама (обнуляет `*phPrevCatInfo` и
+/// переиспользует его); если не забрала — освобождаем мы; на чём остановились — освобождаем мы.
+fn for_each_catalog(admin: isize, hash: &[u8], mut f: impl FnMut(isize) -> bool) {
+    let mut cat: isize = 0;
+    loop {
+        let mut prev = cat;
+        // SAFETY: хеш и его длина валидны; `prev` — 0 или контекст, полученный от предыдущего вызова.
+        let next = unsafe {
+            CryptCATAdminEnumCatalogFromHash(admin, hash.as_ptr(), hash.len() as u32, 0, &mut prev)
+        };
+        if prev != 0 && prev != next {
+            // SAFETY: функция не забрала предыдущий контекст — он наш и больше не используется.
+            unsafe { CryptCATAdminReleaseCatalogContext(admin, prev, 0) };
+        }
+        cat = next;
+        if cat == 0 || f(cat) {
+            break;
+        }
+    }
+    if cat != 0 {
+        // SAFETY: контекст получен от Enum и не освобождён.
+        unsafe { CryptCATAdminReleaseCatalogContext(admin, cat, 0) };
+    }
+}
+
+/// Проверка файла по одному каталогу.
+fn catalog_member(admin: isize, cat: isize, file: HANDLE, path: &[u16], hash: &[u8]) -> Verified {
+    let mut ci = CATALOG_INFO {
+        cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
+        wszCatalogFile: [0; 260],
+    };
+    // SAFETY: `ci` инициализирован, `cat` — действующий контекст каталога.
+    if unsafe { CryptCATCatalogInfoFromContext(cat, &mut ci, 0) } == 0 {
+        return (SignatureStatus::Failed, Revocation::NotApplicable, None);
+    }
+    let tag: Vec<u16> = hash
+        .iter()
+        .flat_map(|b| format!("{b:02X}").encode_utf16().collect::<Vec<_>>())
+        .chain(Some(0))
+        .collect();
+    let mut calc = hash.to_vec();
+    let mut cinfo = WINTRUST_CATALOG_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
+        dwCatalogVersion: 0,
+        pcwszCatalogFilePath: ci.wszCatalogFile.as_ptr(),
+        pcwszMemberTag: tag.as_ptr(),
+        pcwszMemberFilePath: path.as_ptr(),
+        hMemberFile: file,
+        pbCalculatedFileHash: calc.as_mut_ptr(),
+        cbCalculatedFileHash: calc.len() as u32,
+        pcCatalogContext: null_mut(),
+        hCatAdmin: admin,
+    };
+    let mut data = WINTRUST_DATA {
+        dwUnionChoice: WTD_CHOICE_CATALOG,
+        Anonymous: WINTRUST_DATA_0 {
+            pCatalog: &mut cinfo,
+        },
+        ..Default::default()
+    };
+    // SAFETY: все указатели в `cinfo` (`ci`, `tag`, `path`, `calc`) живы до конца вызова.
+    unsafe { verify(&mut data) }
+}
+
+/// Каталожная подпись (системные файлы Windows): ищем все каталоги с хешем файла и проверяем каждый до первого
+/// полностью действительного.
 fn catalog_signature(file: &File, path: &[u16]) -> Verified {
     let h: HANDLE = file.as_raw_handle();
     let sha256: Vec<u16> = "SHA256\0".encode_utf16().collect();
+    let mut best = None;
     // Сначала SHA-256, затем алгоритм по умолчанию (SHA-1): старые каталоги подписаны им.
     for alg in [sha256.as_ptr(), null()] {
         let mut admin: isize = 0;
@@ -172,57 +273,21 @@ fn catalog_signature(file: &File, path: &[u16]) -> Verified {
         let ok = unsafe {
             CryptCATAdminCalcHashFromFileHandle2(admin, h, &mut hash_len, hash.as_mut_ptr(), 0)
         };
-        let mut result = None;
-        if ok != 0 {
-            // SAFETY: хеш посчитан выше; предыдущий каталог — null (первый).
-            let cat = unsafe {
-                CryptCATAdminEnumCatalogFromHash(admin, hash.as_ptr(), hash_len, 0, null_mut())
-            };
-            if cat != 0 {
-                let mut ci = CATALOG_INFO {
-                    cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
-                    wszCatalogFile: [0; 260],
-                };
-                // SAFETY: `ci` инициализирован, `cat` получен выше.
-                if unsafe { CryptCATCatalogInfoFromContext(cat, &mut ci, 0) } != 0 {
-                    let tag: Vec<u16> = hash[..hash_len as usize]
-                        .iter()
-                        .flat_map(|b| format!("{b:02X}").encode_utf16().collect::<Vec<_>>())
-                        .chain(Some(0))
-                        .collect();
-                    let mut cinfo = WINTRUST_CATALOG_INFO {
-                        cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
-                        dwCatalogVersion: 0,
-                        pcwszCatalogFilePath: ci.wszCatalogFile.as_ptr(),
-                        pcwszMemberTag: tag.as_ptr(),
-                        pcwszMemberFilePath: path.as_ptr(),
-                        hMemberFile: h,
-                        pbCalculatedFileHash: hash.as_mut_ptr(),
-                        cbCalculatedFileHash: hash_len,
-                        pcCatalogContext: null_mut(),
-                        hCatAdmin: admin,
-                    };
-                    let mut data = WINTRUST_DATA {
-                        dwUnionChoice: WTD_CHOICE_CATALOG,
-                        Anonymous: WINTRUST_DATA_0 {
-                            pCatalog: &mut cinfo,
-                        },
-                        ..Default::default()
-                    };
-                    // SAFETY: все указатели в `cinfo` живы до конца вызова.
-                    result = Some(unsafe { verify(&mut data) });
-                }
-                // SAFETY: `cat` получен от Enum и не освобождён.
-                unsafe { CryptCATAdminReleaseCatalogContext(admin, cat, 0) };
-            }
+        let mut done = false;
+        if ok != 0 && hash_len as usize <= hash.len() {
+            let hash = &hash[..hash_len as usize];
+            for_each_catalog(admin, hash, |cat| {
+                done = keep_best(&mut best, catalog_member(admin, cat, h, path, hash));
+                done
+            });
         }
-        // SAFETY: `admin` получен от AcquireContext2.
+        // SAFETY: `admin` получен от AcquireContext2; контексты каталогов уже освобождены.
         unsafe { CryptCATAdminReleaseContext(admin, 0) };
-        if let Some(r) = result {
-            return r;
+        if done {
+            break;
         }
     }
-    (SignatureStatus::Unsigned, Revocation::NotApplicable, None)
+    best.unwrap_or((SignatureStatus::Unsigned, Revocation::NotApplicable, None))
 }
 
 /// Проверка подписи по уже открытому файлу (тот же дескриптор, что и для хеша: без гонки «проверили одно — хешировали другое»).
@@ -304,7 +369,7 @@ pub fn cancel_io<T>(thread: &JoinHandle<T>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -313,6 +378,24 @@ mod tests {
         use SignatureStatus::*;
         let cases = [
             (0, (Signed, Checked)),
+            (CRYPT_E_FILE_ERROR, (Failed, NotApplicable)),
+            (CRYPT_E_SECURITY_SETTINGS, (Failed, NotApplicable)),
+            (TRUST_E_SYSTEM_ERROR, (Failed, NotApplicable)),
+            (TRUST_E_ACTION_UNKNOWN, (Failed, NotApplicable)),
+            (NTE_NO_MEMORY, (Failed, NotApplicable)),
+            (NTE_PROVIDER_DLL_FAIL, (Failed, NotApplicable)),
+            (NTE_PROV_DLL_NOT_FOUND, (Failed, NotApplicable)),
+            (NTE_FAIL, (Failed, NotApplicable)),
+            (0x8007000E_u32 as i32, (Failed, NotApplicable)), // E_OUTOFMEMORY
+            (0x80070020_u32 as i32, (Failed, NotApplicable)), // ERROR_SHARING_VIOLATION
+            (0x800703E3_u32 as i32, (Failed, NotApplicable)), // ERROR_OPERATION_ABORTED (CancelSynchronousIo)
+            (0x80004005_u32 as i32, (Failed, NotApplicable)), // E_FAIL
+            (0x8000FFFF_u32 as i32, (Failed, NotApplicable)), // E_UNEXPECTED
+            (0xC000009A_u32 as i32, (Failed, NotApplicable)), // STATUS_INSUFFICIENT_RESOURCES
+            (0x800B0101_u32 as i32, (Invalid, NotApplicable)), // CERT_E_EXPIRED
+            (0x800B0111_u32 as i32, (Invalid, NotApplicable)), // TRUST_E_EXPLICIT_DISTRUST
+            (0x80096004_u32 as i32, (Invalid, NotApplicable)), // TRUST_E_CERT_SIGNATURE
+            (0x80093100_u32 as i32, (Invalid, NotApplicable)), // CRYPT_E_ASN1_ERROR (битая подпись)
             (CRYPT_E_REVOKED, (Invalid, NotApplicable)),
             (CERT_E_REVOKED, (Invalid, NotApplicable)),
             (CRYPT_E_REVOCATION_OFFLINE, (Signed, Unchecked)),
@@ -325,6 +408,7 @@ mod tests {
         for (hr, want) in cases {
             assert_eq!(classify(hr), want, "{:#x}", hr as u32);
         }
+        assert_eq!(CRYPT_E_FILE_ERROR as u32, 0x80092003);
         assert_eq!(CRYPT_E_REVOKED as u32, 0x80092010);
         assert_eq!(CRYPT_E_REVOCATION_OFFLINE as u32, 0x80092013);
         assert_eq!(CERT_E_REVOCATION_FAILURE as u32, 0x800B010E);
@@ -342,5 +426,94 @@ mod tests {
             std::os::windows::io::OwnedHandle::from(r)
         )));
         assert!(!fixed_drive(Path::new("relative")));
+    }
+
+    #[test]
+    fn best_of_all_catalogs() {
+        use Revocation::*;
+        use SignatureStatus::*;
+        let v = |s, r| (s, r, None);
+        // Первый каталог — недействительная подпись, второй — без проверки отзыва, третий — действительная: ищем дальше
+        // первого и останавливаемся на полностью действительной.
+        let seq = [
+            v(Invalid, NotApplicable),
+            v(Signed, Unchecked),
+            v(Signed, Checked),
+            v(Invalid, NotApplicable),
+        ];
+        let mut best = None;
+        let used = seq
+            .into_iter()
+            .take_while(|x| !keep_best(&mut best, x.clone()))
+            .count();
+        assert_eq!(used, 2, "остановились на третьем каталоге");
+        assert_eq!(best, Some(v(Signed, Checked)));
+        let mut best = None;
+        for x in [
+            v(Failed, NotApplicable),
+            v(Invalid, NotApplicable),
+            v(Unsigned, NotApplicable),
+        ] {
+            assert!(!keep_best(&mut best, x));
+        }
+        assert_eq!(best, Some(v(Invalid, NotApplicable)));
+    }
+
+    /// Настоящий перебор: у системного файла все каталоги перебираются до конца без зависания и падения
+    /// (контексты освобождаются; на остановке — тоже).
+    #[test]
+    fn enumerates_all_catalogs() {
+        let f = File::open(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\cmd.exe"),
+        )
+        .unwrap();
+        let mut admin: isize = 0;
+        // SAFETY: тест; контекст освобождается ниже.
+        assert_ne!(
+            unsafe { CryptCATAdminAcquireContext2(&mut admin, null(), null(), null(), 0) },
+            0
+        );
+        let mut hash = [0u8; 64];
+        let mut n = hash.len() as u32;
+        // SAFETY: буфер и длина валидны.
+        assert_ne!(
+            unsafe {
+                CryptCATAdminCalcHashFromFileHandle2(
+                    admin,
+                    f.as_raw_handle(),
+                    &mut n,
+                    hash.as_mut_ptr(),
+                    0,
+                )
+            },
+            0
+        );
+        let mut all = Vec::new();
+        for_each_catalog(admin, &hash[..n as usize], |c| {
+            all.push(c);
+            false
+        });
+        assert!(!all.is_empty() && all.len() < 1000, "{}", all.len());
+        let mut first = 0;
+        for_each_catalog(admin, &hash[..n as usize], |_| {
+            first += 1;
+            true
+        });
+        assert_eq!(first, 1, "остановка на первом");
+        // SAFETY: контекст получен выше.
+        unsafe { CryptCATAdminReleaseContext(admin, 0) };
+    }
+
+    /// Атрибуты файла (только для тестов signature.rs: облачная заглушка без OneDrive).
+    pub fn set_attributes(path: &Path, attrs: u32) {
+        let w = wide(path.as_os_str());
+        // SAFETY: строка с завершающим нулём живёт до конца вызова.
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(w.as_ptr(), attrs)
+            },
+            0
+        );
     }
 }
