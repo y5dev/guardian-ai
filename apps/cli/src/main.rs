@@ -199,7 +199,7 @@ fn problems(r: &ScanReport, engine: &Engine) -> Vec<Problem> {
                 ),
                 (None, _) => (format!("Находка {}", safe(f.rule_id())), "Подробности — в JSON-отчёте.".into()),
             };
-            // Имя объекта — данные из системы; нашу метку (`check_failed` и т. п.) за объект не выдаём.
+            // Имя объекта — данные из системы; нашу метку subject (`defender_passive` и т. п.) за объект не выдаём. «Не удалось проверить» — не метка, а вид события `EventKind::CheckFailed`.
             let object = ev
                 .filter(|_| f.subject_label().is_none())
                 .and_then(|e| e.subject())
