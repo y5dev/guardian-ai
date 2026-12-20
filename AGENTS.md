@@ -41,15 +41,17 @@
 
 ## Задачи и статусы (GitHub Issues + Project)
 
-Источник правды — **GitHub Issues** репо `y5dev/guardian-ai` и **Project** «Guardian AI» владельца `y5dev`.
-Project и issues заводит PM; после создания он дописывает сюда номер Project и ID полей (таблица ниже).
+Источник правды — **GitHub Issues** репо `y5dev/guardian-ai` и **Project 3** «Guardian AI»
+(https://github.com/users/y5dev/projects/3). Issues и поля Project ведёт PM.
 
 - **Тикет = issue** с заголовком `T-NNNN: <заголовок>`, ровно одной меткой `area:*`, родителем-эпиком (sub-issue
   эпика с меткой `epic`, заголовок «Эпик: …») и связями «blocked by». Новый тикет — `.github/ISSUE_TEMPLATE/ticket.md`;
   номер — следующий после максимального (`gh issue list --repo y5dev/guardian-ai --state all --search "T- in:title"`).
+  Заведены T-0001…T-0059 (issues #6–#64), эпики #2–#5; следующий номер — **T-0060**.
 - **Метки:** `area:core` (сбор состояния системы, профиль безопасности), `area:ai` (объяснения и рекомендации),
   `area:ui` (интерфейс, уведомления), `area:infra` (сборка, CI, установка, обновления), `area:docs`,
-  `area:marketing`; плюс `epic`, `security` (трогает права, приватность или изменения системы).
+  `area:marketing`; плюс `epic`, `security` (трогает права, приватность или изменения системы) и приоритет
+  `P0` (критический путь текущей цели) / `P1` (следом).
 - **Поля Project:**
   - Status: Backlog → Ready → In progress → In review → Done; Blocked — нужен человек или внешний блокер.
   - Model: **Opus** — сбор данных и приватность, права и повышение привилегий, изменения настроек системы,
@@ -59,19 +61,22 @@ Project и issues заводит PM; после создания он допис
 - **Статусы:** взял → **In progress**; открыл PR → **In review**; слияние PR → **Done** (встроенное правило доски).
   Нужен человек → **Blocked** + комментарий «почему». Не начинать issue с незакрытыми «blocked by».
   WIP: In progress ≤ 2, In review ≤ 5.
-- **Смена статуса:** `ITEM` — id элемента (`gh project item-list <P> --owner y5dev --format json`, искать по
-  `content.number`); ID поля и опций — `gh project field-list <P> --owner y5dev --format json`.
+- **Смена статуса** (ID реальные; `ITEM` — id элемента проекта: `gh project item-list 3 --owner y5dev --format json`,
+  искать по `content.number`):
 
   ```
-  gh project item-edit --project-id <PROJECT_ID> --id ITEM --field-id <STATUS_FIELD_ID> --single-select-option-id <OPTION_ID>
+  gh project item-edit --project-id PVT_kwHOCHQDr84BwipS --id ITEM --field-id PVTSSF_lAHOCHQDr84BwipSzhuee7g --single-select-option-id <ID>
   ```
 
-  | Что | ID |
-  |---|---|
-  | Project `<P>` / `PROJECT_ID` | заполнит PM |
-  | Status: Backlog / Ready / In progress / In review / Blocked / Done | заполнит PM |
-  | Model: Sonnet / Opus | заполнит PM |
-  | Sprint (`--iteration-id`) | заполнит PM |
+  | Status | `<ID>` | | Status | `<ID>` |
+  |---|---|---|---|---|
+  | Backlog | `07678c9b` | | In review | `2d253296` |
+  | Ready | `c825a562` | | Blocked | `6d6300a8` |
+  | In progress | `52616a91` | | Done | `9326896e` |
+
+  Model: поле `PVTSSF_lAHOCHQDr84BwipSzhuee-4` — Sonnet `92739bc7`, Opus `3295d36a`.
+  Sprint: поле `PVTIF_lAHOCHQDr84BwipSzhuee-8` — `--iteration-id`, итерации 7 дней с 2026-12-21: Спринт 1 `e60630e6`
+  (остальные: `gh api graphql -f query='{node(id:"PVTIF_lAHOCHQDr84BwipSzhuee-8"){... on ProjectV2IterationField{configuration{iterations{id title startDate}}}}}'`).
 
 - **Связи через REST** (нужен `id` issue: `gh api repos/y5dev/guardian-ai/issues/N --jq .id`): sub-issue —
   `POST repos/y5dev/guardian-ai/issues/{epic}/sub_issues` с `sub_issue_id`; blocked by —

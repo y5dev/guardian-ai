@@ -4,10 +4,10 @@ description: Показать доску (Project: счётчики по ста�
 category: Autonomous Loop
 ---
 
-Показать состояние доски Project «Guardian AI» (номер — AGENTS.md, «Задачи и статусы»).
+Показать состояние доски Project 3 «Guardian AI» (https://github.com/users/y5dev/projects/3).
 
 **Steps**
-1. `gh project item-list <P> --owner y5dev --limit 200 --format json` — сгруппировать по Status.
+1. `gh project item-list 3 --owner y5dev --limit 200 --format json` — сгруппировать по Status.
 2. Для In progress и In review — номер, заголовок, area, PR (`gh pr list --repo y5dev/guardian-ai --search "T-NNNN"`),
    статус CI и есть ли вердикт ревьюера безопасности.
 3. Таблица: Status | Кол-во | Issues. Blocked подсветить как «требует внимания человека».

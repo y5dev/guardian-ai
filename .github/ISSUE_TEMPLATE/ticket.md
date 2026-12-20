@@ -6,8 +6,9 @@ labels: ['area:core']
 ---
 <!-- Метка area:* — ровно одна: core | ai | ui | infra | docs | marketing. Замени area:core выше.
      Трогает права, приватность или изменения системы — добавь метку security (Model: Opus).
+     Приоритет — метка P0 (критический путь текущей цели) или P1.
      Эпик и «blocked by» — через sub-issue / Relationships (AGENTS.md, «Задачи и статусы»).
-     После создания добавь в Project и выставь Status, Model, Sprint.
+     После создания добавь в Project 3 и выставь Status, Model, Sprint (ID — AGENTS.md).
      Репо публичный: своими словами, без цитат из локальной doc/ и без секретов. -->
 
 ## Контекст
