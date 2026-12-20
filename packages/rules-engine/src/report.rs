@@ -362,8 +362,8 @@ mod tests {
             &Engine::builtin(),
             vec![ev(
                 1,
-                "update_missing",
-                "windows_update",
+                "protection_state_changed",
+                "smartscreen",
                 "info",
                 Some("check_failed"),
             )],
@@ -371,9 +371,11 @@ mod tests {
                 Component::Defender,
                 Component::Firewall,
                 Component::WindowsUpdate,
+                Component::Autostart,
+                Component::Smartscreen,
             ],
         );
-        assert!(!r.checked_components().contains(&Component::WindowsUpdate));
+        assert!(!r.checked_components().contains(&Component::Smartscreen));
         let f = &r.findings()[0];
         assert_eq!((f.rule_id(), f.points()), (RULE_NOT_CHECKED, 10));
         assert_eq!(f.event_id(), Some("00000000-0000-4000-8000-000000000001"));
