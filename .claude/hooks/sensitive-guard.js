@@ -236,7 +236,7 @@ const checkedPaths =
 // 1. Чувствительные пути (любой инструмент: чтение, запись, команды, поиск).
 //    Шаблоны .env.example / .env.test.example / .env.sample / .dev.vars.example — не секреты.
 const denyRe =
-  /(^|[^A-Za-z0-9._-])(\.env(?![A-Za-z0-9._-]*\.(?:example|sample)(?![A-Za-z0-9._-]))[A-Za-z0-9._-]*|\.dev\.vars(?!\.example(?![A-Za-z0-9._-]))|secrets\/|[A-Za-z0-9._-]*\.(?:pfx|p12|pem|snk)(?![A-Za-z0-9._-]))/;
+  /(^|[^A-Za-z0-9._-])(\.env(?![A-Za-z0-9._-]*\.(?:example|sample)(?![A-Za-z0-9._-]))[A-Za-z0-9._-]*|\.dev\.vars(?!\.example(?![A-Za-z0-9._-]))|secrets\/|[A-Za-z0-9._-]*\.(?:pfx|p12|pem|snk)(?![A-Za-z0-9._-]))/i; // i: файловая система Windows регистронезависима
 if (denyRe.test(checkedPaths)) {
   deny(
     'Blocked by sensitive-file guard. AGENTS.md forbids touching .env*, .dev.vars, secrets/, ' +
@@ -245,7 +245,7 @@ if (denyRe.test(checkedPaths)) {
 }
 
 // 1b. doc/ — локальная стратегия владельца: читать можно, писать и цитировать в публичный репо — нет.
-if ((tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') && /(^|\/)doc\//.test(normalized)) {
+if ((tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') && /(^|\/)doc\//i.test(normalized)) {
   deny('Запись в doc/ запрещена: это локальная стратегия владельца, её правит человек. Документация репо — docs/.');
 }
 
@@ -273,7 +273,7 @@ if (isShell) {
     deny('git push --all/--mirror запрещён (пушит main/master). Только именованные feature-ветки.');
   }
   // 2c. doc/ не попадает в git ни в каком виде: git add -f / --force мимо .gitignore.
-  if (/git\b[^\n]*\badd\b[^\n]*(?:\s-f\b|\s-[A-Za-z]*f[A-Za-z]*\b|--force\b)[^\n]*(?:^|[\s/])doc(?:\/|\s|$)/.test(cmd)) {
+  if (/git\b[^\n]*\badd\b[^\n]*(?:\s-f\b|\s-[A-Za-z]*f[A-Za-z]*\b|--force\b)[^\n]*(?:^|[\s/])doc(?:\/|\s|$)/i.test(cmd)) {
     deny('doc/ — локальная стратегия, коммитить её нельзя (в .gitignore). Не добавляй doc/ через git add -f.');
   }
   // 2d. Мерж PR в обход проверок.

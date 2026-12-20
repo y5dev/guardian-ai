@@ -17,5 +17,5 @@ test('rejects passing without evidence, two in_progress, broken depends_on', () 
 test('repo: doc/ must be ignored and untracked, secrets untracked', () => {
   assert.deepStrictEqual(checkRepo('doc/\r\n', ['README.md', '.env.example', 'docs/x.md']), []);
   assert.strictEqual(checkRepo('node_modules/\n', []).length, 1);
-  assert.strictEqual(checkRepo('doc/\n', ['doc/plan.md', '.env', 'app/.env.local', 'certs/sign.pfx', 'secrets/k']).length, 5);
+  assert.strictEqual(checkRepo('doc/\n', ['doc/plan.md', '.env', 'app/.env.local', 'certs/sign.pfx', 'secrets/k', 'api/.dev.vars', 'Doc/x', 'KEY.PEM']).length, 8);
 });

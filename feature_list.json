@@ -9,9 +9,9 @@
       "behavior": "bash init.sh завершается с кодом 0: тесты хука sensitive-guard зелёные, feature_list.json валиден, doc/ игнорируется и не попадает в git, в git нет секретов и ключей. Тот же гейт запускает CI на каждом PR.",
       "verification": ["bash init.sh", "CI workflow CI на PR — зелёный"],
       "depends_on": [],
-      "status": "in_progress",
-      "evidence": "",
-      "notes": "Вводится PR с фабрикой агентов; evidence дописывается после зелёного CI."
+      "status": "passing",
+      "evidence": "2026-12-20 @ebdcb5c: bash init.sh — 121 тест pass, check-harness OK; CI на PR #1 — check pass (14 с).",
+      "notes": "Введено PR #1 (фабрика агентов)."
     },
     {
       "id": "F002",

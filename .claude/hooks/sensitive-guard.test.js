@@ -243,12 +243,13 @@ test('allows gh pr create --base main (develop пока нет)', () => {
   assert.strictEqual(verdict('Bash', { command: 'gh pr create --base main --title x --body-file b.md' }), null);
 });
 test('blocks signing keys and secrets/', () => {
-  for (const f of ['certs/codesign.pfx', 'key.pem', 'build/app.snk', 'secrets/token.txt'])
+  for (const f of ['.ENV', 'App/.Env.Local', 'SECRETS/x', 'certs/codesign.PFX', 'certs/codesign.pfx', 'key.pem', 'build/app.snk', 'secrets/token.txt'])
     assert.strictEqual(verdict('Read', { file_path: f }), 'deny', f);
 });
 test('allows Read of doc/ (стратегия читается), blocks Write into doc/', () => {
   assert.strictEqual(run({ tool_name: 'Read', tool_input: { file_path: 'doc/strategy.md' } }), null);
   assert.strictEqual(verdict('Write', { file_path: 'doc/x.md', content: 'x' }), 'deny');
+  assert.strictEqual(verdict('Write', { file_path: 'Doc/x.md', content: 'x' }), 'deny');
 });
 for (const command of ['git add -f doc/', 'git add --force doc/plan.md', 'git add -Af doc', 'gh pr merge 3 --squash --admin']) {
   test(`blocks: ${command}`, () => assert.strictEqual(verdict('Bash', { command }), 'deny'));

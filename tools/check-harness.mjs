@@ -40,7 +40,8 @@ export function checkFeatures(list) {
   return out;
 }
 
-const SECRET = /(^|\/)(\.env(?!\.example$)[^/]*|secrets\/.*|[^/]*\.(pfx|p12|pem|snk))$/;
+// Тот же список, что в .claude/hooks/sensitive-guard.js (denyRe); регистронезависимо — Windows.
+const SECRET = /(^|\/)(\.env(?!\.example$)[^/]*|\.dev\.vars(?!\.example$)[^/]*|secrets\/.*|[^/]*\.(pfx|p12|pem|snk))$/i;
 
 export function checkRepo(gitignore, tracked) {
   const out = [];
@@ -48,7 +49,7 @@ export function checkRepo(gitignore, tracked) {
     out.push(err('doc/ нет в .gitignore', 'doc/ — локальная стратегия, репо публичный', 'добавь строку doc/ в .gitignore'));
   }
   for (const f of tracked) {
-    if (/^doc\//.test(f)) out.push(err(`${f} в git`, 'doc/ нельзя публиковать', `git rm --cached -r doc/ и проверь историю`));
+    if (/^doc\//i.test(f)) out.push(err(`${f} в git`, 'doc/ нельзя публиковать', `git rm --cached -r doc/ и проверь историю`));
     else if (SECRET.test(f)) out.push(err(`${f} в git`, 'секреты и ключи не хранятся в репо', `git rm --cached "${f}", ротируй секрет`));
   }
   return out;
