@@ -2,6 +2,7 @@
 //! (ToolHelp-снимок + `QueryFullProcessImageNameW` с правом `PROCESS_QUERY_LIMITED_INFORMATION`): без повышения
 //! привилегий, без внедрения в процессы, без чтения их памяти, без завершения. Командные строки и окружение
 //! процессов не собираются. Имена и пути — недоверенные строки: проходят `Subject::new` (проверка схемы T-0004).
+// data-inventory: DI-016 (docs/DATA_INVENTORY.md)
 
 use guardian_shared_types::Subject;
 
