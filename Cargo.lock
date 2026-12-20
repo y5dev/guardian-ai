@@ -162,6 +162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guardian-cli"
+version = "0.0.0"
+dependencies = [
+ "guardian-agent",
+ "guardian-rules-engine",
+ "guardian-shared-types",
+]
+
+[[package]]
 name = "guardian-ipc"
 version = "0.0.0"
 dependencies = [
