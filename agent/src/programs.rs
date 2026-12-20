@@ -1,17 +1,22 @@
 //! Сборщик: установленные программы из реестра деинсталляции (имя, издатель, версия). Только чтение реестра
 //! (`RegOpenKeyExW` с `KEY_READ`) без повышения прав и без запуска чужих программ. Источники: HKLM (64-битный и
-//! WOW6432Node-вид) и HKCU того пользователя, под которым идёт чтение. `UninstallString`, `InstallLocation` и
+//! WOW6432Node-вид). HKCU не читается: под службой это куст самой службы (см. `USER_SOURCE_COLLECTED`). `UninstallString`, `InstallLocation` и
 //! прочие значения не читаются и не сохраняются; пути не собираются (до нормализатора T-0062, #78).
 //! Всё прочитанное — недоверенный ввод установщика: ограничение длины и проверка `SafeText` схемы
 //! (`InstalledProgram::new`). Имя программы никогда не используется как subject правил. Ничего не пишется в журналы.
 //! Библиотека не подключена к хранилищу, IPC и модели (по условию ревью — только после T-0062).
 // data-inventory: DI-006 (docs/DATA_INVENTORY.md)
 
-use guardian_shared_types::InstalledProgram;
+use guardian_shared_types::{HiddenReason, InstalledProgram, ProgramSource};
 
 const MAX_NAME_CHARS: usize = 256;
 const MAX_PUBLISHER_CHARS: usize = 256;
 const MAX_VERSION_CHARS: usize = 64;
+
+/// Раздел пользователя (HKCU / HKU\<SID>) сборщиком **не читается** (DI-005, DI-006): под `LocalService` HKCU — это
+/// куст самой службы, а не пользователя, и он не засчитывается как прочитанный источник. Чтение HKU\<SID>
+/// интерактивных пользователей из ProfileList требует прав, которых у службы нет, — решение за владельцем.
+pub const USER_SOURCE_COLLECTED: bool = false;
 
 /// Сырая запись раздела Uninstall (недоверенная).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,6 +29,30 @@ pub struct RawProgram {
     pub system_component: bool,
     pub has_parent: bool,
     pub release_type: Option<String>,
+    pub source: Option<ProgramSource>,
+}
+
+/// Какой из обязательных источников не прочитан целиком.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingSource {
+    /// HKLM, 64-битный вид.
+    Hklm64,
+    /// HKLM, WOW6432Node (32-битный вид).
+    Hklm32,
+}
+
+/// Результат сборки: список и явный признак неполноты (неполный результат не выдаётся за «всё прочитано»).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inventory {
+    pub programs: Vec<InstalledProgram>,
+    /// Пусто — оба вида HKLM прочитаны. Раздел пользователя сюда не входит: см. [`USER_SOURCE_COLLECTED`].
+    pub missing: Vec<MissingSource>,
+}
+
+impl Inventory {
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty()
+    }
 }
 
 /// «KB» + не менее 6 цифр без учёта регистра в любом месте строки.
@@ -34,34 +63,48 @@ fn has_kb(s: &str) -> bool {
     })
 }
 
-fn is_service_entry(r: &RawProgram, name: &str) -> bool {
-    r.system_component
-        || r.has_parent
-        || r.key_name
-            .get(..2)
-            .is_some_and(|p| p.eq_ignore_ascii_case("KB"))
-            && has_kb(&r.key_name)
-        || has_kb(name)
-        || r.release_type.as_deref().is_some_and(|t| {
-            ["Update", "Security Update", "Hotfix", "Update Rollup"]
-                .iter()
-                .any(|x| t.trim().eq_ignore_ascii_case(x))
-        })
+/// Причина скрытия. KB определяется только по имени подраздела и `ReleaseType` (не по `DisplayName`).
+fn hidden_reason(r: &RawProgram) -> Option<HiddenReason> {
+    if r.system_component {
+        Some(HiddenReason::SystemComponent)
+    } else if r.has_parent {
+        Some(HiddenReason::ChildEntry)
+    } else if r
+        .key_name
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("KB"))
+        && has_kb(&r.key_name)
+    {
+        Some(HiddenReason::KbUpdate)
+    } else if r.release_type.as_deref().is_some_and(|t| {
+        ["Update", "Security Update", "Hotfix", "Update Rollup"]
+            .iter()
+            .any(|x| t.trim().eq_ignore_ascii_case(x))
+    }) {
+        Some(HiddenReason::ReleaseTypeUpdate)
+    } else {
+        None
+    }
 }
 
 fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// Фильтрует служебные записи, проверяет схему, сводит дубликаты (32/64, HKLM/HKCU) по имени и версии без учёта
-/// регистра; результат отсортирован. Запись с недопустимым именем отбрасывается, недопустимые издатель/версия — `None`.
+/// Проверяет схему и сводит 32/64-битные виды одного корня. Служебные записи не отбрасываются, а помечаются
+/// `hidden` с причиной. Ключ свёртки — источник, издатель, имя и версия (без учёта регистра); результат
+/// отсортирован. Запись без имени или с недопустимым именем отбрасывается, недопустимые издатель/версия — `None`.
+/// Запись без источника (`source: None`) отбрасывается.
 pub fn normalize(raw: Vec<RawProgram>) -> Vec<InstalledProgram> {
     let mut out: Vec<InstalledProgram> = Vec::new();
     for r in &raw {
-        let Some(name) = r.display_name.as_deref().map(|n| clip(n, MAX_NAME_CHARS)) else {
+        let (Some(source), Some(name)) = (
+            r.source,
+            r.display_name.as_deref().map(|n| clip(n, MAX_NAME_CHARS)),
+        ) else {
             continue;
         };
-        if name.is_empty() || is_service_entry(r, &name) {
+        if name.is_empty() {
             continue;
         }
         let opt =
@@ -70,35 +113,53 @@ pub fn normalize(raw: Vec<RawProgram>) -> Vec<InstalledProgram> {
             opt(&r.publisher, MAX_PUBLISHER_CHARS),
             opt(&r.version, MAX_VERSION_CHARS),
         );
+        let hidden = hidden_reason(r);
         // Издатель или версия не прошли проверку — остаётся имя; не прошло имя — запись отброшена.
-        let p = InstalledProgram::new(name.clone(), publisher, version)
-            .or_else(|_| InstalledProgram::new(name, None, None));
+        let p = InstalledProgram::new(name.clone(), publisher, source, hidden, version)
+            .or_else(|_| InstalledProgram::new(name, None, source, hidden, None));
         if let Ok(p) = p {
             push(&mut out, p);
         }
     }
-    out.sort_by_cached_key(|p| {
-        (
-            p.name().to_lowercase(),
-            p.version().unwrap_or("").to_lowercase(),
-        )
-    });
+    out.sort_by_cached_key(key);
     out
 }
 
+fn key(x: &InstalledProgram) -> (u8, String, String, String) {
+    (
+        x.source() as u8,
+        x.publisher().unwrap_or("").to_lowercase(),
+        x.name().to_lowercase(),
+        x.version().unwrap_or("").to_lowercase(),
+    )
+}
+
 fn push(out: &mut Vec<InstalledProgram>, p: InstalledProgram) {
-    let key = |x: &InstalledProgram| {
-        (
-            x.name().to_lowercase(),
-            x.version().unwrap_or("").to_lowercase(),
-        )
-    };
     match out.iter_mut().find(|x| key(x) == key(&p)) {
-        // Дубликат: добавляем издателя, если у первой записи его не было.
-        Some(x) if x.publisher().is_none() && p.publisher().is_some() => *x = p,
+        // Дубликат: видимая запись важнее скрытой (лучше показать лишнее, чем спрятать программу).
+        Some(x) if x.hidden().is_some() && p.hidden().is_none() => *x = p,
         Some(_) => {}
         None => out.push(p),
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Собирает итог: оба вида HKLM не открылись — ошибка; один не прочитан целиком — результат помечен неполным.
+fn build(raw: Vec<RawProgram>, hklm64_ok: bool, hklm32_ok: bool) -> std::io::Result<Inventory> {
+    if !hklm64_ok && !hklm32_ok {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    let missing = [
+        (hklm64_ok, MissingSource::Hklm64),
+        (hklm32_ok, MissingSource::Hklm32),
+    ]
+    .into_iter()
+    .filter_map(|(ok, m)| (!ok).then_some(m))
+    .collect();
+    Ok(Inventory {
+        programs: normalize(raw),
+        missing,
+    })
 }
 
 #[cfg(windows)]
@@ -111,9 +172,8 @@ mod win {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
-        REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
     };
 
     const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -184,7 +244,7 @@ mod win {
         rc == ERROR_SUCCESS && ty == REG_DWORD && v == 1
     }
 
-    fn read_entry(root: HKEY, view: u32, sub: &str) -> Option<RawProgram> {
+    fn read_entry(root: HKEY, view: u32, source: ProgramSource, sub: &str) -> Option<RawProgram> {
         let path = wide(&format!("{UNINSTALL}\\{sub}"));
         let mut k: HKEY = null_mut();
         // SAFETY: path заканчивается нулём, k — выходной параметр; ключ закрывается ниже.
@@ -201,14 +261,20 @@ mod win {
             system_component: dword_is_one(k, "SystemComponent"),
             has_parent: exists(k, "ParentKeyName"),
             release_type: string_value(k, "ReleaseType"),
+            source: Some(source),
         };
         // SAFETY: k открыт выше.
         unsafe { RegCloseKey(k) };
         Some(r)
     }
 
-    /// Читает один источник; `false` — раздел не открылся (для HKCU это штатно).
-    fn read_source(root: HKEY, view: u32, out: &mut Vec<RawProgram>) -> bool {
+    /// Читает один источник; `false` — раздел не открылся или перечисление оборвалось (результат неполный).
+    fn read_source(
+        root: HKEY,
+        view: u32,
+        source: ProgramSource,
+        out: &mut Vec<RawProgram>,
+    ) -> bool {
         let path = wide(UNINSTALL);
         let mut k: HKEY = null_mut();
         // SAFETY: см. read_entry.
@@ -217,6 +283,7 @@ mod win {
         {
             return false;
         }
+        let mut complete = true;
         for i in 0..MAX_KEYS {
             let mut name = [0u16; 256];
             let mut len = name.len() as u32;
@@ -237,28 +304,27 @@ mod win {
                 break;
             }
             if rc != ERROR_SUCCESS {
+                complete = false;
                 continue;
             }
-            out.extend(read_entry(root, view, &from_wide(&name[..len as usize])));
+            match read_entry(root, view, source, &from_wide(&name[..len as usize])) {
+                Some(r) => out.push(r),
+                None => complete = false,
+            }
         }
         // SAFETY: k открыт выше.
         unsafe { RegCloseKey(k) };
-        true
+        complete
     }
 
-    /// Список программ. Ошибка — только если не открылся ни один источник.
-    pub fn collect() -> io::Result<Vec<InstalledProgram>> {
+    /// Список программ из HKLM (оба вида). Ошибка — если не открылся ни один вид; если не прочитан целиком один из
+    /// них — `Inventory::missing` непуст. HKCU не читается (`USER_SOURCE_COLLECTED`).
+    pub fn collect() -> io::Result<Inventory> {
         let mut raw = Vec::new();
-        let mut opened = false;
-        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
-                opened |= read_source(root, view, &mut raw);
-            }
-        }
-        if !opened {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        Ok(normalize(raw))
+        let m = ProgramSource::Machine;
+        let ok64 = read_source(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, m, &mut raw);
+        let ok32 = read_source(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, m, &mut raw);
+        build(raw, ok64, ok32)
     }
 }
 
@@ -270,6 +336,7 @@ mod tests {
         RawProgram {
             key_name: "{GUID}".into(),
             display_name: Some(name.into()),
+            source: Some(ProgramSource::Machine),
             ..Default::default()
         }
     }
@@ -282,37 +349,94 @@ mod tests {
         let p = normalize(vec![r]);
         assert_eq!(p.len(), 1);
         assert_eq!(
-            (p[0].name(), p[0].publisher(), p[0].version()),
-            ("Example App", Some("Example Corp"), Some("1.2.3"))
+            (
+                p[0].name(),
+                p[0].publisher(),
+                p[0].version(),
+                p[0].source(),
+                p[0].hidden()
+            ),
+            (
+                "Example App",
+                Some("Example Corp"),
+                Some("1.2.3"),
+                ProgramSource::Machine,
+                None
+            )
         );
     }
 
     #[test]
-    fn service_entries_are_dropped() {
-        let mut sys = raw("Hidden");
+    fn service_entries_are_hidden_with_reason_not_dropped() {
+        let mut sys = raw("A");
         sys.system_component = true;
-        let mut child = raw("Child");
+        let mut child = raw("B");
         child.has_parent = true;
-        let mut kb_key = raw("Security thing");
+        let mut kb_key = raw("C");
         kb_key.key_name = "KB5001234".into();
-        let kb_name = raw("Update for Windows (KB5001234)");
-        let mut upd = raw("Some patch");
+        let mut upd = raw("D");
         upd.release_type = Some("Security Update".into());
-        let empty = raw("   ");
-        let none = RawProgram::default();
-        assert!(normalize(vec![sys, child, kb_key, kb_name, upd, empty, none]).is_empty());
+        let p = normalize(vec![sys, child, kb_key, upd]);
+        let r: Vec<_> = p.iter().map(|x| (x.name(), x.hidden())).collect();
+        assert_eq!(
+            r,
+            [
+                ("A", Some(HiddenReason::SystemComponent)),
+                ("B", Some(HiddenReason::ChildEntry)),
+                ("C", Some(HiddenReason::KbUpdate)),
+                ("D", Some(HiddenReason::ReleaseTypeUpdate)),
+            ]
+        );
     }
 
     #[test]
-    fn duplicates_merge_and_fill_publisher() {
-        let a = raw("Example App");
+    fn kb_is_judged_by_key_name_and_release_type_only() {
+        // KB в DisplayName не делает запись служебной; KB не в начале имени подраздела — тоже.
+        let by_name = raw("Update for Windows (KB5001234)");
+        let mut mid = raw("Tool");
+        mid.key_name = "Foo_KB5001234".into();
+        let mut short = raw("Short");
+        short.key_name = "KB12345".into();
+        assert!(normalize(vec![by_name, mid, short])
+            .iter()
+            .all(|p| p.hidden().is_none()));
+    }
+
+    #[test]
+    fn unnamed_and_sourceless_entries_are_dropped() {
+        let mut nosrc = raw("X");
+        nosrc.source = None;
+        assert!(normalize(vec![raw("   "), RawProgram::default(), nosrc]).is_empty());
+    }
+
+    #[test]
+    fn duplicates_merge_by_source_publisher_name_version() {
+        // 32/64-битные виды одного корня сворачиваются; другой источник, издатель или версия — нет.
+        let mut a = raw("Example App");
+        a.publisher = Some("Corp".into());
         let mut b = raw("EXAMPLE app");
-        b.publisher = Some("Corp".into());
-        let mut other = raw("Example App");
-        other.version = Some("2".into());
-        let p = normalize(vec![a, b, other]);
-        assert_eq!(p.len(), 2);
-        assert_eq!(p[0].publisher(), Some("Corp"));
+        b.publisher = Some("corp".into());
+        let mut user = a.clone();
+        user.source = Some(ProgramSource::User);
+        let mut other_pub = a.clone();
+        other_pub.publisher = Some("Other".into());
+        let mut other_ver = a.clone();
+        other_ver.version = Some("2".into());
+        let no_pub = raw("Example App");
+        let p = normalize(vec![a, b, user, other_pub, other_ver, no_pub]);
+        assert_eq!(p.len(), 5);
+    }
+
+    #[test]
+    fn merge_prefers_visible_over_hidden() {
+        let mut h = raw("App");
+        h.system_component = true;
+        let v = raw("App");
+        for pair in [vec![h.clone(), v.clone()], vec![v, h]] {
+            let p = normalize(pair);
+            assert_eq!(p.len(), 1);
+            assert_eq!(p[0].hidden(), None);
+        }
     }
 
     #[test]
@@ -330,12 +454,31 @@ mod tests {
         assert!(p.iter().any(|x| x.name().chars().count() == 256));
     }
 
+    #[test]
+    fn incomplete_hklm_is_not_ok_all_read() {
+        let r = || vec![raw("App")];
+        let full = build(r(), true, true).unwrap();
+        assert!(full.is_complete());
+        let no64 = build(r(), false, true).unwrap();
+        assert!(!no64.is_complete());
+        assert_eq!(no64.missing, [MissingSource::Hklm64]);
+        let no32 = build(r(), true, false).unwrap();
+        assert_eq!(no32.missing, [MissingSource::Hklm32]);
+        assert!(build(r(), false, false).is_err());
+    }
+
+    #[test]
+    fn user_source_is_never_counted_as_collected() {
+        assert!(!USER_SOURCE_COLLECTED);
+    }
+
     #[cfg(windows)]
     #[test]
     fn live_smoke() {
-        let list = super::collect().expect("реестр деинсталляции читается без прав администратора");
-        for p in &list {
+        let inv = super::collect().expect("реестр деинсталляции читается без прав администратора");
+        for p in &inv.programs {
             p.validate().unwrap();
+            assert_eq!(p.source(), ProgramSource::Machine);
         }
     }
 }

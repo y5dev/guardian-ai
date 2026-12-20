@@ -19,10 +19,18 @@ export interface Subject {
   path?: string;
 }
 
+/** Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра. */
+export type ProgramSource = "machine" | "user";
+
+/** Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений. */
+export type HiddenReason = "system_component" | "child_entry" | "kb_update" | "release_type_update";
+
 /** Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются. */
 export interface InstalledProgram {
   name: string;
   publisher?: string;
+  source: ProgramSource;
+  hidden?: HiddenReason;
   version?: string;
 }
 
