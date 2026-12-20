@@ -26,4 +26,25 @@ else
   echo "WARN: cargo не найден — Rust-проверки пропущены локально (в CI обязательны)"
 fi
 
+echo "== десктоп (Tauri + React): фронтенд"
+(
+  cd apps/desktop
+  npm ci --ignore-scripts
+  npm run lint
+  npm run build
+  npm test
+)
+
+echo "== десктоп: Rust (Tauri — только Windows с MSVC: в CI всегда, локально GUARDIAN_DESKTOP_RUST=1)"
+if [ "${OS:-}" = "Windows_NT" ] && { [ -n "${CI:-}" ] || [ "${GUARDIAN_DESKTOP_RUST:-}" = "1" ]; }; then
+  (
+    cd apps/desktop/src-tauri
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+  )
+else
+  echo "WARN: сборка Tauri пропущена (не Windows или не CI) — обязательна в CI на windows-latest"
+fi
+
 echo "== baseline OK"
