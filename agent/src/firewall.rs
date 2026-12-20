@@ -340,13 +340,13 @@ mod tests {
     fn disabled_in_active_is_stricter_than_in_inactive() {
         let mut r = healthy();
         r[2] = row("Public", 0, 4);
-        let inactive = (Severity::Low, Some(SUBJECT_FW_PROFILE_INACTIVE.to_owned()));
+        let inactive = || (Severity::Low, Some(SUBJECT_FW_PROFILE_INACTIVE.to_owned()));
         // Public активен — High; активен только Private — Public неактивен, Low.
         assert_eq!(
             active(&r, Some(&[Profile::Public])),
             [(Severity::High, Some("Public".into()))]
         );
-        assert_eq!(active(&r, Some(&[Profile::Private])), [inactive.clone()]);
+        assert_eq!(active(&r, Some(&[Profile::Private])), [inactive()]);
         // Доменный профиль: активный — Medium, неактивный — Low; политика «разрешать» тоже смягчается только так.
         let mut d = healthy();
         d[0] = row("Domain", 1, 2);
@@ -354,7 +354,7 @@ mod tests {
             active(&d, Some(&[Profile::Domain])),
             [(Severity::Medium, Some("Domain".into()))]
         );
-        assert_eq!(active(&d, Some(&[Profile::Public])), [inactive]);
+        assert_eq!(active(&d, Some(&[Profile::Public])), [inactive()]);
     }
 
     #[test]
