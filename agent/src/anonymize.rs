@@ -58,10 +58,17 @@ pub fn normalize_path(raw: &str, id: &Identity) -> Option<String> {
         return None;
     }
     let s = expand_vars(&raw.replace('/', "\\"), id.system_drive)?;
-    let (root, mut rest) = split_root(&s);
+    let (root, mut rest) = split_root(&s)?;
     if let Root::Unc = root {
         // Имя хоста (NetBIOS, DNS или IP) не отправляем никогда: вместо него метка <COMPUTER>.
-        let r = rest.trim_start_matches('\\');
+        let mut r = rest.trim_start_matches('\\');
+        // `\Device\LanmanRedirector\;Z:0000…\host\share` — служебные сегменты редиректора перед хостом.
+        while r.starts_with(';') {
+            r = r
+                .split_once('\\')
+                .map_or("", |(_, t)| t)
+                .trim_start_matches('\\');
+        }
         if r.is_empty() {
             return None;
         }
@@ -174,8 +181,10 @@ pub fn reanonymize(ev: &SecurityEvent, id: &Identity) -> Result<SecurityEvent, E
     )
 }
 
-/// Ключ сравнения: без учёта регистра и без точек/пробелов в конце (как сравнивает Win32).
+/// Ключ сравнения: без учёта регистра, без потока NTFS (`Users::$INDEX_ALLOCATION` — тот же каталог `Users`) и без
+/// точек/пробелов в конце (как сравнивает Win32).
 fn key(s: &str) -> String {
+    let s = s.split(':').next().unwrap_or_default();
     s.trim_end_matches(['.', ' ']).to_lowercase()
 }
 
@@ -183,26 +192,65 @@ fn known(names: &[String], k: &str) -> bool {
     names.iter().any(|n| !n.is_empty() && key(n) == k)
 }
 
-fn split_root(s: &str) -> (Root, &str) {
-    // Префиксы длинных путей (`\\?\`), устройств (`\\.\`) и NT (`\??\`) смысла пути не меняют.
-    for p in [r"\\?\", r"\\.\", r"\??\"] {
-        if let Some(r) = s.strip_prefix(p) {
-            if r.get(..4).is_some_and(|u| u.eq_ignore_ascii_case(r"UNC\")) {
-                return (Root::Unc, &r[4..]);
-            }
-            return match drive(r) {
-                (Root::Relative, r) => (Root::Rooted, r),
-                d => d,
-            };
+fn strip_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+    s.get(..p.len())
+        .filter(|h| h.eq_ignore_ascii_case(p))
+        .map(|_| &s[p.len()..])
+}
+
+/// `None` — корень не разобран (неизвестное устройство NT).
+fn split_root(s: &str) -> Option<(Root, &str)> {
+    // Псевдонимы пространства имён Win32/NT смысла пути не меняют; снимаем все, в любом порядке и количестве.
+    let mut s = s;
+    let mut nt = false;
+    while let Some(r) = [
+        r"\\?",
+        r"\\.",
+        r"\??",
+        r"\GLOBAL??",
+        r"\DosDevices",
+        r"\GLOBALROOT",
+    ]
+    .iter()
+    .find_map(|p| strip_ci(s, p).filter(|r| r.starts_with('\\')))
+    {
+        s = r;
+        nt = true;
+    }
+    if nt {
+        s = &s[1..];
+        if let Some(r) = strip_ci(s, r"UNC\") {
+            return Some((Root::Unc, r));
         }
+        return Some(match drive(s) {
+            (Root::Relative, _) => (Root::Rooted, s),
+            d => d,
+        })
+        .and_then(device);
     }
     if s.starts_with(r"\\") {
-        return (Root::Unc, s);
+        return Some((Root::Unc, s));
     }
     if let Some(r) = s.strip_prefix('\\') {
-        return (Root::Rooted, r);
+        return device((Root::Rooted, r));
     }
-    drive(s)
+    Some(drive(s))
+}
+
+/// Пути устройств NT: сетевые редиректоры — это UNC (дальше идёт хост), том — локальный путь, прочее не разбираем.
+fn device((root, r): (Root, &str)) -> Option<(Root, &str)> {
+    let Root::Rooted = root else {
+        return Some((root, r));
+    };
+    let Some(d) = strip_ci(r, r"Device\") else {
+        return Some((root, r));
+    };
+    for redirector in [r"Mup\", r"LanmanRedirector\"] {
+        if let Some(u) = strip_ci(d, redirector) {
+            return Some((Root::Unc, u));
+        }
+    }
+    strip_ci(d, "HarddiskVolume").map(|_| (root, r))
 }
 
 fn drive(s: &str) -> (Root, &str) {
@@ -364,6 +412,30 @@ mod tests {
             r"\Device\HarddiskVolume3\Users\Ivan\x.exe",
             r"\Device\HarddiskVolume3\Users\<USER>\x.exe",
         ),
+        // Псевдонимы пространства имён NT и сетевые редиректоры
+        (r"\GLOBAL??\C:\Users\Ivan\x.exe", r"%USERPROFILE%\x.exe"),
+        (r"\DosDevices\UNC\host\share\x", r"<COMPUTER>\share\x"),
+        (
+            r"\\?\GLOBALROOT\Device\Mup\host\share\x",
+            r"<COMPUTER>\share\x",
+        ),
+        (
+            r"\Device\Mup\;LanmanRedirector\;Z:000\host\share\x",
+            r"<COMPUTER>\share\x",
+        ),
+        (
+            r"\device\lanmanredirector\;Z:000\host\share\x",
+            r"<COMPUTER>\share\x",
+        ),
+        // Поток NTFS не прячет каталог профилей
+        (
+            r"C:\Users::$INDEX_ALLOCATION\Ivan\x.exe",
+            r"%USERPROFILE%\x.exe",
+        ),
+        (
+            r"\\host\c$\Users:x\Petr\x",
+            r"<COMPUTER>\c$\Users:x\<USER>\x",
+        ),
         // Известные имена вне профиля
         (r"D:\Backup\Ivan\x.exe", r"D:\Backup\<USER>\x.exe"),
         (r"D:\corp\ivan-pc\x", r"D:\<DOMAIN>\<COMPUTER>\x"),
@@ -421,6 +493,8 @@ mod tests {
             "C:\\x\u{0}.exe",
             "C:\\x\u{202E}exe.txt",
             r"\\",
+            r"\Device\WebDavRedirector\host\Users\Ivan\x",
+            r"\\?\GLOBALROOT\Device\Unknown\x",
             "",
             ".",
             format!(r"C:\{}", "a".repeat(600)).as_str(),
