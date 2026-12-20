@@ -11,16 +11,17 @@
 //! - Текст из событий (имена программ, издатели, пути) в находки и ключи логики не попадает. Метка `subject_label`
 //!   берётся только у событий `protection_state_changed` не от программ; имя программы или записи автозапуска —
 //!   данные, и программа с именем `check_failed` ничего не подменит (сбой проверки — kind события, а не имя).
-//! - Статус подписи файлов (T-0083) на находки и score не влияет: события подписи сюда не поступают.
+//! - Статус подписи файлов (T-0083) сам на находки и score не влияет: события подписи сюда не поступают. Косвенно —
+//!   только как условие подтверждения стороннего антивируса/брандмауэра (`security_center`, T-0070).
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
     SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED,
-    SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
-    SUBJECT_UPDATE_SERVICE_DISABLED,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 use serde::Deserialize;
 
@@ -115,6 +116,8 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATES_ACCESS_DISABLED => Some(SubjectLabel::UpdatesAccessDisabled),
         SUBJECT_UPDATE_SERVICE_DISABLED => Some(SubjectLabel::UpdateServiceDisabled),
         SUBJECT_UPDATES_PAUSED => Some(SubjectLabel::UpdatesPaused),
+        SUBJECT_THIRD_PARTY_AV_ACTIVE => Some(SubjectLabel::ThirdPartyAvActive),
+        SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE => Some(SubjectLabel::ThirdPartyFirewallActive),
         _ => None,
     }
 }

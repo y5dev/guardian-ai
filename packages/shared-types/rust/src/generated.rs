@@ -496,6 +496,10 @@ pub enum SubjectLabel {
     UpdateServiceDisabled,
     #[serde(rename = "updates_paused")]
     UpdatesPaused,
+    #[serde(rename = "third_party_av_active")]
+    ThirdPartyAvActive,
+    #[serde(rename = "third_party_firewall_active")]
+    ThirdPartyFirewallActive,
     #[serde(rename = "fw_profile_inactive")]
     FwProfileInactive,
 }
