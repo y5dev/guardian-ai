@@ -94,6 +94,34 @@
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "os_unsupported" }
   },
   {
+    "id": "WU-005",
+    "title": "Обновления Windows идут со своего сервера",
+    "severity": "medium",
+    "reason": "Windows настроена получать обновления не от Microsoft, а с заданного сервера. В организациях это обычное дело, но этим приёмом пользуется и вредоносное ПО, чтобы подменить или остановить обновления. Если компьютер личный и вы этого не настраивали, это стоит проверить. Адрес сервера Guardian не читает и не передаёт.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_redirected" }
+  },
+  {
+    "id": "WU-006",
+    "title": "Доступ к функциям Windows Update закрыт политикой",
+    "severity": "medium",
+    "reason": "Политика запрещает пользователю открывать и использовать Windows Update: вручную проверить и установить обновления нельзя. В организациях это бывает штатно, на личном компьютере — нет.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_access_disabled" }
+  },
+  {
+    "id": "WU-007",
+    "title": "Служба обновления Windows отключена",
+    "severity": "high",
+    "reason": "Одна из служб, которые устанавливают и поддерживают обновления Windows (Update Orchestrator или Windows Update Medic), отключена. Без неё обновления не устанавливаются или не восстанавливаются после сбоев.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "update_service_disabled" }
+  },
+  {
+    "id": "WU-008",
+    "title": "Обновления Windows приостановлены",
+    "severity": "low",
+    "reason": "Установка обновлений временно приостановлена, пауза ещё действует. Пока она не закончится, новые исправления безопасности не ставятся.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "updates_paused" }
+  },
+  {
     "id": "CHK-004",
     "title": "Не удалось проверить Windows Update",
     "severity": "medium",

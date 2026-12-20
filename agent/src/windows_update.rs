@@ -8,7 +8,9 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED,
+    SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 
 /// Последняя успешная установка обновлений старше стольких дней — «давно». Microsoft выпускает накопительные
@@ -165,6 +167,16 @@ pub fn edition_from_id(id: Option<&str>) -> Edition {
     }
 }
 
+/// Значение из реестра. «Не задано» (нет раздела или значения, `ERROR_FILE_NOT_FOUND`) и «неизвестно» (отказ в
+/// доступе, неверный тип, любой иной сбой) различаются: неизвестное никогда не считается «в порядке».
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Val<T> {
+    #[default]
+    Unknown,
+    Unset,
+    Set(T),
+}
+
 /// Сырые данные (недоверенные: любое поле может не прочитаться).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawUpdate {
@@ -184,6 +196,19 @@ pub struct RawUpdate {
     pub last_install_day: Option<i64>,
     /// Ждёт ли система перезагрузки. `None` — не удалось определить.
     pub reboot_pending: Option<bool>,
+    /// Политика `AU\UseWUServer` (1 — обновления берутся со своего сервера, WSUS).
+    pub use_wu_server: Val<u32>,
+    /// Задан ли непустой `WUServer` / `WUStatusServer`. Сам адрес не читается: это может быть внутренний хост
+    /// организации, в событие и в память службы он не попадает.
+    pub wu_server_set: Val<bool>,
+    pub wu_status_server_set: Val<bool>,
+    /// Политика `DisableWindowsUpdateAccess` (1 — доступ к функциям Windows Update закрыт).
+    pub disable_wu_access: Val<u32>,
+    /// Тип запуска служб `UsoSvc` и `WaaSMedicSvc` (4 — отключена). Нет службы — неизвестно.
+    pub uso_start: Val<u32>,
+    pub waas_medic_start: Val<u32>,
+    /// Позднейший день окончания паузы обновлений (`UX\Settings\Pause*`). `Unset` — паузы нет.
+    pub pause_end_day: Val<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +292,52 @@ impl RawUpdate {
                     ));
                 }
             }
+        }
+
+        // Перенаправление на свой сервер: UseWUServer = 1 и задан непустой WUServer/WUStatusServer. Адрес не читаем.
+        match self.use_wu_server {
+            Val::Unknown => unknown = true,
+            Val::Set(1) => match (self.wu_server_set, self.wu_status_server_set) {
+                (Val::Set(true), _) | (_, Val::Set(true)) => found.push((
+                    EventKind::ProtectionStateChanged,
+                    Severity::Medium,
+                    Some(SUBJECT_UPDATES_REDIRECTED),
+                )),
+                (Val::Unknown, _) | (_, Val::Unknown) => unknown = true,
+                _ => {}
+            },
+            Val::Set(_) | Val::Unset => {}
+        }
+        match self.disable_wu_access {
+            Val::Unknown => unknown = true,
+            Val::Set(1) => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Medium,
+                Some(SUBJECT_UPDATES_ACCESS_DISABLED),
+            )),
+            Val::Set(_) | Val::Unset => {}
+        }
+        // Служба не найдена (`Unset`) — тоже неизвестно: на поддерживаемой Windows обе службы есть.
+        let svc = [self.uso_start, self.waas_medic_start];
+        if svc.iter().any(|v| matches!(v, Val::Unknown | Val::Unset)) {
+            unknown = true;
+        }
+        if svc.contains(&Val::Set(4)) {
+            found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::High,
+                Some(SUBJECT_UPDATE_SERVICE_DISABLED),
+            ));
+        }
+        match (self.pause_end_day, today) {
+            (Val::Unknown, _) => unknown = true,
+            (Val::Set(end), Some(t)) if end >= t => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Low,
+                Some(SUBJECT_UPDATES_PAUSED),
+            )),
+            (Val::Set(_), None) => unknown = true,
+            _ => {}
         }
 
         match (self.last_install_day, today) {
@@ -357,12 +428,16 @@ mod win {
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-        KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_SZ,
+        KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
     };
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
     const NT_CURRENT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     const POLICY_AU: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+    const POLICY_WU: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+    const UX_SETTINGS: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+    const USOSVC: &str = r"SYSTEM\CurrentControlSet\Services\UsoSvc";
+    const WAASMEDICSVC: &str = r"SYSTEM\CurrentControlSet\Services\WaaSMedicSvc";
     const WUAUSERV: &str = r"SYSTEM\CurrentControlSet\Services\wuauserv";
     const AUTO_UPDATE: &str =
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update";
@@ -483,6 +558,84 @@ mod win {
         }
     }
 
+    /// Читает значение в `buf` (пустой `buf` — только тип и размер). `Ok(None)` — нет раздела или значения,
+    /// `Err` — любой иной сбой (в том числе `ERROR_MORE_DATA`).
+    fn query(path: &str, name: &str, buf: &mut [u8]) -> Result<Option<(u32, u32)>, ()> {
+        let k = match open(path) {
+            Ok(k) => k,
+            Err(ERROR_FILE_NOT_FOUND_RC) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let n = wide(name);
+        let (mut ty, mut size) = (0u32, buf.len() as u32);
+        let data = if buf.is_empty() {
+            null_mut()
+        } else {
+            buf.as_mut_ptr()
+        };
+        // SAFETY: data либо null, либо указывает на buf из size байт; n заканчивается нулём.
+        let rc = unsafe { RegQueryValueExW(k, n.as_ptr(), null_mut(), &mut ty, data, &mut size) };
+        // SAFETY: k открыт выше.
+        unsafe { RegCloseKey(k) };
+        match rc {
+            ERROR_SUCCESS => Ok(Some((ty, size))),
+            ERROR_FILE_NOT_FOUND_RC => Ok(None),
+            _ => Err(()),
+        }
+    }
+
+    fn read_dword(path: &str, name: &str) -> Val<u32> {
+        let mut b = [0u8; 4];
+        match query(path, name, &mut b) {
+            Ok(None) => Val::Unset,
+            Ok(Some((REG_DWORD, 4))) => Val::Set(u32::from_le_bytes(b)),
+            _ => Val::Unknown,
+        }
+    }
+
+    /// Задана ли непустая строка. Содержимое не читается — только тип и размер.
+    fn read_nonempty(path: &str, name: &str) -> Val<bool> {
+        match query(path, name, &mut []) {
+            Ok(None) => Val::Unset,
+            // Размер в байтах включает завершающий ноль (2 байта у UTF-16).
+            Ok(Some((REG_SZ | REG_EXPAND_SZ, size))) => Val::Set(size > 2),
+            _ => Val::Unknown,
+        }
+    }
+
+    /// Строка-метка времени `YYYY-MM-DDT…` → день с начала эпохи. Нечитаемое или неразобранное — неизвестно.
+    fn read_day(path: &str, name: &str) -> Val<i64> {
+        let mut b = [0u8; 128];
+        match query(path, name, &mut b) {
+            Ok(None) => Val::Unset,
+            Ok(Some((REG_SZ, size))) => {
+                let n = (size as usize).min(b.len()) / 2;
+                let w: Vec<u16> = (0..n)
+                    .map(|i| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))
+                    .collect();
+                day_of(&from_wide(&w)).map_or(Val::Unknown, Val::Set)
+            }
+            _ => Val::Unknown,
+        }
+    }
+
+    /// Позднейший конец паузы по трём значениям; любое неизвестное делает итог неизвестным.
+    fn pause_end() -> Val<i64> {
+        let vals = [
+            "PauseUpdatesExpiryTime",
+            "PauseFeatureUpdatesEndTime",
+            "PauseQualityUpdatesEndTime",
+        ]
+        .map(|n| read_day(UX_SETTINGS, n));
+        if vals.contains(&Val::Unknown) {
+            return Val::Unknown;
+        }
+        vals.iter()
+            .filter_map(|v| if let Val::Set(d) = v { Some(*d) } else { None })
+            .max()
+            .map_or(Val::Unset, Val::Set)
+    }
+
     /// Есть ли раздел: `Some(false)` — его нет (штатно), `None` — не удалось определить (например, нет доступа).
     fn key_exists(path: &str) -> Option<bool> {
         match open(path) {
@@ -585,6 +738,13 @@ mod win {
             policy_au_options: au_options.unwrap_or(None),
             policy_unknown: no_auto.is_err() || au_options.is_err(),
             service_start,
+            use_wu_server: read_dword(POLICY_AU, "UseWUServer"),
+            wu_server_set: read_nonempty(POLICY_WU, "WUServer"),
+            wu_status_server_set: read_nonempty(POLICY_WU, "WUStatusServer"),
+            disable_wu_access: read_dword(POLICY_WU, "DisableWindowsUpdateAccess"),
+            uso_start: read_dword(USOSVC, "Start"),
+            waas_medic_start: read_dword(WAASMEDICSVC, "Start"),
+            pause_end_day: pause_end(),
             last_install_day: last_install_day(),
             reboot_pending: if reboot.contains(&Some(true)) {
                 Some(true)
@@ -617,6 +777,13 @@ mod tests {
             policy_no_auto_update: None,
             policy_au_options: None,
             policy_unknown: false,
+            use_wu_server: Val::Unset,
+            wu_server_set: Val::Unset,
+            wu_status_server_set: Val::Unset,
+            disable_wu_access: Val::Unset,
+            uso_start: Val::Set(3),
+            waas_medic_start: Val::Set(3),
+            pause_end_day: Val::Unset,
             service_start: Some(3),
             last_install_day: Some(today() - 5),
             reboot_pending: Some(false),
@@ -805,6 +972,76 @@ mod tests {
             };
             assert_eq!(subjects(&r), expect, "{e}");
         }
+    }
+
+    #[test]
+    fn redirect_to_own_server_is_flagged_without_address() {
+        let mut r = healthy();
+        r.use_wu_server = Val::Set(1);
+        r.wu_server_set = Val::Set(true);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_REDIRECTED]);
+        // Только WUStatusServer тоже считается.
+        r.wu_server_set = Val::Unset;
+        r.wu_status_server_set = Val::Set(true);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_REDIRECTED]);
+        // UseWUServer = 0 или пустой/незаданный адрес — не перенаправлено.
+        r.use_wu_server = Val::Set(0);
+        assert!(events(&r).is_empty());
+        r.use_wu_server = Val::Set(1);
+        r.wu_status_server_set = Val::Set(false);
+        assert!(events(&r).is_empty());
+        // Нечитаемый адрес при включённом флаге — неизвестно; нечитаемый флаг — тоже.
+        r.wu_server_set = Val::Unknown;
+        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        r = healthy();
+        r.use_wu_server = Val::Unknown;
+        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+    }
+
+    #[test]
+    fn disabled_access_policy() {
+        let mut r = healthy();
+        r.disable_wu_access = Val::Set(1);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_ACCESS_DISABLED]);
+        r.disable_wu_access = Val::Set(0);
+        assert!(events(&r).is_empty());
+        r.disable_wu_access = Val::Unknown;
+        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+    }
+
+    #[test]
+    fn disabled_update_services() {
+        for f in [
+            |r: &mut RawUpdate| r.uso_start = Val::Set(4),
+            |r: &mut RawUpdate| r.waas_medic_start = Val::Set(4),
+        ] {
+            let mut r = healthy();
+            f(&mut r);
+            assert_eq!(subjects(&r), [SUBJECT_UPDATE_SERVICE_DISABLED]);
+        }
+        // Обе отключены — одно событие. Нет службы или нечитаемо — неизвестно.
+        let mut r = healthy();
+        r.uso_start = Val::Set(4);
+        r.waas_medic_start = Val::Set(4);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATE_SERVICE_DISABLED]);
+        for v in [Val::Unset, Val::Unknown] {
+            let mut r = healthy();
+            r.waas_medic_start = v;
+            assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        }
+    }
+
+    #[test]
+    fn pause_active_expired_and_unknown() {
+        let mut r = healthy();
+        r.pause_end_day = Val::Set(today() + 10);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED]);
+        r.pause_end_day = Val::Set(today());
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED]);
+        r.pause_end_day = Val::Set(today() - 1); // пауза истекла
+        assert!(events(&r).is_empty());
+        r.pause_end_day = Val::Unknown;
+        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
     }
 
     #[test]
