@@ -17,12 +17,17 @@ const MAX_INPUT_BYTES: usize = 32 * 1024;
 /// Каталоги профилей: следующий за ними сегмент — имя пользователя. `docume~1` — короткое имя 8.3.
 const PROFILE_DIRS: [&str; 3] = ["users", "documents and settings", "docume~1"];
 
-/// Имена, которые нельзя отправлять: учётные записи, имя компьютера (NetBIOS и DNS), домен.
+/// Фактические значения из системы, которые нельзя отправлять (на Windows — `Identity::from_system`).
 pub struct Identity {
     pub system_drive: char,
+    /// Имена учётных записей и папок профилей.
     pub users: Vec<String>,
+    /// Имя компьютера: NetBIOS, DNS, FQDN.
     pub computers: Vec<String>,
     pub domains: Vec<String>,
+    /// Корни профилей (`ProfileImagePath`) и перенаправленные известные папки → метка (`%USERPROFILE%`,
+    /// `%USERPROFILE%\Documents`). Точнее шаблона `\Users\<имя>`, который остаётся страховкой.
+    pub folders: Vec<(String, String)>,
 }
 
 impl Default for Identity {
@@ -32,6 +37,7 @@ impl Default for Identity {
             users: vec![],
             computers: vec![],
             domains: vec![],
+            folders: vec![],
         }
     }
 }
@@ -66,10 +72,96 @@ pub fn normalize_path(raw: &str, id: &Identity) -> Option<String> {
 }
 
 fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
+    let Parsed {
+        root,
+        host,
+        mut segs,
+    } = parse(raw, id.system_drive)?;
+    let keys: Vec<String> = segs.iter().map(|s| key(s)).collect();
+
+    // Корни профилей и перенаправленные папки из системы; при вложенности — самый длинный.
+    let folder = id
+        .folders
+        .iter()
+        .filter_map(|(path, label)| {
+            let f = parse(path, id.system_drive)?;
+            let n = f.segs.len();
+            (n > 0
+                && n <= keys.len()
+                && root_eq(&f.root, &root)
+                && f.host.as_deref().map(key) == host.as_deref().map(key)
+                && f.segs.iter().zip(&keys).all(|(a, b)| key(a) == *b))
+            .then_some((n, label))
+        })
+        .max_by_key(|(n, _)| *n);
+
+    // Сегмент после каталога профилей — имя пользователя, даже если службе оно не известно.
+    for i in 1..segs.len() {
+        if PROFILE_DIRS.contains(&keys[i - 1].as_str()) && keys[i] != "public" {
+            segs[i] = "<USER>".into();
+        }
+    }
+
+    // Профиль в корне (`C:\Users\<имя>`, `\Users\…`, `C:Users\…`, `Users\…`) — схема требует метку.
+    let profile = !matches!(root, Root::Unc | Root::Device(_))
+        && segs.len() >= 2
+        && PROFILE_DIRS.contains(&keys[0].as_str());
+    let out = if let Some((n, label)) = folder {
+        join(label, &segs[n..])
+    } else if profile {
+        let label = if keys[1] == "public" {
+            "%PUBLIC%"
+        } else {
+            "%USERPROFILE%"
+        };
+        join(label, &segs[2..])
+    } else {
+        let body = segs.join("\\");
+        match root {
+            Root::Drive(d) => format!("{d}:\\{body}"),
+            Root::DriveRelative(d) => format!("{d}:{body}"),
+            Root::Rooted => format!("\\{body}"),
+            Root::Device(v) if body.is_empty() => format!("\\{v}"),
+            Root::Device(v) => format!("\\{v}\\{body}"),
+            Root::Unc if body.is_empty() => "<COMPUTER>".into(),
+            Root::Unc => format!("<COMPUTER>\\{body}"),
+            Root::Relative => body,
+        }
+    };
+    let out = redact(&out, id);
+    // Последний рубеж: то, что не проходит схему (управляющие символы, `file:`, длина), не отправляем.
+    (!out.is_empty() && Subject::new("path".into(), None, Some(out.clone())).is_ok()).then_some(out)
+}
+
+fn join(label: &str, rest: &[String]) -> String {
+    std::iter::once(label)
+        .chain(rest.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn root_eq(a: &Root, b: &Root) -> bool {
+    match (a, b) {
+        (Root::Device(x), Root::Device(y)) => x.eq_ignore_ascii_case(y),
+        (Root::Drive(x), Root::Drive(y)) | (Root::DriveRelative(x), Root::DriveRelative(y)) => {
+            x == y
+        }
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+/// Канонический разбор без обезличивания: корень, хост UNC (отдельно — он не уходит никогда), сегменты.
+struct Parsed {
+    root: Root,
+    host: Option<String>,
+    segs: Vec<String>,
+}
+
+fn parse(raw: &str, system_drive: char) -> Option<Parsed> {
     if raw.len() > MAX_INPUT_BYTES {
         return None;
     }
-    let s = expand_vars(&raw.replace('/', "\\"), id.system_drive)?;
+    let s = expand_vars(&raw.replace('/', "\\"), system_drive)?;
     let (mut root, rest) = if let Some(r) = s.strip_prefix(r"\\") {
         (Root::Unc, r)
     } else if let Some(r) = s.strip_prefix('\\') {
@@ -92,14 +184,15 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
             i += 1;
             nt = true;
         }
-        let rooted = nt || matches!(root, Root::Rooted);
+        // `UNC` и `Device` в начале — формы NT при любом префиксе, включая `\\.\` (его «.» отброшена фильтром).
+        // Настоящий хост с таким именем тоже уйдёт в метку: лишняя метка безопаснее утечки хоста.
         if let Some(d) = parts.get(i).and_then(|p| drive_letter(p)) {
             root = Root::Drive(d);
             i += 1;
-        } else if nt && k(i) == "unc" {
+        } else if k(i) == "unc" {
             root = Root::Unc;
             i += 1;
-        } else if rooted && k(i) == "device" {
+        } else if k(i) == "device" {
             // Сетевые редиректоры — это UNC (дальше идёт хост), том — локальный путь, прочее не разбираем.
             nt = true;
             match k(i + 1).as_str() {
@@ -110,17 +203,18 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
                 _ => return None,
             }
             i += 2;
-        } else if rooted {
+        } else if nt {
             root = Root::Rooted;
         }
     }
+    let mut host = None;
     if let Root::Unc = root {
         // `\Device\Mup\;LanmanRedirector\;Z:0000…\host\share` — служебные сегменты редиректора перед хостом.
         while parts.get(i).is_some_and(|p| p.starts_with(';')) {
             i += 1;
         }
         // Имя хоста (NetBIOS, DNS или IP) не отправляем никогда: вместо него метка <COMPUTER>.
-        parts.get(i)?;
+        host = Some(parts.get(i)?.to_string());
         i += 1;
     }
 
@@ -139,55 +233,10 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
         }
     }
 
-    let keys: Vec<String> = segs.iter().map(|s| key(s)).collect();
-    for i in 0..segs.len() {
-        let after_profile_dir = i > 0 && PROFILE_DIRS.contains(&keys[i - 1].as_str());
-        // ponytail: сравнение по сегменту целиком; имя внутри сегмента («Ivan_backup») не ловится — подстроку
-        // добавить, когда появятся реальные пути с такими именами.
-        let label = if (after_profile_dir && keys[i] != "public") || known(&id.users, &keys[i]) {
-            "<USER>"
-        } else if known(&id.computers, &keys[i]) {
-            "<COMPUTER>"
-        } else if known(&id.domains, &keys[i]) {
-            "<DOMAIN>"
-        } else {
-            continue;
-        };
-        segs[i] = label.into();
-    }
-
-    // Профиль в корне (`C:\Users\<имя>`, `\Users\…`, `C:Users\…`, `Users\…`) — схема требует метку.
-    let profile = !matches!(root, Root::Unc | Root::Device(_))
-        && segs.len() >= 2
-        && PROFILE_DIRS.contains(&keys[0].as_str());
-    let out = if profile {
-        let label = if keys[1] == "public" {
-            "%PUBLIC%"
-        } else {
-            "%USERPROFILE%"
-        };
-        std::iter::once(label)
-            .chain(segs[2..].iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("\\")
-    } else {
-        let body = segs.join("\\");
-        match root {
-            Root::Drive(d) => format!("{d}:\\{body}"),
-            Root::DriveRelative(d) => format!("{d}:{body}"),
-            Root::Rooted => format!("\\{body}"),
-            Root::Device(v) if body.is_empty() => format!("\\{v}"),
-            Root::Device(v) => format!("\\{v}\\{body}"),
-            Root::Unc if body.is_empty() => "<COMPUTER>".into(),
-            Root::Unc => format!("<COMPUTER>\\{body}"),
-            Root::Relative => body,
-        }
-    };
-    // Последний рубеж: то, что не проходит схему (управляющие символы, `file:`, длина), не отправляем.
-    (!out.is_empty() && Subject::new("path".into(), None, Some(out.clone())).is_ok()).then_some(out)
+    Some(Parsed { root, host, segs })
 }
 
-/// Событие с обезличенным путём; `anonymized: true` выставляется только здесь.
+/// Событие с обезличенным путём, именем и издателем; `anonymized: true` выставляется только здесь.
 pub fn event(
     event_id: String,
     occurred_at: String,
@@ -202,7 +251,8 @@ pub fn event(
             let path = s
                 .path
                 .map(|p| normalize_path(&p, id).unwrap_or_else(|| UNPARSED.into()));
-            Subject::new(s.name, s.publisher, path)
+            let publisher = s.publisher.map(|p| redact(&p, id));
+            Subject::new(redact(&s.name, id), publisher, path)
         })
         .transpose()?;
     SecurityEvent::new(
@@ -242,8 +292,72 @@ fn key(s: &str) -> String {
     s.trim_end_matches(['.', ' ']).to_lowercase()
 }
 
-fn known(names: &[String], k: &str) -> bool {
-    names.iter().any(|n| !n.is_empty() && key(n) == k)
+/// Заменяет метками фактические значения из системы в любой строке (путь, имя, издатель): SID учётных записей
+/// людей (`S-1-5-21-…`, Entra ID `S-1-12-1-…`) — по шаблону, имена пользователей, компьютера и домена — по `Identity`.
+pub fn redact(text: &str, id: &Identity) -> String {
+    let mut out = redact_sids(text);
+    let mut names: Vec<(&str, &str)> = id
+        .users
+        .iter()
+        .map(|n| (n.trim(), "<USER>"))
+        .chain(id.computers.iter().map(|n| (n.trim(), "<COMPUTER>")))
+        .chain(id.domains.iter().map(|n| (n.trim(), "<DOMAIN>")))
+        .filter(|(n, _)| !n.is_empty())
+        .collect();
+    // Длинные первыми: `ivan-pc.corp.example` раньше `CORP`, `IVAN-PC` раньше `Ivan`.
+    names.sort_by_key(|(n, _)| std::cmp::Reverse(n.chars().count()));
+    for (n, label) in names {
+        out = replace_word(&out, n, label);
+    }
+    out
+}
+
+/// SID пользователя — вместе со всеми цифрами и дефисами после префикса: `TaskUserS-1-5-21-…-1001Core` →
+/// `TaskUser<SID>Core`. Служебные SID (`S-1-5-18` и т. п.) никого не выдают и не трогаются.
+fn redact_sids(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase(); // ASCII-регистр не сдвигает байтовые смещения
+        let Some(i) = ["s-1-5-21-", "s-1-12-1-"]
+            .iter()
+            .filter_map(|p| lower.find(p))
+            .min()
+        else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        out.push_str("<SID>");
+        let tail = &rest[i + 9..]; // оба префикса — 9 байт
+        rest = tail.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-');
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Без учёта регистра и только целым словом: соседние символы — не буквы и не цифры, иначе домен `CORP` испортил
+/// бы «Corporation». ponytail: имя, вплотную склеенное с буквами («TaskUserivan»), не ловится; ужесточить, если
+/// такие строки встретятся (для SID это уже сделано в `redact_sids`).
+fn replace_word(text: &str, needle: &str, label: &str) -> String {
+    let t: Vec<char> = text.chars().collect();
+    let n: Vec<char> = needle.chars().collect();
+    let eq = |a: &char, b: &char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let mut out = String::new();
+    let mut i = 0;
+    while i < t.len() {
+        let hit = i + n.len() <= t.len()
+            && t[i..i + n.len()].iter().zip(&n).all(|(a, b)| eq(a, b))
+            && (i == 0 || !t[i - 1].is_alphanumeric())
+            && t.get(i + n.len()).is_none_or(|c| !c.is_alphanumeric());
+        if hit {
+            out.push_str(label);
+            i += n.len();
+        } else {
+            out.push(t[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// `C:` как отдельный сегмент (после `\\?\`, `\\.\`, `\??\`).
@@ -328,12 +442,60 @@ mod tests {
         Identity {
             users: vec!["Ivan".into()],
             computers: vec!["IVAN-PC".into(), "ivan-pc.corp.example".into()],
-            domains: vec!["CORP".into()],
+            domains: vec!["CORP".into(), "CONTOSO".into()],
+            folders: vec![
+                (r"D:\Profiles\ivan".into(), "%USERPROFILE%".into()),
+                (r"%SystemDrive%\Users\Ivan".into(), "%USERPROFILE%".into()),
+                (
+                    r"\\fs01\home$\ivan\Documents".into(),
+                    r"%USERPROFILE%\Documents".into(),
+                ),
+                (r"E:\Docs".into(), r"%USERPROFILE%\Documents".into()),
+            ],
             ..Identity::default()
         }
     }
 
     const CASES: &[(&str, &str)] = &[
+        // Корни профилей и перенаправленные папки из системы (ProfileList, User Shell Folders)
+        (
+            r"D:\Profiles\ivan\AppData\Roaming\x.exe",
+            r"%USERPROFILE%\AppData\Roaming\x.exe",
+        ),
+        (
+            r"d:\profiles\IVAN.\Desktop\x.lnk",
+            r"%USERPROFILE%\Desktop\x.lnk",
+        ),
+        (
+            r"C:\Users\ivan\OneDrive - Contoso\Docs\a.docx",
+            r"%USERPROFILE%\OneDrive - <DOMAIN>\Docs\a.docx",
+        ),
+        (
+            r"\\FS01\home$\ivan\Documents\report.docx",
+            r"%USERPROFILE%\Documents\report.docx",
+        ),
+        (
+            r"E:\Docs\report.docx",
+            r"%USERPROFILE%\Documents\report.docx",
+        ),
+        // SID и имена внутри сегмента
+        (
+            r"C:\Windows\System32\Tasks\GoogleUpdateTaskUserS-1-5-21-1111111111-2222222222-3333333333-1001Core",
+            r"C:\Windows\System32\Tasks\GoogleUpdateTaskUser<SID>Core",
+        ),
+        (
+            r"C:\$Recycle.Bin\S-1-12-1-111-222-333-444\x",
+            r"C:\$Recycle.Bin\<SID>\x",
+        ),
+        (r"D:\Ivan_backup\x", r"D:\<USER>_backup\x"),
+        (
+            r"C:\Program Files\Corporation\x",
+            r"C:\Program Files\Corporation\x",
+        ),
+        // Префикс устройств `\\.\` — тоже NT
+        (r"\\.\UNC\host\share\x", r"<COMPUTER>\share\x"),
+        (r"\\.\Device\Mup\host\share\x", r"<COMPUTER>\share\x"),
+        (r"\\\.\UNC\host\share\x", r"<COMPUTER>\share\x"),
         // Профиль при любом способе записи
         (
             r"C:\Users\Ivan\AppData\Local\x.exe",
@@ -490,7 +652,12 @@ mod tests {
             assert_eq!(got.as_deref(), Some(*want), "{raw}");
             let got = got.unwrap();
             let l = got.to_lowercase();
-            assert!(!l.contains("ivan") && !l.contains("petr"), "{raw} → {got}");
+            assert!(
+                ["ivan", "petr", "contoso", "fs01"]
+                    .iter()
+                    .all(|n| !l.contains(n)),
+                "{raw} → {got}"
+            );
             assert_eq!(
                 normalize_path(&got, &id()),
                 Some(got.clone()),
@@ -556,7 +723,12 @@ mod tests {
         for (raw, _) in CASES {
             let json = serde_json::to_string(&raw_event(raw)).unwrap();
             let l = json.to_lowercase();
-            assert!(!l.contains("ivan") && !l.contains("petr"), "{json}");
+            assert!(
+                ["ivan", "petr", "contoso", "fs01"]
+                    .iter()
+                    .all(|n| !l.contains(n)),
+                "{json}"
+            );
             let back = parse_security_event(&json).unwrap();
             assert!(back.anonymized());
         }
@@ -568,6 +740,32 @@ mod tests {
         assert_eq!(
             raw_event(r"%FOO%\x").subject().unwrap().path(),
             Some(UNPARSED)
+        );
+    }
+
+    #[test]
+    fn name_and_publisher_are_redacted() {
+        let ev = event(
+            "11111111-1111-4111-8111-111111111111".into(),
+            "2026-12-20T10:00:00Z".into(),
+            EventKind::AutostartAdded,
+            Component::Autostart,
+            Severity::Medium,
+            Some(RawSubject {
+                name: "GoogleUpdateTaskUserS-1-5-21-1111111111-2222222222-3333333333-1001Core"
+                    .into(),
+                publisher: Some("ivan (IVAN-PC.corp.example), Contoso".into()),
+                path: None,
+            }),
+            &id(),
+        )
+        .unwrap();
+        let s = ev.subject().unwrap();
+        assert_eq!(s.name(), "GoogleUpdateTaskUser<SID>Core");
+        assert_eq!(s.publisher(), Some("<USER> (<COMPUTER>), <DOMAIN>"));
+        assert_eq!(
+            redact("Microsoft Corporation, Vivan, Ivanov, S-1-5-18", &id()),
+            "Microsoft Corporation, Vivan, Ivanov, S-1-5-18"
         );
     }
 
