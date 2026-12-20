@@ -12,7 +12,11 @@ name = "guardian_desktop"
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = ["isolation"] }
 
 [dependencies]
-tauri = "2"
+# isolation: каждое сообщение UI → ядро проходит через изолированный iframe (../isolation), УГ-18.
+tauri = { version = "2", features = ["isolation"] }
+
+[target."cfg(windows)".dependencies]
+guardian-ipc = { path = "../../../packages/ipc" }

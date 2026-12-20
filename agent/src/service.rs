@@ -1,9 +1,13 @@
-//! Жизненный цикл Windows-службы: start/stop и события питания (сон/пробуждение). Логики сбора состояния нет.
+//! Жизненный цикл Windows-службы: start/stop, события питания (сон/пробуждение) и сервер IPC для десктопа
+//! (`guardian_ipc::pipe`). Логики сбора состояния нет.
 
 use crate::log::Log;
+use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 use windows_service::service::{
     PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
@@ -12,7 +16,7 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
-pub const SERVICE_NAME: &str = "GuardianAI";
+pub const SERVICE_NAME: &str = guardian_ipc::SERVICE_NAME;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -42,6 +46,60 @@ fn log_fatal(log: &Log, e: &windows_service::Error) {
         _ => -1,
     };
     log.line_code("fatal: service start failed", code);
+}
+
+/// Флаг `--dev-any-client` в ImagePath (его задаёт только администратор) отключает проверку пути и подписи
+/// клиента — только в debug-сборке; в release флаг не читается.
+fn ipc_policy() -> ClientPolicy {
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--dev-any-client") {
+        return ClientPolicy::DevAnyPath;
+    }
+    ClientPolicy::Installed
+}
+
+/// Сервер IPC до остановки службы. Имя канала занято (канал поднял кто-то другой) — пишем в журнал и пробуем снова.
+fn ipc_thread(stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let log = Log::new(&log_dir());
+        // ponytail: снимок — UUID на время работы службы; меняться будет, когда к IPC подключат сборщики.
+        let Ok(snapshot) = guardian_ipc::new_uuid() else {
+            log.line("ipc: no random source");
+            return;
+        };
+        let policy = ipc_policy();
+        if policy != ClientPolicy::Installed {
+            log.line("ipc: dev mode, client path and signature are not checked");
+        }
+        let mut reported = false;
+        while !stop.load(Ordering::Relaxed) {
+            match Server::create(guardian_ipc::PIPE_NAME) {
+                Ok(server) => {
+                    reported = false;
+                    log.line(if token_is_restricted() {
+                        "ipc: listening (restricted token)"
+                    } else {
+                        "ipc: listening (token is not restricted)"
+                    });
+                    let snap = || snapshot.clone();
+                    if server
+                        .serve(console_user, policy, &snap, &stop, &|m| log.line(m))
+                        .is_err()
+                    {
+                        log.line("ipc: pipe error");
+                    }
+                }
+                Err(_) if !reported => {
+                    log.line("ipc: pipe name taken or unavailable");
+                    reported = true;
+                }
+                Err(_) => {}
+            }
+            if !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    })
 }
 
 fn power_event_name(p: &PowerEventParam) -> &'static str {
@@ -82,6 +140,8 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         })
     };
 
+    let ipc_stop = Arc::new(AtomicBool::new(false));
+    let ipc = ipc_thread(ipc_stop.clone());
     log.line("service: started");
     set(
         ServiceState::Running,
@@ -94,8 +154,10 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     set(
         ServiceState::StopPending,
         ServiceControlAccept::empty(),
-        Duration::from_secs(10),
+        Duration::from_secs(20),
     )?;
+    ipc_stop.store(true, Ordering::Relaxed);
+    let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
     log.line("service: stopped");
     set(
         ServiceState::Stopped,

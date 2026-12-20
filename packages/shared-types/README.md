@@ -1,7 +1,8 @@
 # shared-types — контракты данных
 
 Единый источник истины — [`schema/guardian.schema.json`](schema/guardian.schema.json) (JSON Schema 2020-12):
-`SecurityEvent`, `ScanReport`, `ModelAdvice`. Из неё генерируются типы:
+`SecurityEvent`, `ScanReport`, `ModelAdvice` и сообщения IPC десктоп ↔ служба `IpcHello`, `IpcRequest`, `IpcResponse`
+(протокол — [packages/ipc](../ipc/README.md)). Из неё генерируются типы:
 
 - TypeScript — `src/generated.ts`;
 - Rust (serde, `deny_unknown_fields`) — `rust/src/generated.rs`, крейт `guardian-shared-types`.
