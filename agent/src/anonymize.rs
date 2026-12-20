@@ -133,6 +133,17 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
     (!out.is_empty() && Subject::new("path".into(), None, Some(out.clone())).is_ok()).then_some(out)
 }
 
+/// Пригоден ли путь как цель перенаправленной известной папки (значение пишет сам пользователь): только UNC или
+/// несистемный диск, не его корень. Проверяется разобранная форма — та же, по которой потом сравниваются пути.
+#[cfg_attr(not(windows), allow(dead_code))] // используется только в `identity` (Windows)
+pub(crate) fn redirect_target_ok(path: &str, system_drive: char) -> bool {
+    parse(path, system_drive).is_some_and(|p| match p.root {
+        Root::Unc => p.host.is_some() && !p.segs.is_empty(),
+        Root::Drive(d) => d != system_drive.to_ascii_uppercase() && !p.segs.is_empty(),
+        _ => false,
+    })
+}
+
 fn join(label: &str, rest: &[String]) -> String {
     std::iter::once(label)
         .chain(rest.iter().map(String::as_str))

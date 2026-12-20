@@ -1,7 +1,7 @@
 //! Фактические значения для обезличивания ([`Identity`]) из системы: профили из реестра, учётные записи, имя
 //! компьютера и домен. Только чтение; значения никуда не пишутся и не логируются.
 
-use crate::anonymize::Identity;
+use crate::anonymize::{redirect_target_ok, Identity};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
@@ -84,8 +84,9 @@ impl Identity {
                     if let Some((user, _)) = &account {
                         path = replace_ci(&path, "%USERNAME%", user);
                     }
-                    // `%USERPROFILE%\…` уже покрыт корнем профиля; прочие переменные не раскрываем.
-                    if !path.contains('%') && redirect_ok(&path, id.system_drive) {
+                    // `%USERPROFILE%\…` уже покрыт корнем профиля; прочие переменные не раскрываем. Значение пишет
+                    // сам пользователь: `Personal = C:\Windows\System32` выдал бы системные файлы за «Документы».
+                    if !path.contains('%') && redirect_target_ok(&path, id.system_drive) {
                         id.folders.push((path, format!(r"%USERPROFILE%\{label}")));
                     }
                 }
@@ -210,24 +211,6 @@ fn lookup_account(sid: &str) -> Option<(String, String)> {
     })
 }
 
-/// Значения `User Shell Folders` пишет сам пользователь (и любой его процесс): `Personal = C:\Windows\System32`
-/// выдал бы системные файлы за «Документы». Принимаем только UNC или несистемный диск и не его корень.
-fn redirect_ok(path: &str, system_drive: char) -> bool {
-    let p = path.replace('/', "\\");
-    if let Some(r) = p.strip_prefix(r"\\") {
-        return !(r.starts_with("?\\") || r.starts_with(".\\"));
-    }
-    let b = p.as_bytes();
-    b.len() > 3
-        && b[0].is_ascii_alphabetic()
-        && !b[0].eq_ignore_ascii_case(&(system_drive as u8))
-        && b[1] == b':'
-        && b[2] == b'\\'
-        && p[3..]
-            .split('\\')
-            .any(|s| !s.trim_matches(['.', ' ']).is_empty())
-}
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -241,7 +224,7 @@ fn replace_ci(s: &str, from: &str, to: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::anonymize::{normalize_path, redact, Identity};
+    use crate::anonymize::{normalize_path, redact, redirect_target_ok, Identity};
 
     #[test]
     fn redirect_to_system_location_is_rejected() {
@@ -250,7 +233,7 @@ mod tests {
             r"E:\Docs",
             r"d:/Users/ivan/Docs",
         ] {
-            assert!(super::redirect_ok(ok, 'C'), "{ok}");
+            assert!(redirect_target_ok(ok, 'C'), "{ok}");
         }
         for bad in [
             r"C:\Windows\System32",
@@ -260,9 +243,14 @@ mod tests {
             r"D:\.\",
             r"\\?\C:\Windows",
             r"\\.\C:\Windows",
+            r"\\\?\C:\Windows",
+            r"\??\\C:\Windows",
+            r"\\.\Device\HarddiskVolume1\x",
+            r"\\host",
+            r"D:Docs",
             r"Documents",
         ] {
-            assert!(!super::redirect_ok(bad, 'C'), "{bad}");
+            assert!(!redirect_target_ok(bad, 'C'), "{bad}");
         }
     }
 
