@@ -1,19 +1,21 @@
 //! Сборщик: элементы автозагрузки — разделы реестра Run/RunOnce (HKLM 64/32-бит, HKCU), папки «Автозагрузка»
 //! (общая и пользователя) и запланированные задачи (каталог `System32\Tasks`, XML-файлы только читаются).
 //! Всё — только чтение, без повышения прав, без `CoInitializeSecurity`/COM и без запуска чего-либо. Командные
-//! строки **не исполняются** и не сохраняются: из команды берётся только путь исполняемого файла, аргументы
-//! отбрасываются сразу (в них бывают токены и пути к личным файлам).
+//! строки **не исполняются**: из команды берётся только путь исполняемого файла, а в снимке остаётся лишь
+//! SHA-256 всей команды (чтобы заметить смену аргументов); текст аргументов не хранится и в событие не попадает
+//! (в них бывают токены и пути к личным файлам).
 //! Имена записей, команды и пути — недоверенный ввод: ограничение длины, проверка схемы (`Subject::new`), и они
 //! никогда не становятся `subject` правил — для правил есть только константы shared-types (`SUBJECT_*`).
 //! Неизвестная запись не вредоносная: новая запись даёт событие `info`; сбой чтения источника — событие
 //! `check_failed`, а не «чисто». Сравнение двух снимков — чистая функция [`diff_events`].
-//! Библиотека не подключена к хранилищу, IPC и модели (по условию ревью — только после T-0062, #78).
+//! Библиотека не подключена к хранилищу, IPC и модели (по условию ревью). События — только через `anonymize::event`.
 // data-inventory: DI-005 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
-    SUBJECT_CHECK_FAILED,
+    Component, Error, EventKind, SecurityEvent, Severity, Subject, SUBJECT_CHECK_FAILED,
 };
+use sha2::{Digest, Sha256};
 
 const BAD_NAME: &str = "<invalid>";
 const MAX_NAME_CHARS: usize = 256;
@@ -43,19 +45,25 @@ pub struct RawEntry {
     pub name: String,
     /// Командная строка как есть; `None` — у записи нет команды (например, файл в папке «Автозагрузка»).
     pub command: Option<String>,
+    /// Что считать «содержимым» записи для сравнения: для задачи — весь блок `<Actions>`, иначе — `command`.
+    /// В снимок попадает только его SHA-256, не текст.
+    pub content: Option<String>,
 }
 
-/// Запись автозагрузки: проверенный `subject` и ключ сравнения. Ключ — только для сравнения снимков.
+/// Запись автозагрузки. Снимок живёт только в памяти службы и не логируется; путь — сырой (обезличивается при
+/// выпуске события, в [`diff_events`]). `key` — только для сравнения снимков.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     source: Source,
     key: String,
-    subject: Subject,
+    name: String,
+    path: Option<String>,
 }
 
 impl Entry {
-    pub fn subject(&self) -> &Subject {
-        &self.subject
+    /// Имя записи (проверено схемой, иначе `<invalid>`); до обезличивания.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -96,22 +104,13 @@ fn exe_of(cmd: &str) -> Option<&str> {
     Some(&c[..end]).filter(|s| !s.is_empty())
 }
 
-/// Точка вызова нормализатора и обезличивания путей.
-// TODO(#78, T-0062): заменить на общий нормализатор (регистр диска, `\\?\`, UNC, имя пользователя → заглушка) и
-// выпускать события через `anonymize::event`. До него — отказ по умолчанию, как в process.rs: только `X:\…`;
-// остальное (в т. ч. `%SystemRoot%\…`) путём не считается, свой нормализатор здесь не делаем.
-fn sanitize_path(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
-    let ok = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
-    ok.then(|| raw.to_owned())
-}
-
 fn clip(s: &str) -> String {
     s.trim().chars().take(MAX_NAME_CHARS).collect()
 }
 
 /// Приводит сырые записи к снимку. Запись с недопустимым именем не пропадает (иначе её можно спрятать), а
-/// получает метку `<invalid>`; путь, не прошедший схему, отбрасывается — остаётся имя. Дубликаты сводятся.
+/// получает метку `<invalid>`. Ключ сравнения — имя + SHA-256 всей команды (с аргументами) или блока действий
+/// задачи: смена аргументов или второго действия видна, а путь, который нельзя обезличить, не схлопывает записи.
 pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
     let mut entries: Vec<Entry> = Vec::new();
     for r in raw {
@@ -119,26 +118,24 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
         if name.is_empty() {
             continue;
         }
-        let path = r
-            .command
-            .as_deref()
-            .and_then(exe_of)
-            .map(clip)
-            .and_then(|p| sanitize_path(&p));
-        let key = format!(
-            "{}|{}",
-            name.to_lowercase(),
-            path.as_deref().unwrap_or("").to_lowercase()
-        );
-        let subject = Subject::new(name.clone(), None, path)
-            .or_else(|_| Subject::new(name, None, None))
-            .or_else(|_| Subject::new(BAD_NAME.to_owned(), None, None))
-            .expect("константа проходит схему");
+        let content = r.content.as_deref().or(r.command.as_deref()).unwrap_or("");
+        let digest: String = Sha256::digest(content.trim())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let key = format!("{}|{digest}", name.to_lowercase());
+        let name = if Subject::new(name.clone(), None, None).is_ok() {
+            name
+        } else {
+            BAD_NAME.to_owned()
+        };
+        let path = r.command.as_deref().and_then(exe_of).map(clip);
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
             entries.push(Entry {
                 source: r.source,
                 key,
-                subject,
+                name,
+                path,
             });
         }
     }
@@ -146,29 +143,30 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
     Snapshot { entries, failed }
 }
 
+/// Событие через общий нормализатор путей (`anonymize::event`, T-0062): только он выставляет `anonymized`.
+/// Недопустимое имя заменяется меткой (не роняет сборку).
 fn event(
     kind: EventKind,
     sev: Severity,
-    subject: Subject,
+    subject: RawSubject,
     now: &str,
     id: String,
+    ident: &Identity,
 ) -> Result<SecurityEvent, Error> {
-    // anonymized=false до нормализатора T-0062: такие события не уходят с устройства.
-    SecurityEvent::new(
-        SchemaVersion::V10,
+    anonymize::event(
         id,
         now.to_owned(),
         kind,
         Component::Autostart,
         sev,
         Some(subject),
-        false,
+        ident,
     )
 }
 
 /// События по двум снимкам («было» → «стало»). Чистая функция.
-/// - Новая запись (нет в `prev`) → `autostart_added`, `info`: новое не значит вредоносное. Изменённая команда с
-///   тем же именем — тоже новая запись (ключ включает путь). Удаление событием не считается.
+/// - Новая запись (нет в `prev`) → `autostart_added`, `info`: новое не значит вредоносное. Изменённая команда или
+///   аргументы при том же имени — тоже новая запись (ключ включает хеш команды). Удаление событием не считается.
 /// - `prev = None` — первый снимок, это базовая линия: «новых» нет.
 /// - Источник, не прочитанный в одном из снимков, в сравнении не участвует (иначе его записи «появились» бы
 ///   после сбоя); сбой в текущем снимке → одно событие `check_failed`.
@@ -176,6 +174,7 @@ pub fn diff_events(
     prev: Option<&Snapshot>,
     cur: &Snapshot,
     now: &str,
+    ident: &Identity,
     mut new_id: impl FnMut() -> String,
 ) -> Result<Vec<SecurityEvent>, Error> {
     let mut out = Vec::new();
@@ -186,42 +185,71 @@ pub fn diff_events(
                 .entries
                 .iter()
                 .any(|p| p.source == e.source && p.key == e.key);
-            if !known && !skipped(prev) && !skipped(cur) {
-                out.push(event(
-                    EventKind::AutostartAdded,
-                    Severity::Info,
-                    e.subject.clone(),
-                    now,
-                    new_id(),
-                )?);
+            if known || skipped(prev) || skipped(cur) {
+                continue;
             }
+            let subject = |path: Option<String>| RawSubject {
+                name: e.name.clone(),
+                publisher: None,
+                path,
+            };
+            let (k, s) = (EventKind::AutostartAdded, Severity::Info);
+            // Путь не прошёл схему (управляющие символы и т. п.) — событие без пути, запись не теряется.
+            let ev = event(k, s, subject(e.path.clone()), now, new_id(), ident)
+                .or_else(|_| event(k, s, subject(None), now, new_id(), ident))?;
+            out.push(ev);
         }
     }
     if !cur.failed.is_empty() {
-        let s = Subject::new(SUBJECT_CHECK_FAILED.to_owned(), None, None)?;
+        let s = RawSubject {
+            name: SUBJECT_CHECK_FAILED.to_owned(),
+            publisher: None,
+            path: None,
+        };
         out.push(event(
             EventKind::ProtectionStateChanged,
             Severity::Info,
             s,
             now,
             new_id(),
+            ident,
         )?);
     }
     Ok(out)
 }
 
-/// Команда задачи планировщика из её XML (`<Exec><Command>`): текст между первым `<Command>` и `</Command>`.
-pub fn task_command(xml: &str) -> Option<String> {
-    let start = xml.find("<Command>")? + "<Command>".len();
-    let len = xml[start..].find("</Command>")?;
-    let v = &xml[start..start + len];
-    Some(
-        v.replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&"),
-    )
+/// Блок действий задачи (`<Actions>…</Actions>`) без XML-комментариев и первая команда в нём. Берём именно блок
+/// действий: `<Command>` в описании или комментарии задачей не является. Несколько `<Exec>` — весь блок попадает в
+/// хеш записи, так что смена любого действия видна; ComHandler и прочие действия без `<Command>` тоже учтены.
+// ponytail: не полноценный XML-разбор (без зависимости); пространства имён с префиксом не поддержаны — такая
+// задача получает пустую команду, но её блок всё равно хешируется целиком, если он найден.
+pub fn task_actions(xml: &str) -> Option<(Option<String>, String)> {
+    let mut clean = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(i) = rest.find("<!--") {
+        clean.push_str(&rest[..i]);
+        rest = rest[i..].find("-->").map_or("", |j| &rest[i + j + 3..]);
+    }
+    clean.push_str(rest);
+    let start = clean.find("<Actions")?;
+    let block = &clean[start..start + clean[start..].find("</Actions>")? + "</Actions>".len()];
+    let command = block.find("<Command>").and_then(|i| {
+        let from = i + "<Command>".len();
+        let v = &block[from..from + block[from..].find("</Command>")?];
+        let v = v.trim();
+        let v = v
+            .strip_prefix("<![CDATA[")
+            .and_then(|x| x.strip_suffix("]]>"))
+            .unwrap_or(v);
+        Some(
+            v.replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&"),
+        )
+    });
+    Some((command, block.to_owned()))
 }
 
 /// Текст файла задачи: UTF-16LE с BOM (как пишет планировщик) или UTF-8.
@@ -325,6 +353,7 @@ mod win {
                 source: src,
                 name: from_wide(&name[..nlen as usize]),
                 command,
+                content: None,
             });
         }
         // SAFETY: k открыт выше.
@@ -345,6 +374,7 @@ mod win {
                             source: src,
                             name: n,
                             command: None,
+                            content: None,
                         });
                     }
                 }
@@ -387,15 +417,17 @@ mod win {
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .into_owned();
-                let command = std::fs::metadata(&p)
+                let (command, content) = std::fs::metadata(&p)
                     .ok()
                     .filter(|m| m.len() <= MAX_TASK_BYTES)
                     .and_then(|_| std::fs::read(&p).ok())
-                    .and_then(|b| task_command(&decode_task_file(&b)));
+                    .and_then(|b| task_actions(&decode_task_file(&b)))
+                    .map_or((None, None), |(c, a)| (c, Some(a)));
                 out.push(RawEntry {
                     source: Source::Tasks,
                     name: format!("\\{rel}"),
                     command,
+                    content,
                 });
             }
         }
@@ -487,6 +519,7 @@ mod tests {
             source,
             name: name.into(),
             command: cmd.map(Into::into),
+            content: None,
         }
     }
 
@@ -494,9 +527,16 @@ mod tests {
         normalize(v, vec![])
     }
 
+    fn ident() -> Identity {
+        Identity {
+            users: vec!["ivan".into()],
+            ..Identity::default()
+        }
+    }
+
     fn run(prev: Option<&Snapshot>, cur: &Snapshot) -> Vec<SecurityEvent> {
         let mut n = 0u32;
-        diff_events(prev, cur, "2026-12-20T10:00:00Z", || {
+        diff_events(prev, cur, "2026-12-20T10:00:00Z", &ident(), || {
             n += 1;
             format!("00000000-0000-4000-8000-{n:012}")
         })
@@ -517,6 +557,7 @@ mod tests {
         assert_eq!(exe_of(r"C:\x\run.bat"), Some(r"C:\x\run.bat"));
         assert_eq!(exe_of(r"C:\tool arg"), Some(r"C:\tool"));
         assert_eq!(exe_of("   "), None);
+        // Аргументы не хранятся ни в снимке, ни в событии: только их хеш в ключе.
         let s = snap(vec![raw(
             Source::RunHkcu,
             "A",
@@ -543,7 +584,24 @@ mod tests {
             )
         );
         assert_eq!(ev[0].subject().unwrap().name(), "new.lnk");
-        assert!(!ev[0].anonymized());
+        // anonymized выставляет только anonymize::event.
+        assert!(ev[0].anonymized());
+    }
+
+    #[test]
+    fn paths_go_through_the_normalizer() {
+        let cur = snap(vec![
+            raw(
+                Source::RunHkcu,
+                "App",
+                Some(r#""C:\Users\Ivan\AppData\app.exe" /x"#),
+            ),
+            raw(Source::RunHkcu, "Rel", Some(r"..\up\x.exe")),
+        ]);
+        let ev = run(Some(&snap(vec![])), &cur);
+        let json = format!("{ev:?}");
+        assert!(!json.to_lowercase().contains("ivan"), "{json}");
+        assert!(json.contains("%USERPROFILE%"));
     }
 
     #[test]
@@ -555,10 +613,21 @@ mod tests {
     }
 
     #[test]
-    fn changed_command_counts_as_new_entry() {
+    fn changed_command_or_arguments_count_as_new_entry() {
         let a = snap(vec![raw(Source::RunHklm, "Upd", Some(r"C:\a\a.exe"))]);
         let b = snap(vec![raw(Source::RunHklm, "Upd", Some(r"C:\b\evil.exe"))]);
         assert_eq!(run(Some(&a), &b).len(), 1);
+        // Тот же файл, другие аргументы — тоже изменение (путь одинаков, хеш команды нет).
+        let c = snap(vec![raw(
+            Source::RunHklm,
+            "Upd",
+            Some(r"C:\a\a.exe -payload"),
+        )]);
+        assert_eq!(run(Some(&a), &c).len(), 1);
+        // Пути, которые нельзя разобрать, не схлопываются в одну запись.
+        let u1 = snap(vec![raw(Source::RunHklm, "U", Some("%APPDATA%\\a.exe"))]);
+        let u2 = snap(vec![raw(Source::RunHklm, "U", Some("%APPDATA%\\b.exe"))]);
+        assert_eq!(run(Some(&u1), &u2).len(), 1);
     }
 
     #[test]
@@ -593,36 +662,31 @@ mod tests {
     fn untrusted_names_are_checked_and_clipped() {
         let s = snap(vec![
             raw(Source::RunHkcu, "Evil\u{202e}exe", None),
-            raw(
-                Source::RunHkcu,
-                "check_failed",
-                Some(r"C:\Users\Ivan\x.exe"),
-            ),
             raw(Source::RunHkcu, &"я".repeat(1000), None),
             raw(Source::RunHkcu, "   ", None),
         ]);
-        let names: Vec<_> = s
-            .entries()
-            .iter()
-            .map(|e| e.subject().name().to_owned())
-            .collect();
-        assert_eq!(names.len(), 3);
+        let names: Vec<_> = s.entries().iter().map(|e| e.name().to_owned()).collect();
+        assert_eq!(names.len(), 2);
         assert!(names.contains(&BAD_NAME.to_owned()));
         assert!(names.iter().any(|n| n.chars().count() == MAX_NAME_CHARS));
-        // Путь из профиля схема не пропускает — остаётся имя.
-        let e = s
-            .entries()
-            .iter()
-            .find(|e| e.subject().name() == "check_failed")
-            .unwrap();
-        assert!(e.subject().path().is_none());
+        // Путь с управляющим символом не роняет событие: оно выпускается без пути (или с меткой нормализатора).
+        let cur = snap(vec![raw(Source::RunHkcu, "N", Some("C:\\a\u{7}.exe"))]);
+        assert_eq!(run(Some(&snap(vec![])), &cur).len(), 1);
     }
 
     #[test]
-    fn duplicates_collapse_and_two_bad_names_stay_distinct() {
+    fn name_spoofing_a_label_is_still_just_data() {
+        // Запись с именем «check_failed» — обычная новая запись (autostart_added), а не метка сборщика.
+        let cur = snap(vec![raw(Source::RunHkcu, SUBJECT_CHECK_FAILED, None)]);
+        let ev = run(Some(&snap(vec![])), &cur);
+        assert_eq!(ev[0].kind(), EventKind::AutostartAdded);
+    }
+
+    #[test]
+    fn identical_entries_collapse_and_bad_names_stay_distinct() {
         let s = snap(vec![
             raw(Source::RunHklm, "A", Some(r"C:\a.exe")),
-            raw(Source::RunHklm, "a", Some(r"C:\A.EXE")),
+            raw(Source::RunHklm, "a", Some(r"C:\a.exe")),
             raw(Source::RunHklm, "x\u{202e}1", None),
             raw(Source::RunHklm, "x\u{202e}2", None),
         ]);
@@ -630,19 +694,50 @@ mod tests {
     }
 
     #[test]
-    fn task_xml_command_is_extracted_not_run() {
-        let xml = "<Task><Actions><Exec><Command>\"C:\\a b\\t.exe\"</Command><Arguments>-x</Arguments></Exec></Actions></Task>";
-        assert_eq!(task_command(xml).as_deref(), Some("\"C:\\a b\\t.exe\""));
-        assert_eq!(task_command("<Task/>"), None);
-        let amp = "<Command>C:\\a\\a.exe&amp;b</Command>";
-        assert_eq!(task_command(amp).as_deref(), Some("C:\\a\\a.exe&b"));
+    fn task_actions_are_parsed_defensively() {
+        let xml = "<Task><RegistrationInfo><Description><Command>fake.exe</Command></Description></RegistrationInfo><Actions><Exec><Command>\"C:\\a b\\t.exe\"</Command><Arguments>-x</Arguments></Exec></Actions></Task>";
+        let (c, block) = task_actions(xml).unwrap();
+        assert_eq!(c.as_deref(), Some("\"C:\\a b\\t.exe\""));
+        assert!(!block.contains("fake.exe") && block.contains("-x"));
+        // Комментарий перед настоящим действием не подменяет команду.
+        let xml = "<Actions><!-- <Command>fake.exe</Command> --><Exec><Command>C:\\r.exe</Command></Exec></Actions>";
+        assert_eq!(task_actions(xml).unwrap().0.as_deref(), Some("C:\\r.exe"));
+        // CDATA и сущности.
+        let xml = "<Actions><Exec><Command><![CDATA[C:\\a&b.exe]]></Command></Exec></Actions>";
+        assert_eq!(task_actions(xml).unwrap().0.as_deref(), Some("C:\\a&b.exe"));
+        let xml = "<Actions><Exec><Command>C:\\a&amp;b.exe</Command></Exec></Actions>";
+        assert_eq!(task_actions(xml).unwrap().0.as_deref(), Some("C:\\a&b.exe"));
+        // Действие без команды (ComHandler) — блок есть, команды нет; задача без действий — None.
+        let xml = "<Actions><ComHandler><ClassId>{X}</ClassId></ComHandler></Actions>";
+        assert_eq!(task_actions(xml).unwrap().0, None);
+        assert!(task_actions("<Task/>").is_none());
         let mut b = vec![0xFF, 0xFE];
         b.extend(
-            "<Command>x</Command>"
+            "<Actions><Exec><Command>x</Command></Exec></Actions>"
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes),
         );
-        assert_eq!(task_command(&decode_task_file(&b)).as_deref(), Some("x"));
+        assert_eq!(
+            task_actions(&decode_task_file(&b)).unwrap().0.as_deref(),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn second_task_action_changes_the_entry() {
+        let one = "<Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions>";
+        let two = "<Actions><Exec><Command>C:\\a.exe</Command></Exec><Exec><Command>C:\\evil.exe</Command></Exec></Actions>";
+        let task = |x: &str| {
+            let (command, content) = task_actions(x).map(|(c, a)| (c, Some(a))).unwrap();
+            RawEntry {
+                source: Source::Tasks,
+                name: r"\T".into(),
+                command,
+                content,
+            }
+        };
+        let (a, b) = (snap(vec![task(one)]), snap(vec![task(two)]));
+        assert_eq!(run(Some(&a), &b).len(), 1);
     }
 
     #[cfg(windows)]
@@ -650,8 +745,9 @@ mod tests {
     fn live_smoke_read_only() {
         let s = super::collect();
         assert!(s.failed().len() < 9, "хотя бы один источник читается");
-        for e in s.entries() {
-            e.subject().validate().unwrap();
+        let ev = run(Some(&snap(vec![])), &s);
+        for e in &ev {
+            e.validate().unwrap();
         }
     }
 }
