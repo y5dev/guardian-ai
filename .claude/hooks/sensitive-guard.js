@@ -53,7 +53,7 @@ if (tool === 'Read' || tool === 'Edit' || tool === 'Write') {
 // Тело heredoc / here-string — текст, а не команды, только когда его читает команда-потребитель текста
 // (git commit/tag/notes/merge, gh, glab, orca) и строка с оператором без >, $( и `: остаётся только эта строка.
 // Всё остальное (cat <<EOF > файл, bash, присваивание here-string переменной…) проверяется целиком.
-const TEXT_CMD = /^\s*(?:git(?:\s+-\S+(?:\s+\S+)?)*\s+(?:commit|tag|notes|merge)|gh|glab|orca)\b[^>`$;&|<()]*$/;
+const TEXT_CMD = /^\s*(?:git(?:\s+-\S+(?:\s+\S+)?)*\s+(?:commit|tag|notes|merge)|gh(?![ \t]+api\b)|glab|orca)\b[^>`$;&|<()]*$/;
 const INTERP = /\b(?:ba|z|da|k)?sh\b|\b(?:node|python3?|pwsh|powershell|perl|ruby|eval|source|xargs|iex|Invoke-Expression)\b|(?:^|\s)\.\s/;
 const isText = (l) => TEXT_CMD.test(l) && !INTERP.test(l);
 // Heredoc — только Bash, here-string @'…'@ — только PowerShell (в Bash @'…' — обычная кавычка до первого ').
@@ -279,6 +279,162 @@ if (isShell) {
   // 2d. Мерж PR в обход проверок.
   if (/gh\s+pr\s+merge\b[^\n]*--admin\b/.test(cmd)) {
     deny('gh pr merge --admin обходит защиту ветки. Мерж — только после зелёного CI и ревью безопасности.');
+  }
+  // 2e. GitHub API (УГ-16). Агенты работают с токеном владельца — это админ репо, поэтому через API можно не только
+  //     смержить PR, но и снять защиту веток, удалить rulesets, добавить deploy-key или collaborator'а, поменять
+  //     настройки и секреты. Правило — allowlist, а не список запретов:
+  //     - `gh api` на запись (-f/-F/--field/--raw-field/--input, -X/--method не GET/HEAD, неизвестный флаг) — только к
+  //       путям WRITE_ALLOW (то, что нужно по AGENTS.md); чтение — к любым путям;
+  //     - любой токен вызова `gh api`, который shell раскроет (переменная, подстановка, glob, brace, splatting), — запрет:
+  //       иначе хук не видит ни метод, ни путь. Подставляй литералы;
+  //     - подкоманды gh, меняющие настройки репо, ключи, секреты и алиасы, — запрет;
+  //     - GraphQL — только чтение литеральным запросом; curl/wget/Invoke-* — без записи в GitHub.
+  // ponytail: программа из переменной (PowerShell `& $gh api …`) не видна — остаются защита веток и настройки на сервере.
+  const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
+  const flat = raw.replace(/['"`\\]/g, '');
+  // gh … api, в том числе с опциями между ними (PowerShell `gh --% api …`).
+  // Регистр не важен: на Windows `GH api` и `Gh.exe api` запускают тот же gh.
+  const GH_API_RE = /\bgh(?:\.exe)?(?:\s+-\S*)*\s+api\b/gi;
+  const ghApiSeen = (flat.match(GH_API_RE) || []).length;
+  const ghApi = ghApiSeen > 0;
+  const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
+  if (
+    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete|remove)|alias\s+(?:set|import)|(?:ssh|gpg)-key\s+(?:add|delete)|auth\s+(?:token|refresh|login|logout|setup-git)|extension\s+(?:install|exec|upgrade|remove))\b/i.test(flat)
+  ) {
+    deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable, alias set, ssh-key/gpg-key ' +
+      'add/delete, auth token/refresh/login/logout/setup-git и extension install/exec/upgrade/remove запрещены. ' + OWNER_ONLY);
+  }
+
+  // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
+  // только POST; метки issue — POST/PUT/DELETE. Всё остальное (защита веток, rulesets, keys, collaborators, PATCH репо,
+  // actions, hooks, secrets, merge, git/contents) — нет.
+  const ISSUE = String.raw`^\/?repos\/(?:y5dev\/guardian-ai|\{owner\}\/\{repo\})\/issues\/\d+\/`;
+  const WRITE_ALLOW = [
+    [new RegExp(ISSUE + '(?:comments|sub_issues|dependencies/blocked_by)$', 'i'), /^post$/i],
+    [new RegExp(ISSUE + String.raw`labels(?:\/\w[\w-]*)?$`, 'i'), /^(?:post|put|delete)$/i],
+  ];
+  // Раскроет ли shell токен: вне кавычек — $ ` ( * ? [ ~ { } @, в "…" — $ и `, в '…' — ничего.
+  // Из плейсхолдеров gh доверяется только repos/{owner}/{repo} (имена из remote без «/»); {branch} — имя ветки («5/merge»).
+  const dynamic = (t) => {
+    let q = null;
+    for (const c of t.replace(/repos\/\{owner\}\/\{repo\}/g, 'repos/o/r')) {
+      if (q === "'") {
+        if (c === "'") q = null;
+      } else if (q === '"') {
+        if (c === '"') q = null;
+        else if (c === '$' || c === '`') return true;
+      } else if (c === "'" || c === '"') q = c;
+      else if ('$`(*?[~{}@'.includes(c)) return true;
+    }
+    return false;
+  };
+  const unq = (t) => t.replace(/['"`\\]/g, '');
+  // Разбор аргументов `gh api`: флаги gh со значением и без, слитные короткие (-iXPUT), --flag=value.
+  const GH_NOVAL = /^(?:i|include|paginate|slurp|silent|verbose)$/;
+  const GH_VAL = /^(?:X|method|H|header|f|raw-field|F|field|q|jq|t|template|input|hostname|cache|p|preview)$/;
+  function ghApiVerdict(args) {
+    let method = null;
+    let fields = false;
+    let input = false;
+    let unknown = false;
+    const pos = [];
+    for (let k = 0; k < args.length; k++) {
+      if (dynamic(args[k])) return 'dynamic';
+      const v = unq(args[k]);
+      if (!v.trim()) continue;
+      const opt = (name, inline) => {
+        let val = inline;
+        if (val == null) {
+          if (k + 1 < args.length && dynamic(args[k + 1])) unknown = true;
+          val = unq(args[++k] ?? '');
+        }
+        if (name === 'X' || name === 'method') method = val;
+        else if (/^(?:f|F|raw-field|field)$/.test(name)) fields = true;
+        else if (name === 'input') input = true;
+      };
+      const long = /^--([\w-]+)(?:=([\s\S]*))?$/.exec(v);
+      if (long) {
+        if (GH_VAL.test(long[1])) opt(long[1], long[2]);
+        else if (!GH_NOVAL.test(long[1]) || long[2] !== undefined) unknown = true;
+      } else if (/^-[A-Za-z]/.test(v)) {
+        for (let i = 1; i < v.length; i++) {
+          if (GH_NOVAL.test(v[i])) continue;
+          if (GH_VAL.test(v[i])) opt(v[i], v.slice(i + 1) || null);
+          else unknown = true;
+          break;
+        }
+      } else pos.push(v);
+    }
+    if (pos.length !== 1) unknown = true; // путь не один или его нет — разбор не сошёлся с gh, считаем записью
+    const endpoint = pos.length === 1 ? pos[0] : null;
+    if (endpoint && /^\/?graphql$/i.test(endpoint)) return 'graphql'; // ниже: только литеральный запрос на чтение
+    const write = unknown || input || (method !== null ? !/^(?:get|head)$/i.test(method) : fields);
+    const verb = method ?? 'POST'; // gh api с полями без -X — POST
+    const allowed = endpoint && !unknown && WRITE_ALLOW.some(([path, verbs]) => path.test(endpoint) && verbs.test(verb));
+    return !write || allowed ? 'ok' : 'write';
+  }
+  if (ghApi || /\bgh\b/i.test(flat)) {
+    const segs = tokenize(String(target));
+    let calls = 0;
+    for (const seg of segs || []) {
+      for (let i = 0; i + 1 < seg.length; i++) {
+        // Имя программы: gh, gh.exe, путь к ним, а также с кавычками/экранированием (g\h, "gh").
+        const prog = seg[i].replace(/['"]/g, '');
+        if (!/(?:^|[(/\\`])gh(?:\.exe)?$/i.test(prog) && !/^gh(?:\.exe)?$/i.test(unq(seg[i]))) continue;
+        if (unq(seg[i + 1]) !== 'api') continue;
+        calls++;
+        // PowerShell: \ — обычный символ, а токенизатор хука (Bash) считает его экранированием — границы не те.
+        if (tool === 'PowerShell' && seg.slice(i + 2).some((t) => t.includes('\\'))) {
+          deny('gh api в PowerShell с обратным слэшем в аргументах запрещён: хук не разберёт аргументы так же, как PowerShell.');
+        }
+        // xargs/eval/sh -c … перед gh подставляют аргументы, которых хук не видит.
+        if (INTERP.test(' ' + seg.slice(0, i).join(' ') + ' ')) {
+          deny('gh api через xargs/eval/интерпретатор запрещён: аргументы не видны хуку. ' + OWNER_ONLY);
+        }
+        const v = ghApiVerdict(seg.slice(i + 2));
+        if (v === 'dynamic') {
+          deny('gh api с переменной, подстановкой, glob или {…} в аргументах запрещён: хук не видит метод и путь. ' +
+            'Подставь литералы.');
+        }
+        if (v === 'write') {
+          deny('Запись через gh api разрешена только в комментарии и метки issues, sub_issues и dependencies/blocked_by ' +
+            'репо y5dev/guardian-ai. Мерж PR, защита веток, rulesets, ключи, collaborators, настройки и секреты — ' +
+            'только владелец. ' + OWNER_ONLY);
+        }
+      }
+    }
+    // Fail-closed по каждому вхождению: `gh … api` в команде больше, чем разобранных вызовов (незакрытая кавычка, $'…',
+    // `gh --% api`, второй вызов в строке для sh -c / iex / node -e) — не проверить. Цена: упоминание «gh api» в
+    // команде вне --body/-m (например, echo 'gh api') — тоже запрет.
+    if (ghApi && (!segs || calls < ghApiSeen)) {
+      deny('gh api, который хук не может разобрать (строка для интерпретатора, --%, незакрытая кавычка), запрещён.');
+    }
+  }
+
+  // GraphQL по сети — только чтение одной формы: `gh api graphql -f query='<литерал>'` (+ `--jq '<литерал>'`,
+  // --paginate): '…' не раскрывается ни Bash, ни PowerShell. Любая mutation и любая другая форма (файл, переменная,
+  // подстановка) — запрет. Поля Project — `gh project item-edit`, связи issues — REST из WRITE_ALLOW.
+  const net = ghApi || /\b(?:curl|wget|Invoke-RestMethod|Invoke-WebRequest|irm|iwr)\b/i.test(flat);
+  const gql = net && /graphql/i.test(flat);
+  const QUERY_LIT = /(?:^|\s)(?:-f|--raw-field)\s+query='[^']*'/;
+  const gqlRest = raw.replace(QUERY_LIT, ' ').replace(/(?:^|\s)(?:--jq|-q)\s+'[^']*'/g, ' ');
+  const gqlLiteral = QUERY_LIT.test(raw) && /^[\w\s./:=-]*$/.test(gqlRest);
+  if ((net && /\bmutation\b/i.test(flat)) || (gql && !gqlLiteral)) {
+    deny('GraphQL через API — только запрос на чтение литералом gh api graphql -f query=\'…\'. Мутации, запрос из ' +
+      'файла или переменной запрещены. Project — gh project item-edit.');
+  }
+  // curl/wget/Invoke-*: к GitHub — только чтение и не к путям слияния; запись (тело или метод) в GitHub или на адрес из
+  // переменной/подстановки — запрет: для GitHub есть gh с проверкой выше.
+  const nonGh = net && !ghApi;
+  const dynTok = outsideSingleQuotes(raw).replace(/"/g, '').split(/\s+/).some((t) => !/^-/.test(t) && dynamic(t));
+  if (
+    nonGh &&
+    (/pulls\/\S*merge|\/merges\b/i.test(flat) ||
+      ((dynTok || /github/i.test(flat)) &&
+        (/(?:^|\s)(?:-[A-Za-z]*[dFTX]|--(?:data[\w-]*|json|form[\w-]*|upload-file|request|post-data|post-file|method))/.test(flat) ||
+          /(?:^|\s)-(?:me\w*|body|infile)\b/i.test(flat))))
+  ) {
+    deny('curl/wget/Invoke-RestMethod: запись в GitHub и пути слияния запрещены — используй gh (проверяется хуком).');
   }
 }
 
