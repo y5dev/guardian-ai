@@ -4,12 +4,11 @@
 //! Версию Windows и конец её поддержки определяем по номеру сборки из ядра (`RtlGetVersion`), а не по строке
 //! `ProductName` (её можно подделать); редакция из реестра лишь выбирает срок и никогда не «ужесточает» вердикт.
 // data-inventory: DI-004 (docs/DATA_INVENTORY.md)
-// TODO(#78): после слияния T-0062 (PR #87) выпускать события через anonymize::event; сейчас в событиях нет путей
-// и имён, обезличивать нечего (anonymized = true).
 
+use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
-    SUBJECT_CHECK_FAILED, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
 };
 
 /// Последняя успешная установка обновлений старше стольких дней — «давно». Microsoft выпускает накопительные
@@ -262,18 +261,20 @@ fn event(
     now: &str,
     id: String,
 ) -> Result<SecurityEvent, Error> {
-    let subject = subject
-        .map(|n| Subject::new(n.to_owned(), None, None))
-        .transpose()?;
-    SecurityEvent::new(
-        SchemaVersion::V10,
+    let subject = subject.map(|n| RawSubject {
+        name: n.to_owned(),
+        publisher: None,
+        path: None,
+    });
+    // `anonymized: true` ставит только `anonymize::event`; subject — наша константа, путей и имён нет.
+    anonymize::event(
         id,
         now.to_owned(),
         kind,
         Component::WindowsUpdate,
         sev,
         subject,
-        true, // в событии нет путей и имён — обезличивать нечего
+        &Identity::default(),
     )
 }
 

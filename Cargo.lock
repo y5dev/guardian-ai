@@ -153,6 +153,7 @@ dependencies = [
  "guardian-rules-engine",
  "guardian-shared-types",
  "serde",
+ "serde_json",
  "sha2",
  "windows-service",
  "windows-sys",
