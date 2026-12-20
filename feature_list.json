@@ -75,7 +75,7 @@
       "verification": ["bash init.sh", "node --test tools/check-data-inventory.test.mjs"],
       "depends_on": ["F001"],
       "status": "passing",
-      "evidence": "2026-12-20 @7026681: bash init.sh — node 126 pass, shared-types 50 pass, check-data-inventory OK (15 записей), тесты гейта ловят сборщик без маркера и рассинхрон MD/JSON; CI на PR #81 (run 50656359862) — agent-windows pass (48 с), check pass (24 с).",
+      "evidence": "2026-12-20 @06d15a4: bash init.sh — node 127 pass, shared-types 50 pass, check-data-inventory OK (16 записей); тесты гейта ловят групповой импорт, сборщик процессов вне collectors/, чтение системы в десктопе; CI на PR #81 (run 50659056795) — agent-windows pass, check pass. После слияния #91 гейт поймал agent/src/defender.rs без маркера (wmi::) — маркер DI-001 добавлен.",
       "notes": "Записи каталога — planned до появления сборщиков (F003, F004)."
     }
   ]

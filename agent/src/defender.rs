@@ -2,6 +2,7 @@
 //! `ROOT\Microsoft\Windows\Defender`, документированный интерфейс Defender) через COM — без запуска PowerShell и
 //! сторонних процессов. Модуль не меняет настройки, не добавляет исключений, не запускает сканирование и обновление.
 //! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `defender`.
+// data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
 use guardian_shared_types::{Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity};
 
