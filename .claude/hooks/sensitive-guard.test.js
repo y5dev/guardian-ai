@@ -431,6 +431,26 @@ for (const [tool, command] of [
 ]) {
   test(`allows (review 5): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
 }
+// Шестое ревью: endpoint после флага без значения, glob, brace-последовательности.
+for (const [tool, command] of [
+  ['Bash', 'gh api -i $E -f query=x'],
+  ['Bash', "gh api graph?l -f query='{viewer{login}}'"],
+  ['Bash', 'gh api graph* -F query=x'],
+  ['Bash', 'gh api graphql -f query=mu{t..t}ation{x}'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merg{e..e} -X PUT'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merg? -X PUT'],
+  ['PowerShell', 'gh api graphql -f query=$q'],
+  ['Bash', "curl -d '{\"query\":\"{viewer{login}}\"}' https://api.github.com/graphql"],
+]) {
+  test(`blocks API bypass (review 6): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', "gh api graphql -f query='{viewer{login}}' --jq '.data.viewer.login'"],
+  ['PowerShell', "gh api graphql -f query='{viewer{login}}' --jq '.data.viewer.login'"],
+  ['PowerShell', 'Select-String -Path docs/*.md -Pattern graphql'],
+]) {
+  test(`allows (review 6): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
 test('allows paths with /Git/ outside the API', () => {
   assert.strictEqual(verdict('Bash', { command: 'ls "C:/Program Files/Git/usr/bin"' }), null);
 });
