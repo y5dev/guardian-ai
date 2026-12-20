@@ -728,7 +728,7 @@ mod tests {
         r.build = Some(26100);
         r.edition = Some("Core".into());
         assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
-        for e in ["Enterprise", "EnterpriseS", "IoTEnterpriseS", "Unknown?"] {
+        for e in ["Enterprise", "EnterpriseS", "IoTEnterprise", "Unknown?"] {
             r.edition = Some(e.into());
             assert!(events(&r).is_empty(), "{e}");
         }
