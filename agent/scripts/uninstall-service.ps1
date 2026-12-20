@@ -3,8 +3,6 @@ param([switch]$PurgeLogs)
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')
-if (-not $admin) { throw 'Нужны права администратора.' }
 
 $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
 if ($svc) {
@@ -16,5 +14,15 @@ if ($svc) {
     if ($LASTEXITCODE -ne 0) { throw 'sc delete' }
 }
 Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'GuardianAI') -Recurse -Force -ErrorAction SilentlyContinue
-if ($PurgeLogs) { Remove-Item -LiteralPath (Join-Path $env:ProgramData 'GuardianAI') -Recurse -Force -ErrorAction SilentlyContinue }
+# Только известные файлы и пустые каталоги, без рекурсии: каталог могли подменить junction-ом.
+if ($PurgeLogs) {
+    $d = Join-Path $env:ProgramData 'GuardianAI'
+    $l = Join-Path $d 'logs'
+    foreach ($dir in $l, $d) {
+        $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old') -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue  # непустой каталог не удалится
+    }
+}
 Write-Host "Служба $name удалена."

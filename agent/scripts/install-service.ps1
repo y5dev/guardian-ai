@@ -7,8 +7,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')
-if (-not $admin) { throw 'Нужны права администратора.' }
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Не найден файл: $Exe" }
 if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба $name уже установлена; сначала uninstall-service.ps1." }
 
@@ -23,11 +21,6 @@ if ($LASTEXITCODE -ne 0) { throw 'icacls: каталог службы' }
 $dest = Join-Path $progDir 'guardian-agent.exe'
 Copy-Item -LiteralPath $Exe -Destination $dest -Force
 
-# Каталог журналов: пишет только служба (LocalService), читают администраторы; обычным пользователям доступа нет.
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-& icacls.exe (Split-Path $logDir) /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'icacls: каталог журналов' }
-
 # ImagePath в кавычках (защита от unquoted path); New-Service передаёт строку в CreateService как есть.
 New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 'Guardian AI' `
     -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' `
@@ -37,12 +30,27 @@ New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 
 & sc.exe config $name obj= 'NT AUTHORITY\LocalService' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc config obj' }
 # Recovery: только перезапуск самой службы; внешних команд (run) нет.
+& sc.exe sidtype $name unrestricted | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'sc sidtype' }
 & sc.exe failure $name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failure' }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
 # (без запуска, остановки и смены конфигурации).
 & sc.exe sdset $name 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
+
+# Каталог журналов: пишет только сама служба (её service SID), читают SYSTEM и администраторы. Если каталог уже
+# существует (мог быть создан заранее обычным пользователем) — отказ при reparse point, иначе владелец и ACL
+# сбрасываются рекурсивно.
+$dataDir = Split-Path $logDir
+if (Test-Path -LiteralPath $dataDir) {
+    if ((Get-Item -LiteralPath $dataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$dataDir — reparse point, отказ." }
+    & icacls.exe $dataDir /setowner '*S-1-5-32-544' /T /C | Out-Null
+}
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+& icacls.exe $dataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "NT SERVICE\${name}:(OI)(CI)M" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'icacls: каталог журналов' }
+& icacls.exe $dataDir /reset /T /C | Out-Null
 
 if ($Start) { Start-Service -Name $name }
 Write-Host "Служба $name установлена."
