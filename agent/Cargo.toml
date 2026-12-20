@@ -3,3 +3,7 @@ name = "guardian-agent"
 version = "0.0.0"
 edition = "2021"
 publish = false
+
+[target."cfg(windows)".dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_EventLog"] }
