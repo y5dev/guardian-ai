@@ -15,7 +15,7 @@ fn sc(args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-fn ps(script: &str, args: &[&str]) {
+fn ps_ok(script: &str, args: &[&str]) -> bool {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")
         .join(script);
@@ -25,7 +25,20 @@ fn ps(script: &str, args: &[&str]) {
         .args(args)
         .status()
         .expect("powershell");
-    assert!(st.success(), "{script} failed");
+    st.success()
+}
+
+fn ps(script: &str, args: &[&str]) {
+    assert!(ps_ok(script, args), "{script} failed");
+}
+
+fn install_sddl() -> String {
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-service.ps1"),
+    )
+    .unwrap();
+    let start = src.find("$ServiceSddl = '").expect("$ServiceSddl") + "$ServiceSddl = '".len();
+    src[start..start + src[start..].find('\'').unwrap()].to_string()
 }
 
 fn wait_state(state: &str) {
@@ -57,6 +70,11 @@ fn install_start_stop_uninstall() {
         eprintln!("пропуск: GUARDIAN_SERVICE_IT != 1");
         return;
     }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    assert!(
+        env("CI") == "true" && env("RUNNER_ENVIRONMENT") == "github-hosted",
+        "GUARDIAN_SERVICE_IT=1 допустим только на одноразовом GitHub-hosted раннере; службу не ставлю"
+    );
     let _cleanup = Cleanup;
     ps(
         "install-service.ps1",
@@ -77,12 +95,11 @@ fn install_start_stop_uninstall() {
     );
     let sd = sc(&["sdshow", NAME]);
     let sd = sd.split("S:").next().unwrap().to_string(); // только DACL, без SACL аудита
-    assert!(sd.contains("(A;;CCLCSWLOCRRC;;;IU)"), "{sd}");
-    assert!(
-        !sd.contains(";;;WD)") && !sd.contains(";;;AU)") && !sd.contains(";;;BU)"),
-        "{sd}"
+    assert_eq!(
+        sd.trim(),
+        install_sddl(),
+        "DACL службы должен совпадать с константой установщика"
     );
-
     wait_state("STOPPED");
     assert!(Command::new("sc.exe")
         .args(["start", NAME])

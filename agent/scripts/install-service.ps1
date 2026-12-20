@@ -1,4 +1,5 @@
-﻿# Устанавливает службу GuardianAI. Требует прав администратора. Использование:
+﻿#Requires -RunAsAdministrator
+# Устанавливает службу GuardianAI. Требует прав администратора. Использование:
 #   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start]
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
@@ -13,6 +14,21 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба
 # SID вместо имён — не зависит от локализации Windows: SYSTEM, Администраторы, LocalService, Пользователи.
 $progDir = Join-Path $env:ProgramFiles 'GuardianAI'
 $logDir = Join-Path $env:ProgramData 'GuardianAI\logs'
+
+# Предпроверка (до любых изменений): %ProgramData%\GuardianAI не должен существовать — его мог создать заранее обычный
+# пользователь (подмена/ссылка). Проверять чужое дерево и доверять ему нельзя, поэтому отказ; удалите вручную
+# (uninstall-service.ps1 -PurgeLogs убирает каталог, созданный установщиком).
+$dataDir = Split-Path $logDir
+function Assert-Trusted([string]$p) {
+    $item = Get-Item -LiteralPath $p -Force
+    $owner = (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
+        throw "$p создан не администратором или является ссылкой."
+    }
+}
+if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) {
+    throw "$dataDir уже существует; удалите его вручную (uninstall-service.ps1 -PurgeLogs) и повторите."
+}
 
 # Каталог с исполняемым файлом защищён: менять его могут только SYSTEM и администраторы (иначе — подмена службы).
 New-Item -ItemType Directory -Force -Path $progDir | Out-Null
@@ -30,34 +46,32 @@ New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 
 & sc.exe config $name obj= 'NT AUTHORITY\LocalService' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc config obj' }
 # Recovery: только перезапуск самой службы; внешних команд (run) нет.
-& sc.exe sidtype $name unrestricted | Out-Null
+& sc.exe sidtype $name restricted | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc sidtype' }
 & sc.exe failure $name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failure' }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
 # (без запуска, остановки и смены конфигурации).
-& sc.exe sdset $name 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)' | Out-Null
+$ServiceSddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)'
+& sc.exe sdset $name $ServiceSddl | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
 
-# Каталог журналов: пишет только сама служба (её service SID), читают SYSTEM и администраторы. Если каталог уже
-# есть, он должен быть не reparse point и принадлежать SYSTEM/администраторам (иначе его могли создать заранее
-# обычным пользователем) — иначе отказ, удалить вручную. Рекурсивных операций над чужим деревом нет.
-$dataDir = Split-Path $logDir
-if (Test-Path -LiteralPath $dataDir) {
-    # Дерево фиксированной глубины: проверяем сам каталог, logs и всё, что в logs лежит (владелец и reparse point).
-    $toCheck = @($dataDir)
-    if (Test-Path -LiteralPath $logDir) { $toCheck += $logDir; $toCheck += @(Get-ChildItem -LiteralPath $logDir -Force | ForEach-Object { $_.FullName }) }
-    foreach ($p in $toCheck) {
-        $item = Get-Item -LiteralPath $p -Force
-        $owner = (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value
-        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
-            throw "$p создан не администратором или является ссылкой; удалите $dataDir вручную и повторите."
-        }
-    }
+# Каталог журналов: создаётся сразу с защищённым ACL (без окна, когда он доступен обычным пользователям): SYSTEM и
+# администраторы — полный доступ, сама служба (её service SID) — запись. Служба каталог не создаёт.
+$sec = New-Object Security.AccessControl.DirectorySecurity
+$sec.SetAccessRuleProtection($true, $false)
+$flags = 'ContainerInherit,ObjectInherit'
+foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($who)), 'FullControl', $flags, 'None', 'Allow')))
 }
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-& icacls.exe $dataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "NT SERVICE\${name}:(OI)(CI)M" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'icacls: каталог журналов' }
+$svcSid = (New-Object Security.Principal.NTAccount("NT SERVICE\$name")).Translate([Security.Principal.SecurityIdentifier])
+$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcSid, 'Modify', $flags, 'None', 'Allow')))
+if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
+[IO.Directory]::CreateDirectory($dataDir, $sec) | Out-Null
+[IO.Directory]::CreateDirectory($logDir, $sec) | Out-Null
+# Проверка результата: оба каталога — не ссылки и принадлежат SYSTEM/администраторам.
+Assert-Trusted $dataDir
+Assert-Trusted $logDir
 
 if ($Start) { Start-Service -Name $name }
 Write-Host "Служба $name установлена."

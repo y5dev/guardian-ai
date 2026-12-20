@@ -13,6 +13,7 @@ name = "guardian-agent"
 version = "0.0.0"
 dependencies = [
  "windows-service",
+ "windows-sys",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
-﻿# Останавливает и удаляет службу GuardianAI и её каталог в Program Files. Журналы остаются; -PurgeLogs удаляет и их.
+﻿#Requires -RunAsAdministrator
+# Останавливает и удаляет службу GuardianAI и её каталог в Program Files. Журналы остаются; -PurgeLogs удаляет и их.
 param([switch]$PurgeLogs)
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
