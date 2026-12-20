@@ -194,20 +194,20 @@ fn keep_best(best: &mut Option<Verified>, v: Verified) -> bool {
 }
 
 /// Все каталоги, где есть этот хеш (их бывает несколько: у `cmd.exe` по 2–4 на алгоритм). `f` возвращает `true`, чтобы
-/// остановиться. Каждый контекст освобождается: предыдущий Windows забирает сама (обнуляет `*phPrevCatInfo` и
-/// переиспользует его); если не забрала — освобождаем мы; на чём остановились — освобождаем мы.
+/// остановиться. Освобождаем только контекст, на котором остановились. Предыдущий контекст, переданный в
+/// `phPrevCatInfo`, сами не освобождаем никогда: по документации
+/// (https://learn.microsoft.com/windows/win32/api/mscat/nf-mscat-cryptcatadminenumcatalogfromhash) его передают
+/// обратно для продолжения перебора, а `CryptCATAdminReleaseCatalogContext` вызывают после последнего вызова; на
+/// Windows 10 функция обнуляет `*phPrevCatInfo` и переиспользует контекст. Если на какой-то сборке Windows она его не
+/// заберёт, будет утечка — это безопаснее двойного освобождения и порчи кучи в службе.
 fn for_each_catalog(admin: isize, hash: &[u8], mut f: impl FnMut(isize) -> bool) {
     let mut cat: isize = 0;
     loop {
         let mut prev = cat;
-        // SAFETY: хеш и его длина валидны; `prev` — 0 или контекст, полученный от предыдущего вызова.
+        // SAFETY: хеш и его длина валидны; `prev` — 0 или контекст от предыдущего вызова, который функция забирает.
         let next = unsafe {
             CryptCATAdminEnumCatalogFromHash(admin, hash.as_ptr(), hash.len() as u32, 0, &mut prev)
         };
-        if prev != 0 && prev != next {
-            // SAFETY: функция не забрала предыдущий контекст — он наш и больше не используется.
-            unsafe { CryptCATAdminReleaseCatalogContext(admin, prev, 0) };
-        }
         cat = next;
         if cat == 0 || f(cat) {
             break;

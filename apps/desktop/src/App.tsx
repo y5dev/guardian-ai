@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { Dashboard, Report, Settings } from "./pages";
-import { serviceStatus } from "./service";
+import { serviceStatus, type ServiceView } from "./service";
 
 const PAGES = { dashboard: "Dashboard", report: "Отчёт", settings: "Настройки" } as const;
 type PageId = keyof typeof PAGES;
 
 export function App() {
   const [page, setPage] = useState<PageId>("dashboard");
-  const [status, setStatus] = useState("проверка…");
+  const [status, setStatus] = useState<ServiceView>({ text: "проверка…", alarm: false });
   useEffect(() => {
     serviceStatus().then(setStatus);
   }, []);
@@ -22,7 +22,7 @@ export function App() {
         ))}
       </nav>
       <main>
-        {page === "dashboard" && <Dashboard serviceStatus={status} />}
+        {page === "dashboard" && <Dashboard service={status} />}
         {page === "report" && <Report />}
         {page === "settings" && <Settings />}
       </main>

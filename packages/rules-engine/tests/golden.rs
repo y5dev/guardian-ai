@@ -86,7 +86,7 @@ fn golden_scores_are_the_expected_numbers() {
         ("autostart_unavailable", 90, "attention"),
         ("programs_incomplete", 91, "attention"),
         ("risky", 30, "risk"),
-        ("threat_not_in_score", 100, "ok"),
+        ("threat_not_in_score", 100, "attention"),
     ];
     for (n, s, st) in want {
         assert_eq!(score_and_status(n), (s, st.into()), "{n}");

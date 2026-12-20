@@ -21,6 +21,14 @@ pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
 pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
 /// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
 pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
+/// Обновления перенаправлены на свой сервер (`UseWUServer = 1` и задан `WUServer`/`WUStatusServer`). Адрес не передаётся.
+pub const SUBJECT_UPDATES_REDIRECTED: &str = "updates_redirected";
+/// Политика `DisableWindowsUpdateAccess` закрывает доступ к функциям Windows Update.
+pub const SUBJECT_UPDATES_ACCESS_DISABLED: &str = "updates_access_disabled";
+/// Служба `UsoSvc` или `WaaSMedicSvc` отключена (тип запуска «Отключена»).
+pub const SUBJECT_UPDATE_SERVICE_DISABLED: &str = "update_service_disabled";
+/// Обновления приостановлены, пауза ещё действует.
+pub const SUBJECT_UPDATES_PAUSED: &str = "updates_paused";
 /// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
 pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 
