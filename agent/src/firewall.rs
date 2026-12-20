@@ -1,11 +1,16 @@
 //! Проверка Windows Firewall по сетевым профилям (домен / частная / публичная). Только чтение: WMI-класс
 //! `MSFT_NetFirewallProfile` (`ROOT\StandardCimv2`) через COM — без PowerShell и сторонних процессов. Правила и
 //! профили не создаются и не меняются. Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом
-//! `firewall`. Строки из WMI недоверенные: используются только для выбора профиля, в события не попадают.
+//! `firewall`. Читается действующее состояние (контекст WMI `PolicyStore = ActiveStore`, т. е. с учётом групповой
+//! политики), а не `PersistentStore`. «Неизвестно» не равно «исправно»: оно даёт событие с subject `check_failed`.
+//! Строки из WMI недоверенные: используются только для выбора профиля, в события не попадают.
 
 use guardian_shared_types::{
     Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
 };
+
+/// Subject события «не удалось определить состояние» (константа; отличает его от обычного info).
+pub const CHECK_FAILED: &str = "check_failed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -107,6 +112,14 @@ impl FirewallStatus {
         match self {
             FirewallStatus::Unavailable(_) => found.push((None, Severity::Info)),
             FirewallStatus::Checked(states) => {
+                // Одно событие на модуль, если хоть что-то определить не удалось (профиль не вернулся,
+                // «не задано», неизвестная политика у включённого профиля).
+                let unknown = states.iter().any(|s| {
+                    s.enabled.is_none() || (s.enabled == Some(true) && s.default_inbound.is_none())
+                });
+                if unknown {
+                    found.push((None, Severity::Info));
+                }
                 for s in states {
                     if s.enabled == Some(false) {
                         let sev = if s.profile == Profile::Public {
@@ -124,9 +137,8 @@ impl FirewallStatus {
         found
             .into_iter()
             .map(|(profile, sev)| {
-                let subject = profile
-                    .map(|p| Subject::new(p.label().to_owned(), None, None))
-                    .transpose()?;
+                let label = profile.map_or(CHECK_FAILED, Profile::label);
+                let subject = Some(Subject::new(label.to_owned(), None, None)?);
                 SecurityEvent::new(
                     SchemaVersion::V10,
                     new_id(),
@@ -149,7 +161,7 @@ pub use win::collect;
 mod win {
     use super::*;
     use serde::Deserialize;
-    use wmi::{WMIConnection, WMIError};
+    use wmi::{ContextValueType, WMIConnection, WMIError};
 
     /// E_ACCESSDENIED и WBEM_E_ACCESS_DENIED.
     const ACCESS_DENIED: [i32; 2] = [0x8007_0005u32 as i32, 0x8004_1003u32 as i32];
@@ -175,7 +187,13 @@ mod win {
     /// Читает состояние брандмауэра. Никогда не падает: любой сбой даёт `FirewallStatus::Unavailable`.
     pub fn collect() -> FirewallStatus {
         let rows: Result<Vec<Row>, WMIError> =
-            WMIConnection::with_namespace_path("ROOT\\StandardCimv2").and_then(|con| {
+            WMIConnection::with_namespace_path("ROOT\\StandardCimv2").and_then(|mut con| {
+                // Без контекста класс отдаёт PersistentStore (без групповой политики). Если контекст задать не
+                // удалось — это сбой, а не повод молча читать не то хранилище.
+                con.ctx().set_value(
+                    "PolicyStore",
+                    ContextValueType::String("ActiveStore".to_owned()),
+                )?;
                 con.raw_query(
                     "SELECT Name, Enabled, DefaultInboundAction FROM MSFT_NetFirewallProfile",
                 )
@@ -267,16 +285,34 @@ mod tests {
     }
 
     #[test]
-    fn missing_profiles_and_unset_values_are_not_findings() {
-        assert!(events(&classify(&[])).is_empty());
-        let r = [row("Public", 2, 0)];
-        assert!(events(&classify(&r)).is_empty());
+    fn unknown_is_reported_as_check_failed_not_healthy() {
+        let failed = [(Severity::Info, Some(CHECK_FAILED.to_owned()))];
+        assert_eq!(events(&classify(&[])), failed);
+        // Enabled = 2 («не задано») у одного профиля при здоровых остальных.
+        let mut r = healthy();
+        r[2] = row("Public", 2, 0);
+        assert_eq!(events(&classify(&r)), failed);
+        // Включён, но политика входящих не вернулась.
+        r[2] = RawProfile {
+            name: "Public".into(),
+            enabled: Some(1),
+            default_inbound: None,
+        };
+        assert_eq!(events(&classify(&r)), failed);
     }
 
     #[test]
-    fn untrusted_names_are_ignored() {
+    fn forged_names_cannot_hide_a_profile() {
+        // Подделанные имена не выбирают профиль и в отчёт не попадают; профили остаются неопределёнными.
         let r = [row("Public\u{202e}evil", 0, 2), row("\u{0}", 0, 2)];
-        assert!(events(&classify(&r)).is_empty());
+        assert_eq!(
+            events(&classify(&r)),
+            [(Severity::Info, Some(CHECK_FAILED.to_owned()))]
+        );
+        // Подделка вместе с настоящим профилем не заменяет его.
+        let mut h = healthy();
+        h[2] = row("Public\u{202e}", 1, 4);
+        assert_eq!(events(&classify(&h)).len(), 1);
     }
 
     #[test]
@@ -284,7 +320,7 @@ mod tests {
         for u in [Unavailable::AccessDenied, Unavailable::Failed] {
             assert_eq!(
                 events(&FirewallStatus::Unavailable(u)),
-                [(Severity::Info, None)]
+                [(Severity::Info, Some(CHECK_FAILED.to_owned()))]
             );
         }
     }
@@ -295,13 +331,40 @@ mod tests {
         assert!(s.to_events("вчера", || "x".into()).is_err());
     }
 
-    /// Живой запрос только на чтение; брандмауэр не меняется. Любой исход, кроме паники, допустим.
+    /// Живой запрос только на чтение; брандмауэр не меняется. Сверка с `Get-NetFirewallProfile -PolicyStore
+    /// ActiveStore` (только чтение, только в тесте): действующее состояние, а не PersistentStore.
     #[cfg(windows)]
     #[test]
     fn live_read_only_smoke() {
-        match super::collect() {
-            FirewallStatus::Checked(s) => assert_eq!(s.len(), 3),
-            FirewallStatus::Unavailable(_) => {}
+        let FirewallStatus::Checked(states) = super::collect() else {
+            return; // нет прав/WMI — штатный статус
+        };
+        assert_eq!(states.len(), 3);
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { \"$($_.Name)=$($_.Enabled)\" }",
+            ])
+            .output();
+        let Ok(out) = out.filter(|o| o.status.success()) else {
+            return; // эталон недоступен — сверку пропускаем
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((name, val)) = line.trim().split_once('=') else {
+                continue;
+            };
+            let Some(p) = Profile::parse(name) else {
+                continue;
+            };
+            let want = match val.trim() {
+                "True" => Some(true),
+                "False" => Some(false),
+                _ => None,
+            };
+            let got = states.iter().find(|s| s.profile == p).unwrap().enabled;
+            assert_eq!(got, want, "{name}");
         }
     }
 }
