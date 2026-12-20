@@ -44,7 +44,9 @@
   ],
   "checked": [
     "defender",
-    "firewall"
+    "firewall",
+    "windows_update",
+    "autostart"
   ],
   "incomplete": []
 }

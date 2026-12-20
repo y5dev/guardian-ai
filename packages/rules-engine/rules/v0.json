@@ -66,6 +66,41 @@
     "when": { "kind": "protection_state_changed", "component": "firewall", "subject_name": "check_failed" }
   },
   {
+    "id": "WU-001",
+    "title": "Автоматические обновления Windows выключены",
+    "severity": "high",
+    "reason": "Службы или политики Windows сообщают, что автоматическое обновление выключено: исправления безопасности не будут устанавливаться сами. Возможно, настройку задал администратор организации.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "updates_disabled" }
+  },
+  {
+    "id": "WU-002",
+    "title": "Обновления Windows давно не устанавливались",
+    "severity": "medium",
+    "reason": "Последняя установка обновлений была давно. Пропущенные исправления безопасности оставляют известные уязвимости открытыми.",
+    "when": { "kind": "update_missing", "component": "windows_update" }
+  },
+  {
+    "id": "WU-003",
+    "title": "Windows ждёт перезагрузки",
+    "severity": "low",
+    "reason": "Обновления установлены не до конца: пока компьютер не перезагружен, часть исправлений не действует.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "reboot_pending" }
+  },
+  {
+    "id": "WU-004",
+    "title": "Версия Windows больше не поддерживается",
+    "severity": "high",
+    "reason": "Для этой версии Windows закончилась обычная поддержка: новые исправления безопасности не выходят. Если вы подключены к программе расширенных обновлений (ESU), предупреждение может быть избыточным: Guardian это не определяет. Защитить компьютер полностью помогает переход на поддерживаемую версию.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "os_unsupported" }
+  },
+  {
+    "id": "CHK-004",
+    "title": "Не удалось проверить Windows Update",
+    "severity": "medium",
+    "reason": "Состояние обновлений Windows или срок поддержки версии определить не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "subject_name": "check_failed" }
+  },
+  {
     "id": "PRG-001",
     "title": "Программа без пути",
     "severity": "low",
@@ -78,5 +113,19 @@
     "severity": "low",
     "reason": "У элемента автозапуска не удалось определить путь. Это нестандартно и может скрывать происхождение программы. Само по себе не доказывает угрозу.",
     "when": { "kind": "autostart_added", "subject": "no_path" }
+  },
+  {
+    "id": "AUT-002",
+    "title": "Новая запись в автозапуске",
+    "severity": "info",
+    "reason": "С прошлой проверки в автозапуске появилась новая запись (раздел Run/RunOnce, папка «Автозагрузка» или задача планировщика). Это обычно происходит при установке программ и само по себе не признак угрозы; стоит убедиться, что вы узнаёте эту программу.",
+    "when": { "kind": "autostart_added", "component": "autostart" }
+  },
+  {
+    "id": "CHK-003",
+    "title": "Не удалось проверить автозапуск",
+    "severity": "medium",
+    "reason": "Один из источников автозапуска (реестр, папка «Автозагрузка» или планировщик заданий) прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена полностью.",
+    "when": { "kind": "protection_state_changed", "component": "autostart", "subject_name": "check_failed" }
   }
 ]

@@ -290,6 +290,7 @@ mod tests {
         assert_eq!(ids(&[plain]), ["PRG-001"]);
         assert_eq!(ids(&[signed]), ["PRG-001"]);
         assert!(ids(&[with_path]).is_empty());
+        // Новая запись без пути: «нестандартно» (low) плюс обычное «появилась новая» (info).
         assert_eq!(
             ids(&[ev(
                 "autostart_added",
@@ -297,7 +298,39 @@ mod tests {
                 "info",
                 r#""subject":{"name":"x"},"#
             )]),
-            ["AUT-001"]
+            ["AUT-001", "AUT-002"]
+        );
+    }
+
+    #[test]
+    fn new_autostart_is_info_and_unknown_is_not_malicious() {
+        let with_path = r#""subject":{"name":"x","path":"C:\\a\\a.exe"},"#;
+        let f = Engine::builtin().evaluate_events(&[ev(
+            "autostart_added",
+            "autostart",
+            "info",
+            with_path,
+        )]);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].rule_id.as_str(), f[0].severity),
+            ("AUT-002", Severity::Info)
+        );
+        assert!(f[0].action_id.is_none());
+        // Нет ни одной находки выше medium для новой записи, даже с именем «как у метки».
+        let spoof = r#""subject":{"name":"check_failed","path":"C:\\a\\a.exe"},"#;
+        let s =
+            Engine::builtin().evaluate_events(&[ev("autostart_added", "autostart", "info", spoof)]);
+        assert!(s.iter().all(|f| rank(f.severity) <= 1));
+        // Сбой чтения источника — отдельная находка, не «чисто».
+        assert_eq!(
+            ids(&[ev(
+                "protection_state_changed",
+                "autostart",
+                "info",
+                r#""subject":{"name":"check_failed"},"#
+            )]),
+            ["CHK-003"]
         );
     }
 
@@ -334,6 +367,17 @@ mod tests {
     }
 
     #[test]
+    fn builtin_rule_ids_are_unique() {
+        let ids: Vec<_> = Engine::builtin()
+            .rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let set: HashSet<_> = ids.iter().collect();
+        assert_eq!(ids.len(), set.len(), "{ids:?}");
+    }
+
+    #[test]
     fn rule_added_as_data_only() {
         let e = Engine::from_json(
             r#"[{"id":"X-001","title":"t","severity":"low","reason":"r","when":{"kind":"threat_detected"}}]"#,
@@ -365,12 +409,16 @@ mod tests {
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
-            SUBJECT_DEFENDER_TAMPER_OFF,
+            SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+            SUBJECT_UPDATES_DISABLED,
         };
         let known = [
             SUBJECT_CHECK_FAILED,
             SUBJECT_DEFENDER_ABSENT,
             SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_OS_UNSUPPORTED,
+            SUBJECT_REBOOT_PENDING,
+            SUBJECT_UPDATES_DISABLED,
             SUBJECT_DEFENDER_TAMPER_OFF,
         ];
         let mut used = HashSet::new();

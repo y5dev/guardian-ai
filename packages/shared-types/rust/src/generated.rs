@@ -477,6 +477,12 @@ pub enum SubjectLabel {
     DefenderAbsent,
     #[serde(rename = "defender_tamper_off")]
     DefenderTamperOff,
+    #[serde(rename = "updates_disabled")]
+    UpdatesDisabled,
+    #[serde(rename = "reboot_pending")]
+    RebootPending,
+    #[serde(rename = "os_unsupported")]
+    OsUnsupported,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.

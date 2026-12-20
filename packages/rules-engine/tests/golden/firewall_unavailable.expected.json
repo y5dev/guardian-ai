@@ -19,7 +19,9 @@
     }
   ],
   "checked_components": [
-    "defender"
+    "defender",
+    "windows_update",
+    "autostart"
   ],
   "incomplete_components": [],
   "findings": [

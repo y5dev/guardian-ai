@@ -68,6 +68,9 @@ const stripHereString = (c) =>
 const psStrip = tool === 'PowerShell' && !/[\u2018-\u201E]/.test(String(target));
 if (tool === 'Bash') target = stripHeredoc(String(target));
 if (psStrip) target = stripHereString(String(target));
+// Перенос строки внутри команды (\ + перевод строки в Bash, ` + перевод строки в PowerShell) — та же команда:
+// склеиваем до всех проверок, иначе `gh secret \⏎set` и `git push origin `⏎main` выглядят как две строки.
+if (isShell) target = String(target).replace(tool === 'Bash' ? /\\\r?\n/g : /`\r?\n/g, ' ');
 
 // PowerShell проверяется целиком, но текст --body/--subject/--title/-m … у orca orchestration, gh, glab, git commit/tag —
 // сообщение, не команда: в нём легитимно встречаются push/main/.env. Вырезаем литералы '…' и "…" без $ и ` (подстановок)
@@ -244,6 +247,14 @@ if (denyRe.test(checkedPaths)) {
   );
 }
 
+// 1a. Хранилища токена GitHub: ~/.git-credentials (git credential store) и папка настроек gh с hosts.yml (токен, если
+//     не в keyring). Запрещён префикс и папка целиком, а не литеральный путь: глоб (~/.git-cred*, ~/.config/gh/h*)
+//     иначе прошёл бы. Исключение — сам gh.exe в «GitHub CLI/». ponytail: глоб по короче (~/.g*) не виден — надёжная
+//     защита на уровне ОС (keyring для токена gh, агент без доступа к профилю).
+if (/\.git-cred|(?:^|\/)git\/credentials|\.config\/gh(?![\w.-])|GitHub CLI\/(?!gh(?:\.exe)?(?![\w.-]))|hosts\.y/i.test(checkedPaths)) {
+  deny('Хранилища токена GitHub (.git-credentials, gh/hosts.yml) читать и трогать запрещено.');
+}
+
 // 1b. doc/ — локальная стратегия владельца: читать можно, писать и цитировать в публичный репо — нет.
 if ((tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') && /(^|\/)doc\//i.test(normalized)) {
   deny('Запись в doc/ запрещена: это локальная стратегия владельца, её правит человек. Документация репо — docs/.');
@@ -287,7 +298,7 @@ if (isShell) {
   //       путям WRITE_ALLOW (то, что нужно по AGENTS.md); чтение — к любым путям;
   //     - любой токен вызова `gh api`, который shell раскроет (переменная, подстановка, glob, brace, splatting), — запрет:
   //       иначе хук не видит ни метод, ни путь. Подставляй литералы;
-  //     - подкоманды gh, меняющие настройки репо, ключи, секреты и алиасы, — запрет;
+  //     - подкоманды gh — только из GH_ALLOW (allowlist); git credential — запрет;
   //     - GraphQL — только чтение литеральным запросом; curl/wget/Invoke-* — без записи в GitHub.
   // ponytail: программа из переменной (PowerShell `& $gh api …`) не видна — остаются защита веток и настройки на сервере.
   const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
@@ -298,20 +309,85 @@ if (isShell) {
   const ghApiSeen = (flat.match(GH_API_RE) || []).length;
   const ghApi = ghApiSeen > 0;
   const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
+  // Подкоманды gh — allowlist (T-0074). GH_ALLOW — единственный перечень разрешённого, на него ссылается AGENTS.md:
+  // то, что используют AGENTS.md и команды цикла .claude/commands/loop/, плюс чтение CI и перезапуск упавшего прогона.
+  // Всё остальное (secret, ssh-key, auth token, extension, release, repo delete, pr merge, неизвестное) — запрет.
+  // Новая подкоманда — осознанная правка этого списка с тестом в sensitive-guard.test.js.
+  // Форма строгая: `gh <группа> <действие> …` — группа и действие сразу после gh, флаги только после них
+  // (`gh -R o/r secret set` хук не разбирает как gh: значение флага не отличить от группы — запрет).
+  // gh api проверяется отдельно ниже (WRITE_ALLOW, GraphQL); gh auth status — без -t/--show-token (печатает токен).
+  const GH_ALLOW = [
+    'api',
+    'auth status',
+    'issue list', 'issue view', 'issue create', 'issue comment',
+    'pr list', 'pr view', 'pr diff', 'pr checks', 'pr create', 'pr comment', 'pr edit',
+    'project item-list', 'project item-add', 'project item-edit',
+    'run list', 'run view', 'run watch', 'run rerun',
+    'workflow list', 'workflow view',
+  ];
+  const GH_MSG =
+    'gh: разрешены только подкоманды из GH_ALLOW в .claude/hooks/sensitive-guard.js (' + GH_ALLOW.join(', ') +
+    ') в форме `gh <группа> <действие> [аргументы и флаги]`, без флагов между gh и подкомандой; gh auth status — ' +
+    'без -t/--show-token. Новая подкоманда — правка GH_ALLOW с тестом и согласием владельца. ' + OWNER_ONLY;
+  const ghWord = (t) => t.replace(/['"`\\]/g, '').replace(/\)+$/, '').toLowerCase(); // `$(gh pr list)` — без «)»
+  // words — аргументы после gh (без кавычек и экранирования), до конца команды.
+  const ghAllowed = (words) => {
+    const [group, action] = words;
+    if (group === undefined || (group === '--version' && words.length === 1)) return true;
+    if (group === 'api') return true; // путь и метод — ниже
+    if (!GH_ALLOW.includes(`${group} ${action}`)) return false;
+    // gh auth status: только --hostname/-h <хост> и --active/-a — без -t/--show-token в любой форме (печатает токен).
+    if (group === 'auth') {
+      for (let k = 2; k < words.length; k++) {
+        if (/^(?:-h|--hostname)$/.test(words[k])) k++;
+        else if (!/^(?:--hostname=\S+|-a|--active)$/.test(words[k])) return false;
+      }
+    }
+    return true;
+  };
+  // Имя программы, которое раскроет shell: gh вплотную к $ { } [ * ? ~ @ < > ( , ` (gh${IFS}secret, {gh,secret,set},
+  // gh$x), $IFS, ANSI-C-коды $'\x67h' — хук не увидит настоящую команду. Агентам это не нужно — запрет.
+  const bare = String(target).replace(/['"\\]/g, '');
   if (
-    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete|remove)|alias\s+(?:set|import)|(?:ssh|gpg)-key\s+(?:add|delete)|auth\s+(?:token|refresh|login|logout|setup-git)|extension\s+(?:install|exec|upgrade|remove))\b/i.test(flat)
+    /(?:^|[\s(/;&|{,`!])gh(?:\.exe)?(?=[${}[\]*?~@<>(,`])/im.test(bare) ||
+    /\$\{?IFS\b/.test(String(target)) ||
+    (tool === 'Bash' && /\$'[^']*\\(?:x|u|U|[0-7])/.test(String(target)))
   ) {
-    deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable, alias set, ssh-key/gpg-key ' +
-      'add/delete, auth token/refresh/login/logout/setup-git и extension install/exec/upgrade/remove запрещены. ' + OWNER_ONLY);
+    deny('gh, склеенный с подстановкой ($IFS, {…}, $x, $\'\\x…\'), запрещён: хук не видит настоящую команду. ' + OWNER_ONLY);
+  }
+  // Подсеть 1 — по токенам команды (разделители ; & | { и перевод строки — через tokenize).
+  for (const seg of tokenize(String(target)) || []) {
+    for (let i = 0; i < seg.length; i++) {
+      const prog = seg[i].replace(/['"]/g, '');
+      if (!/(?:^|[(/\\`{])gh(?:\.exe)?$/i.test(prog) && !/^gh(?:\.exe)?$/i.test(ghWord(seg[i]))) continue;
+      if (!ghAllowed(seg.slice(i + 1).map(ghWord).filter(Boolean))) deny(GH_MSG);
+    }
+  }
+  // Подсеть 2 — по тексту: gh внутри строки для sh -c / pwsh -c, которую токенизатор не разбирает. Слова — до конца
+  // команды. Цена: упоминание «gh <не из списка>» в команде вне --body/-m (например, echo) — тоже запрет.
+  for (const m of flat.matchAll(/(?:^|[\s(/;&|{!])gh(?:\.exe)?(?=[ \t]|$)/gim)) {
+    const tail = flat.slice(m.index + m[0].length).split(/[\n;&|)]/)[0];
+    if (!ghAllowed(tail.split(/[ \t]+/).filter(Boolean).map((w) => w.toLowerCase()))) deny(GH_MSG);
+  }
+  // git credential fill/approve и помощники git-credential-* выдают сохранённый токен GitHub (gh auth git-credential
+  // уже вне GH_ALLOW). Любое слово credential в команде git — запрет (в том числе через алиас и credential.helper),
+  // кроме чтения настройки `git config --get credential.<ключ>`. Алиасы git (alias.*) — запрет: `!…` исполняет shell.
+  for (const line of flat.split(/[\n;&|]/)) {
+    if (!/(?:^|[\s(/{!])git(?:\.exe)?\b|git-credential/i.test(line)) continue;
+    const readHelper = /^\s*git(?:\.exe)?\s+config\s+(?:--(?:global|local|system)\s+)?--get(?:-all)?\s+credential\.[\w.-]+\s*$/i.test(line);
+    if ((/credential/i.test(line) && !readHelper) || /\balias\./i.test(line)) {
+      deny('git credential, git-credential-* и алиасы git (alias.*) запрещены: выдают сохранённый токен GitHub. ' + OWNER_ONLY);
+    }
   }
 
   // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
-  // только POST; метки issue — POST/PUT/DELETE. Всё остальное (защита веток, rulesets, keys, collaborators, PATCH репо,
-  // actions, hooks, secrets, merge, git/contents) — нет.
+  // только POST; метки issue — POST (добавить) в labels и DELETE одной метки labels/<имя>. PUT (заменить все метки) и
+  // DELETE labels (снять все) — нет. Всё остальное (защита веток, rulesets, keys, collaborators, PATCH репо, actions,
+  // hooks, secrets, merge, git/contents) — нет.
   const ISSUE = String.raw`^\/?repos\/(?:y5dev\/guardian-ai|\{owner\}\/\{repo\})\/issues\/\d+\/`;
   const WRITE_ALLOW = [
-    [new RegExp(ISSUE + '(?:comments|sub_issues|dependencies/blocked_by)$', 'i'), /^post$/i],
-    [new RegExp(ISSUE + String.raw`labels(?:\/\w[\w-]*)?$`, 'i'), /^(?:post|put|delete)$/i],
+    [new RegExp(ISSUE + '(?:comments|sub_issues|dependencies/blocked_by|labels)$', 'i'), /^post$/i],
+    [new RegExp(ISSUE + String.raw`labels\/\w[\w-]*$`, 'i'), /^delete$/i],
   ];
   // Раскроет ли shell токен: вне кавычек — $ ` ( * ? [ ~ { } @, в "…" — $ и `, в '…' — ничего.
   // Из плейсхолдеров gh доверяется только repos/{owner}/{repo} (имена из remote без «/»); {branch} — имя ветки («5/merge»).

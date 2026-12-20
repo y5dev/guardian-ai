@@ -9,8 +9,8 @@
 //! - Score — состояние защиты компьютера. Вероятность заражения — отдельное поле `infection_assessment`;
 //!   находки по `threat_detected` на score не влияют (points = 0).
 //! - Текст из событий (имена программ, издатели, пути) в находки и ключи логики не попадает. Метка `subject_label`
-//!   берётся только у компонентов, чьи сборщики сами ставят метки (Defender, брандмауэр, Windows Update, SmartScreen);
-//!   у программ и автозапуска имя — данные, и программа с именем `check_failed` ничего не подменит.
+//!   берётся только у событий `protection_state_changed` не от программ; имя программы или записи автозапуска —
+//!   данные, и программа с именем `check_failed` ничего не подменит.
 //! - Статус подписи файлов (T-0083) на находки и score не влияет: события подписи сюда не поступают.
 
 use crate::{Engine, Finding};
@@ -18,6 +18,7 @@ use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_CHECK_FAILED,
     SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
 };
 use serde::Deserialize;
 
@@ -27,14 +28,6 @@ const BUILTIN: &str = include_str!("../rules/score-v0.json");
 pub const RULE_NOT_CHECKED: &str = "CHK-100";
 /// Находка «результат сборщика неполный».
 pub const RULE_INCOMPLETE: &str = "CHK-101";
-
-/// Компоненты, чьи сборщики сами выставляют метки `subject.name`.
-const LABELLED: [Component; 4] = [
-    Component::Defender,
-    Component::Firewall,
-    Component::WindowsUpdate,
-    Component::Smartscreen,
-];
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,8 +95,10 @@ pub struct ReportInput {
     pub incomplete: Vec<Component>,
 }
 
+/// Метка — только у события «состояние защиты изменилось» не от программ: у программ и автозапуска имя объекта —
+/// данные (`program_installed`, `autostart_added`), и программа с именем `check_failed` метку не получит.
 fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
-    if !LABELLED.contains(&e.component()) {
+    if e.kind() != EventKind::ProtectionStateChanged || e.component() == Component::Program {
         return None;
     }
     match e.subject()?.name() {
@@ -111,6 +106,9 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_DEFENDER_PASSIVE => Some(SubjectLabel::DefenderPassive),
         SUBJECT_DEFENDER_ABSENT => Some(SubjectLabel::DefenderAbsent),
         SUBJECT_DEFENDER_TAMPER_OFF => Some(SubjectLabel::DefenderTamperOff),
+        SUBJECT_UPDATES_DISABLED => Some(SubjectLabel::UpdatesDisabled),
+        SUBJECT_REBOOT_PENDING => Some(SubjectLabel::RebootPending),
+        SUBJECT_OS_UNSUPPORTED => Some(SubjectLabel::OsUnsupported),
         _ => None,
     }
 }
@@ -312,7 +310,12 @@ mod tests {
         .unwrap()
     }
 
-    const DF: [Component; 2] = [Component::Defender, Component::Firewall];
+    const DF: [Component; 4] = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+        Component::Autostart,
+    ];
 
     #[test]
     fn unavailable_is_never_protected() {
@@ -434,5 +437,27 @@ mod tests {
         assert_eq!(r.score(), 100 - lost);
         let findings = serde_json::to_string(r.findings()).unwrap();
         assert!(!findings.contains("IGNORE"));
+    }
+
+    #[test]
+    fn every_subject_constant_has_a_label() {
+        for n in [
+            SUBJECT_CHECK_FAILED,
+            SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_DEFENDER_ABSENT,
+            SUBJECT_DEFENDER_TAMPER_OFF,
+            SUBJECT_UPDATES_DISABLED,
+            SUBJECT_REBOOT_PENDING,
+            SUBJECT_OS_UNSUPPORTED,
+        ] {
+            let e = ev(
+                1,
+                "protection_state_changed",
+                "windows_update",
+                "info",
+                Some(n),
+            );
+            assert!(subject_label(&e).is_some(), "{n}");
+        }
     }
 }

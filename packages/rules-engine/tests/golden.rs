@@ -64,7 +64,7 @@ fn golden_reports_match() {
         }
         assert_eq!(got, fs::read_to_string(&exp).unwrap(), "{name}");
     }
-    assert!(n >= 7);
+    assert!(n >= 9);
 }
 
 fn score_and_status(name: &str) -> (u64, String) {
@@ -81,7 +81,9 @@ fn golden_scores_are_the_expected_numbers() {
         ("healthy", 100, "ok"),
         ("defender_unavailable", 90, "attention"),
         ("firewall_unavailable", 90, "attention"),
-        ("nothing_checked", 80, "attention"),
+        ("nothing_checked", 60, "attention"),
+        ("windows_update_unavailable", 90, "attention"),
+        ("autostart_unavailable", 90, "attention"),
         ("programs_incomplete", 91, "attention"),
         ("risky", 30, "risk"),
         ("threat_not_in_score", 100, "ok"),

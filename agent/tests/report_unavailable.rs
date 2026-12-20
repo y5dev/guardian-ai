@@ -35,7 +35,12 @@ fn report(
     .unwrap()
 }
 
-const BOTH: [Component; 2] = [Component::Defender, Component::Firewall];
+const BOTH: [Component; 4] = [
+    Component::Defender,
+    Component::Firewall,
+    Component::WindowsUpdate,
+    Component::Autostart,
+];
 
 #[test]
 fn defender_unavailable_is_not_protected() {
@@ -62,7 +67,7 @@ fn firewall_unavailable_is_not_protected() {
 fn collector_that_did_not_run_is_not_checked() {
     let r = report(vec![], &[], &[]);
     assert!(r.checked_components().is_empty());
-    assert_eq!((r.score(), r.status()), (80, ReportStatus::Attention));
+    assert_eq!((r.score(), r.status()), (60, ReportStatus::Attention));
 }
 
 #[test]
@@ -78,7 +83,7 @@ fn healthy_defender_needs_a_mark_to_count() {
     .unwrap();
     assert!(ev.is_empty());
     assert_eq!(report(ev.clone(), &BOTH, &[]).score(), 100);
-    assert!(report(ev, &[Component::Firewall], &[]).score() < 100);
+    assert!(report(ev, &BOTH[1..], &[]).score() < 100);
 }
 
 #[test]
@@ -94,7 +99,13 @@ fn incomplete_inventory_is_reported_as_incomplete() {
     };
     let r = report(
         vec![],
-        &[Component::Defender, Component::Firewall, Component::Program],
+        &[
+            Component::Defender,
+            Component::Firewall,
+            Component::WindowsUpdate,
+            Component::Autostart,
+            Component::Program,
+        ],
         &incomplete,
     );
     assert_eq!(r.incomplete_components(), [Component::Program]);

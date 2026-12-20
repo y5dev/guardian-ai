@@ -30,6 +30,8 @@
   "checked": [
     "defender",
     "firewall",
+    "windows_update",
+    "autostart",
     "program"
   ],
   "incomplete": [

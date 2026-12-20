@@ -47,7 +47,9 @@
   ],
   "checked_components": [
     "defender",
-    "firewall"
+    "firewall",
+    "windows_update",
+    "autostart"
   ],
   "incomplete_components": [],
   "findings": [

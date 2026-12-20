@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "report_id": "22222222-2222-4222-8222-222222222222",
   "generated_at": "2026-12-20T10:05:00Z",
-  "score": 80,
+  "score": 60,
   "status": "attention",
   "events": [],
   "checked_components": [],
@@ -18,6 +18,18 @@
       "rule_id": "CHK-100",
       "severity": "medium",
       "component": "firewall",
+      "points": 10
+    },
+    {
+      "rule_id": "CHK-100",
+      "severity": "medium",
+      "component": "windows_update",
+      "points": 10
+    },
+    {
+      "rule_id": "CHK-100",
+      "severity": "medium",
+      "component": "autostart",
       "points": 10
     }
   ],

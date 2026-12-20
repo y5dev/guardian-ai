@@ -46,7 +46,7 @@ export interface SecurityEvent {
 }
 
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
-export type SubjectLabel = "check_failed" | "defender_passive" | "defender_absent" | "defender_tamper_off";
+export type SubjectLabel = "check_failed" | "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported";
 
 /** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
 export type InfectionAssessment = "not_assessed" | "indicators_found";
