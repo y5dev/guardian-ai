@@ -1,1 +1,17 @@
+# Локальная стратегия владельца — никогда не коммитить и не цитировать в публичный репо.
 doc/
+
+# Секреты и локальные настройки
+.env
+.env.*
+!.env.example
+secrets/
+*.pfx
+*.p12
+*.pem
+*.snk
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Рабочие копии агентов
+.worktrees/

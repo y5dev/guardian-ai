@@ -1,0 +1,114 @@
+# AGENTS.md — Guardian AI
+
+Правила для AI-агентов (Claude Code, Codex, Cursor и др.). Claude Code читает этот файл через `CLAUDE.md`.
+
+**Что строим:** персональный помощник по безопасности Windows-компьютера — слой поверх встроенной защиты Windows,
+который объясняет состояние системы простым языком ([README.md](README.md)).
+**Куда идём сейчас и чего нельзя никогда:** [tasks/GOAL.md](tasks/GOAL.md).
+**Что уже работает и как это проверить:** [feature_list.json](feature_list.json).
+**Очередь задач:** GitHub Issues + Project репо `y5dev/guardian-ai` (раздел «Задачи и статусы»).
+
+Репозиторий **публичный**. Стек приложения ещё не выбран — сейчас в репо только фабрика агентов и её гейты.
+
+## Роли фабрики (боты Orca)
+
+| Роль | Что делает | Чего не делает |
+|---|---|---|
+| **PM Guardian** | Ведёт бэклог: issues по шаблону, эпики, связи «blocked by», поля Status/Model/Sprint; держит `feature_list.json` в согласии с целью; предлагает правки `tasks/GOAL.md` владельцу | Не пишет код, не мержит |
+| **Дружок Guardian** (оркестратор) | Берёт issues в статусе Ready без открытых блокеров, соблюдает WIP-лимиты, раздаёт воркерам Orca (один issue — один воркер — одна ветка), двигает статусы, отправляет каждый PR ревьюеру безопасности | Не правит код в основной копии репо |
+| **Воркер** (Sonnet/Opus по полю Model) | Один issue → ветка → тест → код → PR с `Closes #N` → доводит CI до зелёного | Не берёт второй issue, не мержит, не трогает чужие ветки |
+| **Ревьюер безопасности Guardian** | Ревьюит **каждый** PR на безопасность и приватность (`/loop:review-pr`), публикует вердикт комментарием | Не мержит, не апрувит вместо владельца, не пушит в чужую ветку |
+| **Маркетолог Guardian** | Позиционирование, тексты, лендинг, публичные материалы — issues с меткой `area:marketing` | Не обещает того, чего продукт не делает (сверка с `feature_list.json`); не цитирует `doc/` |
+
+Мерж в основную ветку — владелец (или Дружок, если владелец явно разрешил) и **только** при зелёном CI и вердикте
+ревьюера безопасности без блокирующих находок.
+
+## Жёсткие правила
+
+1. **`doc/` — локальная стратегия владельца.** Она в `.gitignore`: не коммитить (`git add -f` блокирует хук), не
+   копировать и не пересказывать её содержимое в файлы репо, issues, PR и комментарии — репо публичный. Читать для
+   контекста можно; в публичное — только своими словами в общих чертах.
+2. **Секреты не читать и не выводить:** `.env*` (кроме `*.example`), `secrets/`, ключи и сертификаты подписи
+   (`*.pfx`, `*.p12`, `*.pem`, `*.snk`). Дублируется хуком `.claude/hooks/sensitive-guard.js`.
+3. **В `main` не пушить.** Только ветка + PR в основную ветку разработки: `develop`, если она есть, иначе `main`.
+   Без `--force` (только `--force-with-lease` своей ветки), без `gh pr merge --admin`.
+4. **Один issue — одна ветка — один PR.** Скоуп issue не расширять; найденное «по пути» — новым issue через PM.
+5. **Тест до кода** для логики. Удалять или ослаблять тесты и записи `feature_list.json` ради зелёного — запрещено.
+6. **Продуктовые инварианты** (подробно — `tasks/GOAL.md`): дополняем встроенную защиту Windows, не заменяем и не
+   конфликтуем с ней; ИИ советует, а любое изменение системы — только с явного согласия пользователя; пароли, cookies
+   и содержимое личных файлов не собираются; данные остаются на устройстве, если владелец не решил иначе.
+7. **Готово = доказано:** CI зелёный, ревью безопасности пройдено, `feature_list.json` обновлён с `evidence`.
+
+## Задачи и статусы (GitHub Issues + Project)
+
+Источник правды — **GitHub Issues** репо `y5dev/guardian-ai` и **Project 3** «Guardian AI»
+(https://github.com/users/y5dev/projects/3). Issues и поля Project ведёт PM.
+
+- **Тикет = issue** с заголовком `T-NNNN: <заголовок>`, ровно одной меткой `area:*`, родителем-эпиком (sub-issue
+  эпика с меткой `epic`, заголовок «Эпик: …») и связями «blocked by». Новый тикет — `.github/ISSUE_TEMPLATE/ticket.md`;
+  номер — следующий после максимального (`gh issue list --repo y5dev/guardian-ai --state all --search "T- in:title"`).
+  Заведены T-0001…T-0059 (issues #6–#64), эпики #2–#5; следующий номер — **T-0060**.
+- **Метки:** `area:core` (сбор состояния системы, профиль безопасности), `area:ai` (объяснения и рекомендации),
+  `area:ui` (интерфейс, уведомления), `area:infra` (сборка, CI, установка, обновления), `area:docs`,
+  `area:marketing`; плюс `epic`, `security` (трогает права, приватность или изменения системы) и приоритет
+  `P0` (критический путь текущей цели) / `P1` (следом).
+- **Поля Project:**
+  - Status: Backlog → Ready → In progress → In review → Done; Blocked — нужен человек или внешний блокер.
+  - Model: **Opus** — сбор данных и приватность, права и повышение привилегий, изменения настроек системы,
+    исполнение рекомендаций, обновления и подпись, всё с меткой `security`; **Sonnet** — остальное.
+  - Sprint: итерация 7 дней («Спринт 1», «Спринт 2», …).
+- **Воркер** получает номер `N`, читает `gh issue view N --comments`, в описании PR пишет `Closes #N`.
+- **Статусы:** взял → **In progress**; открыл PR → **In review**; слияние PR → **Done** (встроенное правило доски).
+  Нужен человек → **Blocked** + комментарий «почему». Не начинать issue с незакрытыми «blocked by».
+  WIP: In progress ≤ 2, In review ≤ 5.
+- **Смена статуса** (ID реальные; `ITEM` — id элемента проекта: `gh project item-list 3 --owner y5dev --format json`,
+  искать по `content.number`):
+
+  ```
+  gh project item-edit --project-id PVT_kwHOCHQDr84BwipS --id ITEM --field-id PVTSSF_lAHOCHQDr84BwipSzhuee7g --single-select-option-id <ID>
+  ```
+
+  | Status | `<ID>` | | Status | `<ID>` |
+  |---|---|---|---|---|
+  | Backlog | `07678c9b` | | In review | `2d253296` |
+  | Ready | `c825a562` | | Blocked | `6d6300a8` |
+  | In progress | `52616a91` | | Done | `9326896e` |
+
+  Model: поле `PVTSSF_lAHOCHQDr84BwipSzhuee-4` — Sonnet `92739bc7`, Opus `3295d36a`.
+  Sprint: поле `PVTIF_lAHOCHQDr84BwipSzhuee-8` — `--iteration-id`, итерации 7 дней с 2026-12-21: Спринт 1 `e60630e6`
+  (остальные: `gh api graphql -f query='{node(id:"PVTIF_lAHOCHQDr84BwipSzhuee-8"){... on ProjectV2IterationField{configuration{iterations{id title startDate}}}}}'`).
+
+- **Связи через REST** (нужен `id` issue: `gh api repos/y5dev/guardian-ai/issues/N --jq .id`): sub-issue —
+  `POST repos/y5dev/guardian-ai/issues/{epic}/sub_issues` с `sub_issue_id`; blocked by —
+  `POST repos/y5dev/guardian-ai/issues/{n}/dependencies/blocked_by` с `issue_id`.
+
+## Цикл: тикет → PR → ревью
+
+Команды — `.claude/commands/loop/`: `queue-add` (PM: новый issue), `queue-status` (доска и WIP), `run-task`
+(воркер: issue → PR), `review-pr` (ревьюер безопасности).
+
+1. Дружок выбирает Ready-issue, ставит In progress, запускает воркера Orca в отдельном worktree.
+2. Воркер: ветка от свежей основной ветки → тест → код → `bash init.sh` зелёный → PR по шаблону с `Closes #N` → In review.
+3. Ожидание CI — один `gh pr checks <n> --watch` в фоне, без `sleep`-циклов. Красный CI чинит тот же воркер.
+4. Ревьюер безопасности публикует вердикт. Блокирующие находки → воркер исправляет в той же ветке.
+5. Зелёный CI + чистое ревью → мерж (см. «Роли») → Done.
+
+**Стоп-триггеры** → Blocked + комментарий в issue: CI красный 3 итерации подряд; 2 вердикта ревьюера «блокирует»
+подряд; нужна попытка запретного действия; issue противоречит `tasks/GOAL.md`.
+
+## Верификация
+
+- `bash init.sh` — единый гейт (его же запускает CI `.github/workflows/ci.yml` на каждом PR): тесты хука
+  `sensitive-guard` и `tools/check-harness.mjs` (валидность `feature_list.json`, `doc/` в `.gitignore` и не в git,
+  в git нет секретов и ключей).
+- Когда появится стек — PR каркаса добавляет его lint/type-check/тесты/сборку **в `init.sh`**, а не мимо него.
+
+## Практика (Windows, Orca)
+
+- Основная копия репо — только для оркестратора; код правят в своём worktree. Пиши только в свой worktree.
+- Тексты PR и коммитов — из файла (`--body-file`, `-F`); многострочные скрипты — файлом, не heredoc и не `node -e`.
+- Force-push своей ветки — `git push --force-with-lease origin <ветка>`.
+- `orca orchestration send` → «Orca did not answer»: один повтор через 30 с тем же текстом, не больше.
+- Экономия контекста: сначала `grep -n`, потом чтение с offset/limit; diff — сначала `--stat`.
+
+Заканчивай прогон тремя заголовками: **Blocked on me**, **Changed**, **Found**.
