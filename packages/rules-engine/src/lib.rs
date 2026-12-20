@@ -287,6 +287,7 @@ mod tests {
         assert_eq!(ids(&[plain]), ["PRG-001"]);
         assert_eq!(ids(&[signed]), ["PRG-001"]);
         assert!(ids(&[with_path]).is_empty());
+        // Новая запись без пути: «нестандартно» (low) плюс обычное «появилась новая» (info).
         assert_eq!(
             ids(&[ev(
                 "autostart_added",
@@ -294,7 +295,39 @@ mod tests {
                 "info",
                 r#""subject":{"name":"x"},"#
             )]),
-            ["AUT-001"]
+            ["AUT-001", "AUT-002"]
+        );
+    }
+
+    #[test]
+    fn new_autostart_is_info_and_unknown_is_not_malicious() {
+        let with_path = r#""subject":{"name":"x","path":"C:\\a\\a.exe"},"#;
+        let f = Engine::builtin().evaluate_events(&[ev(
+            "autostart_added",
+            "autostart",
+            "info",
+            with_path,
+        )]);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].rule_id.as_str(), f[0].severity),
+            ("AUT-002", Severity::Info)
+        );
+        assert!(f[0].action_id.is_none());
+        // Нет ни одной находки выше medium для новой записи, даже с именем «как у метки».
+        let spoof = r#""subject":{"name":"check_failed","path":"C:\\a\\a.exe"},"#;
+        let s =
+            Engine::builtin().evaluate_events(&[ev("autostart_added", "autostart", "info", spoof)]);
+        assert!(s.iter().all(|f| rank(f.severity) <= 1));
+        // Сбой чтения источника — отдельная находка, не «чисто».
+        assert_eq!(
+            ids(&[ev(
+                "protection_state_changed",
+                "autostart",
+                "info",
+                r#""subject":{"name":"check_failed"},"#
+            )]),
+            ["CHK-003"]
         );
     }
 

@@ -1,5 +1,6 @@
 //! Локальное ядро Guardian AI (Windows-служба). Сейчас — каркас жизненного цикла: логики сбора состояния нет.
 
+pub mod autostart;
 pub mod defender;
 pub mod firewall;
 pub mod log;
