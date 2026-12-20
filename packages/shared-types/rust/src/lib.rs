@@ -21,6 +21,8 @@ pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
 pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
 /// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
 pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
+/// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
+pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 
 #[cfg(test)]
 mod tests {

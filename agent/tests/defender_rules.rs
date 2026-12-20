@@ -30,6 +30,7 @@ fn raw(rt: bool, mode: &str, age: u32) -> RawDefender {
         realtime_enabled: Some(rt),
         running_mode: Some(mode.into()),
         signature_age_days: Some(age),
+        tamper_protected: Some(true),
     }
 }
 
@@ -43,6 +44,13 @@ fn defender_fixtures_give_expected_findings() {
     assert_eq!(ids(None), ["DEF-004"]);
     // Active, но ни антивирус, ни защита в реальном времени не определены — «не проверено», не «здоров».
     assert_eq!(ids(Some(RawDefender::default())), ["CHK-001"]);
+    // Защита от подделки выключена — своя находка, без действия «включить защиту в реальном времени».
+    let mut r = raw(true, "Normal", 0);
+    r.tamper_protected = Some(false);
+    assert_eq!(ids(Some(r.clone())), ["DEF-005"]);
+    // Защита от подделки неизвестна — «не проверено», не «здоров».
+    r.tamper_protected = None;
+    assert_eq!(ids(Some(r)), ["CHK-001"]);
 }
 
 #[test]

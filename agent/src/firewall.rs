@@ -189,7 +189,8 @@ mod win {
     }
 
     /// Читает состояние брандмауэра. Никогда не падает: любой сбой даёт `FirewallStatus::Unavailable`.
-    pub fn collect() -> FirewallStatus {
+    /// `ComSecurity` — безопасность COM процесса уже задана (`com::init`).
+    pub fn collect(_com: &crate::com::ComSecurity) -> FirewallStatus {
         let rows: Result<Vec<Row>, WMIError> =
             WMIConnection::with_namespace_path("ROOT\\StandardCimv2").and_then(|mut con| {
                 // Без контекста класс отдаёт PersistentStore (без групповой политики). Если контекст задать не
@@ -340,7 +341,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_read_only_smoke() {
-        let FirewallStatus::Checked(states) = super::collect() else {
+        let com = crate::com::init().expect("безопасность COM");
+        let FirewallStatus::Checked(states) = super::collect(com) else {
             return; // нет прав/WMI — штатный статус
         };
         assert_eq!(states.len(), 3);
