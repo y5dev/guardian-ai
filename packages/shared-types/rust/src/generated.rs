@@ -483,6 +483,8 @@ pub enum SubjectLabel {
     RebootPending,
     #[serde(rename = "os_unsupported")]
     OsUnsupported,
+    #[serde(rename = "fw_profile_inactive")]
+    FwProfileInactive,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.

@@ -26,7 +26,7 @@
       "leaves_device": "on_consent",
       "anonymization": "Персональных данных нет. Имена сетей не собираются.",
       "access": "Служба — чтение и запись; текущий пользователь — чтение через приложение.",
-      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed",
+      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — профиль подтверждённо неактивен, severity low; check_failed — состояние не удалось прочитать)",
       "status": "implemented"
     },
     {

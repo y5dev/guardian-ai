@@ -18,7 +18,8 @@ use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_CHECK_FAILED,
     SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+    SUBJECT_UPDATES_DISABLED,
 };
 use serde::Deserialize;
 
@@ -109,6 +110,7 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATES_DISABLED => Some(SubjectLabel::UpdatesDisabled),
         SUBJECT_REBOOT_PENDING => Some(SubjectLabel::RebootPending),
         SUBJECT_OS_UNSUPPORTED => Some(SubjectLabel::OsUnsupported),
+        SUBJECT_FW_PROFILE_INACTIVE => Some(SubjectLabel::FwProfileInactive),
         _ => None,
     }
 }
@@ -451,6 +453,7 @@ mod tests {
             SUBJECT_UPDATES_DISABLED,
             SUBJECT_REBOOT_PENDING,
             SUBJECT_OS_UNSUPPORTED,
+            SUBJECT_FW_PROFILE_INACTIVE,
         ] {
             let e = ev(
                 1,

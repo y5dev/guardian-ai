@@ -77,7 +77,7 @@
 - **Уходит ли с устройства:** по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя
 - **Обезличивание:** Персональных данных нет. Имена сетей не собираются.
 - **Кто имеет доступ:** Служба — чтение и запись; текущий пользователь — чтение через приложение.
-- **Схема событий:** SecurityEvent: component=firewall, kind=protection_state_changed
+- **Схема событий:** SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — профиль подтверждённо неактивен, severity low; check_failed — состояние не удалось прочитать)
 - **Статус:** implemented
 
 ### DI-003. Состояние SmartScreen
