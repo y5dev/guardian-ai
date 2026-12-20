@@ -1,0 +1,102 @@
+//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice).
+//! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
+//!
+//! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
+//! через `validate()` (длины, диапазоны, шаблоны, управляющие символы) и отклоняют неизвестные поля.
+#[rustfmt::skip]
+mod generated;
+pub use generated::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    fn examples(dir: &str) -> Vec<(String, String)> {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples")
+            .join(dir);
+        let mut v: Vec<_> = fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    fs::read_to_string(&p).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        assert!(!v.is_empty());
+        v
+    }
+
+    fn parses(name: &str, json: &str) -> bool {
+        match name.trim_start_matches("sem-").split('-').next().unwrap() {
+            "event" => parse_security_event(json).is_ok(),
+            "report" => parse_scan_report(json).is_ok(),
+            "advice" => parse_model_advice(json).is_ok(),
+            other => panic!("неизвестный префикс примера: {other}"),
+        }
+    }
+
+    #[test]
+    fn valid_examples_parse() {
+        for (n, j) in examples("valid") {
+            assert!(parses(&n, &j), "{n} должен разбираться");
+        }
+    }
+
+    #[test]
+    fn all_invalid_examples_rejected() {
+        for (n, j) in examples("invalid") {
+            assert!(!parses(&n, &j), "{n} должен отклоняться");
+        }
+    }
+
+    #[test]
+    fn plain_serde_also_validates() {
+        let j = r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"x; rm -rf /"}"#;
+        assert!(serde_json::from_str::<ModelAdvice>(j).is_err());
+    }
+
+    #[test]
+    fn oversized_document_rejected() {
+        assert!(parse_model_advice(&" ".repeat(MAX_DOCUMENT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn error_does_not_quote_input() {
+        for j in [
+            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","SECRET-FIELD":1}"#,
+            r#"{"schema_version":"SECRET-VALUE","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok"}"#,
+            r#"{"schema_version":"1.0","event_id":"SECRET-VALUE","explanation":"ok"}"#,
+            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"SECRET; VALUE"}"#,
+        ] {
+            let msg = parse_model_advice(j).unwrap_err().to_string();
+            assert!(!msg.contains("SECRET"), "ошибка цитирует вход: {msg}");
+        }
+    }
+
+    #[test]
+    fn new_validates() {
+        assert!(Subject::new("x".into(), None, Some("C:\\Users\\Ivan".into())).is_err());
+        assert!(Subject::new("x".into(), None, Some("%USERPROFILE%\\x".into())).is_ok());
+    }
+
+    #[test]
+    fn roundtrip_keeps_document() {
+        for (n, j) in examples("valid")
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("event"))
+        {
+            let e: SecurityEvent = serde_json::from_str(&j).unwrap();
+            let back: serde_json::Value = serde_json::to_value(&e).unwrap();
+            assert_eq!(
+                back,
+                serde_json::from_str::<serde_json::Value>(&j).unwrap(),
+                "{n}"
+            );
+        }
+    }
+}

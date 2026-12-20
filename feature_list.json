@@ -22,9 +22,9 @@
       "assumptions": ["Стек десктопа утверждён: Tauri + React (docs/adr/0001-desktop-stack-tauri-react.md); способ поставки не выбран."],
       "verification": ["bash init.sh", "CI зелёный на PR каркаса"],
       "depends_on": ["F001"],
-      "status": "not_started",
-      "evidence": "",
-      "notes": "Блокер снят: стек утверждён (ADR 0001, 2026-12-20). Остаётся каркас — T-0019; passing только после прогона."
+      "status": "passing",
+      "evidence": "2026-12-20 @6d625a3: PR #79 (T-0019), Tauri v2 + React/TS: bash init.sh в CI зелёный (npm ci --ignore-scripts, eslint, tsc + vite build, vitest, cargo fmt/clippy/test Tauri на windows-latest) — https://github.com/y5dev/guardian-ai/actions/runs/50655320817",
+      "notes": "Каркас apps/desktop; окно в CI не запускается — только сборка и тесты."
     },
     {
       "id": "F003",

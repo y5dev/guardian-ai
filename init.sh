@@ -11,6 +11,10 @@ node --test ".claude/hooks/*.test.js" "tools/*.test.mjs"
 echo "== гейт фабрики"
 node tools/check-harness.mjs
 
+echo "== shared-types: типы актуальны, примеры схемы"
+node packages/shared-types/gen.mjs --check
+(cd packages/shared-types && npm ci --ignore-scripts --no-audit --no-fund --silent && npm test)
+
 echo "== агент (Rust): fmt, clippy, тесты"
 if command -v cargo >/dev/null 2>&1; then
   cargo fmt --all --check
@@ -20,6 +24,27 @@ elif [ -n "${CI:-}" ]; then
   echo "ERROR: в CI нет cargo" >&2; exit 1
 else
   echo "WARN: cargo не найден — Rust-проверки пропущены локально (в CI обязательны)"
+fi
+
+echo "== десктоп (Tauri + React): фронтенд"
+(
+  cd apps/desktop
+  npm ci --ignore-scripts
+  npm run lint
+  npm run build
+  npm test
+)
+
+echo "== десктоп: Rust (Tauri — только Windows с MSVC: в CI всегда, локально GUARDIAN_DESKTOP_RUST=1)"
+if [ "${OS:-}" = "Windows_NT" ] && { [ -n "${CI:-}" ] || [ "${GUARDIAN_DESKTOP_RUST:-}" = "1" ]; }; then
+  (
+    cd apps/desktop/src-tauri
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked
+  )
+else
+  echo "WARN: сборка Tauri пропущена (не Windows или не CI) — обязательна в CI на windows-latest"
 fi
 
 echo "== baseline OK"
