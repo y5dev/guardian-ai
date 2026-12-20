@@ -15,3 +15,7 @@ CLAUDE.local.md
 
 # Рабочие копии агентов
 .worktrees/
+
+# Сборка
+target/
+node_modules/

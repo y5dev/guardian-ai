@@ -11,4 +11,15 @@ node --test ".claude/hooks/*.test.js" "tools/*.test.mjs"
 echo "== гейт фабрики"
 node tools/check-harness.mjs
 
+echo "== агент (Rust): fmt, clippy, тесты"
+if command -v cargo >/dev/null 2>&1; then
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  cargo test --workspace --locked
+elif [ -n "${CI:-}" ]; then
+  echo "ERROR: в CI нет cargo" >&2; exit 1
+else
+  echo "WARN: cargo не найден — Rust-проверки пропущены локально (в CI обязательны)"
+fi
+
 echo "== baseline OK"
