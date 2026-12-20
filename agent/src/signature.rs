@@ -287,18 +287,16 @@ fn fixed_volume(_: &File) -> bool {
     true
 }
 
-/// Данные файла не на диске: облачная заглушка (OneDrive Files On-Demand и другие cloud filter) или файл, выгруженный
-/// в удалённое хранилище. Чтение такого файла скачало бы содержимое — не читаем.
+/// Данные файла не на диске: облачная заглушка (OneDrive Files On-Demand и другие cloud filter). Чтение такого файла
+/// скачало бы содержимое — не читаем. Признак — только `RECALL_ON_*`: их ставит мини-фильтр, а не пользователь.
+/// `FILE_ATTRIBUTE_OFFLINE` любой владелец файла ставит сам (`SetFileAttributes`) — по нему не пропускаем, иначе
+/// вредоносный файл уходил бы от проверки; такой файл читается с `FILE_FLAG_OPEN_NO_RECALL` и под таймаутом.
 #[cfg(windows)]
 fn remote_data(attrs: u32) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     };
-    attrs
-        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_OFFLINE)
-        != 0
+    attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0
 }
 
 /// Атрибуты — из `File::metadata`, то есть `GetFileInformationByHandle` по открытому дескриптору, а не по пути.
@@ -627,11 +625,12 @@ mod tests {
         assert!(c.0.is_empty(), "таймаут не кэшируется");
     }
 
-    /// Облачная заглушка: атрибуты «данные не на диске» — файл не читается, подпись не проверяется. Настоящую заглушку
-    /// OneDrive создать на раннере нельзя: RECALL_* проверяются по маске, OFFLINE — на настоящем файле.
+    /// Облачная заглушка (`RECALL_ON_*`, ставит только мини-фильтр) не читается. Настоящую заглушку OneDrive создать на
+    /// раннере нельзя — проверяется маска; на настоящей заглушке — лаборатория (#95). `OFFLINE` пользователь ставит
+    /// сам: такой файл всё равно читается и проверяется, иначе это был бы способ уйти от проверки.
     #[cfg(windows)]
     #[test]
-    fn cloud_placeholder_is_not_read() {
+    fn cloud_placeholder_is_not_read_but_offline_flag_is_no_escape() {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
             FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -639,30 +638,23 @@ mod tests {
         };
         for a in [
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE,
             FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_ARCHIVE,
-            FILE_ATTRIBUTE_OFFLINE,
         ] {
             assert!(remote_data(a), "{a:#x}");
         }
-        // Скачанный и закреплённый облачный файл лежит на диске — читается.
+        // Скачанный и закреплённый облачный файл лежит на диске — читается; OFFLINE сам по себе — тоже.
         assert!(!remote_data(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_PINNED));
+        assert!(!remote_data(FILE_ATTRIBUTE_OFFLINE));
 
-        static CALLED: AtomicBool = AtomicBool::new(false);
-        fn v(f: &File, p: &Path) -> SigOutcome {
-            CALLED.store(true, SeqCst);
-            signed(f, p)
-        }
         let p = tmp("offline", b"cloud");
         crate::trust_ffi::tests::set_attributes(&p, FILE_ATTRIBUTE_OFFLINE);
-        let c = &mut TrustCache::default();
-        let t = check(&p, c, &Limits::default(), v);
+        let t = check(&p, &mut TrustCache::default(), &Limits::default(), signed);
         crate::trust_ffi::tests::set_attributes(&p, FILE_ATTRIBUTE_NORMAL);
         assert_eq!(
-            (t.hash, t.signature, t.sha256),
-            (HashStatus::NotFixedDrive, SignatureStatus::Failed, None)
+            (t.hash, t.signature),
+            (HashStatus::Ok, SignatureStatus::Signed)
         );
-        assert!(!CALLED.load(SeqCst) && c.0.is_empty());
-        assert_eq!(check(&p, c, &Limits::default(), v).hash, HashStatus::Ok);
     }
 
     /// Подмена содержимого с тем же размером и восстановленным временем изменения не отдаёт закэшированный «подписан».

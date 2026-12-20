@@ -49,11 +49,11 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
-/// HRESULT → статус и проверка отзыва. Подписи нет → `Unsigned`. Отказ проверки доверия или формата подписи
-/// (средства `CERT`/`SECURITY`: подмена, отзыв, просрочка, ненадёжный корень, битая подпись) → `Invalid`. Нет данных
-/// об отзыве в локальном кэше (офлайн) — подпись в остальном действительна: `Signed` с `Revocation::Unchecked`.
-/// Всё остальное — ввод-вывод, ресурсы, сбой провайдера, политика, неизвестный код — «не удалось» (`Failed`): это
-/// свойство машины в момент проверки, а не файла, и «подпись недействительна» о нём утверждать нельзя.
+/// HRESULT → статус и проверка отзыва. Подписи нет → `Unsigned`. Нет данных об отзыве в локальном кэше (офлайн) —
+/// подпись в остальном действительна: `Signed` с `Revocation::Unchecked`. Явные ошибки среды — ввод-вывод и ресурсы
+/// (Win32 `0x8007…`, NTSTATUS), сбой провайдера, политика, `CRYPT_E_FILE_ERROR` — «не удалось» (`Failed`): это
+/// состояние машины, а не свойство файла. Всё прочее, включая неизвестные коды, — `Invalid` (отказ по умолчанию:
+/// файл, который ломает проверку своим содержимым, не должен выглядеть как «не удалось проверить»).
 fn classify(hr: i32) -> (SignatureStatus, Revocation) {
     const NA: Revocation = Revocation::NotApplicable;
     match hr {
@@ -74,10 +74,14 @@ fn classify(hr: i32) -> (SignatureStatus, Revocation) {
         | NTE_PROVIDER_DLL_FAIL
         | NTE_PROV_DLL_NOT_FOUND
         | NTE_FAIL => (SignatureStatus::Failed, NA),
-        // 0x800Bxxxx (CERT_E_*, TRUST_E_*) и 0x8009xxxx (CRYPT_E_*, TRUST_E_BAD_DIGEST, ASN.1) — отказ доверия.
-        h if matches!((h as u32) >> 16, 0x800B | 0x8009) => (SignatureStatus::Invalid, NA),
-        // 0x8007xxxx (Win32: доступ, занят, нет памяти), E_FAIL, NTSTATUS и всё неизвестное.
-        _ => (SignatureStatus::Failed, NA),
+        // Win32 (доступ, занят, нет памяти, ERROR_OPERATION_ABORTED от CancelSynchronousIo).
+        h if (h as u32) >> 16 == 0x8007 => (SignatureStatus::Failed, NA),
+        // NTSTATUS (0xC…) и HRESULT_FROM_NT (флаг N): ресурсы и ввод-вывод ядра.
+        h if (h as u32) >> 28 == 0xC || (h as u32) & 0x1000_0000 != 0 => {
+            (SignatureStatus::Failed, NA)
+        }
+        // CERT_E_*, TRUST_E_*, CRYPT_E_*, ASN.1 и неизвестные коды — отказ доверия.
+        _ => (SignatureStatus::Invalid, NA),
     }
 }
 
@@ -389,9 +393,12 @@ pub(crate) mod tests {
             (0x8007000E_u32 as i32, (Failed, NotApplicable)), // E_OUTOFMEMORY
             (0x80070020_u32 as i32, (Failed, NotApplicable)), // ERROR_SHARING_VIOLATION
             (0x800703E3_u32 as i32, (Failed, NotApplicable)), // ERROR_OPERATION_ABORTED (CancelSynchronousIo)
-            (0x80004005_u32 as i32, (Failed, NotApplicable)), // E_FAIL
-            (0x8000FFFF_u32 as i32, (Failed, NotApplicable)), // E_UNEXPECTED
             (0xC000009A_u32 as i32, (Failed, NotApplicable)), // STATUS_INSUFFICIENT_RESOURCES
+            (0xD000009A_u32 as i32, (Failed, NotApplicable)), // HRESULT_FROM_NT(того же)
+            // Неизвестное и общее — отказ по умолчанию, не «не удалось».
+            (0x80004005_u32 as i32, (Invalid, NotApplicable)), // E_FAIL
+            (0x8000FFFF_u32 as i32, (Invalid, NotApplicable)), // E_UNEXPECTED
+            (0x8123_4567_u32 as i32, (Invalid, NotApplicable)),
             (0x800B0101_u32 as i32, (Invalid, NotApplicable)), // CERT_E_EXPIRED
             (0x800B0111_u32 as i32, (Invalid, NotApplicable)), // TRUST_E_EXPLICIT_DISTRUST
             (0x80096004_u32 as i32, (Invalid, NotApplicable)), // TRUST_E_CERT_SIGNATURE
