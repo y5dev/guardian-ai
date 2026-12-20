@@ -52,7 +52,7 @@ lock-файлов и GitHub Actions.
    меняющие репо или аккаунт владельца: `gh repo edit/delete/rename/archive/sync/set-default`, `gh repo deploy-key`,
    `gh secret`/`gh variable set|delete`, `gh alias set`, `gh ssh-key`/`gh gpg-key add|delete`,
    `gh auth token|refresh|login|logout|setup-git` и `gh auth status --show-token`, `gh extension install|exec|upgrade|
-   remove`, `gh release create|upload|edit|delete`, `gh workflow run|enable`. GraphQL — только запросы на чтение; поля Project — `gh project item-edit`. Всё это блокирует хук.
+   remove`, `gh release create|upload|edit|delete`, `gh workflow run|enable|disable`, `gh run cancel|delete`. GraphQL — только запросы на чтение; поля Project — `gh project item-edit`. Всё это блокирует хук.
 4. **Один issue — одна ветка — один PR.** Скоуп issue не расширять; найденное «по пути» — новым issue через PM.
 5. **Тест до кода** для логики. Удалять или ослаблять тесты и записи `feature_list.json` ради зелёного — запрещено.
 6. **Продуктовые инварианты** (подробно — `tasks/GOAL.md`): дополняем встроенную защиту Windows, не заменяем и не

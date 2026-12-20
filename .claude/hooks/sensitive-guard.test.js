@@ -567,10 +567,23 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh auth status --show-token',
     'gh auth status --hostname github.com -t',
     'echo "$(gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1)"',
+    'gh secret --body "a b" set TOKEN',
+    'gh secret --repo "y5dev/guardian-ai" --app "actions x" set TOKEN',
+    'gh auth -t status',
+    'gh auth --show-token=true status',
+    'gh auth -ht github.com status',
+    'true;gh secret set TOKEN',
+    'true&&gh release create v1',
+    '{ gh workflow run ci.yml; }',
+    "sh -c 'gh secret --repo o/r set X'",
+    "sh -c 'gh auth status --show-token'",
+    'gh workflow disable ci.yml',
+    'gh run cancel 123',
+    'gh run delete 123',
   ]) {
     test(`blocks gh account command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
   }
-  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list', 'gh release list', 'gh release view v1.0.0', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh ext list', 'gh secret list --repo y5dev/guardian-ai']) {
+  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list', 'gh release list', 'gh release view v1.0.0', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh ext list', 'gh secret list --repo y5dev/guardian-ai', 'gh run rerun 123 --failed', 'gh run view 123 --log-failed', 'gh secret list; echo set']) {
     test(`allows gh read command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), null));
   }
 }
