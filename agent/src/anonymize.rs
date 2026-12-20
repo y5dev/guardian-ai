@@ -78,27 +78,44 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
         mut segs,
     } = parse(raw, id.system_drive)?;
     let keys: Vec<String> = segs.iter().map(|s| key(s)).collect();
-
-    // Корни профилей и перенаправленные папки из системы; при вложенности — самый длинный.
-    let folder = id
+    // Совпадает ли начало пути с путём из системы (сегменты — с учётом коротких имён 8.3).
+    let under = |f: &Parsed, n: usize| {
+        n <= segs.len()
+            && root_eq(&f.root, &root)
+            && f.host.as_deref().map(key) == host.as_deref().map(key)
+            && f.segs[..n].iter().zip(&segs).all(|(a, b)| seg_eq(a, b))
+    };
+    let system: Vec<(Parsed, &String)> = id
         .folders
         .iter()
-        .filter_map(|(path, label)| {
-            let f = parse(path, id.system_drive)?;
-            let n = f.segs.len();
-            (n > 0
-                && n <= keys.len()
-                && root_eq(&f.root, &root)
-                && f.host.as_deref().map(key) == host.as_deref().map(key)
-                && f.segs.iter().zip(&keys).all(|(a, b)| key(a) == *b))
-            .then_some((n, label))
-        })
+        .filter_map(|(path, label)| Some((parse(path, id.system_drive)?, label)))
+        .collect();
+
+    // Корни профилей и перенаправленные папки из системы; при вложенности — самый длинный.
+    let folder = system
+        .iter()
+        .filter(|(f, _)| !f.segs.is_empty() && under(f, f.segs.len()))
+        .map(|(f, label)| (f.segs.len(), label.as_str()))
         .max_by_key(|(n, _)| *n);
 
+    // Каталог профилей из системы — родитель корня из ProfileList (`D:\Profiles`): следующий сегмент — имя
+    // пользователя, даже чужое или короткое 8.3 (`IVANPE~1`). Корень прямо на диске (`D:\ivan`) каталога не даёт.
+    let profiles_dir = system
+        .iter()
+        .filter_map(|(f, label)| {
+            let n = f.segs.len().checked_sub(1)?;
+            (*label == "%USERPROFILE%" && n >= 1 && n < segs.len() && under(f, n)).then_some(n)
+        })
+        .max();
+
     // Сегмент после каталога профилей — имя пользователя, даже если службе оно не известно.
+    let mut homes = vec![];
     for i in 1..segs.len() {
-        if PROFILE_DIRS.contains(&keys[i - 1].as_str()) && keys[i] != "public" {
+        if (PROFILE_DIRS.contains(&keys[i - 1].as_str()) || profiles_dir == Some(i))
+            && keys[i] != "public"
+        {
             segs[i] = "<USER>".into();
+            homes.push(i + 1);
         }
     }
 
@@ -106,6 +123,39 @@ fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
     let profile = !matches!(root, Root::Unc | Root::Device(_))
         && segs.len() >= 2
         && PROFILE_DIRS.contains(&keys[0].as_str());
+
+    // Организация: папки синхронизации OneDrive/SharePoint — где угодно, `<Org> - Documents` — в корне профиля.
+    let profile_child = match folder {
+        Some((n, "%USERPROFILE%")) => Some(n),
+        Some(_) => None,
+        None if profile && keys[1] != "public" => Some(2),
+        None => profiles_dir.map(|i| i + 1),
+    };
+    // Нынешний клиент OneDrive: `<профиль>\<Организация>\<Сайт> - <Библиотека>`, библиотека — любое имя
+    // («Documents», «Общие документы»). Лишняя замена безвредна, утечка — нет.
+    homes.extend(profile_child);
+    for &h in &homes {
+        let lib = keys.get(h + 1).and_then(|k| k.split_once(" - "));
+        if lib.is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()) {
+            segs[h] = "<ORG>".into();
+            segs[h + 1] = "<SITE>".into();
+        }
+    }
+    for (i, s) in segs.iter_mut().enumerate() {
+        let k = key(s);
+        let org = |p: &str| k.strip_prefix(p).is_some_and(|o| !o.is_empty());
+        if org("onedrive - ") {
+            *s = "OneDrive - <ORG>".into();
+        } else if org("sharepoint - ") {
+            *s = "SharePoint - <ORG>".into();
+        } else if profile_child == Some(i)
+            && k.strip_suffix(" - documents")
+                .is_some_and(|o| !o.is_empty())
+        {
+            *s = "<ORG> - Documents".into();
+        }
+    }
+
     let out = if let Some((n, label)) = folder {
         join(label, &segs[n..])
     } else if profile {
@@ -296,6 +346,33 @@ pub fn reanonymize(ev: &SecurityEvent, id: &Identity) -> Result<SecurityEvent, E
     )
 }
 
+/// Сегмент пути `b` — тот же, что сегмент из системы `a`: по ключу или как короткое имя 8.3, порождённое из `a`
+/// (до 6 символов основы без пробелов и точек, `~N`, до 3 символов расширения: `User Profiles` → `USERPR~1`,
+/// `ivan.petrov` → `IVAN~1.PET`). ponytail: хэш-имена после 4 коллизий (`IV1A2B~1`) не узнаются — тогда
+/// остаётся правило каталога профилей; точнее — `GetLongPathNameW`, но это обращение к диску из нормализатора.
+fn seg_eq(a: &str, b: &str) -> bool {
+    let (la, kb) = (key(a), key(b));
+    if la == kb {
+        return true;
+    }
+    let Some((p, rest)) = kb.split_once('~') else {
+        return false;
+    };
+    let (num, ext) = rest.split_once('.').unwrap_or((rest, ""));
+    let (base, lext) = la.rsplit_once('.').unwrap_or((la.as_str(), ""));
+    let clean = |x: &str| {
+        x.chars()
+            .filter(|c| !matches!(c, ' ' | '.'))
+            .collect::<String>()
+    };
+    (1..=6).contains(&p.chars().count())
+        && ext.chars().count() <= 3
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+        && clean(base).starts_with(p)
+        && clean(lext).starts_with(ext)
+}
+
 /// Ключ сравнения: без учёта регистра, без потока NTFS (`Users::$INDEX_ALLOCATION` — тот же каталог `Users`) и без
 /// точек/пробелов в конце (как сравнивает Win32).
 fn key(s: &str) -> String {
@@ -462,12 +539,84 @@ mod tests {
                     r"%USERPROFILE%\Documents".into(),
                 ),
                 (r"E:\Docs".into(), r"%USERPROFILE%\Documents".into()),
+                (
+                    r"E:\User Profiles\ivan.petrov".into(),
+                    "%USERPROFILE%".into(),
+                ),
             ],
             ..Identity::default()
         }
     }
 
     const CASES: &[(&str, &str)] = &[
+        // Организация в папках синхронизации OneDrive/SharePoint (T-0079)
+        // Нынешний клиент OneDrive: %USERPROFILE%\<Организация>\<Сайт> - <Библиотека> (ревью #127)
+        (
+            r"C:\Users\ivan\Contoso\Marketing - Documents\x",
+            r"%USERPROFILE%\<ORG>\<SITE>\x",
+        ),
+        (
+            r"C:\Users\ivan\Contoso\Отдел - Документы\x",
+            r"%USERPROFILE%\<ORG>\<SITE>\x",
+        ),
+        (
+            r"C:\Users\Petr\Contoso\Отдел - Общие документы",
+            r"%USERPROFILE%\<ORG>\<SITE>",
+        ),
+        (
+            r"D:\Profiles\ivan\Contoso\Sales - Shared Documents\x",
+            r"%USERPROFILE%\<ORG>\<SITE>\x",
+        ),
+        (
+            r"D:\Profiles\Petr\Contoso\Sales - Shared Documents\x",
+            r"D:\Profiles\<USER>\<ORG>\<SITE>\x",
+        ),
+        (
+            r"\\fs\share\Users\Petr\Contoso\Sales - Docs\x",
+            r"<COMPUTER>\share\Users\<USER>\<ORG>\<SITE>\x",
+        ),
+        (
+            r"C:\Users\Petr\Contoso\x - y",
+            r"%USERPROFILE%\<ORG>\<SITE>",
+        ),
+        (
+            r"C:\Program Files\Acme\Sales - Docs\x",
+            r"C:\Program Files\Acme\Sales - Docs\x",
+        ),
+        (
+            r"C:\Users\Petr\OneDrive - Fabrikam Ltd\x",
+            r"%USERPROFILE%\OneDrive - <ORG>\x",
+        ),
+        (
+            r"D:\Profiles\ivan\SharePoint - Fabrikam\Site\x",
+            r"%USERPROFILE%\SharePoint - <ORG>\Site\x",
+        ),
+        (
+            r"C:\Users\Petr\Fabrikam - Documents\x",
+            r"%USERPROFILE%\<ORG> - Documents\x",
+        ),
+        (
+            r"\\fs\share\onedrive - fabrikam.\x",
+            r"<COMPUTER>\share\OneDrive - <ORG>\x",
+        ),
+        (r"C:\Users\Petr\OneDrive\x", r"%USERPROFILE%\OneDrive\x"),
+        (
+            r"C:\Program Files\Acme - Documents\x",
+            r"C:\Program Files\Acme - Documents\x",
+        ),
+        // Каталоги профилей из ProfileList: следующий сегмент — пользователь, в т. ч. 8.3 и чужой (T-0079)
+        (r"D:\Profiles\IVANPE~1\x.exe", r"D:\Profiles\<USER>\x.exe"),
+        (r"d:\profiles\Petr\x", r"D:\profiles\<USER>\x"),
+        (
+            r"D:\Profiles\Petr\Fabrikam - Documents\x",
+            r"D:\Profiles\<USER>\<ORG> - Documents\x",
+        ),
+        (r"E:\USERPR~1\IVAN~1.PET\x", r"%USERPROFILE%\x"),
+        (r"E:\User Profiles\SOMEON~1\x", r"E:\User Profiles\<USER>\x"),
+        (r"E:\USERPR~1\someone.else\x", r"E:\USERPR~1\<USER>\x"),
+        (r"D:\Profiles\Public\x", r"D:\Profiles\Public\x"),
+        (r"D:\Profiles", r"D:\Profiles"),
+        (r"D:\ProfilesOld\Games\x", r"D:\ProfilesOld\Games\x"),
         // Корни профилей и перенаправленные папки из системы (ProfileList, User Shell Folders)
         (
             r"D:\Profiles\ivan\AppData\Roaming\x.exe",
@@ -479,7 +628,7 @@ mod tests {
         ),
         (
             r"C:\Users\ivan\OneDrive - Contoso\Docs\a.docx",
-            r"%USERPROFILE%\OneDrive - <DOMAIN>\Docs\a.docx",
+            r"%USERPROFILE%\OneDrive - <ORG>\Docs\a.docx",
         ),
         (
             r"\\FS01\home$\ivan\Documents\report.docx",
@@ -664,7 +813,7 @@ mod tests {
             let got = got.unwrap();
             let l = got.to_lowercase();
             assert!(
-                ["ivan", "petr", "contoso", "fs01"]
+                ["ivan", "petr", "contoso", "fs01", "fabrikam", "someon"]
                     .iter()
                     .all(|n| !l.contains(n)),
                 "{raw} → {got}"
@@ -735,7 +884,7 @@ mod tests {
             let json = serde_json::to_string(&raw_event(raw)).unwrap();
             let l = json.to_lowercase();
             assert!(
-                ["ivan", "petr", "contoso", "fs01"]
+                ["ivan", "petr", "contoso", "fs01", "fabrikam", "someon"]
                     .iter()
                     .all(|n| !l.contains(n)),
                 "{json}"
@@ -751,6 +900,57 @@ mod tests {
         assert_eq!(
             raw_event(r"%FOO%\x").subject().unwrap().path(),
             Some(UNPARSED)
+        );
+    }
+
+    /// `anonymized: true` ставит только этот модуль: `SecurityEvent::new` нигде больше в `agent/src` нет. Пробелы
+    /// убираются, псевдоним типа (`SecurityEvent as …`) тоже запрещён. ponytail: вызов из макроса или через
+    /// сгенерированный код не ловится — добавить, если такие появятся.
+    #[test]
+    fn security_event_is_created_only_here() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    rs_files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![];
+        rs_files(&src, &mut files);
+        assert!(files.len() > 5, "не нашли исходники агента");
+        let bad: Vec<_> = files
+            .iter()
+            .filter(|p| **p != src.join("anonymize.rs"))
+            .filter(|p| {
+                let code: String = std::fs::read_to_string(p)
+                    .unwrap()
+                    .split_whitespace()
+                    .collect();
+                [
+                    "SecurityEvent::new",
+                    "SecurityEvent>::new",
+                    "SecurityEventas",
+                    // Событие с `anonymized: true` можно получить и десериализацией, минуя `anonymize::event`.
+                    "SecurityEventRaw",
+                    "from_str::<SecurityEvent",
+                    "from_slice::<SecurityEvent",
+                    "from_value::<SecurityEvent",
+                    "from_reader::<SecurityEvent",
+                    "SecurityEvent=serde_json::",
+                    "SecurityEvent>=serde_json::",
+                ]
+                .iter()
+                .any(|b| code.contains(b))
+            })
+            .map(|p| p.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "SecurityEvent создаётся вне anonymize.rs (только anonymize::event): {bad:?}"
         );
     }
 

@@ -229,7 +229,7 @@
       "id": "DI-017",
       "title": "Значения для обезличивания (учётные записи, профили, имя компьютера)",
       "collected": "SID и имена учётных записей людей с профилем на устройстве, пути их профилей и перенаправленных известных папок (Документы, Рабочий стол и т. п.), имя компьютера (NetBIOS, DNS, FQDN) и DNS-домен.",
-      "source": "Реестр HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList (ProfileImagePath), HKU\\<SID>\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders (только загруженные кусты), LookupAccountSidW, GetComputerNameExW (agent/src/identity.rs). Только чтение.",
+      "source": "Реестр HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList (ProfileImagePath), HKU\\<SID>\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders (только загруженные кусты), LookupAccountSidW, GetComputerNameExW (agent/src/identity.rs). Только чтение. Под службой — только загруженные и доступные кусты реестра: папки пользователей без открытого сеанса не читаются, их пути закрываются шаблоном и корнем профиля из ProfileList.",
       "purpose": "Заменить эти значения метками во всех строковых полях событий (путь, имя, издатель) до их формирования — обезличивание (T-0062).",
       "storage": "Только в памяти службы на время работы; не сохраняется и не пишется в журнал.",
       "retention": "Не хранится: пересобирается при запуске службы.",
