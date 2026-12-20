@@ -1,9 +1,8 @@
 //! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice).
 //! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
 //!
-//! Serde ловит структуру: обязательные поля, версию, неизвестные поля, перечисления. Длины, шаблоны и диапазоны
-//! (pattern/maxLength/min/max из схемы) проверяет граница приёма (служба) — по той же схеме; тест ниже фиксирует,
-//! какие невалидные примеры serde отсекает сам (без префикса `sem-`).
+//! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
+//! через `validate()` (длины, диапазоны, шаблоны, управляющие символы) и отклоняют неизвестные поля.
 #[rustfmt::skip]
 mod generated;
 pub use generated::*;
@@ -34,9 +33,9 @@ mod tests {
 
     fn parses(name: &str, json: &str) -> bool {
         match name.trim_start_matches("sem-").split('-').next().unwrap() {
-            "event" => serde_json::from_str::<SecurityEvent>(json).is_ok(),
-            "report" => serde_json::from_str::<ScanReport>(json).is_ok(),
-            "advice" => serde_json::from_str::<ModelAdvice>(json).is_ok(),
+            "event" => parse_security_event(json).is_ok(),
+            "report" => parse_scan_report(json).is_ok(),
+            "advice" => parse_model_advice(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }
@@ -49,13 +48,27 @@ mod tests {
     }
 
     #[test]
-    fn structurally_invalid_examples_rejected() {
-        for (n, j) in examples("invalid")
-            .into_iter()
-            .filter(|(n, _)| !n.starts_with("sem-"))
-        {
+    fn all_invalid_examples_rejected() {
+        for (n, j) in examples("invalid") {
             assert!(!parses(&n, &j), "{n} должен отклоняться");
         }
+    }
+
+    #[test]
+    fn plain_serde_also_validates() {
+        let j = r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"x; rm -rf /"}"#;
+        assert!(serde_json::from_str::<ModelAdvice>(j).is_err());
+    }
+
+    #[test]
+    fn oversized_document_rejected() {
+        assert!(parse_model_advice(&" ".repeat(MAX_DOCUMENT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn new_validates() {
+        assert!(Subject::new("x".into(), None, Some("C:\\Users\\Ivan".into())).is_err());
+        assert!(Subject::new("x".into(), None, Some("%USERPROFILE%\\x".into())).is_ok());
     }
 
     #[test]

@@ -1,6 +1,91 @@
 // ГЕНЕРИРУЕТСЯ из packages/shared-types/schema/guardian.schema.json (node gen.mjs). Не править руками.
+#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Верхняя граница размера документа при разборе (защита от раздувания до разбора serde).
+// ponytail: одна общая граница; уточнить по типам, если реальные документы окажутся заметно меньше.
+pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Ошибка разбора или проверки: поле и причина, без содержимого документа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn err(field: &str, reason: &str) -> Error {
+    Error(format!("{field}: {reason}"))
+}
+
+fn check_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_digit() || (b'a'..=b'f').contains(&c) }
+        })
+}
+
+fn check_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|&i| b[i].is_ascii_digit());
+    let seps = b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':';
+    digits
+        && seps
+        && match &b[19..] {
+            [b'Z'] => true,
+            [b'.', mid @ .., b'Z'] => !mid.is_empty() && mid.iter().all(u8::is_ascii_digit),
+            _ => false,
+        }
+}
+
+fn check_action_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+fn check_safe_text(s: &str) -> bool {
+    s.chars().all(|c| {
+        !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}')
+    })
+}
+
+fn check_path(s: &str) -> bool {
+    let is_sep = |c: char| c == '\\' || c == '/';
+    if !check_safe_text(s) {
+        return false;
+    }
+    let l = s.to_ascii_lowercase();
+    if l.starts_with("file:") {
+        return false;
+    }
+    let mut it = l.chars();
+    if matches!((it.next(), it.next(), it.next(), it.next()), (Some(a), Some('?'), Some('?'), Some(b)) if is_sep(a) && is_sep(b)) {
+        return false;
+    }
+    let cs: Vec<char> = l.chars().collect();
+    if cs.windows(2).any(|w| is_sep(w[0]) && is_sep(w[1])) {
+        return false;
+    }
+    let rest = if cs.len() >= 2 && cs[0].is_ascii_alphabetic() && cs[1] == ':' { &l[2..] } else { l.as_str() };
+    match rest.strip_prefix(is_sep) {
+        Some(r) => ["users", "documents and settings"]
+            .iter()
+            .all(|seg| !r.strip_prefix(seg).is_some_and(|t| t.starts_with(is_sep))),
+        None => true,
+    }
+}
 
 /// Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,47 +151,380 @@ pub enum ReportStatus {
 
 /// Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SubjectRaw")]
 pub struct Subject {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publisher: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectRaw {
+    name: String,
+    #[serde(default)]
+    publisher: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+impl TryFrom<SubjectRaw> for Subject {
+    type Error = Error;
+
+    fn try_from(r: SubjectRaw) -> Result<Self, Error> {
+        let v = Self {
+            name: r.name,
+            publisher: r.publisher,
+            path: r.path,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl Subject {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(name: String, publisher: Option<String>, path: Option<String>) -> Result<Self, Error> {
+        let v = Self { name, publisher, path };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.name;
+if v.chars().count() < 1 { return Err(err("name", "короче 1 символов")); }
+if v.chars().count() > 256 { return Err(err("name", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("name", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.publisher {
+if v.chars().count() > 256 { return Err(err("publisher", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("publisher", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.path {
+if v.chars().count() > 512 { return Err(err("path", "длиннее 512 символов")); }
+if !check_path(v) { return Err(err("path", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn publisher(&self) -> Option<&str> {
+        self.publisher.as_deref()
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_subject(s: &str) -> Result<Subject, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SecurityEventRaw")]
 pub struct SecurityEvent {
-    pub schema_version: SchemaVersion,
-    pub event_id: String,
-    pub occurred_at: String,
-    pub kind: EventKind,
-    pub component: Component,
-    pub severity: Severity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<Subject>,
-    pub anonymized: bool,
+    schema_version: SchemaVersion,
+    event_id: String,
+    occurred_at: String,
+    kind: EventKind,
+    component: Component,
+    severity: Severity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<Subject>,
+    anonymized: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecurityEventRaw {
+    schema_version: SchemaVersion,
+    event_id: String,
+    occurred_at: String,
+    kind: EventKind,
+    component: Component,
+    severity: Severity,
+    #[serde(default)]
+    subject: Option<Subject>,
+    anonymized: bool,
+}
+
+impl TryFrom<SecurityEventRaw> for SecurityEvent {
+    type Error = Error;
+
+    fn try_from(r: SecurityEventRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            event_id: r.event_id,
+            occurred_at: r.occurred_at,
+            kind: r.kind,
+            component: r.component,
+            severity: r.severity,
+            subject: r.subject,
+            anonymized: r.anonymized,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl SecurityEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool) -> Result<Self, Error> {
+        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.event_id;
+if !check_uuid(v) { return Err(err("event_id", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.occurred_at;
+if !check_timestamp(v) { return Err(err("occurred_at", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn event_id(&self) -> &str {
+        &self.event_id
+    }
+
+    pub fn occurred_at(&self) -> &str {
+        &self.occurred_at
+    }
+
+    pub fn kind(&self) -> EventKind {
+        self.kind
+    }
+
+    pub fn component(&self) -> Component {
+        self.component
+    }
+
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub fn subject(&self) -> Option<&Subject> {
+        self.subject.as_ref()
+    }
+
+    pub fn anonymized(&self) -> bool {
+        self.anonymized
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ScanReportRaw")]
 pub struct ScanReport {
-    pub schema_version: SchemaVersion,
-    pub report_id: String,
-    pub generated_at: String,
-    pub score: u32,
-    pub status: ReportStatus,
-    pub events: Vec<SecurityEvent>,
+    schema_version: SchemaVersion,
+    report_id: String,
+    generated_at: String,
+    score: u32,
+    status: ReportStatus,
+    events: Vec<SecurityEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanReportRaw {
+    schema_version: SchemaVersion,
+    report_id: String,
+    generated_at: String,
+    score: u32,
+    status: ReportStatus,
+    events: Vec<SecurityEvent>,
+}
+
+impl TryFrom<ScanReportRaw> for ScanReport {
+    type Error = Error;
+
+    fn try_from(r: ScanReportRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            report_id: r.report_id,
+            generated_at: r.generated_at,
+            score: r.score,
+            status: r.status,
+            events: r.events,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ScanReport {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.report_id;
+if !check_uuid(v) { return Err(err("report_id", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.generated_at;
+if !check_timestamp(v) { return Err(err("generated_at", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.score;
+if *v > 100 { return Err(err("score", "больше 100")); }
+        }
+        {
+            let v = &self.events;
+if v.len() > 1000 { return Err(err("events", "больше 1000 элементов")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn report_id(&self) -> &str {
+        &self.report_id
+    }
+
+    pub fn generated_at(&self) -> &str {
+        &self.generated_at
+    }
+
+    pub fn score(&self) -> u32 {
+        self.score
+    }
+
+    pub fn status(&self) -> ReportStatus {
+        self.status
+    }
+
+    pub fn events(&self) -> &[SecurityEvent] {
+        &self.events
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_scan_report(s: &str) -> Result<ScanReport, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
 }
 
 /// Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ModelAdviceRaw")]
 pub struct ModelAdvice {
-    pub schema_version: SchemaVersion,
-    pub event_id: String,
-    pub explanation: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_id: Option<String>,
+    schema_version: SchemaVersion,
+    event_id: String,
+    explanation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelAdviceRaw {
+    schema_version: SchemaVersion,
+    event_id: String,
+    explanation: String,
+    #[serde(default)]
+    action_id: Option<String>,
+}
+
+impl TryFrom<ModelAdviceRaw> for ModelAdvice {
+    type Error = Error;
+
+    fn try_from(r: ModelAdviceRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            event_id: r.event_id,
+            explanation: r.explanation,
+            action_id: r.action_id,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ModelAdvice {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, event_id: String, explanation: String, action_id: Option<String>) -> Result<Self, Error> {
+        let v = Self { schema_version, event_id, explanation, action_id };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.event_id;
+if !check_uuid(v) { return Err(err("event_id", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.explanation;
+if v.chars().count() < 1 { return Err(err("explanation", "короче 1 символов")); }
+if v.chars().count() > 2000 { return Err(err("explanation", "длиннее 2000 символов")); }
+if !check_safe_text(v) { return Err(err("explanation", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.action_id {
+if !check_action_id(v) { return Err(err("action_id", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn event_id(&self) -> &str {
+        &self.event_id
+    }
+
+    pub fn explanation(&self) -> &str {
+        &self.explanation
+    }
+
+    pub fn action_id(&self) -> Option<&str> {
+        self.action_id.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
 }
