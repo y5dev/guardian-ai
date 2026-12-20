@@ -12,8 +12,8 @@
 //! разрешает серверу только идентификацию (`SECURITY_IDENTIFICATION`), а не действия от имени пользователя.
 //! Канал есть, но его держит не служба — [`Link::Foreign`] (тревога в UI), а не «служба недоступна».
 //!
-//! data-inventory: DI-018 (сессия, SID, PID, путь и подпись exe клиента; SID владельцев процессов консольной
-//! сессии — только в памяти, для выбора пользователя консоли).
+//! data-inventory: DI-018 (сессия, SID, PID, путь и подпись exe клиента; SID загруженных профилей — только в
+//! памяти, для выбора пользователя консоли).
 
 use crate::{Session, IO_TIMEOUT, MAX_MESSAGE, PIPE_NAME, SERVICE_NAME};
 use guardian_shared_types::{
@@ -63,10 +63,10 @@ use windows_sys::Win32::System::Pipes::{
     SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Registry::{RegEnumKeyExW, HKEY_USERS};
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSDomainName, WTSEnumerateProcessesExW, WTSFreeMemory, WTSFreeMemoryExW,
-    WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSTypeProcessInfoLevel1,
-    WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_PROCESS_INFO_EXW,
+    ProcessIdToSessionId, WTSDomainName, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
@@ -136,12 +136,14 @@ pub struct Peer {
 /// Интерактивный пользователь активной консольной сессии; `None` — никто не вошёл или его не определить однозначно.
 ///
 /// SID не выводится из имени: `LookupAccountName` не находит учётные записи Microsoft, Entra ID и доменные без связи с
-/// контроллером. Токен сессии (`WTSQueryUserToken`) требует `SeTcbPrivilege`, которой у LocalService нет, а процессы
-/// пользователя служба открыть не может. Поэтому SID берётся у диспетчера сеансов Windows: `WTSEnumerateProcessesEx`
-/// отдаёт SID владельца каждого процесса сессии без открытия процессов и без особых прав — это SID из токенов
-/// процессов, его не подделать именем. Учётная запись пользователя (`S-1-5-21-…` — локальная, доменная, Microsoft;
-/// `S-1-12-1-…` — Entra ID) среди процессов консольной сессии обычно одна; если их несколько (runas, повышение прав
-/// под другой учётной записью) — берём ту, чьё имя совпадает с именем пользователя сессии по WTS; иначе `None`.
+/// контроллером. Токен сессии (`WTSQueryUserToken`) требует `SeTcbPrivilege`, которой у LocalService нет; процессы
+/// пользователя служба открыть не может, а `WTSEnumerateProcessesEx` не отдаёт ей SID процессов чужой сессии.
+/// Поэтому кандидаты — загруженные профили: при входе Windows загружает куст пользователя в `HKEY_USERS\<SID>`
+/// (перечислять разделы может любой, создавать — только система). Учётная запись (`S-1-5-21-…` — локальная, доменная,
+/// Microsoft; `S-1-12-1-…` — Entra ID) обычно одна — это вошедший пользователь, имена не нужны. Если загружено
+/// несколько профилей (быстрое переключение, runas, задачи от имени пользователя) — берём тот, чьё имя по SID
+/// (`LookupAccountSid`: LSA разрешает SID вошедших пользователей локально, без контроллера) совпадает с именем
+/// пользователя консольной сессии по WTS; не однозначно — `None`, клиента не пускаем.
 // ponytail: только консольная сессия; RDP-сессии не обслуживаются — добавить, если появится такой сценарий.
 pub fn console_user() -> Option<Peer> {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
@@ -153,7 +155,7 @@ pub fn console_user() -> Option<Peer> {
         return None;
     }
     let name = || Some(format!("{}\\{user}", wts_string(session, WTSDomainName)?));
-    let user_sid = pick_user(session_account_sids(session)?, name, account_name)?;
+    let user_sid = pick_user(loaded_account_sids(), name, account_name)?;
     Some(Peer { session, user_sid })
 }
 
@@ -162,7 +164,7 @@ fn is_account_sid(sid: &str) -> bool {
     sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
 }
 
-/// Выбор пользователя консоли из SID учётных записей процессов сессии: единственный — он; несколько — тот, чьё
+/// Выбор пользователя консоли из SID учётных записей с загруженным профилем: единственный — он; несколько — тот, чьё
 /// имя (`домен\имя`) совпадает с именем пользователя сессии; иначе — `None` (клиента не пускаем).
 fn pick_user(
     sids: Vec<String>,
@@ -182,32 +184,40 @@ fn pick_user(
     }
 }
 
-/// Различные SID учётных записей пользователей среди процессов сессии.
-fn session_account_sids(session: u32) -> Option<Vec<String>> {
-    let (mut level, mut p, mut n) = (1u32, null_mut(), 0u32);
-    if unsafe {
-        WTSEnumerateProcessesExW(
-            WTS_CURRENT_SERVER_HANDLE,
-            &mut level,
-            session,
-            &mut p,
-            &mut n,
-        )
-    } == 0
-    {
-        return None;
+/// SID учётных записей пользователей с загруженным профилем (разделы `HKEY_USERS`, без `…_Classes`).
+fn loaded_account_sids() -> Vec<String> {
+    let mut sids = Vec::new();
+    for i in 0.. {
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        let r = unsafe {
+            RegEnumKeyExW(
+                HKEY_USERS,
+                i,
+                buf.as_mut_ptr(),
+                &mut n,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if r != 0 {
+            break; // ERROR_NO_MORE_ITEMS или ошибка — дальше не читаем
+        }
+        let s = String::from_utf16_lossy(&buf[..n as usize]);
+        if is_account_sid(&s) && is_sid_text(&s) {
+            sids.push(s);
+        }
     }
-    let procs = unsafe { std::slice::from_raw_parts(p as *const WTS_PROCESS_INFO_EXW, n as usize) };
-    let mut sids: Vec<String> = procs
-        .iter()
-        .filter(|i| i.SessionId == session && !i.pUserSid.is_null())
-        .filter_map(|i| sid_string(i.pUserSid))
-        .filter(|s| is_account_sid(s))
-        .collect();
-    unsafe { WTSFreeMemoryExW(WTSTypeProcessInfoLevel1, p.cast(), n) };
-    sids.sort();
-    sids.dedup();
-    Some(sids)
+    sids
+}
+
+/// Строка вида `S-1-…` без посторонних символов (пойдёт в SDDL).
+fn is_sid_text(s: &str) -> bool {
+    s.starts_with("S-1-")
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || c == b'-' || c == b'S')
 }
 
 /// `домен\имя` учётной записи по SID (только для выбора среди нескольких учётных записей сессии).
@@ -322,10 +332,7 @@ fn sid_string(sid: PSID) -> Option<String> {
     let _free = Local(p.cast());
     let s = from_wide(p);
     // Строка уйдёт в SDDL: только вид S-1-…, без символов разметки SDDL.
-    (s.starts_with("S-1-")
-        && s.bytes()
-            .all(|c| c.is_ascii_digit() || c == b'-' || c == b'S'))
-    .then_some(s)
+    is_sid_text(&s).then_some(s)
 }
 
 /// Как SID выглядит в SDDL от Windows: встроенные администратор и гость — псевдонимы `LA`/`LG`, остальные — как есть.
