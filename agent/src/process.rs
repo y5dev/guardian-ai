@@ -27,24 +27,38 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub parent_pid: u32,
     pub subject: Subject,
-    /// Путь был отброшен (не абсолютный диск-путь или не прошёл проверку схемы).
+    /// Путь был, но отброшен (не абсолютный диск-путь, не прошёл схему или имя файла не совпало с именем
+    /// процесса). Это признак «путь нестандартный или скрыт», а не нейтральное состояние; имя без пути и
+    /// родительский PID сигналом доверия не являются.
     pub path_dropped: bool,
 }
 
 /// Точка вызова нормализатора и обезличивания путей.
 // TODO(#78, T-0062): заменить на общий нормализатор (регистр диска, `\\?\`, UNC, замена имени пользователя на
-// заглушку). До него — отказ по умолчанию: оставляем только абсолютный путь `X:\…` без профиля пользователя
-// (это проверяет схема в `Subject::new`), всё остальное отбрасываем. Свой нормализатор здесь не делаем.
+// заглушку). До него — отказ по умолчанию: оставляем только абсолютный путь `X:\…`; из профилей схема в
+// `Subject::new` ловит лишь `\Users\` и `\Documents and Settings\` в корне диска (не любой профиль, не
+// переназначенные и не сетевые папки). Остальное пропускает схема, а не мы. Свой нормализатор здесь не делаем.
 fn sanitize_path(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     let drive_abs = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
     drive_abs.then(|| raw.to_owned())
 }
 
+fn file_name_matches(path: &str, name: &str) -> bool {
+    let file = path.rsplit('\\').next().unwrap_or(path);
+    file.to_lowercase() == name.to_lowercase()
+}
+
 /// Приводит сырые данные к `ProcessInfo`; недопустимые строки не роняют сборку, а заменяются/отбрасываются.
 pub fn normalize(raw: RawProcess) -> ProcessInfo {
     let name: String = raw.name.chars().take(MAX_NAME_CHARS).collect();
-    let path = raw.image_path.as_deref().and_then(sanitize_path);
+    // Гонка: PID мог смениться между снимком и запросом пути — тогда путь чужого процесса. Имя файла в пути
+    // обязано совпасть с `szExeFile` (без учёта регистра), иначе путь отбрасываем.
+    let path = raw
+        .image_path
+        .as_deref()
+        .filter(|p| file_name_matches(p, &raw.name))
+        .and_then(sanitize_path);
     let had_path = raw.image_path.is_some();
 
     let build = |n: &str, p: Option<String>| Subject::new(n.to_owned(), None, p);
@@ -179,6 +193,22 @@ mod tests {
             assert_eq!(p.subject.path(), None, "{path}");
             assert!(p.path_dropped, "{path}");
             assert_eq!(p.subject.name(), "x.exe");
+        }
+    }
+
+    #[test]
+    fn path_must_match_process_name_ignoring_case() {
+        let ok = normalize(raw("SVCHOST.EXE", Some(r"C:\Windows\System32\svchost.exe")));
+        assert_eq!(ok.subject.path(), Some(r"C:\Windows\System32\svchost.exe"));
+        assert!(!ok.path_dropped);
+        for path in [
+            r"C:\Windows\System32\other.exe",
+            r"C:\Windows\svchost.exe.bak",
+            r"C:\x\a\",
+        ] {
+            let p = normalize(raw("svchost.exe", Some(path)));
+            assert_eq!(p.subject.path(), None, "{path}");
+            assert!(p.path_dropped, "{path}");
         }
     }
 
