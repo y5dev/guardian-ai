@@ -133,30 +133,34 @@ pub struct Peer {
     pub user_sid: String,
 }
 
-/// Интерактивный пользователь активной консольной сессии; `None` — никто не вошёл или его не определить однозначно.
+/// Интерактивный пользователь активной консольной сессии; ошибка — фиксированная причина для журнала службы
+/// (никто не вошёл или пользователя не определить однозначно — клиентов не пускаем).
 ///
 /// SID не выводится из имени: `LookupAccountName` не находит учётные записи Microsoft, Entra ID и доменные без связи с
 /// контроллером. Токен сессии (`WTSQueryUserToken`) требует `SeTcbPrivilege`, которой у LocalService нет; процессы
 /// пользователя служба открыть не может, а `WTSEnumerateProcessesEx` не отдаёт ей SID процессов чужой сессии.
 /// Поэтому кандидаты — загруженные профили: при входе Windows загружает куст пользователя в `HKEY_USERS\<SID>`
 /// (перечислять разделы может любой, создавать — только система). Учётная запись (`S-1-5-21-…` — локальная, доменная,
-/// Microsoft; `S-1-12-1-…` — Entra ID) обычно одна — это вошедший пользователь, имена не нужны. Если загружено
+/// Microsoft; `S-1-12-1-…` — Entra ID) обычно одна — это вошедший пользователь; если её имя по SID разрешается и не
+/// совпадает с именем пользователя сессии по WTS — отказ (не разрешается — Entra ID, домен без контроллера —
+/// принимаем). Если загружено
 /// несколько профилей (быстрое переключение, runas, задачи от имени пользователя) — берём тот, чьё имя по SID
 /// (`LookupAccountSid`: LSA разрешает SID вошедших пользователей локально, без контроллера) совпадает с именем
-/// пользователя консольной сессии по WTS; не однозначно — `None`, клиента не пускаем.
+/// пользователя консольной сессии по WTS; не однозначно — отказ, клиента не пускаем.
 // ponytail: только консольная сессия; RDP-сессии не обслуживаются — добавить, если появится такой сценарий.
-pub fn console_user() -> Option<Peer> {
+pub fn console_user() -> Result<Peer, &'static str> {
+    const NOBODY: &str = "ipc: console user: nobody logged on";
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     if session == u32::MAX {
-        return None;
+        return Err(NOBODY);
     }
-    let user = wts_string(session, WTSUserName)?;
+    let user = wts_string(session, WTSUserName).unwrap_or_default();
     if user.is_empty() {
-        return None;
+        return Err(NOBODY);
     }
     let name = || Some(format!("{}\\{user}", wts_string(session, WTSDomainName)?));
     let user_sid = pick_user(loaded_account_sids(), name, account_name)?;
-    Some(Peer { session, user_sid })
+    Ok(Peer { session, user_sid })
 }
 
 /// Учётная запись пользователя (а не SYSTEM, службы, DWM/UMFD и т. п.): локальная/доменная/Microsoft или Entra ID.
@@ -164,23 +168,36 @@ fn is_account_sid(sid: &str) -> bool {
     sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")
 }
 
-/// Выбор пользователя консоли из SID учётных записей с загруженным профилем: единственный — он; несколько — тот, чьё
-/// имя (`домен\имя`) совпадает с именем пользователя сессии; иначе — `None` (клиента не пускаем).
+/// Выбор пользователя консоли из SID учётных записей с загруженным профилем. Единственный — он, если его имя
+/// (`домен\имя`) не разрешается (Entra ID, домен без контроллера) или совпадает с именем пользователя сессии;
+/// разрешилось в другое имя — отказ. Несколько — тот, чьё имя совпадает с именем пользователя сессии; иначе отказ.
 fn pick_user(
     sids: Vec<String>,
     session_name: impl FnOnce() -> Option<String>,
     name_of: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if sids.len() == 1 {
-        return sids.into_iter().next();
+) -> Result<String, &'static str> {
+    const MISMATCH: &str = "ipc: console user: name mismatch";
+    let same =
+        |n: &str, want: &Option<String>| want.as_deref().is_some_and(|w| n.eq_ignore_ascii_case(w));
+    match sids.len() {
+        0 => return Err("ipc: console user: no loaded profile"),
+        1 => {
+            let sid = sids.into_iter().next().unwrap_or_default();
+            return match name_of(&sid) {
+                None => Ok(sid),
+                Some(n) if same(&n, &session_name()) => Ok(sid),
+                Some(_) => Err(MISMATCH),
+            };
+        }
+        _ => {}
     }
-    let want = session_name()?;
+    let want = session_name();
     let mut hit = sids
         .into_iter()
-        .filter(|s| name_of(s).is_some_and(|n| n.eq_ignore_ascii_case(&want)));
+        .filter(|s| name_of(s).is_some_and(|n| same(&n, &want)));
     match (hit.next(), hit.next()) {
-        (Some(s), None) => Some(s),
-        _ => None,
+        (Some(s), None) => Ok(s),
+        _ => Err("ipc: console user: ambiguous"),
     }
 }
 
@@ -554,11 +571,12 @@ impl Server {
     }
 
     /// Цикл обслуживания до `stop`. `expect` — кого пускать (в службе — [`console_user`]); перечитывается,
-    /// пока сервер ждёт клиента, DACL канала меняется вслед за пользователем консоли. `snapshot` — текущий снимок
-    /// состояния службы. `log` получает только фиксированные строки (без данных клиента).
+    /// пока сервер ждёт клиента, DACL канала меняется вслед за пользователем консоли; не определён — DACL только
+    /// SYSTEM, причина пишется в журнал при каждой её смене. `snapshot` — текущий снимок состояния службы. `log`
+    /// получает только фиксированные строки (без данных клиента).
     pub fn serve(
         &self,
-        expect: fn() -> Option<Peer>,
+        expect: impl Fn() -> Result<Peer, &'static str>,
         policy: ClientPolicy,
         snapshot: &dyn Fn() -> String,
         stop: &AtomicBool,
@@ -570,9 +588,15 @@ impl Server {
             let _ = own_signer();
         }
         let mut acl = self.acl.clone();
+        let mut why = None;
         while !stop.load(Ordering::Relaxed) {
             let peer = expect();
-            let user = peer.as_ref().map(|p| p.user_sid.clone());
+            let now = peer.as_ref().err().copied();
+            if let Some(w) = now.filter(|_| now != why) {
+                log(w);
+            }
+            why = now;
+            let user = peer.as_ref().ok().map(|p| p.user_sid.clone());
             if acl != user {
                 set_dacl(h, user.as_deref())?;
                 acl = user;
@@ -588,8 +612,8 @@ impl Server {
                 }
             }
             let r = match &peer {
-                Some(p) => serve_one(h, p, policy, snapshot),
-                None => Err("ipc: client rejected: no console user"),
+                Ok(p) => serve_one(h, p, policy, snapshot),
+                Err(_) => Err("ipc: client rejected: no console user"),
             };
             if let Err(reason) = r {
                 log(reason);
@@ -876,7 +900,8 @@ pub enum Link {
     Running,
     /// Службы нет или она не ответила — состояние неизвестно.
     Unavailable,
-    /// Канал есть, но держит его не служба: имя захвачено (УГ-02). Тревога, а не «недоступна».
+    /// Канал есть, но держит его не служба: имя захвачено (УГ-02). Тревога, а не «недоступна». Так же выглядит и
+    /// наш fail closed: служба не определила пользователя консоли, DACL — только SYSTEM (текст в UI — про оба случая).
     Foreign,
 }
 
@@ -949,6 +974,10 @@ mod tests {
         format!(r"\\.\pipe\GuardianAI.test.{}", crate::new_uuid().unwrap())
     }
 
+    fn me_peer() -> Result<Peer, &'static str> {
+        current_user().ok_or("ipc: test: no user")
+    }
+
     fn me(pid: u32) -> bool {
         pid == std::process::id()
     }
@@ -956,14 +985,14 @@ mod tests {
     /// Сервер в потоке этого процесса; возвращает флаг остановки и журнал отказов.
     fn spawn(
         name: &str,
-        expect: fn() -> Option<Peer>,
+        expect: fn() -> Result<Peer, &'static str>,
         policy: ClientPolicy,
     ) -> (
         Arc<AtomicBool>,
         Arc<std::sync::Mutex<Vec<String>>>,
         thread::JoinHandle<()>,
     ) {
-        let server = Server::create(name, expect().map(|p| p.user_sid).as_deref()).unwrap();
+        let server = Server::create(name, expect().ok().map(|p| p.user_sid).as_deref()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (s, l) = (stop.clone(), log.clone());
@@ -1059,7 +1088,7 @@ mod tests {
     #[test]
     fn round_trip_and_acl() {
         let n = name();
-        let srv = spawn(&n, current_user, ClientPolicy::DevAnyPath);
+        let srv = spawn(&n, me_peer, ClientPolicy::DevAnyPath);
         let r = request(&n, IpcCommand::ServiceStatus, me).unwrap();
         assert_eq!(r.service_state(), Some(ServiceState::Running));
         assert_eq!(r.error(), None);
@@ -1097,7 +1126,7 @@ mod tests {
     #[test]
     fn client_rejects_foreign_server() {
         let n = name();
-        let srv = spawn(&n, current_user, ClientPolicy::DevAnyPath);
+        let srv = spawn(&n, me_peer, ClientPolicy::DevAnyPath);
         let e = request(&n, IpcCommand::ServiceStatus, |_| false).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         // Нашей службы `GuardianAI` с PID этого процесса нет.
@@ -1107,8 +1136,8 @@ mod tests {
 
     #[test]
     fn server_checks_session_and_installed_path() {
-        fn other_session() -> Option<Peer> {
-            current_user().map(|p| Peer {
+        fn other_session() -> Result<Peer, &'static str> {
+            me_peer().map(|p| Peer {
                 session: p.session + 1,
                 ..p
             })
@@ -1120,7 +1149,7 @@ mod tests {
 
         // Тестовый exe — не guardian-desktop.exe: релизная политика отклоняет по пути.
         let n = name();
-        let srv = spawn(&n, current_user, ClientPolicy::Installed);
+        let srv = spawn(&n, me_peer, ClientPolicy::Installed);
         assert!(request(&n, IpcCommand::ServiceStatus, me).is_err());
         assert_eq!(stop(srv), vec!["ipc: client rejected: path"]);
     }
@@ -1137,30 +1166,49 @@ mod tests {
         };
         let bob = || Some(r"azuread\bob".to_owned());
         let none = || None;
-        // Один пользователь в сессии — он, имена не нужны (Entra ID, домен без контроллера).
+        let alice = || Some(r"pc\alice".to_owned());
+        // Один профиль, имя не разрешается (Entra ID, домен без контроллера) — он.
         assert_eq!(
-            pick_user(v(&["S-1-12-1-5-6-7-8"]), none, |_| None).as_deref(),
-            Some("S-1-12-1-5-6-7-8")
+            pick_user(v(&["S-1-12-1-9-9-9-9"]), none, names).as_deref(),
+            Ok("S-1-12-1-9-9-9-9")
+        );
+        // Один профиль, имя совпадает с пользователем сессии — он.
+        assert_eq!(
+            pick_user(v(&["S-1-5-21-1-2-3-1001"]), alice, names).as_deref(),
+            Ok("S-1-5-21-1-2-3-1001")
+        );
+        // Один профиль, но его имя — не пользователь сессии (или имени сессии нет) — отказ.
+        assert_eq!(
+            pick_user(v(&["S-1-5-21-1-2-3-1001"]), bob, names),
+            Err("ipc: console user: name mismatch")
+        );
+        assert_eq!(
+            pick_user(v(&["S-1-5-21-1-2-3-1001"]), none, names),
+            Err("ipc: console user: name mismatch")
         );
         // Несколько — по имени пользователя сессии.
         assert_eq!(
             pick_user(v(&["S-1-5-21-1-2-3-1001", "S-1-12-1-5-6-7-8"]), bob, names).as_deref(),
-            Some("S-1-12-1-5-6-7-8")
+            Ok("S-1-12-1-5-6-7-8")
         );
-        // Не однозначно, нет имён или никого — None (fail closed).
+        // Не однозначно, нет имён или никого — отказ (fail closed).
+        let ambiguous = Err("ipc: console user: ambiguous");
         assert_eq!(
             pick_user(
                 v(&["S-1-5-21-1-2-3-1001", "S-1-5-21-9-9-9-1002"]),
                 bob,
                 names
             ),
-            None
+            ambiguous
         );
         assert_eq!(
             pick_user(v(&["S-1-5-21-1-2-3-1001", "S-1-12-1-5-6-7-8"]), none, names),
-            None
+            ambiguous
         );
-        assert_eq!(pick_user(v(&[]), bob, names), None);
+        assert_eq!(
+            pick_user(v(&[]), bob, names),
+            Err("ipc: console user: no loaded profile")
+        );
         assert!(is_account_sid("S-1-5-21-1-2-3-500") && is_account_sid("S-1-12-1-5-6-7-8"));
         for s in ["S-1-5-18", "S-1-5-19", "S-1-5-90-0-1", "S-1-5-96-0-1"] {
             assert!(!is_account_sid(s), "{s}");
@@ -1173,14 +1221,14 @@ mod tests {
             eprintln!("пропуск: тест не в консольной сессии");
             return;
         }
-        assert_eq!(console_user(), current_user());
+        assert_eq!(console_user().ok(), current_user());
     }
 
     #[test]
     fn server_checks_user_from_client_token() {
         // DACL пускает Everyone, но ожидается «пользователь» S-1-1-0: SID из токена клиента — другой → отказ.
-        fn everyone() -> Option<Peer> {
-            current_user().map(|p| Peer {
+        fn everyone() -> Result<Peer, &'static str> {
+            me_peer().map(|p| Peer {
                 user_sid: "S-1-1-0".into(),
                 ..p
             })
@@ -1190,6 +1238,19 @@ mod tests {
         assert!(request(&n, IpcCommand::ServiceStatus, me).is_err());
         assert_eq!(stop(srv), vec!["ipc: client rejected: user"]);
         // Совпадение SID из токена со своим — `round_trip_and_acl`.
+    }
+
+    #[test]
+    fn unknown_console_user_closes_pipe_and_logs_reason_once() {
+        fn mismatch() -> Result<Peer, &'static str> {
+            Err("ipc: console user: name mismatch")
+        }
+        let n = name();
+        let srv = spawn(&n, mismatch, ClientPolicy::DevAnyPath);
+        thread::sleep(POLL * 3); // несколько опросов — причина в журнале один раз
+                                 // DACL только SYSTEM: клиент не открывает канал.
+        assert!(Conn::open(&n, me).is_err());
+        assert_eq!(stop(srv), vec!["ipc: console user: name mismatch"]);
     }
 
     #[test]
@@ -1207,7 +1268,7 @@ mod tests {
 
         // Сервер канала — процесс службы → работает; чей-то ещё → тревога.
         let n = name();
-        let srv = spawn(&n, current_user, ClientPolicy::DevAnyPath);
+        let srv = spawn(&n, me_peer, ClientPolicy::DevAnyPath);
         assert_eq!(link(&n, || Some(pid), true, hold), Link::Running);
         assert_eq!(link(&n, || None, true, hold), Link::Foreign);
         assert_eq!(link(&n, || Some(pid + 1), true, hold), Link::Foreign);
@@ -1242,7 +1303,7 @@ mod tests {
     #[test]
     fn garbage_oversize_and_silence_do_not_stop_server() {
         let n = name();
-        let srv = spawn(&n, current_user, ClientPolicy::DevAnyPath);
+        let srv = spawn(&n, me_peer, ClientPolicy::DevAnyPath);
 
         // Мусор вместо запроса → bad_request, без цитирования.
         let c = Conn::open(&n, me).unwrap();
