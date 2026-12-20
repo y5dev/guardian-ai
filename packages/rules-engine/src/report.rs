@@ -224,21 +224,22 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     let score = 100u32.saturating_sub(lost);
     let unverified =
         !incomplete.is_empty() || w.required_components.iter().any(|c| !checked.contains(c));
+    let infection = if events.iter().any(|e| e.kind() == EventKind::ThreatDetected) {
+        InfectionAssessment::IndicatorsFound
+    } else {
+        InfectionAssessment::NotAssessed
+    };
     let status = if score < w.risk_below
         || findings
             .iter()
             .any(|f| f.points() > 0 && matches!(f.severity(), Severity::High | Severity::Critical))
     {
         ReportStatus::Risk
-    } else if score < 100 || unverified {
+    } else if score < 100 || unverified || infection == InfectionAssessment::IndicatorsFound {
+        // Угроза не снимает баллы (score — состояние защиты), но «Ok» с найденной угрозой показывать нельзя.
         ReportStatus::Attention
     } else {
         ReportStatus::Ok
-    };
-    let infection = if events.iter().any(|e| e.kind() == EventKind::ThreatDetected) {
-        InfectionAssessment::IndicatorsFound
-    } else {
-        InfectionAssessment::NotAssessed
     };
     ScanReport::new(
         SchemaVersion::V10,
@@ -414,7 +415,7 @@ mod tests {
             vec![ev(1, "threat_detected", "defender", "critical", None)],
             &DF,
         );
-        assert_eq!((r.score(), r.status()), (100, ReportStatus::Ok));
+        assert_eq!((r.score(), r.status()), (100, ReportStatus::Attention));
         assert_eq!(r.findings()[0].points(), 0);
         assert_eq!(
             r.infection_assessment(),
