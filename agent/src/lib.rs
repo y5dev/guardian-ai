@@ -4,6 +4,7 @@ pub mod anonymize;
 #[cfg(windows)]
 pub mod identity;
 pub mod log;
+pub mod process;
 #[cfg(windows)]
 pub mod service;
 

@@ -1,0 +1,18 @@
+[package]
+name = "guardian-desktop"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Отдельный workspace: не тянем Tauri в общий `cargo clippy --workspace` (Linux-job без WebView-библиотек).
+[workspace]
+
+[lib]
+name = "guardian_desktop"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = "2"
