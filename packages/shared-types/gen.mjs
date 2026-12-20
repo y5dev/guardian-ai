@@ -74,6 +74,9 @@ const RUST_CHECKS = {
         && b[0].is_ascii_lowercase()
         && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }`,
+  IpcToken: `fn check_ipc_token(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}`,
   SafeText: `fn check_safe_text(s: &str) -> bool {
     s.chars().all(|c| {
         !c.is_control() && !matches!(c, '\\u{AD}' | '\\u{600}'..='\\u{605}' | '\\u{61C}' | '\\u{6DD}' | '\\u{70F}' | '\\u{890}'..='\\u{891}' | '\\u{8E2}' | '\\u{180E}' | '\\u{200B}'..='\\u{200F}' | '\\u{202A}'..='\\u{202E}' | '\\u{2060}'..='\\u{2064}' | '\\u{2066}'..='\\u{206F}' | '\\u{FEFF}' | '\\u{FFF9}'..='\\u{FFFB}' | '\\u{110BD}' | '\\u{110CD}' | '\\u{13430}'..='\\u{1343F}' | '\\u{1BCA0}'..='\\u{1BCA3}' | '\\u{1D173}'..='\\u{1D17A}' | '\\u{E0001}' | '\\u{E0020}'..='\\u{E007F}' | '\\u{2028}' | '\\u{2029}' | '\\u{E000}'..='\\u{F8FF}' | '\\u{F0000}'..='\\u{FFFFD}' | '\\u{100000}'..='\\u{10FFFD}')
@@ -105,7 +108,7 @@ const RUST_CHECKS = {
     }
 }`,
 };
-const checkFn = { Uuid: "check_uuid", Timestamp: "check_timestamp", ActionId: "check_action_id", SafeText: "check_safe_text", Path: "check_path" };
+const checkFn = { Uuid: "check_uuid", Timestamp: "check_timestamp", ActionId: "check_action_id", IpcToken: "check_ipc_token", SafeText: "check_safe_text", Path: "check_path" };
 for (const [n, d] of Object.entries(defs)) if (d.pattern && !RUST_CHECKS[n]) throw new Error(`для шаблона ${n} нет ручной проверки в RUST_CHECKS`);
 
 const CONSTRAINT_KEYS = new Set(["type", "$ref", "description", "pattern", "minLength", "maxLength", "minimum", "maximum", "maxItems", "items", "enum"]);

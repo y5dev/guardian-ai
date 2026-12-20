@@ -19,6 +19,21 @@ export interface Subject {
   path?: string;
 }
 
+/** Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра. */
+export type ProgramSource = "machine" | "user";
+
+/** Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений. */
+export type HiddenReason = "system_component" | "child_entry" | "kb_update" | "release_type_update";
+
+/** Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются. */
+export interface InstalledProgram {
+  name: string;
+  publisher?: string;
+  source: ProgramSource;
+  hidden?: HiddenReason;
+  version?: string;
+}
+
 export interface SecurityEvent {
   schema_version: SchemaVersion;
   event_id: string;
@@ -45,4 +60,35 @@ export interface ModelAdvice {
   event_id: string;
   explanation: string;
   action_id?: string;
+}
+
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. */
+export type IpcCommand = "service_status";
+
+/** Отказ службы: только фиксированный код, без входных данных. */
+export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
+
+export type ServiceState = "running";
+
+/** Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния. */
+export interface IpcHello {
+  schema_version: SchemaVersion;
+  token: string;
+  snapshot_id: string;
+}
+
+/** Команда десктопа. Действительна один раз: только с токеном и снимком из IpcHello этого же соединения. */
+export interface IpcRequest {
+  schema_version: SchemaVersion;
+  token: string;
+  snapshot_id: string;
+  command: IpcCommand;
+}
+
+/** Ответ службы: результат команды (service_state) либо код отказа (error). */
+export interface IpcResponse {
+  schema_version: SchemaVersion;
+  snapshot_id: string;
+  service_state?: ServiceState;
+  error?: IpcError;
 }

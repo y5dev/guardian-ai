@@ -1,4 +1,4 @@
-//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice).
+//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice) и сообщения IPC десктоп ↔ служба (Ipc*).
 //! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
 //!
 //! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
@@ -6,6 +6,17 @@
 #[rustfmt::skip]
 mod generated;
 pub use generated::*;
+
+/// Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики
+/// пишут их в события, правила движка (`subject_name`) сверяют по точному совпадению.
+/// «Не удалось проверить»: состояние получить не вышло — это не «исправно».
+pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
+/// Defender в пассивном режиме (основной антивирус — сторонний).
+pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
+/// Defender не установлен или его WMI-провайдера нет.
+pub const SUBJECT_DEFENDER_ABSENT: &str = "defender_absent";
+/// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
+pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 
 #[cfg(test)]
 mod tests {
@@ -36,6 +47,10 @@ mod tests {
             "event" => parse_security_event(json).is_ok(),
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
+            "program" => parse_installed_program(json).is_ok(),
+            "hello" => parse_ipc_hello(json).is_ok(),
+            "request" => parse_ipc_request(json).is_ok(),
+            "response" => parse_ipc_response(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }

@@ -1,7 +1,8 @@
 # shared-types — контракты данных
 
 Единый источник истины — [`schema/guardian.schema.json`](schema/guardian.schema.json) (JSON Schema 2020-12):
-`SecurityEvent`, `ScanReport`, `ModelAdvice`. Из неё генерируются типы:
+`SecurityEvent`, `ScanReport`, `ModelAdvice` и сообщения IPC десктоп ↔ служба `IpcHello`, `IpcRequest`, `IpcResponse`
+(протокол — [packages/ipc](../ipc/README.md)). Из неё генерируются типы:
 
 - TypeScript — `src/generated.ts`;
 - Rust (serde, `deny_unknown_fields`) — `rust/src/generated.rs`, крейт `guardian-shared-types`.
@@ -16,8 +17,9 @@
 - `event_id` / `report_id` — UUID для дедупликации.
 - Обезличивание перед отправкой в облако: в `Subject.path` нельзя (без учёта регистра) `…\Users\…` и
   `…\Documents and Settings\…` (с диском и без, любой разделитель), UNC и любые повторные разделители, префиксы
-  `\??\` и `file:`; только метки (`%USERPROFILE%`, `<COMPUTER>`, `<DOMAIN>`). Нормализацию выполняет служба (отдельная
-  задача); схема лишь не пропускает очевидно необезличенный путь.
+  `\??\` и `file:`; только метки (`%USERPROFILE%`, `<COMPUTER>`, `<DOMAIN>`). Нормализацию выполняет служба
+  ([`agent/src/anonymize.rs`](../../agent/README.md#обезличивание-путей)); схема лишь не пропускает очевидно
+  необезличенный путь.
   **Служба не доверяет входящему `anonymized: true`**: флаг выставляется только её собственным нормализатором, а не
   берётся из чужого документа.
 - Управляющие и невидимые/двунаправленные символы (`\p{Cc}`, U+200B–200F, U+202A–202E, U+2066–2069) запрещены в `explanation`,
