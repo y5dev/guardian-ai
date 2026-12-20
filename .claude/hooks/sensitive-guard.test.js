@@ -424,7 +424,7 @@ for (const [tool, command] of [
 }
 for (const [tool, command] of [
   ['Bash', 'gh api repos/{owner}/{repo}/pulls/5/merge'],
-  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/$n --jq .id'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/5 --jq .id'],
   ['Bash', 'gh api repos/y5dev/guardian-ai/issues/2/sub_issues -X POST -F sub_issue_id=123'],
   ['PowerShell', 'gh api repos/y5dev/guardian-ai/issues/7/dependencies/blocked_by -X POST -F issue_id=456'],
   ['Bash', "gh api graphql -f query='{node(id:\"PVTIF_x\"){... on ProjectV2IterationField{configuration{iterations{id title startDate}}}}}'"],
@@ -469,6 +469,59 @@ for (const [tool, command] of [
 ]) {
   test(`allows (review 7): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
 }
+// Ревью безопасности PR #76: токен владельца — админ репо. Запись через gh api — только allowlist путей.
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh api -X DELETE repos/y5dev/guardian-ai/branches/develop/protection',
+    'gh api -X PUT repos/y5dev/guardian-ai/branches/main/protection --input p.json',
+    'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/123',
+    'gh api repos/y5dev/guardian-ai/rulesets -f name=x -f enforcement=disabled',
+    'gh api repos/y5dev/guardian-ai/keys -f title=k -f key=ssh-ed25519AAAA -F read_only=false',
+    'gh api -X PUT repos/y5dev/guardian-ai/collaborators/stranger -f permission=admin',
+    'gh api -X PATCH repos/y5dev/guardian-ai -F private=false',
+    'gh api --method PATCH repos/{owner}/{repo} -f default_branch=x',
+    'gh api -X PUT repos/y5dev/guardian-ai/actions/permissions -F enabled=false',
+    'gh api repos/y5dev/guardian-ai/hooks -f name=web -f config[url]=https://x',
+    'gh api -X PUT repos/y5dev/guardian-ai/actions/secrets/TOKEN -f encrypted_value=x',
+    'gh api -X DELETE repos/y5dev/guardian-ai/issues/5/comments',
+    'gh api -X POST repos/other/repo/issues/5/comments -f body=x',
+    'gh api repos/y5dev/guardian-ai/issues/5/comments/../../../branches/main/protection -X DELETE',
+    'gh api --help repos/y5dev/guardian-ai/keys',
+    'gh repo edit --visibility public --accept-visibility-change-consequences',
+    'gh repo deploy-key add key.pub --allow-write',
+    'gh repo deploy-key delete 1',
+    'gh secret set TOKEN --body x',
+    'gh secret delete TOKEN',
+    'gh variable set X --body y',
+    'gh variable delete X',
+    'gh repo delete y5dev/guardian-ai --yes',
+    'gh repo sync y5dev/guardian-ai --branch develop',
+    'gh repo set-default other/repo',
+    "gh alias set m 'api -X PUT repos/o/r/pulls/5/merge'",
+    "sh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'",
+  ]) {
+    test(`blocks repo settings write: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+  for (const command of [
+    "gh api repos/y5dev/guardian-ai/issues/5/comments -f body='Security review: OK'",
+    "gh api -X POST repos/y5dev/guardian-ai/issues/5/labels -f 'labels[]=P0'",
+    'gh api -X DELETE repos/y5dev/guardian-ai/issues/5/labels/P0',
+    'gh api -X POST repos/y5dev/guardian-ai/issues/2/sub_issues -F sub_issue_id=123',
+    'gh api --method POST /repos/y5dev/guardian-ai/issues/7/dependencies/blocked_by -F issue_id=456',
+    'gh api -X POST repos/{owner}/{repo}/issues/7/comments -f body=x',
+    'gh api repos/y5dev/guardian-ai/branches/develop/protection',
+    "gh api repos/y5dev/guardian-ai/rulesets --jq '.[].name'",
+    "gh api repos/y5dev/guardian-ai/collaborators --jq '.[].login'",
+    'gh api -X GET search/issues -f q=repo:y5dev/guardian-ai',
+    'gh repo view y5dev/guardian-ai --json name',
+    'gh secret list',
+  ]) {
+    test(`allows allowlisted gh api write / read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+}
+test('blocks gh api with a variable in the path (path invisible to the hook)', () => {
+  assert.strictEqual(verdict('Bash', { command: 'gh api repos/y5dev/guardian-ai/issues/$n --jq .id' }), 'deny');
+});
 test('allows paths with /Git/ outside the API', () => {
   assert.strictEqual(verdict('Bash', { command: 'ls "C:/Program Files/Git/usr/bin"' }), null);
 });
