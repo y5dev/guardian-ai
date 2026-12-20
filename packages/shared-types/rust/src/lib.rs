@@ -37,6 +37,9 @@ pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_acti
 /// Профиль брандмауэра с отклонением, но подтверждённо неактивный (нет подключения в этой сети). Имя профиля не
 /// передаётся; активный или неопределённый профиль несёт своё имя (строгая оценка).
 pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
+/// Публичный профиль брандмауэра выключен и сейчас неактивен. Не смягчается до low: публичный профиль включается сам
+/// (кафе, гостиница, аэропорт), без участия пользователя.
+pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
 
 #[cfg(test)]
 mod tests {

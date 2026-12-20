@@ -502,6 +502,8 @@ pub enum SubjectLabel {
     ThirdPartyFirewallActive,
     #[serde(rename = "fw_profile_inactive")]
     FwProfileInactive,
+    #[serde(rename = "fw_public_inactive")]
+    FwPublicInactive,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.

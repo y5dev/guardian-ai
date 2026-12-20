@@ -26,7 +26,7 @@
       "leaves_device": "on_consent",
       "anonymization": "Персональных данных нет. Имена сетей не собираются.",
       "access": "Служба — чтение и запись; текущий пользователь — чтение через приложение.",
-      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — профиль подтверждённо неактивен, severity low; kind=check_failed без subject — состояние не удалось прочитать); subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)",
+      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — выключенный или разрешающий входящие профиль Domain/Private (или Public с политикой «разрешать») подтверждённо неактивен, severity low; fw_public_inactive — Public выключен и неактивен, severity medium (правило FW-005: публичный профиль включается сам в чужой сети); kind=check_failed без subject — состояние не удалось прочитать); subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)",
       "status": "implemented"
     },
     {

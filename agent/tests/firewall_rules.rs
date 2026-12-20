@@ -128,9 +128,25 @@ fn with_active(active: Option<&[Profile]>) -> Vec<String> {
 }
 
 #[test]
-fn public_off_active_is_fw001_inactive_is_fw004_unknown_stays_fw001() {
+fn public_off_active_is_fw001_inactive_is_fw005_unknown_stays_fw001() {
     assert_eq!(with_active(Some(&[Profile::Public])), ["FW-001"]);
-    assert_eq!(with_active(Some(&[Profile::Domain])), ["FW-004"]);
+    assert_eq!(with_active(Some(&[Profile::Domain])), ["FW-005"]); // Public неактивен: не ниже medium
+                                                                   // Выключенный неактивный Domain — low, FW-004.
+    let d = [
+        row("Domain", 0, 4),
+        row("Private", 1, 4),
+        row("Public", 1, 4),
+    ];
+    assert_eq!(
+        ids(&classify_with_active(&d, Some(&[Profile::Public]))),
+        ["FW-004"]
+    );
     assert_eq!(with_active(None), ["FW-001"]);
     assert_eq!(with_active(Some(&[])), ["FW-001"]);
+}
+
+#[test]
+fn public_off_inactive_is_fw005_only_not_fw002_or_fw004() {
+    // Дом: активна частная сеть, публичный выключен — medium, ровно одно правило.
+    assert_eq!(with_active(Some(&[Profile::Private])), ["FW-005"]);
 }

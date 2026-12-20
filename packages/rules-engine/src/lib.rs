@@ -47,6 +47,9 @@ pub struct When {
     /// (программы, процессы, автозапуск) — иначе программа с именем `check_failed` или `defender_passive`
     /// подменит смысл находки.
     pub subject_name: Option<String>,
+    /// Правило не срабатывает, если имя объекта — одна из этих меток (константы своих сборщиков): так общее правило
+    /// по серьёзности не перехватывает событие, у которого есть своё отдельное правило.
+    pub not_subject_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,6 +140,9 @@ impl Engine {
             && w.subject_name
                 .as_deref()
                 .is_none_or(|n| e.subject().is_some_and(|s| s.name() == n))
+            && w.not_subject_names
+                .as_ref()
+                .is_none_or(|l| !e.subject().is_some_and(|s| l.iter().any(|n| n == s.name())))
             && match w.subject {
                 SubjectCond::Any => true,
                 SubjectCond::NoPath => e.subject().is_some_and(|s| s.path().is_none()),
@@ -396,10 +402,11 @@ mod tests {
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-            SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
-            SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
-            SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED,
-            SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
+            SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_OS_UNSUPPORTED,
+            SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+            SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_UPDATES_ACCESS_DISABLED,
+            SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+            SUBJECT_UPDATE_SERVICE_DISABLED,
         };
         let known = [
             SUBJECT_DEFENDER_ABSENT,
@@ -415,6 +422,7 @@ mod tests {
             SUBJECT_THIRD_PARTY_AV_ACTIVE,
             SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
             SUBJECT_FW_PROFILE_INACTIVE,
+            SUBJECT_FW_PUBLIC_INACTIVE,
         ];
         let mut used = HashSet::new();
         for r in &Engine::builtin().rules {

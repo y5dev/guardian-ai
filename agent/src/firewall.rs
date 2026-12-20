@@ -14,7 +14,7 @@ use crate::anonymize::{self, Identity, RawSubject};
 use crate::security_center::ThirdParty;
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_FW_PROFILE_INACTIVE,
-    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+    SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,10 +164,15 @@ impl FirewallStatus {
                         s.profile.label()
                     };
                     if s.enabled == Some(false) && !covered {
-                        let sev = match (inactive, s.profile) {
-                            (true, _) => Severity::Low,
-                            (false, Profile::Public) => Severity::High,
-                            (false, _) => Severity::Medium,
+                        // Выключенный публичный профиль не опускается ниже medium даже без подключения: он
+                        // включается сам при входе в чужую сеть.
+                        let (label, sev) = match (inactive, s.profile) {
+                            (true, Profile::Public) => {
+                                (SUBJECT_FW_PUBLIC_INACTIVE, Severity::Medium)
+                            }
+                            (true, _) => (label, Severity::Low),
+                            (false, Profile::Public) => (label, Severity::High),
+                            (false, _) => (label, Severity::Medium),
                         };
                         found.push((Some(label), sev));
                     } else if s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow) {
@@ -375,12 +380,27 @@ mod tests {
         let mut r = healthy();
         r[2] = row("Public", 0, 4);
         let inactive = || (Severity::Low, Some(SUBJECT_FW_PROFILE_INACTIVE.to_owned()));
+        let public_inactive = || {
+            (
+                Severity::Medium,
+                Some(SUBJECT_FW_PUBLIC_INACTIVE.to_owned()),
+            )
+        };
         // Public активен — High; активен только Private — Public неактивен, Low.
         assert_eq!(
             active(&r, Some(&[Profile::Public])),
             [(Severity::High, Some("Public".into()))]
         );
-        assert_eq!(active(&r, Some(&[Profile::Private])), [inactive()]);
+        // Публичный выключен и неактивен: не low (дом, частная сеть), а medium с отдельной меткой.
+        assert_eq!(active(&r, Some(&[Profile::Private])), [public_inactive()]);
+        // Domain выключен и неактивен — low.
+        let mut dm = healthy();
+        dm[0] = row("Domain", 0, 4);
+        assert_eq!(active(&dm, Some(&[Profile::Public])), [inactive()]);
+        // Public «разрешает входящие» при неактивности — low.
+        let mut pa = healthy();
+        pa[2] = row("Public", 1, 2);
+        assert_eq!(active(&pa, Some(&[Profile::Private])), [inactive()]);
         // Доменный профиль: активный — Medium, неактивный — Low; политика «разрешать» тоже смягчается только так.
         let mut d = healthy();
         d[0] = row("Domain", 1, 2);

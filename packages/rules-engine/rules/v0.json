@@ -56,7 +56,7 @@
     "title": "Брандмауэр защищает не полностью",
     "severity": "medium",
     "reason": "Один из профилей брандмауэра (частный или доменный) выключен или разрешает входящие подключения.",
-    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"] }
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"], "not_subject_names": ["fw_public_inactive"] }
   },
   {
     "id": "FW-003",
@@ -71,6 +71,13 @@
     "severity": "low",
     "reason": "В профиле брандмауэра, который сейчас не используется (нет подключения к такой сети), защита выключена или разрешает входящие подключения. Риск появится при подключении к сети этого типа.",
     "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["low"], "subject_name": "fw_profile_inactive" }
+  },
+  {
+    "id": "FW-005",
+    "title": "Публичный профиль брандмауэра выключен",
+    "severity": "medium",
+    "reason": "Публичный профиль брандмауэра выключен. Сейчас он не используется, но включается сам при подключении к чужой сети (кафе, гостиница, аэропорт), и тогда входящие подключения не фильтруются.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"], "subject_name": "fw_public_inactive" }
   },
   {
     "id": "CHK-001",
