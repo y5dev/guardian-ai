@@ -217,14 +217,10 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
     use std::fmt::Write;
     let mut o = String::new();
     let infected = r.infection_assessment() == InfectionAssessment::IndicatorsFound;
-    let verdict = if infected {
-        "ВНИМАНИЕ: найдены признаки заражения. Это не «всё в порядке», какой бы ни была оценка."
-    } else {
-        match r.status() {
-            ReportStatus::Ok => "Среди проверенного проблем не найдено.",
-            ReportStatus::Attention => "Есть, на что обратить внимание.",
-            ReportStatus::Risk => "Защита компьютера под риском.",
-        }
+    let verdict = match r.status() {
+        ReportStatus::Ok => "Среди проверенного проблем не найдено.",
+        ReportStatus::Attention => "Есть, на что обратить внимание.",
+        ReportStatus::Risk => "Защита компьютера под риском.",
     };
     let _ = writeln!(o, "Guardian AI — диагностика защиты Windows\n\n{verdict}");
     let _ = writeln!(
@@ -522,7 +518,9 @@ mod tests {
             all(),
         );
         let text = render(&r, &Engine::builtin(), "x");
-        assert!(text.contains("признаки заражения"));
+        // Итог берётся из отчёта (report.rs): с признаками заражения статус не «ok».
+        assert_ne!(r.status(), ReportStatus::Ok);
+        assert!(text.contains("найдены признаки"));
         assert!(!text.contains("Среди проверенного проблем не найдено."));
     }
 
