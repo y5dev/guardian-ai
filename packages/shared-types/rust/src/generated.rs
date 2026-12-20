@@ -57,7 +57,7 @@ fn check_action_id(s: &str) -> bool {
 
 fn check_safe_text(s: &str) -> bool {
     s.chars().all(|c| {
-        !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}')
+        !c.is_control() && !matches!(c, '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{E000}'..='\u{F8FF}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
     })
 }
 
@@ -229,7 +229,7 @@ pub fn parse_subject(s: &str) -> Result<Subject, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
-    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -338,7 +338,7 @@ pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
-    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,7 +439,7 @@ pub fn parse_scan_report(s: &str) -> Result<ScanReport, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
-    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
 /// Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние).
@@ -526,5 +526,5 @@ pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
-    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }

@@ -75,7 +75,7 @@ const RUST_CHECKS = {
 }`,
   SafeText: `fn check_safe_text(s: &str) -> bool {
     s.chars().all(|c| {
-        !c.is_control() && !matches!(c, '\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}' | '\\u{200B}'..='\\u{200F}')
+        !c.is_control() && !matches!(c, '\\u{AD}' | '\\u{600}'..='\\u{605}' | '\\u{61C}' | '\\u{6DD}' | '\\u{70F}' | '\\u{180E}' | '\\u{200B}'..='\\u{200F}' | '\\u{202A}'..='\\u{202E}' | '\\u{2060}'..='\\u{206F}' | '\\u{E000}'..='\\u{F8FF}' | '\\u{FEFF}' | '\\u{FFF9}'..='\\u{FFFB}' | '\\u{E0001}' | '\\u{E0020}'..='\\u{E007F}')
     })
 }`,
   Path: `fn check_path(s: &str) -> bool {
@@ -197,7 +197,7 @@ for (const [name, d] of Object.entries(defs)) {
       rs += `\n    pub fn ${k}(&self) -> ${ret} {\n        ${expr}\n    }\n`;
     }
     rs += `}\n\n/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().\npub fn parse_${snake(name)}(s: &str) -> Result<${name}, Error> {\n`;
-    rs += `    if s.len() > MAX_DOCUMENT_BYTES {\n        return Err(err("document", "слишком большой"));\n    }\n    serde_json::from_str(s).map_err(|e| err("json", &e.to_string()))\n}\n`;
+    rs += `    if s.len() > MAX_DOCUMENT_BYTES {\n        return Err(err("document", "слишком большой"));\n    }\n    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))\n}\n`;
   } else throw new Error(`неподдерживаемое определение ${name}`);
 }
 
