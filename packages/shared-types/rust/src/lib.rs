@@ -31,6 +31,9 @@ pub const SUBJECT_UPDATE_SERVICE_DISABLED: &str = "update_service_disabled";
 pub const SUBJECT_UPDATES_PAUSED: &str = "updates_paused";
 /// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
 pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
+/// Профиль брандмауэра с отклонением, но подтверждённо неактивный (нет подключения в этой сети). Имя профиля не
+/// передаётся; активный или неопределённый профиль несёт своё имя (строгая оценка).
+pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
 
 #[cfg(test)]
 mod tests {

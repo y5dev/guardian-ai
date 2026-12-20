@@ -3,6 +3,9 @@
 //! профили не создаются и не меняются. Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом
 //! `firewall`. Читается действующее состояние (контекст WMI `PolicyStore = ActiveStore`, т. е. с учётом групповой
 //! политики), а не `PersistentStore`. «Неизвестно» не равно «исправно»: оно даёт событие с subject `check_failed`.
+//! Активные профили (T-0075) берутся из `MSFT_NetConnectionProfile.NetworkCategory` (категория каждого подключённого
+//! сетевого подключения; та же WMI-ветка и та же `ComSecurity`, без отдельного COM-интерфейса `INetFwPolicy2`).
+//! «Не удалось определить активность» — это «неизвестно», а не «неактивен»: оценка остаётся строгой, как у активного.
 //! Строки из WMI недоверенные: используются только для выбора профиля, в события не попадают.
 
 // data-inventory: DI-002 (docs/DATA_INVENTORY.md)
@@ -10,6 +13,7 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
+    SUBJECT_FW_PROFILE_INACTIVE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +63,8 @@ pub struct ProfileState {
     /// `None` — неизвестно (профиль или поле не вернулись, значение «не задано»); неизвестное не считаем проблемой.
     pub enabled: Option<bool>,
     pub default_inbound: Option<Inbound>,
+    /// Профиль сейчас действует на сетевом подключении. `None` — не удалось определить (это не «неактивен»).
+    pub active: Option<bool>,
 }
 
 /// Почему состояние не получено (без текста ошибки ОС: он недоверенный и может содержать лишнее).
@@ -75,8 +81,16 @@ pub enum FirewallStatus {
     Unavailable(Unavailable),
 }
 
-/// Чистая классификация сырого ответа: по записи на каждый из трёх профилей.
+/// Классификация без сведений об активности: все профили «неизвестно» (строгая оценка).
 pub fn classify(rows: &[RawProfile]) -> FirewallStatus {
+    classify_with_active(rows, None)
+}
+
+/// Чистая классификация сырого ответа: по записи на каждый из трёх профилей. `active` — профили действующих
+/// подключений; `None` — определить не удалось (пустой список «нет подключений» тоже сюда: Windows в этом случае
+/// не обязана держать профиль неактивным, поэтому не смягчаем).
+pub fn classify_with_active(rows: &[RawProfile], active: Option<&[Profile]>) -> FirewallStatus {
+    let active = active.filter(|a| !a.is_empty());
     let states = Profile::ALL
         .into_iter()
         .map(|profile| {
@@ -95,6 +109,7 @@ pub fn classify(rows: &[RawProfile]) -> FirewallStatus {
                     Some(4) => Some(Inbound::Block),
                     _ => None,
                 },
+                active: active.map(|a| a.contains(&profile)),
             }
         })
         .collect();
@@ -108,9 +123,10 @@ impl FirewallStatus {
         now: &str,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
-        let mut found: Vec<(Option<Profile>, Severity)> = Vec::new();
+        // (профиль, серьёзность, профиль подтверждённо неактивен)
+        let mut found: Vec<(Option<Profile>, Severity, bool)> = Vec::new();
         match self {
-            FirewallStatus::Unavailable(_) => found.push((None, Severity::Info)),
+            FirewallStatus::Unavailable(_) => found.push((None, Severity::Info, false)),
             FirewallStatus::Checked(states) => {
                 // Одно событие на модуль, если хоть что-то определить не удалось (профиль не вернулся,
                 // «не задано», неизвестная политика у включённого профиля).
@@ -118,26 +134,39 @@ impl FirewallStatus {
                     s.enabled.is_none() || (s.enabled == Some(true) && s.default_inbound.is_none())
                 });
                 if unknown {
-                    found.push((None, Severity::Info));
+                    found.push((None, Severity::Info, false));
                 }
                 for s in states {
+                    // Только подтверждённая неактивность смягчает; `None` оценивается как активный профиль.
+                    let inactive = s.active == Some(false);
                     if s.enabled == Some(false) {
-                        let sev = if s.profile == Profile::Public {
-                            Severity::High
+                        let sev = match (inactive, s.profile) {
+                            (true, _) => Severity::Low,
+                            (false, Profile::Public) => Severity::High,
+                            (false, _) => Severity::Medium,
+                        };
+                        found.push((Some(s.profile), sev, inactive));
+                    } else if s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow) {
+                        let sev = if inactive {
+                            Severity::Low
                         } else {
                             Severity::Medium
                         };
-                        found.push((Some(s.profile), sev));
-                    } else if s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow) {
-                        found.push((Some(s.profile), Severity::Medium));
+                        found.push((Some(s.profile), sev, inactive));
                     }
                 }
             }
         }
         found
             .into_iter()
-            .map(|(profile, sev)| {
-                let label = profile.map_or(SUBJECT_CHECK_FAILED, Profile::label);
+            .map(|(profile, sev, inactive)| {
+                // Признак активности — в метке события: неактивный профиль несёт `SUBJECT_FW_PROFILE_INACTIVE`,
+                // активный или неопределённый — имя профиля (строгое правило).
+                let label = if inactive {
+                    SUBJECT_FW_PROFILE_INACTIVE
+                } else {
+                    profile.map_or(SUBJECT_CHECK_FAILED, Profile::label)
+                };
                 let subject = Some(RawSubject {
                     name: label.to_owned(),
                     publisher: None,
@@ -169,6 +198,31 @@ mod win {
 
     /// E_ACCESSDENIED и WBEM_E_ACCESS_DENIED.
     const ACCESS_DENIED: [i32; 2] = [0x8007_0005u32 as i32, 0x8004_1003u32 as i32];
+
+    #[derive(Deserialize)]
+    #[serde(rename = "MSFT_NetConnectionProfile")]
+    #[serde(rename_all = "PascalCase")]
+    struct Conn {
+        network_category: Option<u32>,
+    }
+
+    /// `NetworkCategory`: 0 — общедоступная, 1 — частная, 2 — доменная. Любое иное значение — «неизвестно».
+    fn category(c: Option<u32>) -> Option<Profile> {
+        match c? {
+            0 => Some(Profile::Public),
+            1 => Some(Profile::Private),
+            2 => Some(Profile::Domain),
+            _ => None,
+        }
+    }
+
+    /// Профили действующих подключений; `None` — запрос не удался или категория хоть одного подключения неизвестна.
+    fn active_profiles() -> Option<Vec<Profile>> {
+        let conns: Vec<Conn> = WMIConnection::with_namespace_path("ROOT\\StandardCimv2")
+            .and_then(|con| con.raw_query("SELECT NetworkCategory FROM MSFT_NetConnectionProfile"))
+            .ok()?;
+        conns.iter().map(|c| category(c.network_category)).collect()
+    }
 
     #[derive(Deserialize)]
     #[serde(rename = "MSFT_NetFirewallProfile")]
@@ -204,7 +258,7 @@ mod win {
                 )
             });
         match rows {
-            Ok(rows) => classify(
+            Ok(rows) => classify_with_active(
                 &rows
                     .into_iter()
                     .map(|r| RawProfile {
@@ -213,6 +267,7 @@ mod win {
                         default_inbound: r.default_inbound_action,
                     })
                     .collect::<Vec<_>>(),
+                active_profiles().as_deref(),
             ),
             Err(e) => FirewallStatus::Unavailable(reason(&e)),
         }
@@ -275,6 +330,56 @@ mod tests {
                 (Severity::High, Some("Public".into()))
             ]
         );
+    }
+
+    fn active(r: &[RawProfile], a: Option<&[Profile]>) -> Vec<(Severity, Option<String>)> {
+        events(&classify_with_active(r, a))
+    }
+
+    #[test]
+    fn disabled_in_active_is_stricter_than_in_inactive() {
+        let mut r = healthy();
+        r[2] = row("Public", 0, 4);
+        let inactive = (Severity::Low, Some(SUBJECT_FW_PROFILE_INACTIVE.to_owned()));
+        // Public активен — High; активен только Private — Public неактивен, Low.
+        assert_eq!(
+            active(&r, Some(&[Profile::Public])),
+            [(Severity::High, Some("Public".into()))]
+        );
+        assert_eq!(active(&r, Some(&[Profile::Private])), [inactive.clone()]);
+        // Доменный профиль: активный — Medium, неактивный — Low; политика «разрешать» тоже смягчается только так.
+        let mut d = healthy();
+        d[0] = row("Domain", 1, 2);
+        assert_eq!(
+            active(&d, Some(&[Profile::Domain])),
+            [(Severity::Medium, Some("Domain".into()))]
+        );
+        assert_eq!(active(&d, Some(&[Profile::Public])), [inactive]);
+    }
+
+    #[test]
+    fn unknown_activity_is_never_softer_than_active() {
+        let mut r = healthy();
+        r[2] = row("Public", 0, 4);
+        let strict = [(Severity::High, Some("Public".into()))];
+        assert_eq!(active(&r, None), strict); // не удалось определить
+        assert_eq!(active(&r, Some(&[])), strict); // нет подключений — тоже неизвестно
+        assert_eq!(events(&classify(&r)), strict);
+        let FirewallStatus::Checked(s) = classify_with_active(&r, None) else {
+            panic!()
+        };
+        assert!(s.iter().all(|p| p.active.is_none()));
+    }
+
+    #[test]
+    fn active_flag_is_set_per_profile() {
+        let FirewallStatus::Checked(s) =
+            classify_with_active(&healthy(), Some(&[Profile::Private, Profile::Public]))
+        else {
+            panic!()
+        };
+        let a: Vec<_> = s.iter().map(|p| p.active).collect();
+        assert_eq!(a, [Some(false), Some(true), Some(true)]);
     }
 
     #[test]

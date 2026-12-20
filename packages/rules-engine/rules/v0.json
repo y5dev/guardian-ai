@@ -52,6 +52,13 @@
     "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"] }
   },
   {
+    "id": "FW-003",
+    "title": "Брандмауэр ослаблен в неактивной сети",
+    "severity": "low",
+    "reason": "В профиле брандмауэра, который сейчас не используется (нет подключения к такой сети), защита выключена или разрешает входящие подключения. Риск появится при подключении к сети этого типа.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["low"], "subject_name": "fw_profile_inactive" }
+  },
+  {
     "id": "CHK-001",
     "title": "Не удалось проверить Defender",
     "severity": "medium",
