@@ -318,7 +318,18 @@ for (const tool of ['Bash', 'PowerShell']) {
   for (const command of [
     'gh api -X PUT repos/y5dev/guardian-ai/pulls/5/merge',
     'gh api -XPUT repos/o/r/pulls/5/merge',
-    'gh api -x put /repos/o/r/pulls/5/merge',
+    'gh api -X put /repos/o/r/pulls/5/merge',
+    'gh api -iX PUT repos/o/r/pulls/5/merge',
+    'curl -sX PUT https://api.github.com/repos/o/r/pulls/5/merge',
+    'curl -T body.json https://api.github.com/repos/o/r/pulls/5/merge',
+    'curl --json @b.json https://api.github.com/repos/o/r/pulls/5/merge',
+    'gh api -X PUT \\\n  repos/o/r/pulls/5/merge',
+    'gh api -f "merge_method=squash\nx=y" repos/o/r/pulls/5/merge',
+    "gh api graphql -f query='mutation{enablePullRequestAutoMerge(input:{pullRequestId:\"PR_x\"}){clientMutationId}}'",
+    "gh api graphql -f query='mutation{mergeBranch(input:{repositoryId:\"R\",base:\"develop\",head:\"x\"}){clientMutationId}}'",
+    'gh api repos/o/r/merges -f base=develop -f head=x',
+    'gh api -X PATCH repos/o/r/git/refs/heads/develop -f sha=abc -F force=true',
+    'gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc',
     'gh api --method PUT repos/o/r/pulls/5/merge',
     'gh api --method=PUT repos/o/r/pulls/5/merge -f merge_method=squash',
     'gh api repos/o/r/pulls/5/merge --method put',
@@ -340,6 +351,8 @@ for (const command of [
   'Invoke-RestMethod -Method Put -Uri https://api.github.com/repos/o/r/pulls/5/merge',
   'Invoke-RestMethod -Uri "https://api.github.com/repos/o/r/pulls/5/merge" -Method:PUT',
   "Invoke-WebRequest -Me 'Put' https://api.github.com/repos/o/r/pulls/5/merge",
+  'gh api -X PUT `\n  repos/o/r/pulls/5/merge',
+  'Invoke-RestMethod -Uri https://api.github.com/repos/o/r/pulls/5/merge -InFile b.json -Method Put',
 ]) {
   test(`blocks merge via API: PowerShell ${command.slice(0, 70)}`, () => assert.strictEqual(verdict('PowerShell', { command }), 'deny'));
 }
@@ -353,6 +366,7 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh api repos/o/r/pulls/5/reviews --jq ".[] | {user: .user.login, author_association, state}"',
     'gh api repos/o/r/issues/5/comments --paginate --jq ".[] | select(.author_association==\\"OWNER\\") | .body"',
     'gh api repos/o/r/issues/5 --jq .id',
+    'gh api repos/o/r/git/refs/heads/develop --jq .object.sha',
     'gh pr view 5 --json mergeable,mergedAt',
     'gh pr checks 5 --watch',
     "gh pr comment 5 --body 'не делать gh api -X PUT repos/o/r/pulls/5/merge'",

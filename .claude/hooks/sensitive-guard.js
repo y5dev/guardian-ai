@@ -281,13 +281,25 @@ if (isShell) {
     deny('gh pr merge --admin обходит защиту ветки. Мерж — только после зелёного CI и ревью безопасности.');
   }
   // 2e. Мерж PR через API мимо `gh pr merge` (УГ-16): REST .../pulls/<n>/merge с методом не GET/HEAD или с телом
-  //     (gh api -f/-F/--input — неявный POST; curl -d; Invoke-RestMethod -Body), любой порядок флагов; GraphQL mergePullRequest.
-  //     Чтение (gh api .../pulls/<n>/merge без метода — «смержен ли») разрешено.
+  //     (gh api -f/-F/--input — неявный POST; curl -d/-T/--json/--form; Invoke-RestMethod -Body/-InFile), любой порядок
+  //     флагов, слитные короткие (-sX PUT); GraphQL mergePullRequest/enablePullRequestAutoMerge.
+  //     Проверяется вся команда, а не строка: перенос (\, `) или многострочный литерал не разрывают проверку.
+  //     Чтение (gh api .../pulls/<n>/merge без метода и тела — «смержен ли») разрешено.
   // ponytail: путь, собранный из переменной (gh api -X PUT "$url"), и запрос из файла (-F query=@q.graphql) не видны.
-  const MERGE_PATH = /pulls\/[^\s/'"]+\/merge(?![\w-])/i;
-  const WRITE_METHOD =
-    /(?:^|\s)(?:-X[\s=]*|(?:--request|--method|-Me\w*)(?:\s+|[=:]))['"]?(?!(?:get|head)\b)[^\s'"]|(?:^|\s)(?:-[fd]|--(?:field|raw-field|input|data[\w-]*)|-Body)(?=[\s=\w]|$)/i;
-  if (cmd.split('\n').some((l) => (MERGE_PATH.test(l) && WRITE_METHOD.test(l)) || (/\bgraphql\b/i.test(l) && /\bmergePullRequest\b/i.test(l)))) {
+  //     Так же — запись в /merges (слияние веток) и git/refs (сдвиг ветки через API мимо guardrails push).
+  const MERGE_PATH = /pulls\/[^\s/'"]+\/merge(?![\w-])|\/merges(?![\w-])|\bgit\/refs\b/i;
+  const NOT_READ = `['"]?(?![Gg][Ee][Tt]\\b|[Hh][Ee][Aa][Dd]\\b)[^\\s'"]`;
+  const CLUSTER = '-[sSLikvgnqI]*'; // короткие флаги без значения перед X/d/f/F/T: -sX PUT, -sSd @f
+  const WRITE = [
+    new RegExp(`(?:^|\\s)(?:${CLUSTER}X[\\s=]*|--(?:request|method)(?:\\s+|=))${NOT_READ}`),
+    new RegExp(`(?:^|\\s)-me\\w*(?:\\s+|:)${NOT_READ}`, 'i'), // PowerShell -Method/-Meth/-Method:Put
+    new RegExp(`(?:^|\\s)(?:${CLUSTER}[dfFT]|--(?:field|raw-field|input|data[\\w-]*|upload-file|json|form[\\w-]*))(?=[\\s=\\w@'"]|$)`),
+    /(?:^|\s)-(?:body|infile)\b/i,
+  ];
+  if (
+    (MERGE_PATH.test(cmd) && WRITE.some((r) => r.test(cmd))) ||
+    (/\bgraphql\b/i.test(cmd) && /\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch|updateRef|updateRefs)\b/i.test(cmd))
+  ) {
     deny('Мерж PR через API (gh api/curl/Invoke-RestMethod …/pulls/<n>/merge, GraphQL mergePullRequest) запрещён. ' +
       'Мерж — владелец после зелёного CI и ревью безопасности.');
   }
