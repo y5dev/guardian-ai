@@ -31,3 +31,16 @@ fn no_risky_capabilities_plugins_or_devtools() {
         assert!(!manifest.contains(bad), "{bad}");
     }
 }
+
+#[test]
+fn isolation_pattern_is_enabled() {
+    let conf = include_str!("../tauri.conf.json");
+    assert!(
+        conf.contains(r#""pattern": { "use": "isolation", "options": { "dir": "../isolation" } }"#)
+    );
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.contains(r#"tauri = { version = "2", features = ["isolation"] }"#));
+    let hook = include_str!("../../isolation/index.js");
+    assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
+    assert!(hook.contains(r#"Object.freeze(["service_status"])"#));
+}

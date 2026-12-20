@@ -3,10 +3,19 @@ mod nav;
 use tauri::webview::NewWindowResponse;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-/// Заглушка: подключение к службе появится позже (IPC со службой — отдельный тикет).
-#[tauri::command]
+/// Состояние службы по защищённому каналу (`guardian_ipc`): сервер проверяется по SCM, ответ — по схеме.
+/// Параметров нет; в UI уходит только строка из фиксированного набора. `async` — не блокировать главный поток.
+#[tauri::command(async)]
 fn service_status() -> &'static str {
-    "не подключена"
+    #[cfg(windows)]
+    let up = guardian_ipc::pipe::service_running();
+    #[cfg(not(windows))]
+    let up = false;
+    if up {
+        "работает"
+    } else {
+        "недоступна — состояние неизвестно"
+    }
 }
 
 pub fn run() {
