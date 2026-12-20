@@ -7,7 +7,8 @@
 //! Библиотека не подключена к хранилищу, IPC и модели (по условию ревью — только после T-0062).
 // data-inventory: DI-006 (docs/DATA_INVENTORY.md)
 
-use guardian_shared_types::{HiddenReason, InstalledProgram, ProgramSource};
+use crate::part::{self, ReportPart};
+use guardian_shared_types::{Component, HiddenReason, InstalledProgram, ProgramSource};
 
 const MAX_NAME_CHARS: usize = 256;
 const MAX_PUBLISHER_CHARS: usize = 256;
@@ -160,6 +161,24 @@ fn build(raw: Vec<RawProgram>, hklm64_ok: bool, hklm32_ok: bool) -> std::io::Res
         programs: normalize(raw),
         missing,
     })
+}
+
+/// Результат сбора → вклад в отчёт. `Err` — `check_failed`, компонент не «проверен»; неполный перечень
+/// (`Inventory::missing`) — «проверен» не ставится (его снимает сборка отчёта), компонент помечен неполным.
+/// Событий по самим программам сборка пока не строит.
+pub fn report_part<E>(
+    result: Result<Inventory, E>,
+    now: &str,
+    new_id: impl FnOnce() -> String,
+) -> Result<ReportPart, guardian_shared_types::Error> {
+    match result {
+        Err(_) => part::failed(Component::Program, now, new_id()),
+        Ok(inv) => Ok(ReportPart {
+            checked: Some(Component::Program),
+            incomplete: (!inv.is_complete()).then_some(Component::Program),
+            ..ReportPart::default()
+        }),
+    }
 }
 
 #[cfg(windows)]

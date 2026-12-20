@@ -123,6 +123,8 @@ pub enum Component {
     Autostart,
     #[serde(rename = "program")]
     Program,
+    #[serde(rename = "process")]
+    Process,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
