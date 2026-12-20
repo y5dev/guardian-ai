@@ -6,27 +6,16 @@
 //! Издатель и родительский процесс сигналом доверия не считаются; нет пути у программы — это «нестандартно».
 //! Так же трактуется процесс, у которого сборщик отбросил путь (`path_dropped`): «путь нестандартный или скрыт»,
 //! а не норма; правило для него — `subject: no_path`, никогда не по имени процесса (имя без пути не доверие).
-//! Рекомендуемое действие — только из закрытого перечня [`ALLOWED_ACTIONS`] (усиливающие защиту); движок
-//! его не выполняет.
+//! Рекомендуемое действие — только из закрытого перечня [`ActionId`] (shared-types; усиливающие защиту): правило
+//! с неизвестным действием не разбирается. Движок действие не выполняет.
 #![forbid(unsafe_code)]
 
-use guardian_shared_types::{Component, EventKind, ScanReport, SecurityEvent, Severity};
+use guardian_shared_types::{ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
 pub mod report;
-
-/// Закрытый перечень действий, которые правило вправе рекомендовать. Только усиление защиты.
-///
-/// Исполнитель берёт параметры действия только из состояния, наблюдённого самой службой, — не из `Finding`,
-/// не из события и не из ответа модели. Единый источник перечня — будущий `ActionId` в shared-types; этот список
-/// временный и должен совпасть с ним.
-pub const ALLOWED_ACTIONS: &[&str] = &[
-    "enable_defender_realtime",
-    "update_defender_signatures",
-    "enable_firewall",
-];
 
 const BUILTIN: &str = include_str!("../rules/v0.json");
 
@@ -68,7 +57,7 @@ pub struct Rule {
     pub severity: Severity,
     pub reason: String,
     pub when: When,
-    pub action: Option<String>,
+    pub action: Option<ActionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,7 +67,7 @@ pub struct Finding {
     pub severity: Severity,
     pub reason: String,
     pub event_id: String,
-    pub action_id: Option<String>,
+    pub action_id: Option<ActionId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -116,7 +105,7 @@ impl Engine {
     }
 
     /// Разбирает и проверяет правила: уникальный id, непустые тексты без управляющих символов,
-    /// действие — только из [`ALLOWED_ACTIONS`].
+    /// действие — только из [`ActionId`] (неизвестное отклоняет разбор).
     pub(crate) fn from_json(json: &str) -> Result<Self, RuleError> {
         let rules: Vec<Rule> =
             serde_json::from_str(json).or_else(|_| bad("правила: неверный формат"))?;
@@ -134,12 +123,6 @@ impl Engine {
                 if t.trim().is_empty() || t.chars().any(char::is_control) {
                     return bad(format!("правило {}: пустой или небезопасный текст", r.id));
                 }
-            }
-            if r.action
-                .as_deref()
-                .is_some_and(|a| !ALLOWED_ACTIONS.contains(&a))
-            {
-                return bad(format!("правило {}: действие вне закрытого перечня", r.id));
             }
         }
         Ok(Self { rules })
@@ -175,7 +158,7 @@ impl Engine {
                         severity: r.severity,
                         reason: r.reason.clone(),
                         event_id: e.event_id().to_owned(),
-                        action_id: r.action.clone(),
+                        action_id: r.action,
                     })
             })
             .collect();
@@ -195,7 +178,7 @@ mod tests {
 
     fn ev(kind: &str, comp: &str, sev: &str, subject: &str) -> SecurityEvent {
         parse_security_event(&format!(
-            r#"{{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{comp}","severity":"{sev}",{subject}"anonymized":true}}"#
+            r#"{{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{comp}","severity":"{sev}",{subject}"anonymized":true}}"#
         ))
         .unwrap()
     }
@@ -248,9 +231,23 @@ mod tests {
             )])
         };
         assert_eq!(n("defender", "medium", "defender_absent"), ["DEF-004"]);
-        assert_eq!(n("defender", "info", "check_failed"), ["CHK-001"]);
+        assert_eq!(
+            ids(&[ev("check_failed", "defender", "info", "")]),
+            ["CHK-001"]
+        );
         assert_eq!(n("defender", "medium", "defender_tamper_off"), ["DEF-005"]);
-        assert_eq!(n("firewall", "info", "check_failed"), ["CHK-002"]);
+        assert_eq!(
+            ids(&[ev("check_failed", "firewall", "info", "")]),
+            ["CHK-002"]
+        );
+        // Метка «check_failed» в subject обычного события сбоем проверки не считается.
+        assert!(ids(&[ev(
+            "protection_state_changed",
+            "defender",
+            "info",
+            r#""subject":{"name":"check_failed"},"#
+        )])
+        .is_empty());
         assert_eq!(
             ids(&[ev("protection_state_changed", "firewall", "medium", "")]),
             ["FW-002"]
@@ -328,12 +325,7 @@ mod tests {
         assert!(s.iter().all(|f| rank(f.severity) <= 1));
         // Сбой чтения источника — отдельная находка, не «чисто».
         assert_eq!(
-            ids(&[ev(
-                "protection_state_changed",
-                "autostart",
-                "info",
-                r#""subject":{"name":"check_failed"},"#
-            )]),
+            ids(&[ev("check_failed", "autostart", "info", "")]),
             ["CHK-003"]
         );
     }
@@ -359,15 +351,6 @@ mod tests {
         let a = Engine::builtin().evaluate_events(&evs);
         assert_eq!(a[0].rule_id, "FW-001");
         assert_eq!(a, Engine::builtin().evaluate_events(&evs));
-    }
-
-    #[test]
-    fn all_builtin_actions_are_in_closed_list() {
-        for r in &Engine::builtin().rules {
-            if let Some(a) = &r.action {
-                assert!(ALLOWED_ACTIONS.contains(&a.as_str()));
-            }
-        }
     }
 
     #[test]
@@ -412,13 +395,12 @@ mod tests {
     #[test]
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
-            SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
-            SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
-            SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED,
-            SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
+            SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
+            SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED,
+            SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+            SUBJECT_UPDATE_SERVICE_DISABLED,
         };
         let known = [
-            SUBJECT_CHECK_FAILED,
             SUBJECT_DEFENDER_ABSENT,
             SUBJECT_DEFENDER_PASSIVE,
             SUBJECT_OS_UNSUPPORTED,
@@ -449,6 +431,7 @@ mod tests {
             "autostart_added",
             "program_installed",
             "threat_detected",
+            "check_failed",
         ];
         let comps = [
             "defender",

@@ -40,7 +40,7 @@ impl Session {
         let mut b = [0u8; 16];
         random(&mut b)?;
         let token: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let hello = IpcHello::new(SchemaVersion::V10, token.clone(), snapshot_id.to_owned())
+        let hello = IpcHello::new(SchemaVersion::V20, token.clone(), snapshot_id.to_owned())
             .map_err(invalid)?;
         let s = Self {
             token,
@@ -55,7 +55,7 @@ impl Session {
     pub fn answer(self, request: &[u8], current_snapshot: &str) -> IpcResponse {
         let reply = |state, error| {
             IpcResponse::new(
-                SchemaVersion::V10,
+                SchemaVersion::V20,
                 current_snapshot.to_owned(),
                 state,
                 error,
@@ -144,13 +144,13 @@ mod tests {
     }
 
     fn request(token: &str, snapshot: &str, command: &str) -> Vec<u8> {
-        format!(r#"{{"schema_version":"1.0","token":"{token}","snapshot_id":"{snapshot}","command":"{command}"}}"#)
+        format!(r#"{{"schema_version":"2.0","token":"{token}","snapshot_id":"{snapshot}","command":"{command}"}}"#)
             .into_bytes()
     }
 
     fn valid(hello: &IpcHello) -> Vec<u8> {
         let r = IpcRequest::new(
-            SchemaVersion::V10,
+            SchemaVersion::V20,
             hello.token().into(),
             hello.snapshot_id().into(),
             IpcCommand::ServiceStatus,
@@ -241,8 +241,8 @@ mod tests {
             b"\xff\xfe SECRET".to_vec(),
             b"SECRET not json".to_vec(),
             request(tok, &s, "run_shell; SECRET"),
-            format!(r#"{{"schema_version":"1.0","token":"{tok}","snapshot_id":"{s}","command":"service_status","args":"SECRET"}}"#).into_bytes(),
-            format!(r#"{{"schema_version":"2.0","token":"{tok}","snapshot_id":"{s}","command":"service_status"}}"#).into_bytes(),
+            format!(r#"{{"schema_version":"2.0","token":"{tok}","snapshot_id":"{s}","command":"service_status","args":"SECRET"}}"#).into_bytes(),
+            format!(r#"{{"schema_version":"3.0","token":"{tok}","snapshot_id":"{s}","command":"service_status"}}"#).into_bytes(),
             format!(r#"{{"token":"{tok}","snapshot_id":"{s}","command":"service_status"}}"#).into_bytes(),
             vec![b' '; MAX_MESSAGE + 1],
         ];

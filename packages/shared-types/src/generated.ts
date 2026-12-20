@@ -1,9 +1,10 @@
 // ГЕНЕРИРУЕТСЯ из packages/shared-types/schema/guardian.schema.json (node gen.mjs). Не править руками.
 
-/** Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. */
-export type SchemaVersion = "1.0";
+/** Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed. */
+export type SchemaVersion = "2.0";
 
-export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected";
+/** check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. */
+export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected" | "check_failed";
 
 /** Встроенный компонент защиты Windows, к которому относится событие. */
 export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program";
@@ -11,6 +12,9 @@ export type Component = "defender" | "firewall" | "smartscreen" | "windows_updat
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
 export type ReportStatus = "ok" | "attention" | "risk";
+
+/** Закрытый перечень действий, которые можно рекомендовать (только усиление защиты). Единый источник для движка правил, исполнителя исправлений и проверки ModelAdvice: идентификатор вне перечня отклоняется при разборе. Параметры действия берутся только из состояния, наблюдённого службой. */
+export type ActionId = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall";
 
 /** Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>). */
 export interface Subject {
@@ -46,7 +50,7 @@ export interface SecurityEvent {
 }
 
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
-export type SubjectLabel = "check_failed" | "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused";
+export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused";
 
 /** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
 export type InfectionAssessment = "not_assessed" | "indicators_found";
@@ -80,7 +84,7 @@ export interface ModelAdvice {
   schema_version: SchemaVersion;
   event_id: string;
   explanation: string;
-  action_id?: string;
+  action_id?: ActionId;
 }
 
 /** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. */

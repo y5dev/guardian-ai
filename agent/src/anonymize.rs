@@ -317,7 +317,7 @@ pub fn event(
         })
         .transpose()?;
     SecurityEvent::new(
-        SchemaVersion::V10,
+        SchemaVersion::V20,
         event_id,
         occurred_at,
         kind,
@@ -982,7 +982,7 @@ mod tests {
 
     #[test]
     fn incoming_anonymized_flag_is_not_trusted() {
-        let j = r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","occurred_at":"2026-12-20T10:00:00Z","kind":"autostart_added","component":"autostart","severity":"medium","subject":{"name":"x","path":"D:\\Ivan\\x.exe"},"anonymized":true}"#;
+        let j = r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","occurred_at":"2026-12-20T10:00:00Z","kind":"autostart_added","component":"autostart","severity":"medium","subject":{"name":"x","path":"D:\\Ivan\\x.exe"},"anonymized":true}"#;
         let ev = reanonymize(&parse_security_event(j).unwrap(), &id()).unwrap();
         assert_eq!(ev.subject().unwrap().path(), Some(r"D:\<USER>\x.exe"));
         assert!(ev.anonymized());

@@ -216,7 +216,7 @@ fn ipc_checks() {
     let c2 = Conn::open(PIPE_NAME, is_guardian_service).unwrap();
     c2.recv().unwrap();
     let replay = IpcRequest::new(
-        SchemaVersion::V10,
+        SchemaVersion::V20,
         h1.token().into(),
         h1.snapshot_id().into(),
         IpcCommand::ServiceStatus,
