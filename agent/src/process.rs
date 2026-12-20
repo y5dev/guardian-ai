@@ -3,6 +3,7 @@
 //! привилегий, без внедрения в процессы, без чтения их памяти, без завершения. Командные строки и окружение
 //! процессов не собираются. Имена и пути — недоверенные строки: путь проходит нормализатор и обезличивание
 //! (`anonymize`, T-0062), имя — `redact`, затем оба — `Subject::new` (проверка схемы T-0004).
+// data-inventory: DI-016 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{normalize_path, redact, Identity};
 use guardian_shared_types::Subject;

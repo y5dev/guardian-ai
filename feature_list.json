@@ -37,7 +37,7 @@
       "depends_on": ["F002"],
       "status": "not_started",
       "evidence": "",
-      "notes": ""
+      "notes": "T-0008 (PR по issue #13): модуль чтения Defender agent/src/defender.rs, юнит-тесты на фикстурах; брандмауэр и SmartScreen — отдельные тикеты, статус не меняется."
     },
     {
       "id": "F004",
@@ -64,6 +64,19 @@
       "status": "not_started",
       "evidence": "",
       "notes": "Model: Opus (изменения системы)."
+    },
+    {
+      "id": "F006",
+      "priority": 6,
+      "area": "core",
+      "title": "Каталог собираемых данных и гейт сборщиков",
+      "behavior": "docs/DATA_INVENTORY.md и docs/data-inventory.json описывают каждый собираемый элемент данных (что, откуда, зачем, где и сколько хранится, уходит ли с устройства, обезличивание, доступ) и что не собирается; bash init.sh падает, если сборщик не ссылается на запись каталога или документ расходится с JSON.",
+      "source": "Issue #19 (T-0014).",
+      "verification": ["bash init.sh", "node --test tools/check-data-inventory.test.mjs"],
+      "depends_on": ["F001"],
+      "status": "passing",
+      "evidence": "2026-12-20 @06d15a4: bash init.sh — node 127 pass, shared-types 50 pass, check-data-inventory OK (16 записей); тесты гейта ловят групповой импорт, сборщик процессов вне collectors/, чтение системы в десктопе; CI на PR #81 (run 50659056795) — agent-windows pass, check pass. После слияния #91 гейт поймал agent/src/defender.rs без маркера (wmi::) — маркер DI-001 добавлен.",
+      "notes": "Записи каталога — planned до появления сборщиков (F003, F004)."
     }
   ]
 }
