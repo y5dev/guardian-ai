@@ -12,6 +12,7 @@ pub mod log;
 pub mod process;
 pub mod programs;
 pub mod report_store;
+pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
