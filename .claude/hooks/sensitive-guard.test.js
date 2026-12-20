@@ -371,7 +371,7 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh api --method=get repos/o/r/pulls/5/merge -i',
     'gh api repos/o/r/pulls/5 --jq .merged',
     'gh api repos/o/r/pulls/5/reviews --jq ".[] | {user: .user.login, author_association, state}"',
-    'gh api repos/o/r/issues/5/comments --paginate --jq ".[] | select(.author_association==\\"OWNER\\") | .body"',
+    "gh api repos/o/r/issues/5/comments --paginate --jq '.[] | select(.author_association==\"OWNER\") | .body'",
     'gh api repos/o/r/issues/5 --jq .id',
     'gh api repos/o/r/git/refs/heads/develop --jq .object.sha',
     'gh api repos/o/r/contents/README.md --jq .sha',
@@ -519,6 +519,23 @@ for (const tool of ['Bash', 'PowerShell']) {
     test(`allows allowlisted gh api write / read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
   }
 }
+// Восьмое ревью: экранированное имя программы, PowerShell --% и \, gh variable remove, лишний/нет путь.
+for (const [tool, command] of [
+  ['Bash', 'g\\h api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['Bash', '"gh" api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'gh --% api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'gh api repos/y5dev/guardian-ai/issues/5/comments -f "a=\\" repos/o/r -X PATCH "'],
+  ['Bash', 'gh variable remove X'],
+  ['PowerShell', 'gh variable remove X'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/5/comments repos/o/r -f body=x'],
+  ['Bash', 'gh api -f body=x'],
+]) {
+  test(`blocks gh api parse bypass (review 8): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+test('allows full path to gh.exe for allowlisted write', () => {
+  const command = '"C:/Program Files/GitHub CLI/gh.exe" api repos/y5dev/guardian-ai/issues/5/comments -f body=x';
+  assert.strictEqual(verdict('Bash', { command }), null);
+});
 test('blocks gh api with a variable in the path (path invisible to the hook)', () => {
   assert.strictEqual(verdict('Bash', { command: 'gh api repos/y5dev/guardian-ai/issues/$n --jq .id' }), 'deny');
 });

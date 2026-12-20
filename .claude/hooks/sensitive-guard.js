@@ -292,10 +292,11 @@ if (isShell) {
   // ponytail: программа из переменной (PowerShell `& $gh api …`) не видна — остаются защита веток и настройки на сервере.
   const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
   const flat = raw.replace(/['"`\\]/g, '');
-  const ghApi = /\bgh(?:\.exe)?\s+api\b/.test(flat);
+  // gh … api, в том числе с опциями между ними (PowerShell `gh --% api …`).
+  const ghApi = /\bgh(?:\.exe)?(?:\s+-\S*)*\s+api\b/.test(flat);
   const OWNER_ONLY = 'Агенты работают с токеном владельца (админ репо): настройки, мерж и ключи — только владелец.';
   if (
-    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete)|alias\s+(?:set|import))\b/.test(flat)
+    /(?:^|[\s(/])gh(?:\.exe)?\s+(?:repo\s+(?:edit|delete|rename|archive|unarchive|sync|set-default|deploy-key\s+(?:add|delete))|secret\s+(?:set|delete|remove)|variable\s+(?:set|delete|remove)|alias\s+(?:set|import))\b/.test(flat)
   ) {
     deny('gh repo edit/delete/rename/archive/sync/set-default, deploy-key, secret, variable и alias set запрещены. ' + OWNER_ONLY);
   }
@@ -360,6 +361,7 @@ if (isShell) {
         }
       } else pos.push(v);
     }
+    if (pos.length !== 1) unknown = true; // путь не один или его нет — разбор не сошёлся с gh, считаем записью
     const endpoint = pos.length === 1 ? pos[0] : null;
     if (endpoint && /^\/?graphql$/i.test(endpoint)) return 'graphql'; // ниже: только литеральный запрос на чтение
     const write = unknown || input || (method !== null ? !/^(?:get|head)$/i.test(method) : fields);
@@ -372,9 +374,15 @@ if (isShell) {
     let calls = 0;
     for (const seg of segs || []) {
       for (let i = 0; i + 1 < seg.length; i++) {
-        if (!/(?:^|[(/`])gh(?:\.exe)?$/i.test(seg[i].replace(/['"]/g, '').replace(/\\/g, '/'))) continue;
+        // Имя программы: gh, gh.exe, путь к ним, а также с кавычками/экранированием (g\h, "gh").
+        const prog = seg[i].replace(/['"]/g, '');
+        if (!/(?:^|[(/\\`])gh(?:\.exe)?$/i.test(prog) && !/^gh(?:\.exe)?$/i.test(unq(seg[i]))) continue;
         if (unq(seg[i + 1]) !== 'api') continue;
         calls++;
+        // PowerShell: \ — обычный символ, а токенизатор хука (Bash) считает его экранированием — границы не те.
+        if (tool === 'PowerShell' && seg.slice(i + 2).some((t) => t.includes('\\'))) {
+          deny('gh api в PowerShell с обратным слэшем в аргументах запрещён: хук не разберёт аргументы так же, как PowerShell.');
+        }
         // xargs/eval/sh -c … перед gh подставляют аргументы, которых хук не видит.
         if (INTERP.test(' ' + seg.slice(0, i).join(' ') + ' ')) {
           deny('gh api через xargs/eval/интерпретатор запрещён: аргументы не видны хуку. ' + OWNER_ONLY);
@@ -391,9 +399,10 @@ if (isShell) {
         }
       }
     }
-    // Вызов не разобран (незакрытая кавычка, $'…') или спрятан в строку для sh -c / iex / node -e — не проверить.
-    if (ghApi && (!segs || (!calls && INTERP.test(flat)))) {
-      deny('gh api, который хук не может разобрать (строка для интерпретатора, незакрытая кавычка), запрещён.');
+    // Fail-closed: `gh … api` виден, но вызов не разобран (незакрытая кавычка, $'…', `gh --% api`, строка для
+    // sh -c / iex / node -e) — не проверить. Цена: упоминание «gh api» в PowerShell-команде (не в --body/-m) — тоже запрет.
+    if (ghApi && (!segs || !calls)) {
+      deny('gh api, который хук не может разобрать (строка для интерпретатора, --%, незакрытая кавычка), запрещён.');
     }
   }
 
