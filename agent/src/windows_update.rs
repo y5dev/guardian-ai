@@ -53,6 +53,7 @@ const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Sup
 ///   [LTSC24] …/windows-11-enterprise-ltsc-2024;
 /// - сопоставление «версия → сборка» и даты Windows 11 перекрёстно: Windows release health,
 ///   learn.microsoft.com/windows/release-health/windows11-release-information и …/release-information (Windows 10).
+///
 /// Страницы Lifecycle отдают конец суток как «следующий день 06:59:59 UTC» (полночь по тихоокеанскому времени), поэтому
 /// в таблице стоит предыдущая календарная дата. Столбцы: Home/Pro, Enterprise/Education, LTSC/LTSB. Расширенные
 /// обновления (ESU) здесь не учитываются: их наличие службой не определяется. Сборки вне таблицы не считаются ни
