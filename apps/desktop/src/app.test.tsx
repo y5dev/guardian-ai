@@ -25,6 +25,9 @@ describe("состояние службы", () => {
     const foreign = describeService("foreign");
     expect(foreign.alarm).toBe(true);
     expect(foreign.text).toMatch(/^тревога/);
+    // Честно про оба случая: захват канала и отказ службы по учётной записи (DACL только SYSTEM).
+    expect(foreign.text).toContain("посторонней программой");
+    expect(foreign.text).toContain("не распознала вашу учётную запись");
     const html = renderToStaticMarkup(<Dashboard service={foreign} />);
     expect(html).toContain('role="alert"');
     expect(html).toContain('class="alarm"');
