@@ -1,0 +1,313 @@
+// .claude/hooks/sensitive-guard.test.js
+const assert = require('node:assert');
+const { test } = require('node:test');
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+
+const HOOK = path.join(__dirname, 'sensitive-guard.js');
+
+function run(input) {
+  const out = execFileSync('node', [HOOK], { input: JSON.stringify(input), encoding: 'utf8' });
+  return out.trim() ? JSON.parse(out) : null;
+}
+const decision = (r) => r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecision;
+
+test('blocks git push origin main', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git push origin main' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('blocks git push to master via HEAD ref', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:master' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('allows git push origin feature/x', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git push origin feature/billing' } });
+  assert.strictEqual(r, null);
+});
+
+test('blocks git push --all origin', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git push --all origin' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('blocks git push --mirror origin', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git push --mirror origin' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('blocks git -c key=val push origin main', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git -c http.x=y push origin main' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('allows git push origin feature/main-menu (no false positive)', () => {
+  const r = run({ tool_name: 'Bash', tool_input: { command: 'git push origin feature/main-menu' } });
+  assert.strictEqual(r, null);
+});
+
+// --- Покрытие инструмента PowerShell (раньше — дыра: matcher был только Bash) ---
+
+test('blocks git push origin main via PowerShell tool', () => {
+  const r = run({ tool_name: 'PowerShell', tool_input: { command: 'git push origin main' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('blocks reading .env via PowerShell Get-Content', () => {
+  const r = run({ tool_name: 'PowerShell', tool_input: { command: 'Get-Content backend\\workers\\.env' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('allows harmless PowerShell command', () => {
+  const r = run({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem src' } });
+  assert.strictEqual(r, null);
+});
+
+
+
+
+
+// --- Grep/Glob (утечка секретов через поиск) ---
+
+test('blocks Grep targeting .env files via glob', () => {
+  const r = run({ tool_name: 'Grep', tool_input: { pattern: 'JWT', glob: '**/.env*' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('blocks Grep with path into secrets/', () => {
+  const r = run({ tool_name: 'Grep', tool_input: { pattern: 'password', path: 'secrets/' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('allows Grep whose content-pattern mentions .env (no false positive)', () => {
+  const r = run({ tool_name: 'Grep', tool_input: { pattern: '\\.env', path: 'backend/workers/src' } });
+  assert.strictEqual(r, null);
+});
+
+test('blocks Glob pattern targeting .dev.vars', () => {
+  const r = run({ tool_name: 'Glob', tool_input: { pattern: '**/.dev.vars' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+// --- Запись в doc/ ---
+
+test('blocks Write into doc/', () => {
+  const r = run({ tool_name: 'Write', tool_input: { file_path: 'doc/terms.md', content: 'x' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+test('allows Read of non-secret doc/ file', () => {
+  const r = run({ tool_name: 'Read', tool_input: { file_path: 'doc/ecomm-notes.md' } });
+  assert.strictEqual(r, null);
+});
+
+test('allows Write into backend/workers/docs/ (docs != doc)', () => {
+  const r = run({ tool_name: 'Write', tool_input: { file_path: 'backend/workers/docs/MAIB_AUDIT.md', content: 'x' } });
+  assert.strictEqual(r, null);
+});
+
+test('PowerShell: message flags are checked whole (expressions evaluate inside args)', () => {
+  const r = run({ tool_name: 'PowerShell', tool_input: { command: 'git commit -m (gc(".env"))' } });
+  assert.strictEqual(decision(r), 'deny');
+});
+
+// --- Ложные блокировки .env в командах (сессии 15–16.12) ---
+
+const bash = (command) => run({ tool_name: 'Bash', tool_input: { command } });
+
+for (const command of [
+  'sed -n 1,40p wrangler.toml.example .env.example',
+  'diff .env.example .env.sample && cat .dev.vars.example',
+  'git grep -n "process\\.env" -- src',
+  'git -C backend/workers grep -n process\\.env',
+  'grep -iE "^\\+.*(\\.env|info\\.txt)" /tmp/mr75.diff',
+  'git diff origin/develop | grep -nE "\\.env|doc/info\\.txt|\\.dev\\.vars"',
+  'rg -n -e "\\.dev\\.vars" -g "*.ts" src',
+  'orca orchestration send --from x --type worker_done --subject "ok" --body "не трогал .env и doc/info.txt"',
+  "node tools/claim.mjs release T-0083; orca orchestration send --from x --body 'хук ловил .dev.vars в тексте'",
+  'glab mr create --title "fix" --description "убрали чтение .env из скрипта"',
+  'git commit -m "docs: .env.local больше не нужен"',
+]) {
+  test(`allows: ${command}`, () => assert.strictEqual(bash(command), null));
+}
+
+for (const command of [
+  'cat .env',
+  'cat backend/workers/.env.local',
+  'cp .dev.vars x',
+  "sed -i 's/a/b/' .env.local",
+  'grep -n SECRET .env',
+  'grep -n "process\\.env" .env.production',
+  'rg -n KEY -g ".env*"',
+  'echo x > .dev.vars',
+  'orca orchestration send --from x --body "$(cat .env)"',
+  'git commit -m "x" && cat .env',
+  'grep "$(cat .dev.vars)" src/index.ts',
+  'bash -c "grep x .env"',
+  // обходы из security-ревью
+  'grep \\" .env \\"',
+  'grep -f .env src/index.ts',
+  'grep -vf .env src/index.ts',
+  'cp -m .env /tmp/x',
+  'install --title .dev.vars /tmp/x',
+  'git checkout -m .env',
+  'grep "<(cp .env /tmp/x)" src',
+  "grep <.env ''",
+  "grep -e <.env ''",
+  'git commit -m >.env',
+  'git commit -m "x; cat .env',
+  'Get-Content "backend\\workers\\.env"',
+]) {
+  test(`blocks: ${command}`, () => assert.strictEqual(decision(bash(command)), 'deny'));
+}
+
+// --- ложные блокировки: dry-run, heredoc/-m, *.example ---
+const sh = (command) => decision(run({ tool_name: 'Bash', tool_input: { command } }));
+
+test('allows commit message heredoc mentioning git push origin main', () => {
+  const cmd = "git commit -F - <<'EOF'\ndocs: git push origin main запрещён\nEOF";
+  assert.strictEqual(sh(cmd), null);
+});
+
+test('allows git commit -m mentioning git push origin main', () => {
+  assert.strictEqual(sh("git commit -m 'docs: git push origin main запрещён'"), null);
+});
+
+test('blocks real deploy chained after a heredoc commit', () => {
+  const cmd = "git commit -F - <<'EOF'\nmsg\nEOF\ngit push origin main";
+  assert.strictEqual(sh(cmd), 'deny');
+});
+
+test('still checks heredoc body when fed to an interpreter', () => {
+  assert.strictEqual(sh("bash <<'EOF'\ngit push origin main\nEOF"), 'deny');
+});
+
+test('allows reading .env.example and .env.test.example', () => {
+  for (const p of ['.env.example', 'frontend/app/.env.test.example', '.dev.vars.example']) {
+    assert.strictEqual(decision(run({ tool_name: 'Read', tool_input: { file_path: p } })), null, p);
+  }
+  assert.strictEqual(sh('cat .env.test.example'), null);
+});
+
+test('still blocks .env, .env.local, .dev.vars, .env.example.bak', () => {
+  for (const p of ['.env', '.env.local', 'app/.env.production', '.dev.vars', '.env.example.bak']) {
+    assert.strictEqual(decision(run({ tool_name: 'Read', tool_input: { file_path: p } })), 'deny', p);
+  }
+});
+
+test('does not strip unquoted heredoc (command substitution runs)', () => {
+  assert.strictEqual(sh('git commit -F - <<EOF\n$(git push origin main)\nEOF'), 'deny');
+});
+
+test('does not strip heredoc piped into an interpreter', () => {
+  assert.strictEqual(sh("cat <<'EOF' | bash\ngit push origin main\nEOF"), 'deny');
+});
+
+test('heredoc body is checked unless a text consumer reads it (cat > file, variable here-string)', () => {
+  assert.strictEqual(sh("cat <<'EOF' > /tmp/x.sh\ngit push origin main\nEOF"), 'deny');
+  const ps = (command) => decision(run({ tool_name: 'PowerShell', tool_input: { command } }));
+  assert.strictEqual(ps("$s = @'\ngit push origin main\n'@\niex $s"), 'deny');
+  assert.strictEqual(ps("git commit -m @'\ngit push origin main\n'@"), null);
+});
+
+for (const [tool, command] of [
+  ['Bash', 'git push --force-with-lease origin Y/feature-x'],
+  ['PowerShell', 'git push --force-with-lease origin Y/feature-x'],
+  ['PowerShell', "orca orchestration send --from x --body 'git push origin main после мержа' --subject 'push в main'"],
+  ['PowerShell', 'orca orchestration send --from x --body "push main ok"'],
+]) {
+  test(`allows: ${tool} ${command}`, () => assert.strictEqual(run({ tool_name: tool, tool_input: { command } }), null));
+}
+
+for (const [tool, command] of [
+  ['Bash', 'git push --force origin Y/feature-x'],
+  ['Bash', 'git push -f origin Y/feature-x'],
+  ['Bash', 'git push --force-with-lease origin develop'],
+  ['Bash', 'git push origin +develop'],
+  ['Bash', 'git push --force-with-lease origin main'],
+  ['PowerShell', "orca orchestration send --from x --body 'ok'; git push origin main"],
+  ['PowerShell', 'orca orchestration send --from x --body "$(git push origin main )"'],
+]) {
+  test(`blocks: ${tool} ${command}`, () => assert.strictEqual(decision(run({ tool_name: tool, tool_input: { command } })), 'deny'));
+}
+
+test('heredoc after a separator on a git commit line is still checked', () => {
+  assert.strictEqual(sh("git commit -m x; bash <<'EOF'\ngit push origin main\nEOF"), 'deny');
+  assert.strictEqual(sh("git log | node <<'EOF'\ngit push origin main\nEOF"), 'deny');
+});
+
+// --- Guardian AI ---
+const verdict = (tool, tool_input) => decision(run({ tool_name: tool, tool_input }));
+test('allows gh pr create --base main (develop пока нет)', () => {
+  assert.strictEqual(verdict('Bash', { command: 'gh pr create --base main --title x --body-file b.md' }), null);
+});
+test('blocks signing keys and secrets/', () => {
+  for (const f of ['certs/codesign.pfx', 'key.pem', 'build/app.snk', 'secrets/token.txt'])
+    assert.strictEqual(verdict('Read', { file_path: f }), 'deny', f);
+});
+test('allows Read of doc/ (стратегия читается), blocks Write into doc/', () => {
+  assert.strictEqual(run({ tool_name: 'Read', tool_input: { file_path: 'doc/strategy.md' } }), null);
+  assert.strictEqual(verdict('Write', { file_path: 'doc/x.md', content: 'x' }), 'deny');
+});
+for (const command of ['git add -f doc/', 'git add --force doc/plan.md', 'git add -Af doc', 'gh pr merge 3 --squash --admin']) {
+  test(`blocks: ${command}`, () => assert.strictEqual(verdict('Bash', { command }), 'deny'));
+}
+test('allows git add docs/ and plain git add', () => {
+  assert.strictEqual(verdict('Bash', { command: 'git add -f docs/FACTORY.md' }), null);
+  assert.strictEqual(verdict('Bash', { command: 'git add AGENTS.md' }), null);
+});
+
+// --- Ложные блокировки 19.12 (из bash-audit.log): текст '…' с < >, проза в node -e, PowerShell-сообщения ---
+const nodeTickets =
+  "cd tasks/queue && node -e '\nconst fs=require(\"fs\");\nconst tail=`\n- Запрещено: чтение .env*/.dev.vars, секреты в репо.\n`;\n" +
+  'for (const f of fs.readdirSync(".")) fs.writeFileSync(f, fs.readFileSync(f, "utf8") + tail);\n\'';
+for (const [tool, command] of [
+  ['Bash', 'gh pr view 6 --json mergeable,mergeStateStatus,statusCheckRollup'],
+  ['PowerShell', 'gh pr view 6 --json mergeable,mergeStateStatus --jq ".mergeable"'],
+  ['Bash', "gh pr view 6 --json mergeable --jq .mergeable; orca orchestration send --from x --body 'образ <200 МБ, шаблон env.example вместо .env.example, .env на сервер'"],
+  ['Bash', "node -e \"const fs=require('fs');console.log(fs.readdirSync('tasks/queue'))\""],
+  ['Bash', nodeTickets],
+  ['PowerShell', "node -e 'const fs=require(\"fs\");console.log(\"нельзя читать .env и backup/\", fs.readdirSync(\"tasks/queue\"))'"],
+  ['PowerShell', "gh pr create --base develop --title 'fix: .env.example' --body 'хук ловил .env и backup/ в тексте'"],
+  ['PowerShell', "git commit -m 'docs: не читаем .dev.vars'"],
+  ['Bash', 'git push --force-with-lease origin y5dev/t-0016-x'],
+  ['PowerShell', 'git push --force-with-lease -u origin y5dev/t-0016-x'],
+]) {
+  test(`allows: ${tool} ${command.slice(0, 80)}`, () => assert.strictEqual(run({ tool_name: tool, tool_input: { command } }), null));
+}
+
+test('allows writing .env.example', () => {
+  assert.strictEqual(run({ tool_name: 'Write', tool_input: { file_path: 'deploy/ru/.env.example', content: 'X=' } }), null);
+});
+
+for (const [tool, command] of [
+  ['Bash', 'cat .env'],
+  ['Bash', 'cat backend/api/.dev.vars'],
+  ['Bash', 'ls secrets/'],
+  ['Bash', 'git push --force origin x'],
+  ['Bash', 'git push --force-with-lease origin main'],
+  ['Bash', "node -e \"console.log(require('fs').readFileSync('.env','utf8'))\""],
+  ['Bash', "node -e 'require(\"fs\").readFileSync(\"backend/api/.dev.vars\")'"],
+  ['Bash', "node -e \"require('child_process').execSync('cat .env')\""],
+  ['Bash', "python -c \"import os; os.system('cat .env')\""],
+  ['Bash', "gh pr comment 1 --body \"$(cat .env)\""],
+  ['Bash', "gh pr comment 1 --body 'x' && cat .env"],
+  ['PowerShell', "node -e 'require(\"fs\").readFileSync(\".env\")'"],
+  ['PowerShell', 'gh pr comment 1 --body (Get-Content .env -Raw)'],
+  ['PowerShell', "gh pr comment 1 --body 'ok'; Get-Content .env"],
+  ['PowerShell', 'git push --force origin x'],
+  ['PowerShell', 'git push --force-with-lease origin develop'],
+  // обходы из security-ревью PR #27
+  ['Bash', "gh pr comment 1 --body \"a'$(cat .env)'b\""],
+  ['Bash', "node -e \"x='$(cat .env)'\""],
+  ['Bash', "node -e \"x='`cat .dev.vars`'\""],
+  ['PowerShell', "gh pr comment 1 --body 'x\u2019; Get-Content .env; \u2018y'"],
+  ['PowerShell', "node -e 'x\u2019; Get-Content .env; \u2018y'"],
+  ['Bash', "gh pr comment 1 --body $'\\''$(cat${IFS}.env)''"],
+  ['PowerShell', "git commit -m @'\nmsg\n\u2019@\nGet-Content .env\n'@"],
+  ['Bash', "gh pr comment 1 --body $'\\''' --body ';cat .env;echo \\'"],
+  ['Bash', "git commit -m @'\nx'; cat .env; echo '\n'@"],
+]) {
+  test(`blocks: ${tool} ${command.slice(0, 80)}`, () => assert.strictEqual(decision(run({ tool_name: tool, tool_input: { command } })), 'deny'));
+}

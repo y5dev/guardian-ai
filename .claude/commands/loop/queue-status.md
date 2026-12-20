@@ -1,0 +1,19 @@
+---
+name: "Loop: Queue Status"
+description: Показать доску (Project: счётчики по статусам, WIP, открытые PR)
+category: Autonomous Loop
+---
+
+Показать состояние доски Project «Guardian AI» (номер — AGENTS.md, «Задачи и статусы»).
+
+**Steps**
+1. `gh project item-list <P> --owner y5dev --limit 200 --format json` — сгруппировать по Status.
+2. Для In progress и In review — номер, заголовок, area, PR (`gh pr list --repo y5dev/guardian-ai --search "T-NNNN"`),
+   статус CI и есть ли вердикт ревьюера безопасности.
+3. Таблица: Status | Кол-во | Issues. Blocked подсветить как «требует внимания человека».
+4. WIP: In progress ≤ 2, In review ≤ 5. Превышение — новые issues не раздавать; доделывать начатое можно.
+5. Здоровье доски: issue в In review, чей PR уже смержен, — правило доски не сработало, сообщить.
+   PR закрыт без мержа — решение человека.
+
+**Guardrails**
+- Только чтение, статусы не менять.
