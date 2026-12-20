@@ -66,6 +66,19 @@ mod tests {
     }
 
     #[test]
+    fn error_does_not_quote_input() {
+        for j in [
+            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","SECRET-FIELD":1}"#,
+            r#"{"schema_version":"SECRET-VALUE","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok"}"#,
+            r#"{"schema_version":"1.0","event_id":"SECRET-VALUE","explanation":"ok"}"#,
+            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"SECRET; VALUE"}"#,
+        ] {
+            let msg = parse_model_advice(j).unwrap_err().to_string();
+            assert!(!msg.contains("SECRET"), "ошибка цитирует вход: {msg}");
+        }
+    }
+
+    #[test]
     fn new_validates() {
         assert!(Subject::new("x".into(), None, Some("C:\\Users\\Ivan".into())).is_err());
         assert!(Subject::new("x".into(), None, Some("%USERPROFILE%\\x".into())).is_ok());
