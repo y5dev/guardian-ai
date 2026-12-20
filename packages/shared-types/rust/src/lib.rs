@@ -36,6 +36,7 @@ mod tests {
             "event" => parse_security_event(json).is_ok(),
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
+            "program" => parse_installed_program(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }
