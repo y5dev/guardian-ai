@@ -19,12 +19,12 @@
       "area": "infra",
       "title": "Каркас приложения собирается и проверяется в CI",
       "behavior": "Пустое приложение выбранного стека собирается; его lint, тесты и сборка входят в bash init.sh и проходят в CI.",
-      "assumptions": ["Стек и способ поставки не выбраны — решение владельца (tasks/GOAL.md)."],
+      "assumptions": ["Стек десктопа утверждён: Tauri + React (docs/adr/0001-desktop-stack-tauri-react.md); способ поставки не выбран."],
       "verification": ["bash init.sh", "CI зелёный на PR каркаса"],
       "depends_on": ["F001"],
-      "status": "blocked",
+      "status": "not_started",
       "evidence": "",
-      "notes": "Ждёт решения владельца о стеке."
+      "notes": "Блокер снят: стек утверждён (ADR 0001, 2026-12-20). Остаётся каркас — T-0019; passing только после прогона."
     },
     {
       "id": "F003",
