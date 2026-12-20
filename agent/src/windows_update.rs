@@ -7,10 +7,9 @@
 
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_CHECK_FAILED,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED,
-    SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
-    SUBJECT_UPDATE_SERVICE_DISABLED,
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
+    SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 
 /// Последняя успешная установка обновлений старше стольких дней — «давно». Microsoft выпускает накопительные
@@ -359,11 +358,7 @@ impl RawUpdate {
         }
 
         if unknown {
-            found.push((
-                EventKind::ProtectionStateChanged,
-                Severity::Info,
-                Some(SUBJECT_CHECK_FAILED),
-            ));
+            found.push((EventKind::CheckFailed, Severity::Info, None));
         }
         found
             .into_iter()
@@ -406,9 +401,9 @@ pub fn events_from_check<E>(
     match result {
         Ok(r) => r.to_events(now, new_id),
         Err(_) => Ok(vec![event(
-            EventKind::ProtectionStateChanged,
+            EventKind::CheckFailed,
             Severity::Info,
-            Some(SUBJECT_CHECK_FAILED),
+            None,
             now,
             new_id(),
         )?]),
@@ -808,8 +803,20 @@ mod tests {
         .collect()
     }
 
+    /// Метки событий; сбой проверки (kind `check_failed`, subject нет) — условная метка `CHECK_FAILED`.
+    const CHECK_FAILED: &str = "<check_failed>";
+
     fn subjects(r: &RawUpdate) -> Vec<String> {
-        events(r).into_iter().filter_map(|e| e.2).collect()
+        events(r)
+            .into_iter()
+            .filter_map(|e| {
+                if e.0 == EventKind::CheckFailed {
+                    Some(CHECK_FAILED.to_owned())
+                } else {
+                    e.2
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -915,7 +922,8 @@ mod tests {
             let ev = events(r);
             assert_eq!(ev.len(), 1, "{ev:?}");
             assert_eq!(ev[0].1, Severity::Info);
-            assert_eq!(ev[0].2.as_deref(), Some(SUBJECT_CHECK_FAILED));
+            assert_eq!(ev[0].0, EventKind::CheckFailed);
+            assert_eq!(ev[0].2, None);
         };
         check(&RawUpdate::default());
         let mut r = healthy();
@@ -939,7 +947,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_CHECK_FAILED);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
         assert_eq!(ev[0].component(), Component::WindowsUpdate);
     }
 
@@ -947,7 +956,7 @@ mod tests {
     fn unreadable_policy_is_check_failed_not_healthy() {
         let mut r = healthy();
         r.policy_unknown = true;
-        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
         // «Не задана» (None без policy_unknown) — штатно, находок нет.
         r.policy_unknown = false;
         assert!(events(&r).is_empty());
@@ -968,7 +977,7 @@ mod tests {
                 // Enterprise multi-session: срок как у Enterprise (2024-06-11) — уже в прошлом.
                 vec![SUBJECT_OS_UNSUPPORTED]
             } else {
-                vec![SUBJECT_CHECK_FAILED]
+                vec![CHECK_FAILED]
             };
             assert_eq!(subjects(&r), expect, "{e}");
         }
@@ -992,10 +1001,10 @@ mod tests {
         assert!(events(&r).is_empty());
         // Нечитаемый адрес при включённом флаге — неизвестно; нечитаемый флаг — тоже.
         r.wu_server_set = Val::Unknown;
-        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
         r = healthy();
         r.use_wu_server = Val::Unknown;
-        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
     }
 
     #[test]
@@ -1006,7 +1015,7 @@ mod tests {
         r.disable_wu_access = Val::Set(0);
         assert!(events(&r).is_empty());
         r.disable_wu_access = Val::Unknown;
-        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
     }
 
     #[test]
@@ -1027,7 +1036,7 @@ mod tests {
         for v in [Val::Unset, Val::Unknown] {
             let mut r = healthy();
             r.waas_medic_start = v;
-            assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+            assert_eq!(subjects(&r), [CHECK_FAILED]);
         }
     }
 
@@ -1041,7 +1050,7 @@ mod tests {
         r.pause_end_day = Val::Set(today() - 1); // пауза истекла
         assert!(events(&r).is_empty());
         r.pause_end_day = Val::Unknown;
-        assert_eq!(subjects(&r), [SUBJECT_CHECK_FAILED]);
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
     }
 
     #[test]
