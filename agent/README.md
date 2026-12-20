@@ -24,12 +24,22 @@
   известные папки из `HKU\<SID>\…\User Shell Folders` → `%USERPROFILE%\Documents` и т. п.; имена учётных записей
   (`LookupAccountSid`), папок профилей, компьютера (NetBIOS, DNS, FQDN) и домена. Шаблон `\Users\<имя>` (и
   `Documents and Settings`, `DOCUME~1`; `Public` → `%PUBLIC%`) остаётся страховкой; сегмент после каталога профилей в
-  глубине пути → `<USER>`; хост UNC → `<COMPUTER>` всегда.
+  глубине пути → `<USER>`; хост UNC → `<COMPUTER>` всегда. Родители корней из `ProfileList` (например, `D:\Profiles`)
+  тоже каталоги профилей: следующий сегмент → `<USER>`. Короткие имена 8.3 (`IVANPE~1`, `USERPR~1`) сопоставляются с
+  длинными по шаблону «префикс + `~N`» без обращения к диску; хеш-имена вида `IV1A2B~1` не распознаются. Под службой
+  `User Shell Folders` читаются только из загруженных и доступных кустов реестра.
+- **Организация:** сегменты `OneDrive - <Org>` и `SharePoint - <Org>` в любом месте пути → `OneDrive - <ORG>`,
+  `SharePoint - <ORG>`; `<Org> - Documents` прямо в корне профиля → `<ORG> - Documents`.
 - **`redact` — во всех строковых полях** (путь, `name`, `publisher`): SID людей по шаблону → `<SID>` (в т. ч. внутри
   имени задачи `GoogleUpdateTaskUserS-1-5-21-…Core`), имена из `Identity` целым словом → `<USER>`, `<COMPUTER>`,
   `<DOMAIN>` («Corporation» при домене `CORP` не трогается).
 - **Неразобранный путь** (неизвестная `%VAR%`, `file:`, управляющие символы, длиннее 512 символов после нормализации)
   не отправляется: вместо него метка `<UNPARSED>`. Результат всегда проходит `parse_*` из shared-types.
+- **Единственная точка создания:** тест `security_event_is_created_only_here` падает, если `SecurityEvent::new` (или
+  его варианты `<SecurityEvent>::new` и псевдоним `use … SecurityEvent as …`) встречается в `agent/src` вне
+  `anonymize.rs`. Литерала структуры нет: поля `SecurityEvent` приватные.
+- **Перенаправленные папки не повышают доверие:** метка `%USERPROFILE%\Documents` значит «папка пользователя», а не
+  «проверенное место». Инвариант риск-движка — тест `path_location_does_not_change_findings` в `packages/rules-engine`.
 
 ## Служба Windows: жизненный цикл
 

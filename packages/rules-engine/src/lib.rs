@@ -28,7 +28,11 @@ pub const ALLOWED_ACTIONS: &[&str] = &[
 
 const BUILTIN: &str = include_str!("../rules/v0.json");
 
-/// Что требуется от `subject` события.
+/// Что требуется от `subject` события. От пути учитывается только его наличие, не место файла.
+///
+/// Инвариант (T-0079): условия по месту файла, если появятся, не считают метки перенаправленных папок
+/// (`%USERPROFILE%\Documents` и т. п.) доверенней исходного пути — перенаправление задаёт сам пользователь (и любой
+/// его процесс), так что «лежит в Документах» не делает файл безопаснее. Проверяет `path_location_does_not_change_findings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectCond {
@@ -379,6 +383,55 @@ mod tests {
             }
         }
         assert_eq!(used.len(), known.len(), "константа без правила");
+    }
+
+    /// Находки не зависят от места файла: метка перенаправленной папки не доверенней системной или произвольной.
+    #[test]
+    fn path_location_does_not_change_findings() {
+        let kinds = [
+            "protection_state_changed",
+            "update_missing",
+            "autostart_added",
+            "program_installed",
+            "threat_detected",
+        ];
+        let comps = [
+            "defender",
+            "firewall",
+            "smartscreen",
+            "windows_update",
+            "autostart",
+            "program",
+        ];
+        let sevs = ["info", "low", "medium", "high", "critical"];
+        let paths = [
+            r"%USERPROFILE%\\Documents\\x.exe",
+            r"%USERPROFILE%\\Desktop\\x.exe",
+            r"C:\\Windows\\System32\\x.exe",
+            r"C:\\Program Files\\x.exe",
+            r"D:\\x.exe",
+        ];
+        let findings = |k: &str, c: &str, s: &str, p: &str| {
+            let subject = format!(r#""subject":{{"name":"x.exe","path":"{p}"}},"#);
+            Engine::builtin()
+                .evaluate_events(&[ev(k, c, s, &subject)])
+                .into_iter()
+                .map(|f| (f.rule_id, f.severity, f.action_id))
+                .collect::<Vec<_>>()
+        };
+        let mut fired = 0;
+        for k in kinds {
+            for c in comps {
+                for s in sevs {
+                    let base = findings(k, c, s, paths[0]);
+                    fired += base.len();
+                    for p in &paths[1..] {
+                        assert_eq!(findings(k, c, s, p), base, "{k}/{c}/{s}: {p}");
+                    }
+                }
+            }
+        }
+        assert!(fired > 0, "ни одно правило не сработало — проверка пустая");
     }
 
     #[test]
