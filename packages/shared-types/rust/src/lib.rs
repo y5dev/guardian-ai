@@ -15,6 +15,8 @@ pub const SUBJECT_CHECK_FAILED: &str = "check_failed";
 pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
 /// Defender не установлен или его WMI-провайдера нет.
 pub const SUBJECT_DEFENDER_ABSENT: &str = "defender_absent";
+/// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
+pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 
 #[cfg(test)]
 mod tests {

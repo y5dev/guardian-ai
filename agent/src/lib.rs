@@ -2,6 +2,8 @@
 
 pub mod anonymize;
 pub mod autostart;
+#[cfg(windows)]
+pub mod com;
 pub mod defender;
 pub mod firewall;
 #[cfg(windows)]
