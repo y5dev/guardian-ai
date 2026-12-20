@@ -6,10 +6,15 @@
 //! не доказывает. Продукт считается **подтверждённым**, только если одновременно:
 //! - `productState` — «включён», а у антивируса ещё и «базы актуальны»;
 //! - его исполняемый файл (`pathToSignedProductExe` или `pathToSignedReportingExe`) лежит в `Program Files` системного
-//!   диска (каталог, куда пишут только администраторы);
+//!   диска (каталог, куда пишут только администраторы), но не в каталогах самого Defender (его `MsMpEng.exe` работает
+//!   и в пассивном режиме — подделка не должна «подтверждаться» им);
 //! - процесс с **этим же путём** запущен (имя процесса без пути не доверие);
-//! - если подпись проверялась (`signature::inspect`) — она действительна. Без проверки подписи классификация работает,
-//!   подпись — дополнительное условие.
+//! - если подпись проверялась (`signature::inspect`) — она действительна и подписант не Microsoft (сторонний продукт
+//!   Microsoft не подписывает). Без проверки подписи классификация работает, подпись — дополнительное условие.
+//!
+//! ponytail: подделка, указывающая на любую другую запущенную подписанную программу из `Program Files`, пройдёт —
+//! связь «файл ↔ продукт защиты» не проверяется. Усиление: процесс продукта — защищённый (PPL antimalware), как
+//! требует регистрация в WSC через документированный API; нужен `GetProcessInformation(ProcessProtectionLevelInfo)`.
 //!
 //! Иначе — «не подтверждён», и Defender/брандмауэр оцениваются как при выключенной защите. Сбой чтения WSC — это
 //! `Unavailable` («не удалось проверить»), а не «стороннего продукта нет».
@@ -19,7 +24,7 @@
 
 use crate::anonymize::{normalize_path, redact, Identity};
 use crate::process::ProcessInfo;
-use crate::signature::SignatureStatus;
+use crate::signature::{FileTrust, SignatureStatus};
 use guardian_shared_types::Subject;
 use std::collections::HashSet;
 
@@ -54,7 +59,7 @@ pub enum Verdict {
     UntrustedPath,
     /// Процесса с путём продукта нет (или путь процесса недоступен).
     NotRunning,
-    /// Подпись проверялась и не действительна (или проверить не удалось).
+    /// Подпись проверялась и не действительна (или проверить не удалось), нет издателя или издатель — Microsoft.
     BadSignature,
 }
 
@@ -110,16 +115,29 @@ fn state_ok(kind: Kind, s: u32) -> bool {
     on && (kind == Kind::Firewall || fresh)
 }
 
-/// Путь в `Program Files` системного диска (после нормализатора: `..`, переменные и регистр уже разобраны).
-fn in_program_files(norm: &str, sd: char) -> bool {
+/// Каталоги Defender внутри `Program Files`: их файлы работают и при пассивном Defender, сторонним продуктом не являются.
+const DEFENDER_DIRS: [&str; 2] = [
+    "windows defender\\",
+    "windows defender advanced threat protection\\",
+];
+
+/// Путь в `Program Files` системного диска, вне каталогов Defender (после нормализатора: `..`, переменные и регистр
+/// уже разобраны).
+fn trusted_location(norm: &str, sd: char) -> bool {
     let p = norm.to_lowercase();
     let sd = sd.to_ascii_lowercase();
     [r"\program files\", r"\program files (x86)\"]
         .iter()
-        .any(|d| {
-            p.strip_prefix(&format!("{sd}:{d}"))
-                .is_some_and(|rest| !rest.is_empty())
-        })
+        .filter_map(|d| p.strip_prefix(&format!("{sd}:{d}")))
+        .any(|rest| !rest.is_empty() && !DEFENDER_DIRS.iter().any(|x| rest.starts_with(x)))
+}
+
+/// Подпись действительна и выдана не Microsoft (издатель — из проверенной цепочки, уже санитизирован).
+fn signer_ok(t: &FileTrust) -> bool {
+    t.signature == SignatureStatus::Signed
+        && t.publisher
+            .as_deref()
+            .is_some_and(|p| !p.trim().to_lowercase().starts_with("microsoft"))
 }
 
 fn exe(p: &Option<String>) -> Option<&str> {
@@ -132,13 +150,13 @@ fn clean_name(raw: Option<&str>, id: &Identity) -> Option<String> {
     Subject::new(name.clone(), None, None).ok().map(|_| name)
 }
 
-/// Чистая классификация. `running` — процессы после `process::normalize` (те же `id`); `sig` — статус подписи по
+/// Чистая классификация. `running` — процессы после `process::normalize` (те же `id`); `sig` — хеш и подпись файла по
 /// обезличенному пути в `Program Files` (`None` — подпись не проверялась).
 pub fn classify(
     rows: &[(Kind, RawProduct)],
     running: &[ProcessInfo],
     id: &Identity,
-    sig: &mut dyn FnMut(&str) -> Option<SignatureStatus>,
+    sig: &mut dyn FnMut(&str) -> Option<FileTrust>,
 ) -> SecurityCenter {
     let running: HashSet<String> = running
         .iter()
@@ -159,7 +177,7 @@ pub fn classify(
                 .collect();
             let trusted: Vec<&String> = paths
                 .iter()
-                .filter(|p| in_program_files(p, id.system_drive))
+                .filter(|p| trusted_location(p, id.system_drive))
                 .collect();
             let live = trusted.iter().find(|p| running.contains(&p.to_lowercase()));
             let verdict = if !r.state.is_some_and(|s| state_ok(kind, s)) {
@@ -168,8 +186,8 @@ pub fn classify(
                 Verdict::UntrustedPath
             } else if let Some(p) = live {
                 match sig(p) {
-                    None | Some(SignatureStatus::Signed) => Verdict::Confirmed,
-                    Some(_) => Verdict::BadSignature,
+                    Some(t) if !signer_ok(&t) => Verdict::BadSignature,
+                    _ => Verdict::Confirmed,
                 }
             } else {
                 Verdict::NotRunning
@@ -241,7 +259,7 @@ mod win {
         let mut cache = TrustCache::default();
         // Путь в Program Files обезличивать нечего: нормализованный путь и есть путь к файлу.
         classify(&rows, &running, id, &mut |p| {
-            Some(inspect(Path::new(p), &mut cache).signature)
+            Some(inspect(Path::new(p), &mut cache))
         })
     }
 }
@@ -389,23 +407,64 @@ mod tests {
         assert_eq!(s.third_party(Kind::Antivirus), ThirdParty::None);
     }
 
+    fn trust(signature: SignatureStatus, publisher: Option<&str>) -> FileTrust {
+        FileTrust {
+            sha256: None,
+            hash: crate::signature::HashStatus::Ok,
+            signature,
+            publisher: publisher.map(Into::into),
+            catalog_signed: false,
+            revocation: crate::signature::Revocation::Checked,
+        }
+    }
+
     #[test]
     fn signature_is_an_extra_condition() {
         let rows = [av("Acme", EXE, ON)];
         let running = [proc(EXE)];
-        for (st, want) in [
-            (SignatureStatus::Signed, Verdict::Confirmed),
-            (SignatureStatus::Unsigned, Verdict::BadSignature),
-            (SignatureStatus::Invalid, Verdict::BadSignature),
-            (SignatureStatus::Failed, Verdict::BadSignature),
+        for (st, publisher, want) in [
+            (
+                SignatureStatus::Signed,
+                Some("Acme Ltd"),
+                Verdict::Confirmed,
+            ),
+            (SignatureStatus::Unsigned, None, Verdict::BadSignature),
+            (SignatureStatus::Invalid, None, Verdict::BadSignature),
+            (SignatureStatus::Failed, None, Verdict::BadSignature),
+            // Подпись есть, но издатель не определён или это Microsoft (сторонний продукт Microsoft не подписывает).
+            (SignatureStatus::Signed, None, Verdict::BadSignature),
+            (
+                SignatureStatus::Signed,
+                Some("Microsoft Corporation"),
+                Verdict::BadSignature,
+            ),
+            (
+                SignatureStatus::Signed,
+                Some(" microsoft windows"),
+                Verdict::BadSignature,
+            ),
         ] {
             let mut seen = Vec::new();
             let s = classify(&rows, &running, &id(), &mut |p| {
                 seen.push(p.to_owned());
-                Some(st)
+                Some(trust(st, publisher))
             });
-            assert_eq!(verdicts(&s), [want], "{st:?}");
+            assert_eq!(verdicts(&s), [want], "{st:?} {publisher:?}");
             assert_eq!(seen, [EXE]);
+        }
+    }
+
+    #[test]
+    fn forged_registration_cannot_borrow_defender_process() {
+        // MsMpEng.exe работает и при пассивном Defender: подделка с этим путём не подтверждается.
+        for p in [
+            r"%ProgramFiles%\Windows Defender\MsMpEng.exe",
+            r"C:\Program Files\Windows Defender Advanced Threat Protection\MsSense.exe",
+            r"C:\Program Files (x86)\Windows Defender\MpCmdRun.exe",
+        ] {
+            let norm = normalize_path(p, &id()).unwrap();
+            let s = run(&[av("Acme", p, ON)], &[&norm]);
+            assert_eq!(verdicts(&s), [Verdict::UntrustedPath], "{p}");
         }
     }
 
