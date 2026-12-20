@@ -243,6 +243,7 @@ mod tests {
         };
         assert_eq!(n("defender", "medium", "defender_absent"), ["DEF-004"]);
         assert_eq!(n("defender", "info", "check_failed"), ["CHK-001"]);
+        assert_eq!(n("defender", "medium", "defender_tamper_off"), ["DEF-005"]);
         assert_eq!(n("firewall", "info", "check_failed"), ["CHK-002"]);
         assert_eq!(
             ids(&[ev("protection_state_changed", "firewall", "medium", "")]),
@@ -362,11 +363,13 @@ mod tests {
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_CHECK_FAILED, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_DEFENDER_TAMPER_OFF,
         };
         let known = [
             SUBJECT_CHECK_FAILED,
             SUBJECT_DEFENDER_ABSENT,
             SUBJECT_DEFENDER_PASSIVE,
+            SUBJECT_DEFENDER_TAMPER_OFF,
         ];
         let mut used = HashSet::new();
         for r in &Engine::builtin().rules {
