@@ -150,6 +150,20 @@ fn serve(log: &Log) -> windows_service::Result<()> {
 
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone());
+    // Смена сети → перепроверка брандмауэра (T-0026). Сбой подписки службу не останавливает: перепроверка по сроку
+    // в `network_watch` остаётся недоступной вместе с ней, это видно по журналу. Состояние пока никуда не
+    // сохраняется (хранилища снимков в службе ещё нет): в журнал идёт только фиксированная строка.
+    let watch_log = Log::new(&log_dir());
+    let watch = crate::com::init().ok().and_then(|com| {
+        crate::network_watch::start(
+            com,
+            Duration::from_secs(2),
+            Duration::from_secs(15 * 60),
+            move |_| watch_log.line("netwatch: firewall rechecked"),
+        )
+        .map_err(|hr| log.line_code("netwatch: subscribe failed", hr))
+        .ok()
+    });
     log.line("service: started");
     set(
         ServiceState::Running,
@@ -166,6 +180,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     )?;
     ipc_stop.store(true, Ordering::Relaxed);
     let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
+    drop(watch); // отписка от NLM и остановка потока перепроверки
     log.line("service: stopped");
     set(
         ServiceState::Stopped,

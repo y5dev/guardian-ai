@@ -9,6 +9,9 @@ pub mod firewall;
 #[cfg(windows)]
 pub mod identity;
 pub mod log;
+pub mod network;
+pub mod network_watch;
+pub mod part;
 pub mod process;
 pub mod programs;
 pub mod report_store;

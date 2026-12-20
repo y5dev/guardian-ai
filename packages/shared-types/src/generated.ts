@@ -3,11 +3,11 @@
 /** Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed. */
 export type SchemaVersion = "2.0";
 
-/** check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. */
-export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected" | "check_failed";
+/** check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. unusual_connection — сетевое соединение процесса с необычным признаком (T-0026): повод обратить внимание, а не доказательство заражения; адреса в событие не входят. */
+export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected" | "check_failed" | "unusual_connection";
 
 /** Встроенный компонент защиты Windows, к которому относится событие. */
-export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program";
+export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program" | "network";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
@@ -50,7 +50,7 @@ export interface SecurityEvent {
 }
 
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
-export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "third_party_av_active" | "third_party_firewall_active";
+export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "third_party_av_active" | "third_party_firewall_active" | "listens_all_interfaces" | "unsigned_unusual_outbound";
 
 /** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
 export type InfectionAssessment = "not_assessed" | "indicators_found";

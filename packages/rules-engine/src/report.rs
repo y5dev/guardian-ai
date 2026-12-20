@@ -18,8 +18,9 @@ use crate::{Engine, Finding};
 use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
-    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_OS_UNSUPPORTED,
-    SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_LISTENS_ALL_INTERFACES,
+    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
     SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED,
     SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
 };
@@ -101,10 +102,17 @@ pub struct ReportInput {
 /// Метка — только у события «состояние защиты изменилось» не от программ: у программ и автозапуска имя объекта —
 /// данные (`program_installed`, `autostart_added`), и программа с именем `check_failed` метку не получит.
 fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
-    if e.kind() != EventKind::ProtectionStateChanged || e.component() == Component::Program {
+    if e.component() == Component::Program
+        || !matches!(
+            e.kind(),
+            EventKind::ProtectionStateChanged | EventKind::UnusualConnection
+        )
+    {
         return None;
     }
     match e.subject()?.name() {
+        SUBJECT_LISTENS_ALL_INTERFACES => Some(SubjectLabel::ListensAllInterfaces),
+        SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND => Some(SubjectLabel::UnsignedUnusualOutbound),
         SUBJECT_DEFENDER_PASSIVE => Some(SubjectLabel::DefenderPassive),
         SUBJECT_DEFENDER_ABSENT => Some(SubjectLabel::DefenderAbsent),
         SUBJECT_DEFENDER_TAMPER_OFF => Some(SubjectLabel::DefenderTamperOff),
@@ -179,8 +187,13 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     let mut findings = Vec::new();
     for f in &engine_findings {
         let ev = events.iter().find(|e| e.event_id() == f.event_id);
-        // Угроза — про заражение, не про состояние защиты: на score не влияет.
-        let points = if ev.is_some_and(|e| e.kind() == EventKind::ThreatDetected) {
+        // Угроза и необычное соединение — не состояние защиты (признак «обратить внимание»): на score не влияют.
+        let points = if ev.is_some_and(|e| {
+            matches!(
+                e.kind(),
+                EventKind::ThreatDetected | EventKind::UnusualConnection
+            )
+        }) {
             0
         } else {
             w.points(f.severity)
@@ -237,13 +250,21 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     } else {
         InfectionAssessment::NotAssessed
     };
+    // Необычное соединение баллов не снимает, но «Ok» с таким признаком показывать нельзя (как с угрозой).
+    let unusual = events
+        .iter()
+        .any(|e| e.kind() == EventKind::UnusualConnection);
     let status = if score < w.risk_below
         || findings
             .iter()
             .any(|f| f.points() > 0 && matches!(f.severity(), Severity::High | Severity::Critical))
     {
         ReportStatus::Risk
-    } else if score < 100 || unverified || infection == InfectionAssessment::IndicatorsFound {
+    } else if score < 100
+        || unverified
+        || unusual
+        || infection == InfectionAssessment::IndicatorsFound
+    {
         // Угроза не снимает баллы (score — состояние защиты), но «Ok» с найденной угрозой показывать нельзя.
         ReportStatus::Attention
     } else {

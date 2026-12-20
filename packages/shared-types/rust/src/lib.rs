@@ -34,6 +34,10 @@ pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 pub const SUBJECT_THIRD_PARTY_AV_ACTIVE: &str = "third_party_av_active";
 /// Брандмауэр Windows выключен, сеть защищает сторонний брандмауэр с подтверждённой активностью (T-0070).
 pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_active";
+/// Процесс вне `Program Files` и `Windows` принимает входящие TCP-подключения на всех сетевых интерфейсах (T-0026).
+pub const SUBJECT_LISTENS_ALL_INTERFACES: &str = "listens_all_interfaces";
+/// Неподписанный (или с непроверяемой подписью) процесс держит исходящее соединение на публичный адрес и нестандартный порт (T-0026).
+pub const SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND: &str = "unsigned_unusual_outbound";
 
 #[cfg(test)]
 mod tests {

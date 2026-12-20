@@ -10,14 +10,14 @@
       "enum": ["2.0"]
     },
     "EventKind": {
-      "description": "check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным.",
+      "description": "check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. unusual_connection — сетевое соединение процесса с необычным признаком (T-0026): повод обратить внимание, а не доказательство заражения; адреса в событие не входят.",
       "type": "string",
-      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected", "check_failed"]
+      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected", "check_failed", "unusual_connection"]
     },
     "Component": {
       "description": "Встроенный компонент защиты Windows, к которому относится событие.",
       "type": "string",
-      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program"]
+      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "network"]
     },
     "Severity": {
       "type": "string",
@@ -103,7 +103,7 @@
     "SubjectLabel": {
       "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
       "type": "string",
-      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "third_party_av_active", "third_party_firewall_active"]
+      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "third_party_av_active", "third_party_firewall_active", "listens_all_interfaces", "unsigned_unusual_outbound"]
     },
     "InfectionAssessment": {
       "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",
@@ -136,8 +136,8 @@
         "score": { "type": "integer", "minimum": 0, "maximum": 100 },
         "status": { "$ref": "#/$defs/ReportStatus" },
         "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } },
-        "checked_components": { "description": "Компоненты, проверка которых завершилась. Без отметки «проверен» компонент считается непроверенным, даже если событий по нему нет.", "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/Component" } },
-        "incomplete_components": { "description": "Компоненты, чей сборщик вернул неполный результат (часть источников не прочитана): «чисто» по ним утверждать нельзя.", "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/Component" } },
+        "checked_components": { "description": "Компоненты, проверка которых завершилась. Без отметки «проверен» компонент считается непроверенным, даже если событий по нему нет.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
+        "incomplete_components": { "description": "Компоненты, чей сборщик вернул неполный результат (часть источников не прочитана): «чисто» по ним утверждать нельзя.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
         "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
         "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" }
       }

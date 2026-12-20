@@ -91,7 +91,7 @@ pub enum SchemaVersion {
     V20,
 }
 
-/// check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным.
+/// check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. unusual_connection — сетевое соединение процесса с необычным признаком (T-0026): повод обратить внимание, а не доказательство заражения; адреса в событие не входят.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     #[serde(rename = "protection_state_changed")]
@@ -106,6 +106,8 @@ pub enum EventKind {
     ThreatDetected,
     #[serde(rename = "check_failed")]
     CheckFailed,
+    #[serde(rename = "unusual_connection")]
+    UnusualConnection,
 }
 
 /// Встроенный компонент защиты Windows, к которому относится событие.
@@ -123,6 +125,8 @@ pub enum Component {
     Autostart,
     #[serde(rename = "program")]
     Program,
+    #[serde(rename = "network")]
+    Network,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +504,10 @@ pub enum SubjectLabel {
     ThirdPartyAvActive,
     #[serde(rename = "third_party_firewall_active")]
     ThirdPartyFirewallActive,
+    #[serde(rename = "listens_all_interfaces")]
+    ListensAllInterfaces,
+    #[serde(rename = "unsigned_unusual_outbound")]
+    UnsignedUnusualOutbound,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.
@@ -696,11 +704,11 @@ if v.len() > 1000 { return Err(err("events", "больше 1000 элементо
         }
         {
             let v = &self.checked_components;
-if v.len() > 6 { return Err(err("checked_components", "больше 6 элементов")); }
+if v.len() > 8 { return Err(err("checked_components", "больше 8 элементов")); }
         }
         {
             let v = &self.incomplete_components;
-if v.len() > 6 { return Err(err("incomplete_components", "больше 6 элементов")); }
+if v.len() > 8 { return Err(err("incomplete_components", "больше 8 элементов")); }
         }
         {
             let v = &self.findings;

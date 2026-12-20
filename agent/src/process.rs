@@ -35,7 +35,7 @@ pub struct ProcessInfo {
     pub path_dropped: bool,
 }
 
-fn file_name_matches(path: &str, name: &str) -> bool {
+pub(crate) fn file_name_matches(path: &str, name: &str) -> bool {
     let file = path.rsplit('\\').next().unwrap_or(path);
     file.to_lowercase() == name.to_lowercase()
 }
@@ -75,6 +75,8 @@ pub fn normalize(raw: RawProcess, id: &Identity) -> ProcessInfo {
 
 #[cfg(windows)]
 pub use win::collect;
+#[cfg(windows)]
+pub(crate) use win::image_path;
 
 #[cfg(windows)]
 mod win {
@@ -95,7 +97,7 @@ mod win {
     }
 
     /// Путь образа; любая ошибка (нет доступа, защищённый процесс) — `None`, права не повышаются.
-    fn image_path(pid: u32) -> Option<String> {
+    pub(crate) fn image_path(pid: u32) -> Option<String> {
         if pid == 0 {
             return None;
         }
