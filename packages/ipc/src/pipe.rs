@@ -402,11 +402,16 @@ pub enum ClientPolicy {
 }
 
 /// Канал сервера. Создаётся один раз: имя занято — ошибка (кто-то поднял канал раньше службы).
-pub struct Server(Handle);
+pub struct Server {
+    h: Handle,
+    acl: Option<String>,
+}
 
 impl Server {
-    pub fn create(name: &str) -> io::Result<Self> {
-        let sd = security_descriptor(&sddl(None))?;
+    /// `user_sid` — кого сразу пустить в DACL (в службе — пользователь консоли на момент старта); дальше DACL
+    /// обновляет [`Server::serve`].
+    pub fn create(name: &str, user_sid: Option<&str>) -> io::Result<Self> {
+        let sd = security_descriptor(&sddl(user_sid))?;
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd.0,
@@ -430,7 +435,10 @@ impl Server {
         if h == INVALID_HANDLE_VALUE {
             return Err(last());
         }
-        Ok(Self(Handle(h)))
+        Ok(Self {
+            h: Handle(h),
+            acl: user_sid.map(str::to_owned),
+        })
     }
 
     /// Цикл обслуживания до `stop`. `expect` — кого пускать (в службе — [`console_user`]); перечитывается,
@@ -444,14 +452,14 @@ impl Server {
         stop: &AtomicBool,
         log: &dyn Fn(&'static str),
     ) -> io::Result<()> {
-        let h = self.0 .0;
-        let mut acl: Option<Option<String>> = None;
+        let h = self.h.0;
+        let mut acl = self.acl.clone();
         while !stop.load(Ordering::Relaxed) {
             let peer = expect();
             let user = peer.as_ref().map(|p| p.user_sid.clone());
-            if acl.as_ref() != Some(&user) {
+            if acl != user {
                 set_dacl(h, user.as_deref())?;
-                acl = Some(user);
+                acl = user;
             }
             match overlapped(h, POLL, |ov| unsafe { ConnectNamedPipe(h, ov) }) {
                 Ok(_) => {}
@@ -762,7 +770,7 @@ mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         thread::JoinHandle<()>,
     ) {
-        let server = Server::create(name).unwrap();
+        let server = Server::create(name, expect().map(|p| p.user_sid).as_deref()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (s, l) = (stop.clone(), log.clone());
@@ -886,8 +894,11 @@ mod tests {
     #[test]
     fn second_server_instance_is_refused() {
         let n = name();
-        let _first = Server::create(&n).unwrap();
-        assert!(Server::create(&n).is_err(), "FILE_FLAG_FIRST_PIPE_INSTANCE");
+        let _first = Server::create(&n, None).unwrap();
+        assert!(
+            Server::create(&n, None).is_err(),
+            "FILE_FLAG_FIRST_PIPE_INSTANCE"
+        );
     }
 
     #[test]

@@ -73,7 +73,8 @@ fn ipc_thread(stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
         }
         let mut reported = false;
         while !stop.load(Ordering::Relaxed) {
-            match Server::create(guardian_ipc::PIPE_NAME) {
+            let user = console_user().map(|p| p.user_sid);
+            match Server::create(guardian_ipc::PIPE_NAME, user.as_deref()) {
                 Ok(server) => {
                     reported = false;
                     log.line(if token_is_restricted() {
