@@ -348,7 +348,7 @@ mod tests {
                 "Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { \"$($_.Name)=$($_.Enabled)\" }",
             ])
             .output();
-        let Ok(out) = out.filter(|o| o.status.success()) else {
+        let Some(out) = out.ok().filter(|o| o.status.success()) else {
             return; // эталон недоступен — сверку пропускаем
         };
         for line in String::from_utf8_lossy(&out.stdout).lines() {
