@@ -60,6 +60,7 @@ if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
 # администраторы — полный доступ, сама служба (её service SID) — запись. Служба каталог не создаёт.
 $sec = New-Object Security.AccessControl.DirectorySecurity
 $sec.SetAccessRuleProtection($true, $false)
+$sec.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
 $flags = 'ContainerInherit,ObjectInherit'
 foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
     $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($who)), 'FullControl', $flags, 'None', 'Allow')))
