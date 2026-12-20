@@ -177,9 +177,22 @@ mod win {
     };
 
     const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
-    /// Верхняя граница числа подразделов в одном источнике и размера значения (защита от мусора в реестре).
-    const MAX_KEYS: u32 = 20_000;
+    /// Размер значения (защита от мусора в реестре).
     const VALUE_U16: usize = 2048;
+
+    /// Предел сбора. Упёрлись в `max_keys` без `ERROR_NO_MORE_ITEMS` — вид помечается неполным (иначе администратор
+    /// мог бы спрятать запись, добавив пустых подразделов: перечисление идёт по алфавиту).
+    #[derive(Debug, Clone, Copy)]
+    pub struct Limits {
+        /// Верхняя граница числа подразделов в одном источнике.
+        pub max_keys: u32,
+    }
+
+    impl Default for Limits {
+        fn default() -> Self {
+            Self { max_keys: 20_000 }
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -268,11 +281,14 @@ mod win {
         Some(r)
     }
 
-    /// Читает один источник; `false` — раздел не открылся или перечисление оборвалось (результат неполный).
-    fn read_source(
+    /// Читает один источник; `false` — раздел не открылся, перечисление оборвалось или упёрлось в лимит
+    /// (результат неполный). Подраздел, закрытый ACL, сейчас помечает весь вид как неполный — это правильно.
+    /// Когда появится правило, «одна запись закрыта ACL» нужно будет отличать от «реестр не прочитан».
+    pub(super) fn read_source(
         root: HKEY,
         view: u32,
         source: ProgramSource,
+        limits: &Limits,
         out: &mut Vec<RawProgram>,
     ) -> bool {
         let path = wide(UNINSTALL);
@@ -284,7 +300,8 @@ mod win {
             return false;
         }
         let mut complete = true;
-        for i in 0..MAX_KEYS {
+        let mut finished = false;
+        for i in 0..limits.max_keys {
             let mut name = [0u16; 256];
             let mut len = name.len() as u32;
             // SAFETY: name/len валидны; остальные выходные параметры не нужны.
@@ -301,6 +318,7 @@ mod win {
                 )
             };
             if rc == ERROR_NO_MORE_ITEMS {
+                finished = true;
                 break;
             }
             if rc != ERROR_SUCCESS {
@@ -314,7 +332,7 @@ mod win {
         }
         // SAFETY: k открыт выше.
         unsafe { RegCloseKey(k) };
-        complete
+        complete && finished
     }
 
     /// Список программ из HKLM (оба вида). Ошибка — если не открылся ни один вид; если не прочитан целиком один из
@@ -322,8 +340,9 @@ mod win {
     pub fn collect() -> io::Result<Inventory> {
         let mut raw = Vec::new();
         let m = ProgramSource::Machine;
-        let ok64 = read_source(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, m, &mut raw);
-        let ok32 = read_source(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, m, &mut raw);
+        let lim = Limits::default();
+        let ok64 = read_source(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, m, &lim, &mut raw);
+        let ok32 = read_source(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, m, &lim, &mut raw);
         build(raw, ok64, ok32)
     }
 }
@@ -465,6 +484,27 @@ mod tests {
         let no32 = build(r(), true, false).unwrap();
         assert_eq!(no32.missing, [MissingSource::Hklm32]);
         assert!(build(r(), false, false).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_limit_makes_source_incomplete() {
+        use super::win::{read_source, Limits};
+        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY};
+        let read = |max_keys| {
+            let mut out = Vec::new();
+            let ok = read_source(
+                HKEY_LOCAL_MACHINE,
+                KEY_WOW64_64KEY,
+                ProgramSource::Machine,
+                &Limits { max_keys },
+                &mut out,
+            );
+            (ok, out.len())
+        };
+        let (_, total) = read(u32::MAX);
+        assert!(total > 1, "на машине должно быть больше одной программы");
+        assert_eq!(read(1), (false, 1));
     }
 
     #[cfg(windows)]
