@@ -312,3 +312,285 @@ for (const [tool, command] of [
 ]) {
   test(`blocks: ${tool} ${command.slice(0, 80)}`, () => assert.strictEqual(decision(run({ tool_name: tool, tool_input: { command } })), 'deny'));
 }
+
+// --- T-0060: слияние PR через API в обход `gh pr merge` (УГ-16) ---
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh api -X PUT repos/y5dev/guardian-ai/pulls/5/merge',
+    'gh api -XPUT repos/o/r/pulls/5/merge',
+    'gh api -X put /repos/o/r/pulls/5/merge',
+    'gh api -iX PUT repos/o/r/pulls/5/merge',
+    'curl -sX PUT https://api.github.com/repos/o/r/pulls/5/merge',
+    'curl -T body.json https://api.github.com/repos/o/r/pulls/5/merge',
+    'curl --json @b.json https://api.github.com/repos/o/r/pulls/5/merge',
+    'gh api -X PUT \\\n  repos/o/r/pulls/5/merge',
+    'gh api -f "merge_method=squash\nx=y" repos/o/r/pulls/5/merge',
+    "gh api graphql -f query='mutation{enablePullRequestAutoMerge(input:{pullRequestId:\"PR_x\"}){clientMutationId}}'",
+    "gh api graphql -f query='mutation{mergeBranch(input:{repositoryId:\"R\",base:\"develop\",head:\"x\"}){clientMutationId}}'",
+    'gh api repos/o/r/merges -f base=develop -f head=x',
+    'gh api -X PATCH repos/o/r/git/refs/heads/develop -f sha=abc -F force=true',
+    'gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc',
+    'gh api -vX PUT repos/o/r/pulls/5/merge',
+    'gh api -X PUT repos/o/r/pulls/5/%6derge',
+    'gh api -X PUT repos/o/r/contents/a.txt -f message=x -f content=eA== -f branch=develop',
+    'gh api -X POST repos/o/r/git/commits -f message=x',
+    'curl https://api.github.com/repos/o/r/pulls/5/merge',
+    "gh api graphql -f query='mutation{createCommitOnBranch(input:{}){clientMutationId}}'",
+    'gh api graphql -F query=@q.graphql',
+    'gh api --method PUT repos/o/r/pulls/5/merge',
+    'gh api --method=PUT repos/o/r/pulls/5/merge -f merge_method=squash',
+    'gh api repos/o/r/pulls/5/merge --method put',
+    'gh api repos/{owner}/{repo}/pulls/5/merge -X POST',
+    'gh api -X "$M" repos/o/r/pulls/5/merge',
+    'gh api repos/o/r/pulls/5/merge -f merge_method=squash',
+    'gh api repos/o/r/pulls/5/merge -F sha=abc',
+    'gh api repos/o/r/pulls/5/merge --raw-field merge_method=merge',
+    'gh api repos/o/r/pulls/5/merge --input body.json',
+    'gh.exe api -X PUT "repos/o/r/pulls/5/merge"',
+    'git status && gh api -X PUT repos/o/r/pulls/5/merge',
+    'curl -X PUT -H "Authorization: token x" https://api.github.com/repos/o/r/pulls/5/merge',
+    "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"PR_x\"}){clientMutationId}}'",
+  ]) {
+    test(`blocks merge via API: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+}
+for (const command of [
+  'Invoke-RestMethod -Method Put -Uri https://api.github.com/repos/o/r/pulls/5/merge',
+  'Invoke-RestMethod -Uri "https://api.github.com/repos/o/r/pulls/5/merge" -Method:PUT',
+  "Invoke-WebRequest -Me 'Put' https://api.github.com/repos/o/r/pulls/5/merge",
+  'gh api -X PUT `\n  repos/o/r/pulls/5/merge',
+  'Invoke-RestMethod -Uri https://api.github.com/repos/o/r/pulls/5/merge -InFile b.json -Method Put',
+]) {
+  test(`blocks merge via API: PowerShell ${command.slice(0, 70)}`, () => assert.strictEqual(verdict('PowerShell', { command }), 'deny'));
+}
+// Чтение через gh api — без ложных срабатываний.
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh api repos/y5dev/guardian-ai/pulls/5/merge',
+    'gh api -X GET repos/o/r/pulls/5/merge',
+    'gh api --method=get repos/o/r/pulls/5/merge -i',
+    'gh api repos/o/r/pulls/5 --jq .merged',
+    'gh api repos/o/r/pulls/5/reviews --jq ".[] | {user: .user.login, author_association, state}"',
+    "gh api repos/o/r/issues/5/comments --paginate --jq '.[] | select(.author_association==\"OWNER\") | .body'",
+    'gh api repos/o/r/issues/5 --jq .id',
+    'gh api repos/o/r/git/refs/heads/develop --jq .object.sha',
+    'gh api repos/o/r/contents/README.md --jq .sha',
+    'gh api "repos/o/r/pulls/5/merge" -H "Accept: application/vnd.github+json" --include',
+    "gh api graphql -f query='{node(id:\"PVTIF_x\"){id}}'",
+    'gh pr view 5 --json mergeable,mergedAt',
+    'gh pr checks 5 --watch',
+    "gh pr comment 5 --body 'не делать gh api -X PUT repos/o/r/pulls/5/merge'",
+  ]) {
+    test(`allows read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+}
+test('blocks GraphQL mutation in heredoc of gh api (heredoc у gh api не снимается)', () => {
+  const command = "gh api graphql --input - <<'EOF'\n{\"query\":\"mutation{mergePullRequest(input:{}){clientMutationId}}\"}\nEOF";
+  assert.strictEqual(verdict('Bash', { command }), 'deny');
+});
+for (const [tool, command] of [
+  ['Bash', 'gh api repositories/1/pulls/5/merge -X PUT'],
+  ['Bash', "gh api repos/o/r/pulls/5/me''rge -X PUT"],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge ""-XPUT'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge \\-XPUT'],
+  ['PowerShell', 'gh api repos/o/r/pulls/5/merge `-XPUT'],
+  ['Bash', 'F=-XPUT; gh api $F repos/o/r/pulls/5/merge'],
+  ['PowerShell', 'gh api @a repos/o/r/pulls/5/merge'],
+  ['Bash', 'cat flags.txt | xargs gh api repos/o/r/pulls/5/merge'],
+  ['Bash', "gh api graphql -F query='@q.graphql'"],
+  ['Bash', 'gh api graphql -f query="$Q"'],
+  ['PowerShell', 'gh api graphql -f "query=$q"'],
+  ['Bash', "gh api graphql -f query='mutation{addProjectV2ItemById(input:{}){item{id}}}'"],
+  ['Bash', "gh api graphql -f query='mutation{merge'\"PullRequest\"'(input:{}){clientMutationId}}'"],
+]) {
+  test(`blocks API merge obfuscation: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+// Пятое ревью: brace-раскрытие, подстановки внутри слова, merge-upstream, endpoint из переменной, --input.
+for (const [tool, command] of [
+  ['Bash', 'gh api {-X,PUT} repos/o/r/pulls/5/merge'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge -X{,}PUT'],
+  ['Bash', 'gh api repos/o/r/merge-upstream -f branch=develop'],
+  ['Bash', 'gh api -X POST repos/o/r/merge-upstream'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge -X GE*'],
+  ['Bash', 'gh api graphql -f query="mu`echo t`ation{x}"'],
+  ['Bash', 'gh api graphql -f query="mu${x}tation{x}"'],
+  ['PowerShell', 'gh api graphql -f query=(Get-Content q.graphql -Raw)'],
+  ['Bash', 'gh api "$E" -F query=x'],
+  ['Bash', "gh api $(echo graphql) -f query='{x}'"],
+  ['Bash', 'gh api repos/o/r/issues/5/comments --input c.json'],
+  ['Bash', "gh api repos/o/r/issues/5/comments -f body='mutation'"],
+]) {
+  test(`blocks API bypass (review 5): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', 'gh api repos/{owner}/{repo}/pulls/5/merge'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/5 --jq .id'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/2/sub_issues -X POST -F sub_issue_id=123'],
+  ['PowerShell', 'gh api repos/y5dev/guardian-ai/issues/7/dependencies/blocked_by -X POST -F issue_id=456'],
+  ['Bash', "gh api graphql -f query='{node(id:\"PVTIF_x\"){... on ProjectV2IterationField{configuration{iterations{id title startDate}}}}}'"],
+]) {
+  test(`allows (review 5): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
+// Шестое ревью: endpoint после флага без значения, glob, brace-последовательности.
+for (const [tool, command] of [
+  ['Bash', 'gh api -i $E -f query=x'],
+  ['Bash', "gh api graph?l -f query='{viewer{login}}'"],
+  ['Bash', 'gh api graph* -F query=x'],
+  ['Bash', 'gh api graphql -f query=mu{t..t}ation{x}'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merg{e..e} -X PUT'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merg? -X PUT'],
+  ['PowerShell', 'gh api graphql -f query=$q'],
+  ['Bash', "curl -d '{\"query\":\"{viewer{login}}\"}' https://api.github.com/graphql"],
+]) {
+  test(`blocks API bypass (review 6): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', "gh api graphql -f query='{viewer{login}}' --jq '.data.viewer.login'"],
+  ['PowerShell', "gh api graphql -f query='{viewer{login}}' --jq '.data.viewer.login'"],
+  ['PowerShell', 'Select-String -Path docs/*.md -Pattern graphql'],
+]) {
+  test(`allows (review 6): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
+// Седьмое ревью: {branch} подставляет имя ветки; curl/irm с телом к GitHub или на адрес из переменной.
+for (const [tool, command] of [
+  ['Bash', 'gh api -X PUT repos/{owner}/{repo}/pulls/{branch}'],
+  ['Bash', 'gh api -X PUT repos/o/r/pulls/5/{repo}'],
+  ['Bash', 'curl -d @body.json https://api.github.com/graph$x'],
+  ['Bash', 'curl -X POST -d @b.json "$URL"'],
+  ['PowerShell', 'Invoke-RestMethod -Method Post -InFile b.json -Uri https://api.github.com/x'],
+  ['PowerShell', 'irm $u -Body $b -Method Post'],
+]) {
+  test(`blocks API bypass (review 7): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', 'gh api repos/{owner}/{repo}/pulls/5/merge'],
+  ['Bash', 'curl -s https://api.github.com/repos/o/r/pulls/5'],
+  ['Bash', 'curl -d x=1 http://localhost:8080/health'],
+]) {
+  test(`allows (review 7): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
+// Ревью безопасности PR #76: токен владельца — админ репо. Запись через gh api — только allowlist путей.
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh api -X DELETE repos/y5dev/guardian-ai/branches/develop/protection',
+    'gh api -X PUT repos/y5dev/guardian-ai/branches/main/protection --input p.json',
+    'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/123',
+    'gh api repos/y5dev/guardian-ai/rulesets -f name=x -f enforcement=disabled',
+    'gh api repos/y5dev/guardian-ai/keys -f title=k -f key=ssh-ed25519AAAA -F read_only=false',
+    'gh api -X PUT repos/y5dev/guardian-ai/collaborators/stranger -f permission=admin',
+    'gh api -X PATCH repos/y5dev/guardian-ai -F private=false',
+    'gh api --method PATCH repos/{owner}/{repo} -f default_branch=x',
+    'gh api -X PUT repos/y5dev/guardian-ai/actions/permissions -F enabled=false',
+    'gh api repos/y5dev/guardian-ai/hooks -f name=web -f config[url]=https://x',
+    'gh api -X PUT repos/y5dev/guardian-ai/actions/secrets/TOKEN -f encrypted_value=x',
+    'gh api -X DELETE repos/y5dev/guardian-ai/issues/5/comments',
+    'gh api -X POST repos/other/repo/issues/5/comments -f body=x',
+    'gh api repos/y5dev/guardian-ai/issues/5/comments/../../../branches/main/protection -X DELETE',
+    'gh api --help repos/y5dev/guardian-ai/keys',
+    'gh repo edit --visibility public --accept-visibility-change-consequences',
+    'gh repo deploy-key add key.pub --allow-write',
+    'gh repo deploy-key delete 1',
+    'gh secret set TOKEN --body x',
+    'gh secret delete TOKEN',
+    'gh variable set X --body y',
+    'gh variable delete X',
+    'gh repo delete y5dev/guardian-ai --yes',
+    'gh repo sync y5dev/guardian-ai --branch develop',
+    'gh repo set-default other/repo',
+    "gh alias set m 'api -X PUT repos/o/r/pulls/5/merge'",
+    "sh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'",
+  ]) {
+    test(`blocks repo settings write: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+  for (const command of [
+    "gh api repos/y5dev/guardian-ai/issues/5/comments -f body='Security review: OK'",
+    "gh api -X POST repos/y5dev/guardian-ai/issues/5/labels -f 'labels[]=P0'",
+    'gh api -X DELETE repos/y5dev/guardian-ai/issues/5/labels/P0',
+    'gh api -X POST repos/y5dev/guardian-ai/issues/2/sub_issues -F sub_issue_id=123',
+    'gh api --method POST /repos/y5dev/guardian-ai/issues/7/dependencies/blocked_by -F issue_id=456',
+    'gh api -X POST repos/{owner}/{repo}/issues/7/comments -f body=x',
+    'gh api repos/y5dev/guardian-ai/branches/develop/protection',
+    "gh api repos/y5dev/guardian-ai/rulesets --jq '.[].name'",
+    "gh api repos/y5dev/guardian-ai/collaborators --jq '.[].login'",
+    'gh api -X GET search/issues -f q=repo:y5dev/guardian-ai',
+    'gh repo view y5dev/guardian-ai --json name',
+    'gh secret list',
+  ]) {
+    test(`allows allowlisted gh api write / read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+}
+// Восьмое ревью: экранированное имя программы, PowerShell --% и \, gh variable remove, лишний/нет путь.
+for (const [tool, command] of [
+  ['Bash', 'g\\h api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['Bash', '"gh" api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'gh --% api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'gh api repos/y5dev/guardian-ai/issues/5/comments -f "a=\\" repos/o/r -X PATCH "'],
+  ['Bash', 'gh variable remove X'],
+  ['PowerShell', 'gh variable remove X'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/5/comments repos/o/r -f body=x'],
+  ['Bash', 'gh api -f body=x'],
+]) {
+  test(`blocks gh api parse bypass (review 8): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+// Аккаунт владельца: ключи, токен, расширения gh. gh auth status — разрешён.
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh ssh-key add k.pub --title x',
+    'gh ssh-key delete 1 --yes',
+    'gh gpg-key add k.asc',
+    'gh gpg-key delete ABC --yes',
+    'gh auth token',
+    'gh auth refresh -s admin:org',
+    'gh auth login --with-token',
+    'gh auth logout',
+    'gh auth setup-git',
+    'gh extension install owner/gh-x',
+    'gh extension exec x',
+    'gh extension upgrade --all',
+    'gh extension remove x',
+  ]) {
+    test(`blocks gh account command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list']) {
+    test(`allows gh read command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+}
+// Fail-closed по каждому вхождению gh … api и регистр имени программы (Windows).
+for (const [tool, command] of [
+  ['Bash', "gh api repos/y5dev/guardian-ai/issues/5 --jq .id; sh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'"],
+  ['PowerShell', "gh api repos/y5dev/guardian-ai/issues/5 --jq .id; pwsh -c 'gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1'"],
+  ['Bash', 'GH api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'Gh.exe api -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'GH API -X DELETE repos/y5dev/guardian-ai/rulesets/1'],
+  ['PowerShell', 'GH repo edit --visibility public'],
+  ['PowerShell', 'Gh.exe auth token'],
+]) {
+  test(`blocks gh api hidden/case variant: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+test('allows two parsed gh api reads in one command', () => {
+  const command = 'gh api repos/y5dev/guardian-ai/issues/5 --jq .id && gh api repos/y5dev/guardian-ai/issues/6 --jq .id';
+  assert.strictEqual(verdict('Bash', { command }), null);
+  assert.strictEqual(verdict('PowerShell', { command }), null);
+});
+test('allows full path to gh.exe for allowlisted write', () => {
+  const command = '"C:/Program Files/GitHub CLI/gh.exe" api repos/y5dev/guardian-ai/issues/5/comments -f body=x';
+  assert.strictEqual(verdict('Bash', { command }), null);
+});
+test('blocks gh api with a variable in the path (path invisible to the hook)', () => {
+  assert.strictEqual(verdict('Bash', { command: 'gh api repos/y5dev/guardian-ai/issues/$n --jq .id' }), 'deny');
+});
+test('allows paths with /Git/ outside the API', () => {
+  assert.strictEqual(verdict('Bash', { command: 'ls "C:/Program Files/Git/usr/bin"' }), null);
+});
+test('allows reading local .git/refs (не API)', () => {
+  assert.strictEqual(verdict('Bash', { command: 'cat .git/refs/heads/main' }), null);
+  assert.strictEqual(verdict('PowerShell', { command: 'Get-Content .git/refs/heads/main' }), null);
+});
+test('allows searching for mergePullRequest (no graphql call)', () => {
+  assert.strictEqual(verdict('PowerShell', { command: 'Select-String -Path .claude/hooks/*.js -Pattern mergePullRequest' }), null);
+  assert.strictEqual(verdict('Bash', { command: 'grep -rn mergePullRequest .claude/' }), null);
+});
+test('blocks GraphQL mergePullRequest via curl', () => {
+  const command = 'curl -d \'{"query":"mutation{mergePullRequest(input:{pullRequestId:\\"x\\"}){clientMutationId}}"}\' https://api.github.com/graphql';
+  assert.strictEqual(verdict('Bash', { command }), 'deny');
+});
