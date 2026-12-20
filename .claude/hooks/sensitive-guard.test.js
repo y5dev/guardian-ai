@@ -584,7 +584,7 @@ for (const tool of ['Bash', 'PowerShell']) {
   ]) {
     test(`blocks gh account command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
   }
-  for (const command of ['gh auth status', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh run rerun 123 --failed', 'gh run view 123 --log-failed', 'gh run list --branch t-1', 'gh run watch 123', 'gh pr edit 5 --body-file pr.md', 'gh issue comment 5 --body-file c.md', 'gh project item-add 3 --owner y5dev --url https://github.com/y5dev/guardian-ai/issues/5', 'gh --version', 'gh pr list; echo secret set', 'echo "$(gh pr list)"','git config --get credential.helper']) {
+  for (const command of ['gh auth status', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh run rerun 123 --failed', 'gh run view 123 --log-failed', 'gh run list --branch t-1', 'gh run watch 123', 'gh pr edit 5 --body-file pr.md', 'gh issue comment 5 --body-file c.md', 'gh project item-add 3 --owner y5dev --url https://github.com/y5dev/guardian-ai/issues/5', 'gh --version', 'gh pr list; echo secret set', 'gh auth status --active', 'gh auth status -h github.com', 'gh auth status --hostname=github.com','echo "$(gh pr list)"','git config --get credential.helper']) {
     test(`allows gh read command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), null));
   }
   // T-0074: allowlist подкоманд gh — всё, чего нет в GH_ALLOW, запрещено, в том числе чтение, которое циклу не нужно.
@@ -619,6 +619,22 @@ for (const tool of ['Bash', 'PowerShell']) {
     'git credential-manager get',
     'git-credential-manager get',
     'git "credential" fill',
+    // Авто-ревью 3019669: имя программы, которое раскроет shell; git credential через алиас; аргументы auth status.
+    'gh${IFS}secret${IFS}set X',
+    '{gh,secret,set} X',
+    'gh$x secret set X',
+    "git -c alias.x='!git credential fill' x",
+    'git -c alias.c=credential c fill',
+    "git -c alias.x='!gh secret set X' x",
+    'git config alias.c credential',
+    'git config --global credential.helper store',
+    'cat ~/.git-credentials',
+    'cat ~/.config/gh/hosts.yml',
+    'gh auth status -at',
+    'gh auth status -ta',
+    'gh auth status --hostname=github.com --show-token',
+    'gh auth status -h github.com -t',
+    'gh auth status --show-token=1',
     // Обёртки.
     "sh -c 'gh -R o/r secret set X'",
     "bash -c 'git credential fill'",
@@ -635,6 +651,9 @@ for (const [tool, command] of [
   ['Bash', 'git credential \\\nfill'],
   ['Bash', 'git push origin \\\nmain'],
   ['Bash', 'gh auth status \\\n--show-token'],
+  ['Bash', "$'\\x67h' secret set X"],
+  ['Bash', "$'\\147h' secret set X"],
+  ['PowerShell', 'Get-Content "$env:APPDATA/GitHub CLI/hosts.yml"'],
   ['PowerShell', 'gh secret `\nset X'],
   ['PowerShell', 'gh secret `\r\nset X'],
   ['PowerShell', 'gh -R o/r `\nsecret set X'],

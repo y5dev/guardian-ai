@@ -247,6 +247,11 @@ if (denyRe.test(checkedPaths)) {
   );
 }
 
+// 1a. Хранилища токена GitHub: ~/.git-credentials (git credential store) и hosts.yml gh (токен, если не в keyring).
+if (/(?:^|[^A-Za-z0-9._-])\.git-credentials(?![A-Za-z0-9_-])|(?:^|\/)(?:gh|GitHub CLI)\/hosts\.ya?ml/i.test(checkedPaths)) {
+  deny('Хранилища токена GitHub (.git-credentials, gh/hosts.yml) читать и трогать запрещено.');
+}
+
 // 1b. doc/ — локальная стратегия владельца: читать можно, писать и цитировать в публичный репо — нет.
 if ((tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') && /(^|\/)doc\//i.test(normalized)) {
   deny('Запись в doc/ запрещена: это локальная стратегия владельца, её правит человек. Документация репо — docs/.');
@@ -328,8 +333,25 @@ if (isShell) {
     if (group === undefined || (group === '--version' && words.length === 1)) return true;
     if (group === 'api') return true; // путь и метод — ниже
     if (!GH_ALLOW.includes(`${group} ${action}`)) return false;
-    return !(group === 'auth' && words.some((w) => /^(?:-[a-z]*t|--show-token(?:=.*)?)$/.test(w)));
+    // gh auth status: только --hostname/-h <хост> и --active/-a — без -t/--show-token в любой форме (печатает токен).
+    if (group === 'auth') {
+      for (let k = 2; k < words.length; k++) {
+        if (/^(?:-h|--hostname)$/.test(words[k])) k++;
+        else if (!/^(?:--hostname=\S+|-a|--active)$/.test(words[k])) return false;
+      }
+    }
+    return true;
   };
+  // Имя программы, которое раскроет shell: gh вплотную к $ { } [ * ? ~ @ < > ( , ` (gh${IFS}secret, {gh,secret,set},
+  // gh$x), $IFS, ANSI-C-коды $'\x67h' — хук не увидит настоящую команду. Агентам это не нужно — запрет.
+  const bare = String(target).replace(/['"\\]/g, '');
+  if (
+    /(?:^|[\s(/;&|{,`!])gh(?:\.exe)?(?=[${}[\]*?~@<>(,`])/im.test(bare) ||
+    /\$\{?IFS\b/.test(String(target)) ||
+    (tool === 'Bash' && /\$'[^']*\\(?:x|u|U|[0-7])/.test(String(target)))
+  ) {
+    deny('gh, склеенный с подстановкой ($IFS, {…}, $x, $\'\\x…\'), запрещён: хук не видит настоящую команду. ' + OWNER_ONLY);
+  }
   // Подсеть 1 — по токенам команды (разделители ; & | { и перевод строки — через tokenize).
   for (const seg of tokenize(String(target)) || []) {
     for (let i = 0; i < seg.length; i++) {
@@ -340,14 +362,19 @@ if (isShell) {
   }
   // Подсеть 2 — по тексту: gh внутри строки для sh -c / pwsh -c, которую токенизатор не разбирает. Слова — до конца
   // команды. Цена: упоминание «gh <не из списка>» в команде вне --body/-m (например, echo) — тоже запрет.
-  for (const m of flat.matchAll(/(?:^|[\s(/;&|{])gh(?:\.exe)?(?=[ \t]|$)/gim)) {
+  for (const m of flat.matchAll(/(?:^|[\s(/;&|{!])gh(?:\.exe)?(?=[ \t]|$)/gim)) {
     const tail = flat.slice(m.index + m[0].length).split(/[\n;&|)]/)[0];
     if (!ghAllowed(tail.split(/[ \t]+/).filter(Boolean).map((w) => w.toLowerCase()))) deny(GH_MSG);
   }
   // git credential fill/approve и помощники git-credential-* выдают сохранённый токен GitHub (gh auth git-credential
-  // уже вне GH_ALLOW). Настройка credential.helper в git config — не совпадает (после слова идёт точка).
-  if (/(?:^|[\s(/;&|{])git(?:\.exe)?\b[^\n;&|]*?[ \t]credential(?:-[\w.-]+)?(?=[ \t]|$)|(?:^|[\s(/;&|{])git-credential-/im.test(flat)) {
-    deny('git credential и git-credential-* выдают сохранённый токен GitHub — запрещено. ' + OWNER_ONLY);
+  // уже вне GH_ALLOW). Любое слово credential в команде git — запрет (в том числе через алиас и credential.helper),
+  // кроме чтения настройки `git config --get credential.<ключ>`. Алиасы git (alias.*) — запрет: `!…` исполняет shell.
+  for (const line of flat.split(/[\n;&|]/)) {
+    if (!/(?:^|[\s(/{!])git(?:\.exe)?\b|git-credential/i.test(line)) continue;
+    const readHelper = /^\s*git(?:\.exe)?\s+config\s+(?:--(?:global|local|system)\s+)?--get(?:-all)?\s+credential\.[\w.-]+\s*$/i.test(line);
+    if ((/credential/i.test(line) && !readHelper) || /\balias\./i.test(line)) {
+      deny('git credential, git-credential-* и алиасы git (alias.*) запрещены: выдают сохранённый токен GitHub. ' + OWNER_ONLY);
+    }
   }
 
   // Пути, куда агенту можно писать через gh api (AGENTS.md): комментарии issues/PR, sub-issues эпика и «blocked by» —
