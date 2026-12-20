@@ -15,6 +15,7 @@ pub mod service;
 pub mod signature;
 #[cfg(windows)]
 mod trust_ffi;
+pub mod windows_update;
 
 /// Имя компонента для логов и диагностики.
 pub fn name() -> &'static str {
