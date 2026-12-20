@@ -36,14 +36,14 @@
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
     },
     "SafeText": {
-      "description": "Текст без категорий Unicode Cc, Cf (невидимые, двунаправленные, теги), Zl, Zp.",
+      "description": "Текст без категорий Unicode Cc, Cf (невидимые, двунаправленные, теги), Co (частное использование), Zl, Zp.",
       "type": "string",
-      "pattern": "^[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]*$"
+      "pattern": "^[^\\p{Cc}\\p{Cf}\\p{Co}\\p{Zl}\\p{Zp}]*$"
     },
     "Path": {
       "description": "Обезличенный путь. Запрещены: управляющие символы, префиксы file: и \\??\\, повторные разделители (в т.ч. UNC), …\\Users\\… и …\\Documents and Settings\\… без учёта регистра, с диском и без.",
       "type": "string",
-      "pattern": "^(?![\\s\\S]*[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])(?![Ff][Ii][Ll][Ee]:)(?![\\\\/]\\?\\?[\\\\/])(?![\\s\\S]*[\\\\/]{2})(?!(?:[A-Za-z]:)?[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/])"
+      "pattern": "^(?![\\s\\S]*[\\p{Cc}\\p{Cf}\\p{Co}\\p{Zl}\\p{Zp}])(?![Ff][Ii][Ll][Ee]:)(?![\\\\/]\\?\\?[\\\\/])(?![\\s\\S]*[\\\\/]{2})(?!(?:[A-Za-z]:)?[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/])"
     },
     "ActionId": {
       "type": "string",
