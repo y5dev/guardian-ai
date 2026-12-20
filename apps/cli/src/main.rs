@@ -41,6 +41,25 @@ const SHOWN: [(Component, &str); 6] = [
     (Component::Process, "Запущенные процессы"),
 ];
 
+/// Компоненты, по которым сейчас только получен список, а правил анализа нет: «проверено» про них — неправда
+/// (пользователь прочтёт «вредных нет»). Показываются честно.
+const LIST_ONLY: [Component; 2] = [Component::Program, Component::Process];
+
+/// Строка статуса компонента для вывода.
+fn status_text(r: &ScanReport, c: Component) -> &'static str {
+    if r.checked_components().contains(&c) {
+        if LIST_ONLY.contains(&c) {
+            "список получен, анализ пока не выполняется"
+        } else {
+            "проверено"
+        }
+    } else if r.incomplete_components().contains(&c) {
+        "проверено не полностью"
+    } else {
+        "не проверено"
+    }
+}
+
 /// Недоверенный текст (имена, издатели, пути) — как данные: без управляющих и форматирующих символов, с лимитом.
 fn safe(s: &str) -> String {
     let t: String = s
@@ -247,13 +266,7 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
     }
     let _ = writeln!(o, "\nЧто проверено:");
     for (c, name) in SHOWN {
-        let s = if r.checked_components().contains(&c) {
-            "проверено"
-        } else if r.incomplete_components().contains(&c) {
-            "проверено не полностью"
-        } else {
-            "не проверено"
-        };
+        let s = status_text(r, c);
         let _ = writeln!(o, "  - {name}: {s}");
     }
     let _ = writeln!(
@@ -530,6 +543,22 @@ mod tests {
 
     fn all() -> Vec<Component> {
         SHOWN.iter().map(|(c, _)| *c).collect()
+    }
+
+    #[test]
+    fn list_only_components_are_never_shown_as_checked() {
+        let r = build(vec![], all());
+        for c in LIST_ONLY {
+            let t = status_text(&r, c);
+            assert!(t.contains("анализ пока не выполняется"), "{c:?}: {t}");
+            assert_ne!(t, "проверено");
+        }
+        assert_eq!(status_text(&r, Component::Defender), "проверено");
+        let out = render(&r, &Engine::builtin(), "x.json");
+        assert!(!out.contains("Запущенные процессы: проверено\n"));
+        assert!(out.contains("Установленные программы: список получен"));
+        let r = build(vec![], vec![Component::Defender]);
+        assert_eq!(status_text(&r, Component::Process), "не проверено");
     }
 
     #[test]
