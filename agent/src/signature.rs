@@ -153,7 +153,9 @@ pub fn inspect_with(
     let value = compute(&file, path, meta.len(), limits, verify);
     // Файл менялся во время хеширования/проверки (общий доступ на запись разрешён намеренно) — хеш и подпись могли
     // относиться к разным версиям: результат не отдаём и не кэшируем.
-    let same = file.metadata().is_ok_and(|m| m.len() == meta.len() && m.modified().ok() == modified);
+    let same = file
+        .metadata()
+        .is_ok_and(|m| m.len() == meta.len() && m.modified().ok() == modified);
     if !same {
         return FileTrust::failed(HashStatus::Failed);
     }
@@ -331,8 +333,17 @@ mod tests {
         let t = inspect_with(&std::env::temp_dir(), c, &Limits::default(), &v);
         assert_eq!(t.signature, SignatureStatus::Failed);
         #[cfg(windows)]
-        for bad in [r"\\.\pipe\x", r"\\?\C:\Windows\win.ini", r"\\srv\share\a.exe", r"relative.exe"] {
-            assert_eq!(inspect_with(Path::new(bad), c, &Limits::default(), &v).hash, HashStatus::Failed, "{bad}");
+        for bad in [
+            r"\\.\pipe\x",
+            r"\\?\C:\Windows\win.ini",
+            r"\\srv\share\a.exe",
+            r"relative.exe",
+        ] {
+            assert_eq!(
+                inspect_with(Path::new(bad), c, &Limits::default(), &v).hash,
+                HashStatus::Failed,
+                "{bad}"
+            );
         }
         assert!(
             !called.get(),

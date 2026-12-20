@@ -21,10 +21,10 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
-    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0,
-    WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE,
-    WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
-    WTD_UI_NONE,
+    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
+    WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 
 const TRUST_E_NOSIGNATURE: i32 = 0x800B0100_u32 as i32;
@@ -183,7 +183,9 @@ fn catalog_signature(file: &File, path: &[u16]) -> (SignatureStatus, Option<Stri
                     };
                     let mut data = WINTRUST_DATA {
                         dwUnionChoice: WTD_CHOICE_CATALOG,
-                        Anonymous: WINTRUST_DATA_0 { pCatalog: &mut cinfo },
+                        Anonymous: WINTRUST_DATA_0 {
+                            pCatalog: &mut cinfo,
+                        },
                         ..Default::default()
                     };
                     // SAFETY: все указатели в `cinfo` живы до конца вызова.
