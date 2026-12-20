@@ -47,44 +47,95 @@ enum Root {
     Drive(char),
     DriveRelative(char),
     Rooted,
+    /// Локальный том в пространстве имён NT: `Device\HarddiskVolumeN`.
+    Device(String),
     Unc,
     Relative,
 }
 
+/// Псевдонимы пространства имён Win32/NT (`\\?\`, `\??\`, `\GLOBAL??\`, `\DosDevices\`, `\\?\GLOBALROOT\`): смысла
+/// пути не меняют. `\\.\` сюда не входит — сегмент «.» отбрасывается ещё при разбиении.
+const NT_ALIASES: [&str; 5] = ["?", "??", "global??", "dosdevices", "globalroot"];
+
 /// Канонический обезличенный путь или `None`, если путь не разобран (тогда он не отправляется).
 /// Результат всегда проходит проверку `Subject.path` из shared-types.
 pub fn normalize_path(raw: &str, id: &Identity) -> Option<String> {
+    let out = normalize_once(raw, id)?;
+    // Разбор должен быть устойчивым: если повторный разбор меняет результат, где-то расхождение — не отправляем.
+    (normalize_once(&out, id).as_deref() == Some(out.as_str())).then_some(out)
+}
+
+fn normalize_once(raw: &str, id: &Identity) -> Option<String> {
     if raw.len() > MAX_INPUT_BYTES {
         return None;
     }
     let s = expand_vars(&raw.replace('/', "\\"), id.system_drive)?;
-    let (root, mut rest) = split_root(&s)?;
+    let (mut root, rest) = if let Some(r) = s.strip_prefix(r"\\") {
+        (Root::Unc, r)
+    } else if let Some(r) = s.strip_prefix('\\') {
+        (Root::Rooted, r)
+    } else {
+        drive(&s)
+    };
+    // Корень определяем по сегментам после сжатия разделителей, а не по сырой строке: `\??\\Device\Mup\…` и
+    // `\GLOBAL??\\UNC\…` разбираются так же, как без лишнего `\`. Win32 отбрасывает точки и пробелы в конце
+    // сегмента: «.», «...» и « » — пустые сегменты.
+    let parts: Vec<&str> = rest
+        .split('\\')
+        .filter(|p| *p == ".." || !key(p).is_empty())
+        .collect();
+    let k = |j: usize| parts.get(j).map(|p| key(p)).unwrap_or_default();
+    let mut i = 0;
+    let mut nt = false;
+    if matches!(root, Root::Unc | Root::Rooted) {
+        while NT_ALIASES.contains(&k(i).as_str()) {
+            i += 1;
+            nt = true;
+        }
+        let rooted = nt || matches!(root, Root::Rooted);
+        if let Some(d) = parts.get(i).and_then(|p| drive_letter(p)) {
+            root = Root::Drive(d);
+            i += 1;
+        } else if nt && k(i) == "unc" {
+            root = Root::Unc;
+            i += 1;
+        } else if rooted && k(i) == "device" {
+            // Сетевые редиректоры — это UNC (дальше идёт хост), том — локальный путь, прочее не разбираем.
+            nt = true;
+            match k(i + 1).as_str() {
+                "mup" | "lanmanredirector" => root = Root::Unc,
+                v if v.starts_with("harddiskvolume") => {
+                    root = Root::Device(format!(r"{}\{}", parts[i], parts[i + 1]))
+                }
+                _ => return None,
+            }
+            i += 2;
+        } else if rooted {
+            root = Root::Rooted;
+        }
+    }
     if let Root::Unc = root {
+        // `\Device\Mup\;LanmanRedirector\;Z:0000…\host\share` — служебные сегменты редиректора перед хостом.
+        while parts.get(i).is_some_and(|p| p.starts_with(';')) {
+            i += 1;
+        }
         // Имя хоста (NetBIOS, DNS или IP) не отправляем никогда: вместо него метка <COMPUTER>.
-        let mut r = rest.trim_start_matches('\\');
-        // `\Device\LanmanRedirector\;Z:0000…\host\share` — служебные сегменты редиректора перед хостом.
-        while r.starts_with(';') {
-            r = r
-                .split_once('\\')
-                .map_or("", |(_, t)| t)
-                .trim_start_matches('\\');
-        }
-        if r.is_empty() {
-            return None;
-        }
-        rest = r.split_once('\\').map_or("", |(_host, r)| r);
+        parts.get(i)?;
+        i += 1;
     }
 
+    // `..` не выталкивает корень (у UNC — и общий ресурс); в путях NT `..` не разрешается вовсе — не разбираем.
+    let floor = usize::from(matches!(root, Root::Unc));
     let mut segs: Vec<String> = vec![];
-    for seg in rest.split('\\') {
-        match seg {
-            ".." if segs.last().is_some_and(|l| l != "..") => {
+    for p in &parts[i..] {
+        match *p {
+            ".." if nt => return None,
+            ".." if segs.len() > floor && segs.last().is_some_and(|l| l != "..") => {
                 segs.pop();
             }
             ".." if matches!(root, Root::Relative) => segs.push("..".into()),
-            // Win32 отбрасывает точки и пробелы в конце сегмента: «...» и « » — то же, что «.».
-            s if key(s).is_empty() => {}
-            s => segs.push(s.into()),
+            ".." => {}
+            p => segs.push(p.into()),
         }
     }
 
@@ -106,8 +157,9 @@ pub fn normalize_path(raw: &str, id: &Identity) -> Option<String> {
     }
 
     // Профиль в корне (`C:\Users\<имя>`, `\Users\…`, `C:Users\…`, `Users\…`) — схема требует метку.
-    let profile =
-        !matches!(root, Root::Unc) && segs.len() >= 2 && PROFILE_DIRS.contains(&keys[0].as_str());
+    let profile = !matches!(root, Root::Unc | Root::Device(_))
+        && segs.len() >= 2
+        && PROFILE_DIRS.contains(&keys[0].as_str());
     let out = if profile {
         let label = if keys[1] == "public" {
             "%PUBLIC%"
@@ -124,6 +176,8 @@ pub fn normalize_path(raw: &str, id: &Identity) -> Option<String> {
             Root::Drive(d) => format!("{d}:\\{body}"),
             Root::DriveRelative(d) => format!("{d}:{body}"),
             Root::Rooted => format!("\\{body}"),
+            Root::Device(v) if body.is_empty() => format!("\\{v}"),
+            Root::Device(v) => format!("\\{v}\\{body}"),
             Root::Unc if body.is_empty() => "<COMPUTER>".into(),
             Root::Unc => format!("<COMPUTER>\\{body}"),
             Root::Relative => body,
@@ -192,65 +246,11 @@ fn known(names: &[String], k: &str) -> bool {
     names.iter().any(|n| !n.is_empty() && key(n) == k)
 }
 
-fn strip_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> {
-    s.get(..p.len())
-        .filter(|h| h.eq_ignore_ascii_case(p))
-        .map(|_| &s[p.len()..])
-}
-
-/// `None` — корень не разобран (неизвестное устройство NT).
-fn split_root(s: &str) -> Option<(Root, &str)> {
-    // Псевдонимы пространства имён Win32/NT смысла пути не меняют; снимаем все, в любом порядке и количестве.
-    let mut s = s;
-    let mut nt = false;
-    while let Some(r) = [
-        r"\\?",
-        r"\\.",
-        r"\??",
-        r"\GLOBAL??",
-        r"\DosDevices",
-        r"\GLOBALROOT",
-    ]
-    .iter()
-    .find_map(|p| strip_ci(s, p).filter(|r| r.starts_with('\\')))
-    {
-        s = r;
-        nt = true;
-    }
-    if nt {
-        s = &s[1..];
-        if let Some(r) = strip_ci(s, r"UNC\") {
-            return Some((Root::Unc, r));
-        }
-        return Some(match drive(s) {
-            (Root::Relative, _) => (Root::Rooted, s),
-            d => d,
-        })
-        .and_then(device);
-    }
-    if s.starts_with(r"\\") {
-        return Some((Root::Unc, s));
-    }
-    if let Some(r) = s.strip_prefix('\\') {
-        return device((Root::Rooted, r));
-    }
-    Some(drive(s))
-}
-
-/// Пути устройств NT: сетевые редиректоры — это UNC (дальше идёт хост), том — локальный путь, прочее не разбираем.
-fn device((root, r): (Root, &str)) -> Option<(Root, &str)> {
-    let Root::Rooted = root else {
-        return Some((root, r));
-    };
-    let Some(d) = strip_ci(r, r"Device\") else {
-        return Some((root, r));
-    };
-    for redirector in [r"Mup\", r"LanmanRedirector\"] {
-        if let Some(u) = strip_ci(d, redirector) {
-            return Some((Root::Unc, u));
-        }
-    }
-    strip_ci(d, "HarddiskVolume").map(|_| (root, r))
+/// `C:` как отдельный сегмент (после `\\?\`, `\\.\`, `\??\`).
+fn drive_letter(p: &str) -> Option<char> {
+    let b = p.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        .then(|| b[0].to_ascii_uppercase() as char)
 }
 
 fn drive(s: &str) -> (Root, &str) {
@@ -427,6 +427,20 @@ mod tests {
             r"\device\lanmanredirector\;Z:000\host\share\x",
             r"<COMPUTER>\share\x",
         ),
+        // Лишние разделители не меняют разбор корня
+        (r"\??\\Device\Mup\host\share\x", r"<COMPUTER>\share\x"),
+        (r"\GLOBAL??\\UNC\host\share\x", r"<COMPUTER>\share\x"),
+        (r"\\?\\C:\Users\Ivan\x", r"%USERPROFILE%\x"),
+        (
+            r"\Device\\HarddiskVolume3\\Users\Petr\x",
+            r"\Device\HarddiskVolume3\Users\<USER>\x",
+        ),
+        // `..` не выталкивает хост и общий ресурс UNC
+        (
+            r"\\host\share\..\..\Users\Petr\x",
+            r"<COMPUTER>\share\Users\<USER>\x",
+        ),
+        (r"\\host\..\x", r"<COMPUTER>\x"),
         // Поток NTFS не прячет каталог профилей
         (
             r"C:\Users::$INDEX_ALLOCATION\Ivan\x.exe",
@@ -495,6 +509,10 @@ mod tests {
             r"\\",
             r"\Device\WebDavRedirector\host\Users\Ivan\x",
             r"\\?\GLOBALROOT\Device\Unknown\x",
+            r"\Device\HarddiskVolume3\..\Mup\host\share\x",
+            r"\Device\..\Mup\host\share\x",
+            r"\\?\C:\Windows\..\..\Users\Petr\x",
+            r"\??\UNC\host\share\..\..\x",
             "",
             ".",
             format!(r"C:\{}", "a".repeat(600)).as_str(),
