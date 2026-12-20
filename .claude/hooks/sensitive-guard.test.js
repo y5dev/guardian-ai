@@ -451,6 +451,24 @@ for (const [tool, command] of [
 ]) {
   test(`allows (review 6): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
 }
+// Седьмое ревью: {branch} подставляет имя ветки; curl/irm с телом к GitHub или на адрес из переменной.
+for (const [tool, command] of [
+  ['Bash', 'gh api -X PUT repos/{owner}/{repo}/pulls/{branch}'],
+  ['Bash', 'gh api -X PUT repos/o/r/pulls/5/{repo}'],
+  ['Bash', 'curl -d @body.json https://api.github.com/graph$x'],
+  ['Bash', 'curl -X POST -d @b.json "$URL"'],
+  ['PowerShell', 'Invoke-RestMethod -Method Post -InFile b.json -Uri https://api.github.com/x'],
+  ['PowerShell', 'irm $u -Body $b -Method Post'],
+]) {
+  test(`blocks API bypass (review 7): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', 'gh api repos/{owner}/{repo}/pulls/5/merge'],
+  ['Bash', 'curl -s https://api.github.com/repos/o/r/pulls/5'],
+  ['Bash', 'curl -d x=1 http://localhost:8080/health'],
+]) {
+  test(`allows (review 7): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
 test('allows paths with /Git/ outside the API', () => {
   assert.strictEqual(verdict('Bash', { command: 'ls "C:/Program Files/Git/usr/bin"' }), null);
 });

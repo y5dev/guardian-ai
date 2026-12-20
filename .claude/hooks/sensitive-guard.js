@@ -292,7 +292,8 @@ if (isShell) {
   // ponytail: путь из переменной (gh api -X PUT "$url") не виден — остаются правило AGENTS.md и защита веток на сервере.
   const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
   const flat = raw.replace(/['"`\\]/g, '');
-  const noPh = (t) => t.replace(/\{(?:owner|repo|branch)\}/g, '');
+  // Плейсхолдеры gh — только repos/{owner}/{repo} (имена из remote без «/»); {branch} — имя ветки, может быть «5/merge».
+  const noPh = (t) => t.replace(/repos\/\{owner\}\/\{repo\}/g, 'repos/o/r');
   const ghApi = /\bgh(?:\.exe)?\s+api\b/.test(flat);
   if (/(?:repos|repositories)\/\S*(?:merge|\/git\/|\/contents|%|[{*?[~])|pulls\/\S*merge|\/merges\b/i.test(noPh(flat))) {
     const READ_FLAG = /^(?:-[iqtH]|--(?:include|jq|template|header|paginate|slurp|silent|verbose|hostname|cache))(?:=|$)/;
@@ -329,7 +330,11 @@ if (isShell) {
     (net && /\bmutation\b/i.test(flat)) ||
     (ghApi && /(?:^|\s)--input\b/.test(flat)) ||
     (gql && !gqlLiteral) ||
-    (ghApi && dynTok && /(?:^|\s)(?:-[A-Za-z]*[fFX]|--(?:field|raw-field|method))/.test(flat))
+    (ghApi && dynTok && /(?:^|\s)(?:-[A-Za-z]*[fFX]|--(?:field|raw-field|method))/.test(flat)) ||
+    // curl/wget/Invoke-*: запись (тело или метод) в GitHub или на адрес из переменной/подстановки — только через gh.
+    (net && !ghApi && (dynTok || /github/i.test(flat)) &&
+      (/(?:^|\s)(?:-[A-Za-z]*[dFTX]|--(?:data[\w-]*|json|form[\w-]*|upload-file|request|post-data|post-file|method))/.test(flat) ||
+        /(?:^|\s)-(?:me\w*|body|infile)\b/i.test(flat)))
   ) {
     deny('GraphQL-мутации через API и запрос из файла/переменной запрещены (слияние и запись в ветки мимо правил). ' +
       'Project — gh project item-edit, связи issues — REST из AGENTS.md.');
