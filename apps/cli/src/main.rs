@@ -1,0 +1,563 @@
+//! `guardian` — консольный прототип диагностики (T-0012): собирает состояние защиты, строит отчёт и печатает его
+//! простым языком. Запускается обычным пользователем (не службой), без сети, без повышения прав, ничего не
+//! исправляет: подсказки — только текстом. JSON-отчёт сохраняется в каталог пользователя, не в каталог службы.
+// data-inventory: DI-011 (docs/DATA_INVENTORY.md)
+
+use guardian_agent::report_store::ReportStore;
+use guardian_rules_engine::report::{
+    build_report, ReportInput, Weights, RULE_INCOMPLETE, RULE_NOT_CHECKED,
+};
+use guardian_rules_engine::Engine;
+use guardian_shared_types::{
+    Component, InfectionAssessment, ReportStatus, ScanReport, SecurityEvent, Severity,
+};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Коды возврата (описаны в README).
+const EXIT_OK: i32 = 0;
+const EXIT_ERROR: i32 = 1;
+const EXIT_PARTIAL: i32 = 2;
+const EXIT_USAGE: i32 = 3;
+
+/// Сколько главных проблем показывать; остальные — только в JSON.
+const TOP: usize = 5;
+/// Предел длины недоверенного текста в выводе.
+const MAX_TEXT: usize = 60;
+
+/// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
+const SHOWN: [(Component, &str); 5] = [
+    (Component::Defender, "Защитник Windows (Defender)"),
+    (Component::Firewall, "Брандмауэр"),
+    (Component::WindowsUpdate, "Обновления Windows"),
+    (Component::Autostart, "Автозагрузка"),
+    (Component::Program, "Установленные программы"),
+];
+
+/// Недоверенный текст (имена, издатели, пути) — как данные: без управляющих и форматирующих символов, с лимитом.
+fn safe(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            let bad = c.is_control()
+                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+            if bad {
+                '?'
+            } else {
+                c
+            }
+        })
+        .take(MAX_TEXT + 1)
+        .collect();
+    if t.chars().count() > MAX_TEXT {
+        format!("{}…", t.chars().take(MAX_TEXT).collect::<String>())
+    } else {
+        t
+    }
+}
+
+/// UUID v4 из случайных ключей `RandomState` (их задаёт ОС); идентификатор не секрет.
+#[cfg_attr(not(windows), allow(dead_code))] // на других ОС используется только в тестах
+fn uuid_v4() -> String {
+    let h = |n: u8| {
+        let mut x = RandomState::new().build_hasher();
+        x.write_u8(n);
+        x.finish()
+    };
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&h(0).to_le_bytes());
+    b[8..].copy_from_slice(&h(1).to_le_bytes());
+    b[6] = b[6] & 0x0f | 0x40;
+    b[8] = b[8] & 0x3f | 0x80;
+    let x: String = b.iter().map(|v| format!("{v:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &x[..8],
+        &x[8..12],
+        &x[12..16],
+        &x[16..20],
+        &x[20..]
+    )
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` по секундам Unix (григорианский календарь, алгоритм Говарда Хиннанта).
+fn utc(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn now() -> String {
+    utc(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()))
+}
+
+fn component_name(c: Component) -> &'static str {
+    SHOWN
+        .iter()
+        .find(|(x, _)| *x == c)
+        .map_or("Другое", |(_, n)| n)
+}
+
+fn severity_name(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "к сведению",
+        Severity::Low => "низкая",
+        Severity::Medium => "средняя",
+        Severity::High => "высокая",
+        Severity::Critical => "критическая",
+    }
+}
+
+fn rank(s: Severity) -> u8 {
+    match s {
+        Severity::Info => 0,
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+    }
+}
+
+/// Что сделать вручную. Тексты наши; программа ничего не меняет.
+fn hint(rule_id: &str) -> &'static str {
+    match rule_id {
+        "DEF-001" => "«Безопасность Windows» → «Защита от вирусов и угроз» → «Параметры защиты» → включите «Защиту в режиме реального времени».",
+        "DEF-002" | "DEF-004" => "Убедитесь, что другой антивирус включён и обновлён; если его нет — включите Защитник Windows в «Безопасности Windows».",
+        "DEF-003" => "«Безопасность Windows» → «Защита от вирусов и угроз» → «Обновления защиты» → «Проверить наличие обновлений».",
+        "DEF-005" => "«Безопасность Windows» → «Защита от вирусов и угроз» → «Параметры защиты» → включите «Защиту от подделки».",
+        "FW-001" | "FW-002" => "«Безопасность Windows» → «Брандмауэр и защита сети» → включите брандмауэр для каждого профиля сети.",
+        "WU-001" | "WU-002" | "WU-003" => "«Параметры» → «Центр обновления Windows» → установите обновления и перезагрузите компьютер.",
+        "WU-004" => "Обновите Windows до поддерживаемой версии (Параметры → Центр обновления Windows).",
+        "AUT-001" | "AUT-002" => "«Диспетчер задач» → «Автозагрузка»: отключите то, что не узнаёте и не запускали сами.",
+        "PRG-001" => "«Параметры» → «Приложения»: удалите программу, которую вы не устанавливали.",
+        RULE_NOT_CHECKED | RULE_INCOMPLETE => "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.",
+        r if r.starts_with("CHK-") => "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.",
+        _ => "Откройте «Безопасность Windows» и проверьте этот раздел вручную.",
+    }
+}
+
+/// Отчёт неполный: какой-то из показываемых компонентов не проверен целиком (код возврата «частично»).
+fn is_partial(r: &ScanReport) -> bool {
+    SHOWN
+        .iter()
+        .any(|(c, _)| !r.checked_components().contains(c))
+}
+
+struct Problem {
+    severity: Severity,
+    points: u32,
+    title: String,
+    reason: String,
+    rule_id: String,
+    object: Option<String>,
+}
+
+fn problems(r: &ScanReport, engine: &Engine) -> Vec<Problem> {
+    let by_event: Vec<_> = engine.evaluate(r);
+    let event =
+        |id: &str| -> Option<&SecurityEvent> { r.events().iter().find(|e| e.event_id() == id) };
+    let mut out: Vec<Problem> = r
+        .findings()
+        .iter()
+        .map(|f| {
+            let ev = f.event_id().and_then(event);
+            let found = by_event
+                .iter()
+                .find(|b| b.rule_id == f.rule_id() && Some(b.event_id.as_str()) == f.event_id());
+            let comp = f.component().map_or("компонент", component_name);
+            let (title, reason) = match (found, f.rule_id()) {
+                (Some(b), _) => (b.title.clone(), b.reason.clone()),
+                (None, RULE_NOT_CHECKED) => (
+                    format!("Не проверено: {comp}"),
+                    "Не удалось получить состояние. Это не значит «в порядке» — состояние неизвестно.".into(),
+                ),
+                (None, RULE_INCOMPLETE) => (
+                    format!("Проверено не полностью: {comp}"),
+                    "Часть данных прочитать не удалось, поэтому полной картины нет.".into(),
+                ),
+                (None, _) => (format!("Находка {}", safe(f.rule_id())), "Подробности — в JSON-отчёте.".into()),
+            };
+            // Имя объекта — данные из системы; нашу метку (`check_failed` и т. п.) за объект не выдаём.
+            let object = ev
+                .filter(|_| f.subject_label().is_none())
+                .and_then(|e| e.subject())
+                .map(|s| safe(s.name()));
+            Problem {
+                severity: f.severity(),
+                points: f.points(),
+                title,
+                reason,
+                rule_id: f.rule_id().to_owned(),
+                object,
+            }
+        })
+        .collect();
+    out.sort_by_key(|p| std::cmp::Reverse((rank(p.severity), p.points)));
+    out
+}
+
+fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let infected = r.infection_assessment() == InfectionAssessment::IndicatorsFound;
+    let verdict = if infected {
+        "ВНИМАНИЕ: найдены признаки заражения. Это не «всё в порядке», какой бы ни была оценка."
+    } else {
+        match r.status() {
+            ReportStatus::Ok => "Среди проверенного проблем не найдено.",
+            ReportStatus::Attention => "Есть, на что обратить внимание.",
+            ReportStatus::Risk => "Защита компьютера под риском.",
+        }
+    };
+    let _ = writeln!(o, "Guardian AI — диагностика защиты Windows\n\n{verdict}");
+    let _ = writeln!(
+        o,
+        "Оценка состояния защиты: {} из 100 (начальная версия оценки).",
+        r.score()
+    );
+    if infected {
+        let _ = writeln!(o, "Заражение: найдены признаки (отдельно от оценки).");
+    } else {
+        let _ = writeln!(
+            o,
+            "Заражение: проверка на заражение не выполнялась — это не «чисто»."
+        );
+    }
+    let _ = writeln!(o, "\nЧто проверено:");
+    for (c, name) in SHOWN {
+        let s = if r.checked_components().contains(&c) {
+            "проверено"
+        } else if r.incomplete_components().contains(&c) {
+            "проверено не полностью"
+        } else {
+            "не проверено"
+        };
+        let _ = writeln!(o, "  - {name}: {s}");
+    }
+    let _ = writeln!(
+        o,
+        "  Пользовательская автозагрузка и программы текущего пользователя CLI не собирает."
+    );
+    let all = problems(r, engine);
+    if all.is_empty() {
+        let _ = writeln!(o, "\nПроблем в проверенном не найдено.");
+    } else {
+        let _ = writeln!(o, "\nГлавные проблемы:");
+        for (i, p) in all.iter().take(TOP).enumerate() {
+            let _ = write!(
+                o,
+                "{}. {} (важность: {}, {})",
+                i + 1,
+                p.title,
+                severity_name(p.severity),
+                p.rule_id
+            );
+            if let Some(n) = &p.object {
+                let _ = write!(o, " — объект: {n}");
+            }
+            let _ = writeln!(
+                o,
+                "\n   Почему: {}\n   Что сделать вручную: {}",
+                p.reason,
+                hint(&p.rule_id)
+            );
+        }
+        if all.len() > TOP {
+            let _ = writeln!(o, "…и ещё {} — в JSON-отчёте.", all.len() - TOP);
+        }
+    }
+    let _ = writeln!(
+        o,
+        "\nJSON-отчёт: {json}\nПрограмма ничего не изменяет на компьютере."
+    );
+    o
+}
+
+#[cfg(windows)]
+fn collect(now: &str) -> Result<ReportInput, String> {
+    use guardian_agent::{
+        anonymize::Identity, autostart, defender, firewall, programs, windows_update,
+    };
+    let com =
+        guardian_agent::com::init().map_err(|_| "не удалось включить защиту COM".to_owned())?;
+    let mut events = Vec::new();
+    let (mut checked, mut incomplete) = (Vec::new(), Vec::new());
+    let err = |_| "не удалось собрать событие".to_owned();
+
+    let d = defender::collect(com);
+    if d.is_ok() {
+        checked.push(Component::Defender);
+    }
+    events.extend(defender::events_from_check(d, now, uuid_v4).map_err(err)?);
+
+    let f = firewall::collect(com);
+    checked.push(Component::Firewall);
+    events.extend(f.to_events(now, uuid_v4).map_err(err)?);
+
+    let u = windows_update::collect();
+    if u.is_ok() {
+        checked.push(Component::WindowsUpdate);
+    }
+    events.extend(windows_update::events_from_check(u, now, uuid_v4).map_err(err)?);
+
+    // Первый снимок — базовая линия: «новых» записей нет, есть только «не удалось прочитать источник».
+    let snap = autostart::collect();
+    checked.push(Component::Autostart);
+    events.extend(
+        autostart::diff_events(None, &snap, now, &Identity::from_system(), uuid_v4).map_err(err)?,
+    );
+
+    // Список программ нужен для полноты; событий по нему сборка пока не строит.
+    if let Ok(inv) = programs::collect() {
+        checked.push(Component::Program);
+        if !inv.is_complete() {
+            incomplete.push(Component::Program);
+        }
+    }
+    Ok(ReportInput {
+        report_id: uuid_v4(),
+        generated_at: now.to_owned(),
+        events,
+        checked,
+        incomplete,
+    })
+}
+
+#[cfg(not(windows))]
+fn collect(_now: &str) -> Result<ReportInput, String> {
+    Err("диагностика работает только в Windows".into())
+}
+
+/// Каталог для JSON: `--out` или `%LOCALAPPDATA%\GuardianAI\cli`. Каталог службы запрещён.
+fn out_dir(arg: Option<String>) -> Result<PathBuf, String> {
+    let dir = match arg {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(
+            std::env::var_os("LOCALAPPDATA")
+                .ok_or("не задан LOCALAPPDATA: укажите --out <каталог>")?,
+        )
+        .join("GuardianAI")
+        .join("cli"),
+    };
+    let norm = |p: &std::path::Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    if norm(&dir) == norm(&ReportStore::default_dir()) {
+        return Err("каталог службы для CLI закрыт: укажите другой --out".into());
+    }
+    Ok(dir)
+}
+
+fn run(args: &[String]) -> i32 {
+    let mut out = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => match it.next() {
+                Some(v) if out.is_none() => out = Some(v.clone()),
+                _ => return usage(),
+            },
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return EXIT_OK;
+            }
+            _ => return usage(),
+        }
+    }
+    let dir = match out_dir(out) {
+        Ok(d) => d,
+        Err(e) => return fail(&e),
+    };
+    let t = now();
+    let report = collect(&t).and_then(|i| {
+        build_report(&Engine::builtin(), &Weights::builtin(), i)
+            .map_err(|_| "отчёт не прошёл проверку схемы".to_owned())
+    });
+    let report = match report {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    let saved = std::fs::create_dir_all(&dir).and_then(|()| ReportStore::new(&dir).save(&report));
+    let shown = saved
+        .as_ref()
+        .map_or_else(|_| "не сохранён".to_owned(), |p| p.display().to_string());
+    print!("{}", render(&report, &Engine::builtin(), &shown));
+    if saved.is_err() {
+        eprintln!("Ошибка: не удалось сохранить JSON-отчёт.");
+        return EXIT_ERROR;
+    }
+    if is_partial(&report) {
+        EXIT_PARTIAL
+    } else {
+        EXIT_OK
+    }
+}
+
+const HELP: &str = "guardian [--out <каталог>]\n  Диагностика защиты Windows; ничего не изменяет.\n  --out  куда сохранить JSON (по умолчанию %LOCALAPPDATA%\\GuardianAI\\cli)\nКоды возврата: 0 — готово, 1 — ошибка, 2 — частичный результат, 3 — неверные аргументы.";
+
+fn usage() -> i32 {
+    eprintln!("{HELP}");
+    EXIT_USAGE
+}
+
+fn fail(msg: &str) -> i32 {
+    eprintln!("Ошибка: {msg}");
+    EXIT_ERROR
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(run(&args));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guardian_agent::anonymize::{event, Identity, RawSubject};
+    use guardian_shared_types::EventKind;
+
+    fn ev(kind: EventKind, c: Component, s: Severity, name: &str) -> SecurityEvent {
+        let subj = RawSubject {
+            name: name.into(),
+            publisher: None,
+            path: None,
+        };
+        event(
+            uuid_v4(),
+            "2026-12-20T10:00:00Z".into(),
+            kind,
+            c,
+            s,
+            Some(subj),
+            &Identity::default(),
+        )
+        .unwrap()
+    }
+
+    fn build(events: Vec<SecurityEvent>, checked: Vec<Component>) -> ScanReport {
+        let i = ReportInput {
+            report_id: uuid_v4(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events,
+            checked,
+            incomplete: vec![],
+        };
+        build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap()
+    }
+
+    fn all() -> Vec<Component> {
+        SHOWN.iter().map(|(c, _)| *c).collect()
+    }
+
+    #[test]
+    fn utc_and_uuid_are_well_formed() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(1_782_000_000 + 86_400 * 60), utc(1_787_184_000));
+        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
+        let u = uuid_v4();
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "4");
+        assert_ne!(u, uuid_v4());
+        // Метка времени и идентификатор проходят схему отчёта.
+        let r = build(vec![], all());
+        assert_eq!(r.report_id().len(), 36);
+        assert!(r.generated_at().ends_with('Z'));
+        assert_eq!(utc(1_782_000_000).len(), 20);
+    }
+
+    #[test]
+    fn safe_strips_controls_and_truncates() {
+        assert_eq!(safe("a\u{1b}[31mb\n\u{202e}c"), "a?[31mb??c");
+        assert_eq!(safe(&"я".repeat(200)).chars().count(), MAX_TEXT + 1);
+    }
+
+    #[test]
+    fn unchecked_is_not_ok_and_partial() {
+        let r = build(vec![], vec![Component::Defender]);
+        assert!(is_partial(&r));
+        let text = render(&r, &Engine::builtin(), "x.json");
+        assert!(text.contains("Брандмауэр: не проверено"));
+        assert!(!text.contains("проблем не найдено."));
+        assert!(text.contains("Не проверено: Брандмауэр"));
+        assert!(text.contains("x.json"));
+    }
+
+    #[test]
+    fn fully_checked_clean_report_is_ok_and_not_partial() {
+        let r = build(vec![], all());
+        assert!(!is_partial(&r));
+        assert!(
+            render(&r, &Engine::builtin(), "x").contains("Среди проверенного проблем не найдено.")
+        );
+    }
+
+    #[test]
+    fn indicators_of_infection_never_read_as_all_clear() {
+        let r = build(
+            vec![ev(
+                EventKind::ThreatDetected,
+                Component::Defender,
+                Severity::High,
+                "Trojan:Win32/X",
+            )],
+            all(),
+        );
+        let text = render(&r, &Engine::builtin(), "x");
+        assert!(text.contains("признаки заражения"));
+        assert!(!text.contains("Среди проверенного проблем не найдено."));
+    }
+
+    #[test]
+    fn top_is_limited_and_untrusted_text_is_data() {
+        let evs: Vec<_> = (0..8)
+            .map(|i| {
+                ev(
+                    EventKind::AutostartAdded,
+                    Component::Autostart,
+                    Severity::Info,
+                    &format!("{i}{}", "x".repeat(150)),
+                )
+            })
+            .collect();
+        let text = render(&build(evs, all()), &Engine::builtin(), "x");
+        assert!(!text.contains(&"x".repeat(MAX_TEXT + 1)));
+        assert!(
+            text.lines()
+                .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l.contains(". "))
+                .count()
+                <= TOP
+        );
+    }
+
+    #[test]
+    fn service_dir_is_refused() {
+        let svc = ReportStore::default_dir().to_string_lossy().to_uppercase() + "\\";
+        assert!(out_dir(Some(svc)).is_err());
+        assert!(out_dir(Some("C:\\tmp\\x".into())).is_ok());
+    }
+
+    #[test]
+    fn bad_args_give_usage_code() {
+        assert_eq!(run(&["--nope".into()]), EXIT_USAGE);
+        assert_eq!(run(&["--out".into()]), EXIT_USAGE);
+    }
+}
