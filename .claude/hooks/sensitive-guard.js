@@ -286,18 +286,21 @@ if (isShell) {
   //     неявный POST, слитные -iX…), curl, Invoke-RestMethod — запрет. Проверяется вся команда, а не строка: перенос
   //     (\, `) или многострочный литерал не разрывают проверку; heredoc у `gh api` не снимается (TEXT_CMD).
   //     Кавычки и экранирование (' " ` \) снимаются до проверки: в shell они склеивают токены (""-XPUT, me''rge).
-  //     Токен с $ или @ (переменная, splatting) и xargs/eval/интерпретаторы — тоже запрет: флаги не видны.
+  //     Чтение разрешено, только если каждый токен — из «скучных» символов: без $ @ ` ( * ? [ ~ и без {a,b}
+  //     (переменные, подстановки, splatting, glob и brace-раскрытие делают флаги невидимыми); xargs/eval — запрет.
   // ponytail: путь из переменной (gh api -X PUT "$url") не виден — остаются правило AGENTS.md и защита веток на сервере.
   const raw = tool === 'Bash' ? (pathArgs(String(target), false) ?? String(target)) : String(target);
   const flat = raw.replace(/['"`\\]/g, '');
-  if (/pulls\/\S*merge|\/merges\b|(?:repos|repositories)\/\S*(?:\/git\/|\/contents|%)/i.test(flat)) {
+  const ghApi = /\bgh(?:\.exe)?\s+api\b/.test(flat);
+  if (/(?:repos|repositories)\/\S*(?:merge|\/git\/|\/contents|%)|pulls\/\S*merge|\/merges\b/i.test(flat)) {
     const READ_FLAG = /^(?:-[iqtH]|--(?:include|jq|template|header|paginate|slurp|silent|verbose|hostname|cache))(?:=|$)/;
-    const toks = flat.split(/\s+/);
+    const toks = flat.split(/\s+/).filter(Boolean);
     const readOnly =
-      /\bgh(?:\.exe)?\s+api\b/.test(flat) &&
+      ghApi &&
+      !/`/.test(raw) &&
       !INTERP.test(flat) &&
       toks.every((t, k) => {
-        if (/[$@]/.test(t)) return false;
+        if (!/^(?:[\w./:=&%,+{}-]+|[;&|]+)$/.test(t) || /\{[^}]*,/.test(t)) return false;
         if (!/^-./.test(t)) return true;
         const m = /^(?:-X|--method)(?:=?(.+))?$/.exec(t);
         if (m) return /^(?:get|head)$/i.test(m[1] ?? toks[k + 1] ?? '');
@@ -308,10 +311,19 @@ if (isShell) {
         'только чтение через gh api. Мерж — владелец после зелёного CI и ревью безопасности.');
     }
   }
-  // GraphQL через API — только чтение: любая mutation (mergePullRequest, createCommitOnBranch, updateRef…) запрещена,
-  // как и запрос, которого хук не видит (из файла -F query=@f / --input, из переменной query=$q).
-  // Поля Project меняются через `gh project item-edit`, связи issues — через REST (AGENTS.md).
-  if (/\bgraphql\b/i.test(flat) && (/\bmutation\b/i.test(flat) || /=@|query=\$|(?:^|\s)--input\b/i.test(flat))) {
+  // GraphQL через API — только чтение литеральным запросом: любая mutation (mergePullRequest, createCommitOnBranch,
+  // updateRef…) запрещена, как и запрос, которого хук не видит: из файла (-F query=@f, --input), из переменной или
+  // подстановки ($, `, PowerShell query=(…)). gh api --input запрещён вообще (тело не видно), как и запись (-f/-F/-X)
+  // на endpoint из переменной/подстановки — это может быть graphql. Project — `gh project item-edit`, связи — REST.
+  const rawToks = raw.split(/\s+/);
+  const dynEndpoint = rawToks.some((t, k) => !/^-/.test(t) && !/^-/.test(rawToks[k - 1] || '') && /[`$@(]|\{[^}]*,/.test(t));
+  const gql = /\bgraphql\b/i.test(flat);
+  if (
+    ((gql || ghApi) && /\bmutation\b/i.test(flat)) ||
+    (ghApi && /(?:^|\s)--input\b/.test(flat)) ||
+    (gql && (/[`$@]/.test(raw) || /query=\(|\b(?:xargs|eval|iex|Invoke-Expression)\b/i.test(flat))) ||
+    (ghApi && dynEndpoint && /(?:^|\s)(?:-[A-Za-z]*[fFX]|--(?:field|raw-field|method))/.test(flat))
+  ) {
     deny('GraphQL-мутации через API и запрос из файла/переменной запрещены (слияние и запись в ветки мимо правил). ' +
       'Project — gh project item-edit, связи issues — REST из AGENTS.md.');
   }

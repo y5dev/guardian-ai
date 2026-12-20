@@ -405,6 +405,32 @@ for (const [tool, command] of [
 ]) {
   test(`blocks API merge obfuscation: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
 }
+// Пятое ревью: brace-раскрытие, подстановки внутри слова, merge-upstream, endpoint из переменной, --input.
+for (const [tool, command] of [
+  ['Bash', 'gh api {-X,PUT} repos/o/r/pulls/5/merge'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge -X{,}PUT'],
+  ['Bash', 'gh api repos/o/r/merge-upstream -f branch=develop'],
+  ['Bash', 'gh api -X POST repos/o/r/merge-upstream'],
+  ['Bash', 'gh api repos/o/r/pulls/5/merge -X GE*'],
+  ['Bash', 'gh api graphql -f query="mu`echo t`ation{x}"'],
+  ['Bash', 'gh api graphql -f query="mu${x}tation{x}"'],
+  ['PowerShell', 'gh api graphql -f query=(Get-Content q.graphql -Raw)'],
+  ['Bash', 'gh api "$E" -F query=x'],
+  ['Bash', "gh api $(echo graphql) -f query='{x}'"],
+  ['Bash', 'gh api repos/o/r/issues/5/comments --input c.json'],
+  ['Bash', "gh api repos/o/r/issues/5/comments -f body='mutation'"],
+]) {
+  test(`blocks API bypass (review 5): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+}
+for (const [tool, command] of [
+  ['Bash', 'gh api repos/{owner}/{repo}/pulls/5/merge'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/$n --jq .id'],
+  ['Bash', 'gh api repos/y5dev/guardian-ai/issues/2/sub_issues -X POST -F sub_issue_id=123'],
+  ['PowerShell', 'gh api repos/y5dev/guardian-ai/issues/7/dependencies/blocked_by -X POST -F issue_id=456'],
+  ['Bash', "gh api graphql -f query='{node(id:\"PVTIF_x\"){... on ProjectV2IterationField{configuration{iterations{id title startDate}}}}}'"],
+]) {
+  test(`allows (review 5): ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+}
 test('allows paths with /Git/ outside the API', () => {
   assert.strictEqual(verdict('Bash', { command: 'ls "C:/Program Files/Git/usr/bin"' }), null);
 });
