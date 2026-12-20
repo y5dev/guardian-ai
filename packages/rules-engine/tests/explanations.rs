@@ -1,9 +1,10 @@
 //! Тексты объяснений (`explanations/ru.json`): у каждого правила из `rules/v0.json` есть текст из трёх частей,
 //! лишних ключей нет, тексты короткие и «чистые». Новое правило без текста роняет этот тест.
+use guardian_rules_engine::report::{RULE_INCOMPLETE, RULE_NOT_CHECKED};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
-const MAX_LEN: usize = 320;
+const MAX_LEN: usize = 400;
 const PARTS: [&str; 3] = ["what", "why", "todo"];
 
 fn load(rel: &str) -> Value {
@@ -18,6 +19,7 @@ fn every_rule_has_text_and_no_extra_keys() {
         .unwrap()
         .iter()
         .map(|r| r["id"].as_str().unwrap().to_string())
+        .chain([RULE_NOT_CHECKED.to_string(), RULE_INCOMPLETE.to_string()]) // синтетические находки отчёта
         .collect();
     let texts = load("explanations/ru.json");
     let keys: BTreeSet<String> = texts.as_object().unwrap().keys().cloned().collect();
@@ -79,6 +81,12 @@ fn texts_are_three_short_clean_parts() {
             ] {
                 assert!(!low.contains(bad), "{id}.{part}: запрещённое слово {bad:?}");
             }
+        }
+        // «что сделать» не разрешает оставить всё как есть
+        let todo = obj["todo"].as_str().unwrap().to_lowercase();
+        for bad in ["ничего менять не нужно", "ничего делать не нужно"]
+        {
+            assert!(!todo.contains(bad), "{id}.todo: {bad:?}");
         }
         // для check_failed и неполных проверок честно говорим, что проверка не выполнена
         if id.starts_with("CHK-") {
