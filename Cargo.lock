@@ -150,6 +150,7 @@ dependencies = [
 name = "guardian-agent"
 version = "0.0.0"
 dependencies = [
+ "guardian-ipc",
  "guardian-rules-engine",
  "guardian-shared-types",
  "serde",
@@ -158,6 +159,15 @@ dependencies = [
  "windows-service",
  "windows-sys",
  "wmi",
+]
+
+[[package]]
+name = "guardian-ipc"
+version = "0.0.0"
+dependencies = [
+ "guardian-shared-types",
+ "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

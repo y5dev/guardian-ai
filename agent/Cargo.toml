@@ -13,6 +13,7 @@ guardian-rules-engine = { path = "../packages/rules-engine" }
 serde_json = "1"
 
 [target."cfg(windows)".dependencies]
+guardian-ipc = { path = "../packages/ipc" }
 windows-service = "0.8.1"
 wmi = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }

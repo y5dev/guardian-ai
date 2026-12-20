@@ -20,4 +20,5 @@ export default tseslint.config(
       "no-new-func": "error",
     },
   },
+  { files: ["isolation/**/*.js"], languageOptions: { globals: globals.browser, sourceType: "script" } },
 );
