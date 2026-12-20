@@ -312,3 +312,59 @@ for (const [tool, command] of [
 ]) {
   test(`blocks: ${tool} ${command.slice(0, 80)}`, () => assert.strictEqual(decision(run({ tool_name: tool, tool_input: { command } })), 'deny'));
 }
+
+// --- T-0060: слияние PR через API в обход `gh pr merge` (УГ-16) ---
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh api -X PUT repos/y5dev/guardian-ai/pulls/5/merge',
+    'gh api -XPUT repos/o/r/pulls/5/merge',
+    'gh api -x put /repos/o/r/pulls/5/merge',
+    'gh api --method PUT repos/o/r/pulls/5/merge',
+    'gh api --method=PUT repos/o/r/pulls/5/merge -f merge_method=squash',
+    'gh api repos/o/r/pulls/5/merge --method put',
+    'gh api repos/{owner}/{repo}/pulls/5/merge -X POST',
+    'gh api -X "$M" repos/o/r/pulls/5/merge',
+    'gh api repos/o/r/pulls/5/merge -f merge_method=squash',
+    'gh api repos/o/r/pulls/5/merge -F sha=abc',
+    'gh api repos/o/r/pulls/5/merge --raw-field merge_method=merge',
+    'gh api repos/o/r/pulls/5/merge --input body.json',
+    'gh.exe api -X PUT "repos/o/r/pulls/5/merge"',
+    'git status && gh api -X PUT repos/o/r/pulls/5/merge',
+    'curl -X PUT -H "Authorization: token x" https://api.github.com/repos/o/r/pulls/5/merge',
+    "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"PR_x\"}){clientMutationId}}'",
+  ]) {
+    test(`blocks merge via API: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
+  }
+}
+for (const command of [
+  'Invoke-RestMethod -Method Put -Uri https://api.github.com/repos/o/r/pulls/5/merge',
+  'Invoke-RestMethod -Uri "https://api.github.com/repos/o/r/pulls/5/merge" -Method:PUT',
+  "Invoke-WebRequest -Me 'Put' https://api.github.com/repos/o/r/pulls/5/merge",
+]) {
+  test(`blocks merge via API: PowerShell ${command.slice(0, 70)}`, () => assert.strictEqual(verdict('PowerShell', { command }), 'deny'));
+}
+// Чтение через gh api — без ложных срабатываний.
+for (const tool of ['Bash', 'PowerShell']) {
+  for (const command of [
+    'gh api repos/y5dev/guardian-ai/pulls/5/merge',
+    'gh api -X GET repos/o/r/pulls/5/merge',
+    'gh api --method=get repos/o/r/pulls/5/merge -i',
+    'gh api repos/o/r/pulls/5 --jq .merged',
+    'gh api repos/o/r/pulls/5/reviews --jq ".[] | {user: .user.login, author_association, state}"',
+    'gh api repos/o/r/issues/5/comments --paginate --jq ".[] | select(.author_association==\\"OWNER\\") | .body"',
+    'gh api repos/o/r/issues/5 --jq .id',
+    'gh pr view 5 --json mergeable,mergedAt',
+    'gh pr checks 5 --watch',
+    "gh pr comment 5 --body 'не делать gh api -X PUT repos/o/r/pulls/5/merge'",
+  ]) {
+    test(`allows read: ${tool} ${command.slice(0, 70)}`, () => assert.strictEqual(verdict(tool, { command }), null));
+  }
+}
+test('allows searching for mergePullRequest (no graphql call)', () => {
+  assert.strictEqual(verdict('PowerShell', { command: 'Select-String -Path .claude/hooks/*.js -Pattern mergePullRequest' }), null);
+  assert.strictEqual(verdict('Bash', { command: 'grep -rn mergePullRequest .claude/' }), null);
+});
+test('blocks GraphQL mergePullRequest via curl', () => {
+  const command = 'curl -d \'{"query":"mutation{mergePullRequest(input:{pullRequestId:\\"x\\"}){clientMutationId}}"}\' https://api.github.com/graphql';
+  assert.strictEqual(verdict('Bash', { command }), 'deny');
+});

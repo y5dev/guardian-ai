@@ -280,6 +280,17 @@ if (isShell) {
   if (/gh\s+pr\s+merge\b[^\n]*--admin\b/.test(cmd)) {
     deny('gh pr merge --admin обходит защиту ветки. Мерж — только после зелёного CI и ревью безопасности.');
   }
+  // 2e. Мерж PR через API мимо `gh pr merge` (УГ-16): REST .../pulls/<n>/merge с методом не GET/HEAD или с телом
+  //     (gh api -f/-F/--input — неявный POST; curl -d; Invoke-RestMethod -Body), любой порядок флагов; GraphQL mergePullRequest.
+  //     Чтение (gh api .../pulls/<n>/merge без метода — «смержен ли») разрешено.
+  // ponytail: путь, собранный из переменной (gh api -X PUT "$url"), и запрос из файла (-F query=@q.graphql) не видны.
+  const MERGE_PATH = /pulls\/[^\s/'"]+\/merge(?![\w-])/i;
+  const WRITE_METHOD =
+    /(?:^|\s)(?:-X[\s=]*|(?:--request|--method|-Me\w*)(?:\s+|[=:]))['"]?(?!(?:get|head)\b)[^\s'"]|(?:^|\s)(?:-[fd]|--(?:field|raw-field|input|data[\w-]*)|-Body)(?=[\s=\w]|$)/i;
+  if (cmd.split('\n').some((l) => (MERGE_PATH.test(l) && WRITE_METHOD.test(l)) || (/\bgraphql\b/i.test(l) && /\bmergePullRequest\b/i.test(l)))) {
+    deny('Мерж PR через API (gh api/curl/Invoke-RestMethod …/pulls/<n>/merge, GraphQL mergePullRequest) запрещён. ' +
+      'Мерж — владелец после зелёного CI и ревью безопасности.');
+  }
 }
 
 process.exit(0);
