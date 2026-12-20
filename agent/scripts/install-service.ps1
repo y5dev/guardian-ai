@@ -21,7 +21,7 @@ $logDir = Join-Path $env:ProgramData 'GuardianAI\logs'
 $dataDir = Split-Path $logDir
 function Assert-Trusted([string]$p) {
     $item = Get-Item -LiteralPath $p -Force
-    $owner = (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $owner = $item.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value  # без Get-Acl: модуль может не загрузиться
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
         throw "$p создан не администратором или является ссылкой."
     }
