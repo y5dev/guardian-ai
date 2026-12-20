@@ -45,11 +45,14 @@ lock-файлов и GitHub Actions.
 3. **В `main` не пушить.** Только ветка + PR в основную ветку разработки: `develop`, если она есть, иначе `main`.
    Без `--force` (только `--force-with-lease` своей ветки), без `gh pr merge --admin`. Токен агентов — токен владельца
    (админ репо), поэтому **запись через `gh api` — только allowlist**: `POST` в `issues/<n>/comments`,
-   `issues/<n>/sub_issues`, `issues/<n>/dependencies/blocked_by` и метки `issues/<n>/labels`; всё остальное (мерж,
+   `issues/<n>/sub_issues`, `issues/<n>/dependencies/blocked_by`, `issues/<n>/labels` (добавить метку) и `DELETE`
+   одной метки `issues/<n>/labels/<имя>`; всё остальное (замена или снятие всех меток, мерж,
    защита веток, rulesets, deploy-keys, collaborators, `PATCH` репо, actions, hooks, секреты, `/git/`, `/contents`) —
-   нет. Чтение через `gh api` — любое; аргументы — литералами, без переменных и подстановок. `gh repo edit/delete/
-   rename/archive/sync/set-default`, `gh repo deploy-key`, `gh secret`/`gh variable set|delete`, `gh alias set` —
-   запрещены. GraphQL — только запросы на чтение; поля Project — `gh project item-edit`. Всё это блокирует хук.
+   нет. Чтение через `gh api` — любое; аргументы — литералами, без переменных и подстановок. Запрещены подкоманды,
+   меняющие репо или аккаунт владельца: `gh repo edit/delete/rename/archive/sync/set-default`, `gh repo deploy-key`,
+   `gh secret`/`gh variable set|delete`, `gh alias set`, `gh ssh-key`/`gh gpg-key add|delete`,
+   `gh auth token|refresh|login|logout|setup-git` и `gh auth status --show-token`, `gh extension install|exec|upgrade|
+   remove`, `gh release create|upload|edit|delete`, `gh workflow run|enable`. GraphQL — только запросы на чтение; поля Project — `gh project item-edit`. Всё это блокирует хук.
 4. **Один issue — одна ветка — один PR.** Скоуп issue не расширять; найденное «по пути» — новым issue через PM.
 5. **Тест до кода** для логики. Удалять или ослаблять тесты и записи `feature_list.json` ради зелёного — запрещено.
 6. **Продуктовые инварианты** (подробно — `tasks/GOAL.md`): дополняем встроенную защиту Windows, не заменяем и не

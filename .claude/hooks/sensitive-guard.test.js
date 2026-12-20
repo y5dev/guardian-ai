@@ -548,10 +548,29 @@ for (const tool of ['Bash', 'PowerShell']) {
     'gh extension exec x',
     'gh extension upgrade --all',
     'gh extension remove x',
+    'gh release create v1.0.0 app.msi',
+    'gh release upload v1.0.0 app.msi --clobber',
+    'gh release edit v1.0.0 --draft=false',
+    'gh release delete v1.0.0 --yes',
+    'gh workflow run ci.yml --ref develop',
+    'gh workflow enable ci.yml',
+    'gh api -X PUT repos/y5dev/guardian-ai/issues/5/labels -f labels[]=x',
+    'gh api -X DELETE repos/y5dev/guardian-ai/issues/5/labels',
+    'gh api -X POST repos/y5dev/guardian-ai/issues/5/labels/P0',
+    'gh secret --repo y5dev/guardian-ai set TOKEN --body x',
+    'gh secret -R y5dev/guardian-ai delete TOKEN',
+    'gh repo --verbose edit --visibility public',
+    'gh auth --hostname github.com token',
+    'gh ext install owner/gh-x',
+    'gh extensions exec x',
+    'gh auth status -t',
+    'gh auth status --show-token',
+    'gh auth status --hostname github.com -t',
+    'echo "$(gh api -X DELETE repos/y5dev/guardian-ai/rulesets/1)"',
   ]) {
     test(`blocks gh account command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), 'deny'));
   }
-  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list']) {
+  for (const command of ['gh auth status', 'gh extension list', 'gh ssh-key list', 'gh release list', 'gh release view v1.0.0', 'gh workflow list', 'gh workflow view ci.yml', 'gh auth status --hostname github.com', 'gh ext list', 'gh secret list --repo y5dev/guardian-ai']) {
     test(`allows gh read command: ${tool} ${command}`, () => assert.strictEqual(verdict(tool, { command }), null));
   }
 }
