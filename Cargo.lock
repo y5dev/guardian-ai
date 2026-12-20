@@ -168,6 +168,7 @@ dependencies = [
  "guardian-agent",
  "guardian-rules-engine",
  "guardian-shared-types",
+ "windows-sys",
 ]
 
 [[package]]
