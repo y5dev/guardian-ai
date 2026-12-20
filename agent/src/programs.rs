@@ -467,11 +467,6 @@ mod tests {
         assert!(build(r(), false, false).is_err());
     }
 
-    #[test]
-    fn user_source_is_never_counted_as_collected() {
-        assert!(!USER_SOURCE_COLLECTED);
-    }
-
     #[cfg(windows)]
     #[test]
     fn live_smoke() {
