@@ -76,6 +76,7 @@ fn install_start_stop_uninstall() {
         "{fail}"
     );
     let sd = sc(&["sdshow", NAME]);
+    let sd = sd.split("S:").next().unwrap().to_string(); // только DACL, без SACL аудита
     assert!(sd.contains("(A;;CCLCSWLOCRRC;;;IU)"), "{sd}");
     assert!(
         !sd.contains(";;;WD)") && !sd.contains(";;;AU)") && !sd.contains(";;;BU)"),

@@ -40,17 +40,19 @@ if ($LASTEXITCODE -ne 0) { throw 'sc failure' }
 if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
 
 # Каталог журналов: пишет только сама служба (её service SID), читают SYSTEM и администраторы. Если каталог уже
-# существует (мог быть создан заранее обычным пользователем) — отказ при reparse point, иначе владелец и ACL
-# сбрасываются рекурсивно.
+# есть, он должен быть не reparse point и принадлежать SYSTEM/администраторам (иначе его могли создать заранее
+# обычным пользователем) — иначе отказ, удалить вручную. Рекурсивных операций над чужим деревом нет.
 $dataDir = Split-Path $logDir
 if (Test-Path -LiteralPath $dataDir) {
-    if ((Get-Item -LiteralPath $dataDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$dataDir — reparse point, отказ." }
-    & icacls.exe $dataDir /setowner '*S-1-5-32-544' /T /C | Out-Null
+    $item = Get-Item -LiteralPath $dataDir -Force
+    $owner = (Get-Acl -LiteralPath $dataDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
+        throw "$dataDir создан не администратором или является ссылкой; удалите его вручную и повторите."
+    }
 }
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 & icacls.exe $dataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "NT SERVICE\${name}:(OI)(CI)M" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'icacls: каталог журналов' }
-& icacls.exe $dataDir /reset /T /C | Out-Null
 
 if ($Start) { Start-Service -Name $name }
 Write-Host "Служба $name установлена."

@@ -18,6 +18,8 @@ Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'GuardianAI') -Recurse -Fo
 if ($PurgeLogs) {
     $d = Join-Path $env:ProgramData 'GuardianAI'
     $l = Join-Path $d 'logs'
+    $top = Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+    if ($top -and ($top.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$d — ссылка, очистка отменена." }
     foreach ($dir in $l, $d) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
