@@ -10,7 +10,9 @@
 //! с неизвестным действием не разбирается. Движок действие не выполняет.
 #![forbid(unsafe_code)]
 
-use guardian_shared_types::{ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity};
+use guardian_shared_types::{
+    ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity, SubjectLabel,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -47,6 +49,13 @@ pub struct When {
     /// (программы, процессы, автозапуск) — иначе программа с именем `check_failed` или `defender_passive`
     /// подменит смысл находки.
     pub subject_name: Option<String>,
+    /// Правило не срабатывает, если имя объекта — одна из этих меток (константы своих сборщиков): так общее правило
+    /// по серьёзности не перехватывает событие, у которого есть своё отдельное правило.
+    ///
+    /// Запрет (проверяет `Engine::from_json`): только вместе с `component`, чьи имена объектов — наши метки
+    /// (разрешающий список `subject_is_our_label`: defender, firewall, smartscreen, windows_update; всё остальное, включая новые компоненты, запрещено, пока не добавлено осознанно), и только со значениями из `SubjectLabel`. Иначе программа или
+    /// процесс с именем, равным метке, вышла бы из-под правила.
+    pub not_subject_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +88,19 @@ impl fmt::Display for RuleError {
     }
 }
 impl std::error::Error for RuleError {}
+
+/// Разрешающий список: у каких компонентов `subject.name` — только наши метки (`SUBJECT_*`). `not_subject_names`
+/// допустим лишь для них. `match` без `_`: новый компонент (например, сетевые соединения) не скомпилируется, пока
+/// для него не принято осознанное решение; по умолчанию недоверенное имя выходит из-под отрицательного условия.
+fn subject_is_our_label(c: Component) -> bool {
+    match c {
+        Component::Defender
+        | Component::Firewall
+        | Component::Smartscreen
+        | Component::WindowsUpdate => true,
+        Component::Autostart | Component::Program | Component::Process => false,
+    }
+}
 
 fn bad<T>(m: impl Into<String>) -> Result<T, RuleError> {
     Err(RuleError(m.into()))
@@ -124,6 +146,16 @@ impl Engine {
                     return bad(format!("правило {}: пустой или небезопасный текст", r.id));
                 }
             }
+            if let Some(names) = &r.when.not_subject_names {
+                let own = r.when.component.is_some_and(subject_is_our_label);
+                let labels = names.iter().all(|n| {
+                    serde_json::from_value::<SubjectLabel>(serde_json::Value::String(n.clone()))
+                        .is_ok()
+                });
+                if !own || !labels {
+                    return bad(format!("правило {}: not_subject_names недопустимо", r.id));
+                }
+            }
         }
         Ok(Self { rules })
     }
@@ -137,6 +169,9 @@ impl Engine {
             && w.subject_name
                 .as_deref()
                 .is_none_or(|n| e.subject().is_some_and(|s| s.name() == n))
+            && w.not_subject_names
+                .as_ref()
+                .is_none_or(|l| !e.subject().is_some_and(|s| l.iter().any(|n| n == s.name())))
             && match w.subject {
                 SubjectCond::Any => true,
                 SubjectCond::NoPath => e.subject().is_some_and(|s| s.path().is_none()),
@@ -393,11 +428,60 @@ mod tests {
     }
 
     #[test]
+    fn not_subject_names_allowlist_covers_every_component() {
+        use Component::*;
+        for c in [
+            Defender,
+            Firewall,
+            Smartscreen,
+            WindowsUpdate,
+            Autostart,
+            Program,
+            Process,
+        ] {
+            // Исчерпывающий match: новый вариант enum не скомпилируется без решения.
+            let allowed = match c {
+                Defender | Firewall | Smartscreen | WindowsUpdate => true,
+                Autostart | Program | Process => false,
+            };
+            let name = serde_json::to_string(&c).unwrap();
+            let j = format!(
+                r#"[{{"id":"X-1","title":"t","severity":"low","reason":"r","when":{{"kind":"protection_state_changed","component":{name},"not_subject_names":["fw_public_inactive"]}}}}]"#
+            );
+            assert_eq!(Engine::from_json(&j).is_ok(), allowed, "{name}");
+        }
+    }
+
+    #[test]
+    fn not_subject_names_only_for_own_components_and_known_labels() {
+        let rule = |comp: &str, names: &str| {
+            format!(
+                r#"[{{"id":"X-1","title":"t","severity":"low","reason":"r","when":{{"kind":"protection_state_changed","component":{comp},"not_subject_names":{names}}}}}]"#
+            )
+        };
+        assert!(Engine::from_json(&rule(r#""firewall""#, r#"["fw_public_inactive"]"#)).is_ok());
+        for j in [
+            rule(r#""program""#, r#"["fw_public_inactive"]"#),
+            rule(r#""autostart""#, r#"["fw_public_inactive"]"#),
+            rule(r#""process""#, r#"["fw_public_inactive"]"#),
+            rule("null", r#"["fw_public_inactive"]"#),
+            rule(r#""firewall""#, r#"["fw_public_inactve"]"#),
+        ] {
+            assert!(Engine::from_json(&j).is_err(), "{j}");
+        }
+        // Без поля component ключ тоже отклоняется.
+        let j = r#"[{"id":"X-1","title":"t","severity":"low","reason":"r","when":{"kind":"protection_state_changed","not_subject_names":["check_failed"]}}]"#;
+        assert!(Engine::from_json(j).is_err());
+    }
+
+    #[test]
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-            SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
-            SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_UPDATES_ACCESS_DISABLED,
+            SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_OS_UNSUPPORTED,
+            SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+            SUBJECT_THIRD_PARTY_AV_UNVERIFIED, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+            SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED, SUBJECT_UPDATES_ACCESS_DISABLED,
             SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
             SUBJECT_UPDATE_SERVICE_DISABLED,
         };
@@ -414,12 +498,19 @@ mod tests {
             SUBJECT_DEFENDER_TAMPER_OFF,
             SUBJECT_THIRD_PARTY_AV_ACTIVE,
             SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+            SUBJECT_FW_PROFILE_INACTIVE,
+            SUBJECT_FW_PUBLIC_INACTIVE,
+            SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+            SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
         ];
         let mut used = HashSet::new();
         for r in &Engine::builtin().rules {
             if let Some(n) = &r.when.subject_name {
                 assert!(known.contains(&n.as_str()), "{}: {n}", r.id);
                 used.insert(n.clone());
+            }
+            for n in r.when.not_subject_names.iter().flatten() {
+                assert!(known.contains(&n.as_str()), "{}: not {n}", r.id);
             }
         }
         assert_eq!(used.len(), known.len(), "константа без правила");

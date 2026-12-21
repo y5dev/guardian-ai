@@ -54,7 +54,11 @@ fn status_text(r: &ScanReport, c: Component) -> &'static str {
             "проверено"
         }
     } else if r.incomplete_components().contains(&c) {
-        "проверено не полностью"
+        if LIST_ONLY.contains(&c) {
+            "список получен не полностью"
+        } else {
+            "проверено не полностью"
+        }
     } else {
         "не проверено"
     }
@@ -557,6 +561,26 @@ mod tests {
 
     fn all() -> Vec<Component> {
         SHOWN.iter().map(|(c, _)| *c).collect()
+    }
+
+    #[test]
+    fn incomplete_list_only_says_list_not_check() {
+        let i = ReportInput {
+            report_id: uuid_v4(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: vec![],
+            checked: vec![Component::Defender],
+            incomplete: vec![Component::Process, Component::Defender],
+        };
+        let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
+        assert_eq!(
+            status_text(&r, Component::Process),
+            "список получен не полностью"
+        );
+        assert_eq!(
+            status_text(&r, Component::Defender),
+            "проверено не полностью"
+        );
     }
 
     #[test]
