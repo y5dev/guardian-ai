@@ -198,7 +198,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
                 let now = clock::now();
                 let published =
                     scan::firewall_part(&fw, wsc.third_party(Kind::Firewall), &now, scan::new_id)
-                        .and_then(|p| live.publish_firewall(at, p, &now, scan::new_id));
+                        .and_then(|p| live.publish_firewall(at, p, scan::new_id));
                 watch_log.line(match published {
                     Ok(Some(_)) => "netwatch: firewall rechecked, report updated",
                     Ok(None) => "netwatch: firewall rechecked, kept for the next report",

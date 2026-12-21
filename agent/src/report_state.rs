@@ -29,6 +29,9 @@ struct Inner {
     /// Вклад брандмауэра и метка его сбора: побеждает более свежая.
     firewall: Option<(u64, ReportPart)>,
     report: Option<Arc<ScanReport>>,
+    /// Время последней полной проверки: перепроверка брандмауэра обновляет только его вклад, остальное в отчёте
+    /// остаётся от этой проверки — `generated_at` не должен выдавать его за свежее.
+    scanned_at: String,
 }
 
 pub struct LiveReport {
@@ -110,18 +113,19 @@ impl LiveReport {
             new_id(),
         )?);
         g.other = Some(parts.other);
+        g.scanned_at = now.to_owned();
         g.firewall = firewall;
         g.report = Some(report.clone());
         Ok(report)
     }
 
-    /// Перепроверенный брандмауэр заменяет устаревшую оценку, если его метка не старше текущей. Возвращает новый
+    /// Перепроверенный брандмауэр заменяет устаревшую оценку, если его метка не старше текущей; `generated_at` нового
+    /// отчёта остаётся временем полной проверки. Возвращает новый
     /// отчёт; `None` — вклад старее имеющегося (отброшен) или полной проверки ещё не было (запомнен до неё).
     pub fn publish_firewall(
         &self,
         at: u64,
         part: ReportPart,
-        now: &str,
         new_id: impl FnOnce() -> String,
     ) -> Result<Option<Arc<ScanReport>>, Error> {
         let mut g = self.lock();
@@ -129,7 +133,12 @@ impl LiveReport {
             return Ok(None);
         }
         let report = match &g.other {
-            Some(other) => Some(Arc::new(assemble(other, Some(&part), now, new_id())?)),
+            Some(other) => Some(Arc::new(assemble(
+                other,
+                Some(&part),
+                &g.scanned_at,
+                new_id(),
+            )?)),
             None => None,
         };
         g.firewall = Some((at, part));
@@ -182,7 +191,7 @@ mod tests {
     #[test]
     fn no_report_before_first_full_scan_even_after_firewall_recheck() {
         let s = LiveReport::new();
-        assert_eq!(s.publish_firewall(5, fw_ok(), NOW, id).unwrap(), None);
+        assert_eq!(s.publish_firewall(5, fw_ok(), id).unwrap(), None);
         assert!(s.latest().is_none());
         // Запомненный вклад войдёт в первый отчёт.
         let r = s.complete(scan(None), NOW, id).unwrap();
@@ -194,7 +203,7 @@ mod tests {
         let s = LiveReport::new();
         let first = s.complete(scan(Some((10, fw_failed()))), NOW, id).unwrap();
         assert!(!firewall_checked(&first));
-        let fresh = s.publish_firewall(20, fw_ok(), NOW, id).unwrap().unwrap();
+        let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
         assert!(firewall_checked(&fresh));
         assert!(firewall_checked(&s.latest().unwrap()));
     }
@@ -204,10 +213,10 @@ mod tests {
         let s = LiveReport::new();
         s.complete(scan(Some((20, fw_ok()))), NOW, id).unwrap();
         // Перепроверка, собранная раньше, пришла позже.
-        assert_eq!(s.publish_firewall(10, fw_failed(), NOW, id).unwrap(), None);
+        assert_eq!(s.publish_firewall(10, fw_failed(), id).unwrap(), None);
         assert!(firewall_checked(&s.latest().unwrap()));
         // И наоборот: проверка со старым брандмауэром не затирает свежую перепроверку.
-        s.publish_firewall(30, fw_failed(), NOW, id).unwrap();
+        s.publish_firewall(30, fw_failed(), id).unwrap();
         assert!(!firewall_checked(&s.latest().unwrap()));
         let r = s.complete(scan(Some((25, fw_ok()))), NOW, id).unwrap();
         assert!(
@@ -231,7 +240,7 @@ mod tests {
             let (b, gb) = (s.clone(), gate.clone());
             let recheck = thread::spawn(move || {
                 gb.wait();
-                b.publish_firewall(20, fw_failed(), NOW, id).unwrap();
+                b.publish_firewall(20, fw_failed(), id).unwrap();
             });
             scan_thread.join().unwrap();
             recheck.join().unwrap();

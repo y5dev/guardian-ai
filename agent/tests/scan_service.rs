@@ -221,9 +221,7 @@ fn firewall_recheck_updates_the_report_served_over_ipc() {
     )
     .unwrap();
     s.live()
-        .publish_firewall(at, failed, NOW, || {
-            "00000000-0000-4000-8000-0000000000bb".into()
-        })
+        .publish_firewall(at, failed, || "00000000-0000-4000-8000-0000000000bb".into())
         .unwrap()
         .expect("отчёт перестроен");
     let r = s.latest_report().report.unwrap();

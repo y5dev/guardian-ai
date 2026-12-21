@@ -20,6 +20,10 @@ use std::time::{Duration, SystemTime};
 /// Срок хранения истории снимков (решение владельца).
 pub const RETENTION_DAYS: u64 = 90;
 
+/// Потолок числа файлов: проверку по запросу может запускать любой локальный пользователь (раз в минуту), за 90 дней
+/// это тысячи файлов. Сверх потолка удаляются самые старые (T-0022).
+pub const MAX_REPORTS: usize = 500;
+
 pub struct ReportStore {
     dir: PathBuf,
 }
@@ -91,22 +95,29 @@ impl ReportStore {
         }
     }
 
-    /// Удаляет отчёты старше [`RETENTION_DAYS`] (по времени изменения). Возвращает число удалённых.
+    /// Удаляет отчёты старше [`RETENTION_DAYS`] (по времени изменения), затем самые старые сверх [`MAX_REPORTS`].
+    /// Возвращает число удалённых.
     pub fn prune(&self, now: SystemTime) -> io::Result<usize> {
         self.check_dir()?;
         let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
         let mut n = 0;
+        let mut kept = Vec::new();
         for e in fs::read_dir(&self.dir)? {
             let e = e?;
-            let old = e.file_name().to_str().is_some_and(is_ours)
-                && e.file_type()?.is_file() // ссылки (symlink/junction) не следуем и не удаляем
-                && e.metadata()?
-                    .modified()?
-                    .checked_add(limit)
-                    .is_some_and(|t| t < now);
-            if old && fs::remove_file(e.path()).is_ok() {
-                n += 1;
+            if !e.file_name().to_str().is_some_and(is_ours) || !e.file_type()?.is_file() {
+                continue; // чужое и ссылки (symlink/junction) не следуем и не удаляем
             }
+            let at = e.metadata()?.modified()?;
+            if at.checked_add(limit).is_some_and(|t| t < now) {
+                n += usize::from(fs::remove_file(e.path()).is_ok());
+            } else {
+                kept.push((at, e.path()));
+            }
+        }
+        kept.sort();
+        let extra = kept.len().saturating_sub(MAX_REPORTS);
+        for (_, path) in kept.into_iter().take(extra) {
+            n += usize::from(fs::remove_file(path).is_ok());
         }
         Ok(n)
     }
@@ -236,6 +247,26 @@ mod tests {
             .unwrap();
         assert_eq!(s.prune(now).unwrap(), 1);
         assert!(!old.exists() && new.exists() && other.exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_at_most_max_reports_dropping_the_oldest() {
+        let d = tmp("prune-cap");
+        let s = ReportStore::new(&d);
+        let now = SystemTime::now();
+        let name = |i: usize| d.join(format!("report-{i:08x}-1111-4111-8111-111111111111.json"));
+        for i in 0..MAX_REPORTS + 3 {
+            fs::write(name(i), "x").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(name(i))
+                .unwrap()
+                .set_modified(now - Duration::from_secs((MAX_REPORTS as u64 + 3 - i as u64) * 60))
+                .unwrap();
+        }
+        assert_eq!(s.prune(now).unwrap(), 3);
+        assert!(!name(0).exists() && !name(2).exists() && name(3).exists());
         fs::remove_dir_all(d).unwrap();
     }
 
