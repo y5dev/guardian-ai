@@ -1,0 +1,222 @@
+[
+  {
+    "id": "DEF-001",
+    "title": "Защита Defender выключена",
+    "severity": "high",
+    "reason": "Защита Defender в реальном времени не работает: она выключена, либо Defender пассивен или отсутствует, а другой антивирус не подтверждён как включённый и актуальный. Вредоносные программы могут не блокироваться.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["high", "critical"] },
+    "action": "enable_defender_realtime"
+  },
+  {
+    "id": "DEF-002",
+    "title": "Defender не основной антивирус",
+    "severity": "medium",
+    "reason": "Defender работает в пассивном режиме, а проверить другой антивирус не удалось: на серверной Windows нет Центра безопасности. Это не норма, пока не подтверждено, что другой антивирус включён и актуален.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_passive" }
+  },
+  {
+    "id": "DEF-004",
+    "title": "Defender не найден",
+    "severity": "medium",
+    "reason": "Defender не установлен или заменён, а проверить другой антивирус не удалось: на серверной Windows нет Центра безопасности. Пока не подтверждено, что другой антивирус включён и актуален, компьютер считается недостаточно защищённым.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_absent" }
+  },
+  {
+    "id": "DEF-005",
+    "title": "Защита от подделки Defender выключена",
+    "severity": "medium",
+    "reason": "У Defender выключена защита от подделки: программа с правами администратора может незаметно отключить антивирус или ослабить его настройки.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["medium"], "subject_name": "defender_tamper_off" }
+  },
+  {
+    "id": "DEF-006",
+    "title": "Основной антивирус — сторонний",
+    "severity": "info",
+    "reason": "Defender уступил роль основного антивируса другой программе. Центр безопасности Windows сообщает, что она включена и её базы актуальны, её служба запущена из папки Program Files и работает как защищённый процесс антивируса. Регистрацию в Центре безопасности можно подделать, поэтому без этих подтверждений такой антивирус не засчитывается.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["info"], "subject_name": "third_party_av_active" }
+  },
+  {
+    "id": "DEF-007",
+    "title": "Не удалось подтвердить защищённый процесс антивируса",
+    "severity": "low",
+    "reason": "Основной антивирус — другая программа: Центр безопасности Windows сообщает, что она включена и её базы актуальны, а её служба запущена из папки Program Files. Подтвердить, что служба работает как защищённый процесс антивируса, не удалось. Так бывает и у обычных антивирусов, поэтому это не тревога, но и не полная проверка.",
+    "when": { "kind": "protection_state_changed", "component": "defender", "event_severity": ["low"], "subject_name": "third_party_av_unverified" }
+  },
+  {
+    "id": "DEF-003",
+    "title": "Сигнатуры Defender устарели",
+    "severity": "medium",
+    "reason": "Базы сигнатур давно не обновлялись, новые угрозы могут не распознаваться.",
+    "when": { "kind": "update_missing", "component": "defender" },
+    "action": "update_defender_signatures"
+  },
+  {
+    "id": "FW-001",
+    "title": "Брандмауэр выключен",
+    "severity": "high",
+    "reason": "Брандмауэр Windows выключен: входящие подключения не фильтруются.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["high", "critical"] },
+    "action": "enable_firewall"
+  },
+  {
+    "id": "FW-002",
+    "title": "Брандмауэр защищает не полностью",
+    "severity": "medium",
+    "reason": "Частный или доменный профиль брандмауэра выключен, либо любой из профилей, включая публичный, разрешает входящие подключения по умолчанию. Этот профиль сейчас используется, или определить это не удалось.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"], "not_subject_names": ["fw_public_inactive"] }
+  },
+  {
+    "id": "FW-003",
+    "title": "Сеть защищает сторонний брандмауэр",
+    "severity": "info",
+    "reason": "Брандмауэр Windows выключен, вместо него работает другой брандмауэр. Центр безопасности Windows сообщает, что он включён, его служба запущена из папки Program Files и работает как защищённый процесс. Без этих подтверждений выключенный брандмауэр Windows считается проблемой.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["info"], "subject_name": "third_party_firewall_active" }
+  },
+  {
+    "id": "FW-004",
+    "title": "Брандмауэр ослаблен в неактивной сети",
+    "severity": "low",
+    "reason": "В частном или доменном профиле брандмауэра, который сейчас не используется (нет подключения к такой сети), защита выключена или разрешает входящие подключения. Риск появится при подключении к сети этого типа.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["low"], "subject_name": "fw_profile_inactive" }
+  },
+  {
+    "id": "FW-005",
+    "title": "Публичный профиль брандмауэра ослаблен",
+    "severity": "medium",
+    "reason": "Публичный профиль брандмауэра выключен или разрешает входящие подключения по умолчанию. Сейчас он не используется, но включается сам при подключении к чужой сети (кафе, гостиница, аэропорт), и тогда компьютер в ней не защищён от входящих подключений.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"], "subject_name": "fw_public_inactive" }
+  },
+  {
+    "id": "FW-006",
+    "title": "Не удалось подтвердить защищённый процесс брандмауэра",
+    "severity": "low",
+    "reason": "Брандмауэр Windows выключен, вместо него работает другой брандмауэр: Центр безопасности Windows сообщает, что он включён, а его служба запущена из папки Program Files. Подтвердить, что служба работает как защищённый процесс, не удалось. Так бывает и у обычных брандмауэров, поэтому это не тревога, но и не полная проверка.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["low"], "subject_name": "third_party_firewall_unverified" }
+  },
+  {
+    "id": "CHK-001",
+    "title": "Не удалось проверить Defender",
+    "severity": "medium",
+    "reason": "Состояние Defender прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "check_failed", "component": "defender" }
+  },
+  {
+    "id": "CHK-002",
+    "title": "Не удалось проверить брандмауэр",
+    "severity": "medium",
+    "reason": "Состояние брандмауэра прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "check_failed", "component": "firewall" }
+  },
+  {
+    "id": "WU-001",
+    "title": "Автоматические обновления Windows выключены",
+    "severity": "high",
+    "reason": "Службы или политики Windows сообщают, что автоматическое обновление выключено: исправления безопасности не будут устанавливаться сами. Возможно, настройку задал администратор организации.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "updates_disabled" }
+  },
+  {
+    "id": "WU-002",
+    "title": "Обновления Windows давно не устанавливались",
+    "severity": "medium",
+    "reason": "Последняя установка обновлений была давно. Пропущенные исправления безопасности оставляют известные уязвимости открытыми.",
+    "when": { "kind": "update_missing", "component": "windows_update" }
+  },
+  {
+    "id": "WU-003",
+    "title": "Windows ждёт перезагрузки",
+    "severity": "low",
+    "reason": "Обновления установлены не до конца: пока компьютер не перезагружен, часть исправлений не действует.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "reboot_pending" }
+  },
+  {
+    "id": "WU-004",
+    "title": "Версия Windows больше не поддерживается",
+    "severity": "high",
+    "reason": "Для этой версии Windows закончилась обычная поддержка: новые исправления безопасности не выходят. Если вы подключены к программе расширенных обновлений (ESU), предупреждение может быть избыточным: Guardian это не определяет. Защитить компьютер полностью помогает переход на поддерживаемую версию.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "os_unsupported" }
+  },
+  {
+    "id": "WU-005",
+    "title": "Обновления Windows идут со своего сервера",
+    "severity": "medium",
+    "reason": "Windows настроена получать обновления не от Microsoft, а с заданного сервера. В организациях это обычное дело, но этим приёмом пользуется и вредоносное ПО, чтобы подменить или остановить обновления. Если компьютер личный и вы этого не настраивали, это стоит проверить. Адрес сервера Guardian не читает и не передаёт.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_redirected" }
+  },
+  {
+    "id": "WU-006",
+    "title": "Доступ к функциям Windows Update закрыт политикой",
+    "severity": "medium",
+    "reason": "Политика запрещает пользователю открывать и использовать Windows Update: вручную проверить и установить обновления нельзя. В организациях это бывает штатно, на личном компьютере — нет.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_access_disabled" }
+  },
+  {
+    "id": "WU-007",
+    "title": "Служба обновления Windows отключена",
+    "severity": "high",
+    "reason": "Одна из служб, которые устанавливают и поддерживают обновления Windows (Update Orchestrator или Windows Update Medic), отключена. Без неё обновления не устанавливаются или не восстанавливаются после сбоев.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "update_service_disabled" }
+  },
+  {
+    "id": "WU-008",
+    "title": "Обновления Windows приостановлены",
+    "severity": "low",
+    "reason": "Установка обновлений временно приостановлена, пауза ещё действует. Пока она не закончится, новые исправления безопасности не ставятся.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "updates_paused" }
+  },
+  {
+    "id": "CHK-004",
+    "title": "Не удалось проверить Windows Update",
+    "severity": "medium",
+    "reason": "Состояние обновлений Windows или срок поддержки версии определить не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "check_failed", "component": "windows_update" }
+  },
+  {
+    "id": "PRG-001",
+    "title": "Программа без пути",
+    "severity": "low",
+    "reason": "У установленной программы не удалось определить путь. Это нестандартно: так выглядят и скрытые, и необычно установленные программы. Само по себе не доказывает угрозу.",
+    "when": { "kind": "program_installed", "subject": "no_path" }
+  },
+  {
+    "id": "AUT-001",
+    "title": "Автозапуск без пути",
+    "severity": "low",
+    "reason": "У элемента автозапуска не удалось определить путь. Это нестандартно и может скрывать происхождение программы. Само по себе не доказывает угрозу.",
+    "when": { "kind": "autostart_added", "subject": "no_path" }
+  },
+  {
+    "id": "AUT-002",
+    "title": "Новая запись в автозапуске",
+    "severity": "info",
+    "reason": "С прошлой проверки в автозапуске появилась новая запись (раздел Run/RunOnce, папка «Автозагрузка» или задача планировщика). Это обычно происходит при установке программ и само по себе не признак угрозы; стоит убедиться, что вы узнаёте эту программу.",
+    "when": { "kind": "autostart_added", "component": "autostart" }
+  },
+  {
+    "id": "CHK-003",
+    "title": "Не удалось проверить автозапуск",
+    "severity": "medium",
+    "reason": "Один из источников автозапуска (реестр, папка «Автозагрузка» или планировщик заданий) прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена полностью.",
+    "when": { "kind": "check_failed", "component": "autostart" }
+  },
+  {
+    "id": "NET-001",
+    "title": "Программа ждёт подключений из сети",
+    "severity": "low",
+    "reason": "Программа не из папок Program Files и Windows принимает входящие подключения из сети (на всех сетевых интерфейсах или на конкретном адресе, но не только на этом компьютере), то есть доступна другим устройствам сети. Так работают и безобидные программы (игры, раздача файлов, средства разработки), и вредоносные. Это повод обратить внимание: если вы не узнаёте программу, стоит проверить её происхождение. Само по себе не доказывает заражение.",
+    "when": { "kind": "unusual_connection", "component": "network", "subject_name": "listens_all_interfaces" }
+  },
+  {
+    "id": "NET-002",
+    "title": "Программа без подтверждённой подписи вышла в интернет по необычному порту",
+    "severity": "medium",
+    "reason": "Программа без действительной цифровой подписи (или подпись которой проверить не удалось) держит соединение с публичным адресом по порту, который обычно не используют сайты и почта. Так ведут себя и редкие самописные программы, и вредоносные. Это повод обратить внимание, а не доказательство заражения. Адрес Guardian не сохраняет и не передаёт.",
+    "when": { "kind": "unusual_connection", "component": "network", "subject_name": "unsigned_unusual_outbound" }
+  },
+  {
+    "id": "NET-003",
+    "title": "Не удалось проверить сетевые соединения",
+    "severity": "low",
+    "reason": "Список сетевых соединений прочитать не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "check_failed", "component": "network" }
+  }
+]

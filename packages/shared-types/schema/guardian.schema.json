@@ -2,21 +2,22 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://guardian-ai.invalid/schema/guardian.schema.json",
   "title": "Guardian shared contracts",
-  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, ScanReport, ModelAdvice. Любое поле вне схемы — ошибка.",
+  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, ScanReport, ModelAdvice; IPC десктоп ↔ служба: IpcHello, IpcRequest, IpcResponse. Любое поле вне схемы — ошибка.",
   "$defs": {
     "SchemaVersion": {
-      "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение.",
+      "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed.",
       "type": "string",
-      "enum": ["1.0"]
+      "enum": ["2.0"]
     },
     "EventKind": {
+      "description": "check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. unusual_connection — сетевое соединение процесса с необычным признаком (T-0026): повод обратить внимание, а не доказательство заражения; адреса в событие не входят.",
       "type": "string",
-      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected"]
+      "enum": ["protection_state_changed", "update_missing", "autostart_added", "program_installed", "threat_detected", "check_failed", "unusual_connection"]
     },
     "Component": {
       "description": "Встроенный компонент защиты Windows, к которому относится событие.",
       "type": "string",
-      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program"]
+      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "process", "network"]
     },
     "Severity": {
       "type": "string",
@@ -46,8 +47,9 @@
       "pattern": "^(?![\\s\\S]*[\\p{Cc}\\p{Cf}\\p{Co}\\p{Zl}\\p{Zp}])(?![Ff][Ii][Ll][Ee]:)(?![\\\\/]\\?\\?[\\\\/])(?![\\s\\S]*[\\\\/]{2})(?!(?:[A-Za-z]:)?[\\\\/](?:[Uu][Ss][Ee][Rr][Ss]|[Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Ss] [Aa][Nn][Dd] [Ss][Ee][Tt][Tt][Ii][Nn][Gg][Ss])[\\\\/])"
     },
     "ActionId": {
+      "description": "Закрытый перечень действий, которые можно рекомендовать (только усиление защиты). Единый источник для движка правил, исполнителя исправлений и проверки ModelAdvice: идентификатор вне перечня отклоняется при разборе. Параметры действия берутся только из состояния, наблюдённого службой.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      "enum": ["enable_defender_realtime", "update_defender_signatures", "enable_firewall"]
     },
     "Subject": {
       "description": "Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>).",
@@ -58,6 +60,29 @@
         "name": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 256 },
         "publisher": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 256 },
         "path": { "type": "string", "$ref": "#/$defs/Path", "maxLength": 512 }
+      }
+    },
+    "ProgramSource": {
+      "description": "Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра.",
+      "type": "string",
+      "enum": ["machine", "user"]
+    },
+    "HiddenReason": {
+      "description": "Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений.",
+      "type": "string",
+      "enum": ["system_component", "child_entry", "kb_update", "release_type_update"]
+    },
+    "InstalledProgram": {
+      "description": "Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "source"],
+      "properties": {
+        "name": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 256 },
+        "publisher": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 256 },
+        "source": { "$ref": "#/$defs/ProgramSource" },
+        "hidden": { "$ref": "#/$defs/HiddenReason" },
+        "version": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 64 }
       }
     },
     "SecurityEvent": {
@@ -75,17 +100,46 @@
         "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" }
       }
     },
-    "ScanReport": {
+    "SubjectLabel": {
+      "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
+      "type": "string",
+      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "third_party_av_active", "third_party_firewall_active", "fw_profile_inactive", "fw_public_inactive", "listens_all_interfaces", "unsigned_unusual_outbound", "third_party_av_unverified", "third_party_firewall_unverified"]
+    },
+    "InfectionAssessment": {
+      "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",
+      "type": "string",
+      "enum": ["not_assessed", "indicators_found"]
+    },
+    "ReportFinding": {
+      "description": "Находка движка правил и вычет баллов за неё (Security Score v0). Текста из событий (имена, пути, издатели) здесь нет: только id правила, ссылка на событие и наша метка subject.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events"],
+      "required": ["rule_id", "severity", "points"],
+      "properties": {
+        "rule_id": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 16 },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "component": { "description": "К какому компоненту относится находка (у находок «не проверен» и «неполный результат» события нет, компонент есть).", "$ref": "#/$defs/Component" },
+        "event_id": { "description": "Событие, из-за которого сработало правило; у находки «компонент не проверен» события нет.", "$ref": "#/$defs/Uuid" },
+        "subject_label": { "$ref": "#/$defs/SubjectLabel" },
+        "points": { "description": "Сколько баллов снято за находку.", "type": "integer", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "ScanReport": {
+      "description": "Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events", "checked_components", "incomplete_components", "findings", "infection_assessment"],
       "properties": {
         "schema_version": { "$ref": "#/$defs/SchemaVersion" },
         "report_id": { "$ref": "#/$defs/Uuid" },
         "generated_at": { "$ref": "#/$defs/Timestamp" },
         "score": { "type": "integer", "minimum": 0, "maximum": 100 },
         "status": { "$ref": "#/$defs/ReportStatus" },
-        "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } }
+        "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } },
+        "checked_components": { "description": "Компоненты, проверка которых завершилась. Без отметки «проверен» компонент считается непроверенным, даже если событий по нему нет.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
+        "incomplete_components": { "description": "Компоненты, чей сборщик вернул неполный результат (часть источников не прочитана): «чисто» по ним утверждать нельзя.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
+        "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
+        "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" }
       }
     },
     "ModelAdvice": {
@@ -98,6 +152,66 @@
         "event_id": { "description": "К какому наблюдённому событию относится совет.", "$ref": "#/$defs/Uuid" },
         "explanation": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 2000 },
         "action_id": { "$ref": "#/$defs/ActionId" }
+      }
+        },
+    "IpcCommand": {
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента.",
+      "type": "string",
+      "enum": ["service_status", "latest_report", "rescan"]
+    },
+    "IpcError": {
+      "description": "Отказ службы: только фиксированный код, без входных данных.",
+      "type": "string",
+      "enum": ["bad_request", "bad_token", "stale_snapshot"]
+    },
+    "ServiceState": {
+      "type": "string",
+      "enum": ["running"]
+    },
+    "ReportState": {
+      "description": "Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022).",
+      "type": "string",
+      "enum": ["no_report"]
+    },
+    "IpcToken": {
+      "description": "Одноразовый токен соединения: 128 бит случайных данных, 32 шестнадцатеричных символа в нижнем регистре.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "IpcHello": {
+      "description": "Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "token", "snapshot_id"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "token": { "$ref": "#/$defs/IpcToken" },
+        "snapshot_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    "IpcRequest": {
+      "description": "Команда десктопа. Действительна один раз: только с токеном и снимком из IpcHello этого же соединения.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "token", "snapshot_id", "command"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "token": { "$ref": "#/$defs/IpcToken" },
+        "snapshot_id": { "$ref": "#/$defs/Uuid" },
+        "command": { "$ref": "#/$defs/IpcCommand" }
+      }
+    },
+    "IpcResponse": {
+      "description": "Ответ службы: результат команды (service_state или report_state) либо код отказа (error).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "snapshot_id"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "snapshot_id": { "$ref": "#/$defs/Uuid" },
+        "service_state": { "$ref": "#/$defs/ServiceState" },
+        "report_state": { "$ref": "#/$defs/ReportState" },
+        "error": { "$ref": "#/$defs/IpcError" }
       }
     }
   }

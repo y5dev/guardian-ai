@@ -1,4 +1,4 @@
-//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice).
+//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice) и сообщения IPC десктоп ↔ служба (Ipc*).
 //! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
 //!
 //! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
@@ -6,6 +6,48 @@
 #[rustfmt::skip]
 mod generated;
 pub use generated::*;
+
+// Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики
+// пишут их в события, правила движка (`subject_name`) сверяют по точному совпадению. Сбой проверки — не метка,
+// а kind события `check_failed`.
+/// Defender в пассивном режиме (основной антивирус — сторонний).
+pub const SUBJECT_DEFENDER_PASSIVE: &str = "defender_passive";
+/// Defender не установлен или его WMI-провайдера нет.
+pub const SUBJECT_DEFENDER_ABSENT: &str = "defender_absent";
+/// Автоматические обновления Windows выключены (политикой или отключённой службой).
+pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
+/// Windows ждёт перезагрузки, чтобы завершить установку обновлений.
+pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
+/// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
+pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
+/// Обновления перенаправлены на свой сервер (`UseWUServer = 1` и задан `WUServer`/`WUStatusServer`). Адрес не передаётся.
+pub const SUBJECT_UPDATES_REDIRECTED: &str = "updates_redirected";
+/// Политика `DisableWindowsUpdateAccess` закрывает доступ к функциям Windows Update.
+pub const SUBJECT_UPDATES_ACCESS_DISABLED: &str = "updates_access_disabled";
+/// Служба `UsoSvc` или `WaaSMedicSvc` отключена (тип запуска «Отключена»).
+pub const SUBJECT_UPDATE_SERVICE_DISABLED: &str = "update_service_disabled";
+/// Обновления приостановлены, пауза ещё действует.
+pub const SUBJECT_UPDATES_PAUSED: &str = "updates_paused";
+/// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
+pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
+/// Defender пассивен или отсутствует, основной антивирус — сторонний, и его активность подтверждена (T-0070).
+pub const SUBJECT_THIRD_PARTY_AV_ACTIVE: &str = "third_party_av_active";
+/// Брандмауэр Windows выключен, сеть защищает сторонний брандмауэр с подтверждённой активностью (T-0070).
+pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_active";
+/// Профиль брандмауэра с отклонением, но подтверждённо неактивный (нет подключения в этой сети). Имя профиля не
+/// передаётся; активный или неопределённый профиль несёт своё имя (строгая оценка).
+pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
+/// Публичный профиль брандмауэра выключен или разрешает входящие по умолчанию и сейчас неактивен. Не смягчается до
+/// low: публичный профиль включается сам (кафе, гостиница, аэропорт), без участия пользователя.
+pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
+/// Процесс вне `Program Files` и `Windows` принимает входящие TCP-подключения из сети: на всех интерфейсах или на конкретном адресе, не loopback (T-0026).
+pub const SUBJECT_LISTENS_ALL_INTERFACES: &str = "listens_all_interfaces";
+/// Неподписанный (или с непроверяемой подписью) процесс держит исходящее соединение на публичный адрес и нестандартный порт (T-0026).
+pub const SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND: &str = "unsigned_unusual_outbound";
+/// Как `third_party_av_active`, но движок антивируса не подтверждён как защищённый процесс (PPL antimalware, T-0086).
+pub const SUBJECT_THIRD_PARTY_AV_UNVERIFIED: &str = "third_party_av_unverified";
+/// Как `third_party_firewall_active`, но движок брандмауэра не подтверждён как защищённый процесс (T-0086).
+pub const SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED: &str = "third_party_firewall_unverified";
 
 #[cfg(test)]
 mod tests {
@@ -36,6 +78,10 @@ mod tests {
             "event" => parse_security_event(json).is_ok(),
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
+            "program" => parse_installed_program(json).is_ok(),
+            "hello" => parse_ipc_hello(json).is_ok(),
+            "request" => parse_ipc_request(json).is_ok(),
+            "response" => parse_ipc_response(json).is_ok(),
             other => panic!("неизвестный префикс примера: {other}"),
         }
     }
@@ -56,7 +102,7 @@ mod tests {
 
     #[test]
     fn plain_serde_also_validates() {
-        let j = r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"x; rm -rf /"}"#;
+        let j = r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"x; rm -rf /"}"#;
         assert!(serde_json::from_str::<ModelAdvice>(j).is_err());
     }
 
@@ -68,10 +114,10 @@ mod tests {
     #[test]
     fn error_does_not_quote_input() {
         for j in [
-            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","SECRET-FIELD":1}"#,
+            r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","SECRET-FIELD":1}"#,
             r#"{"schema_version":"SECRET-VALUE","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok"}"#,
-            r#"{"schema_version":"1.0","event_id":"SECRET-VALUE","explanation":"ok"}"#,
-            r#"{"schema_version":"1.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"SECRET; VALUE"}"#,
+            r#"{"schema_version":"2.0","event_id":"SECRET-VALUE","explanation":"ok"}"#,
+            r#"{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","explanation":"ok","action_id":"SECRET; VALUE"}"#,
         ] {
             let msg = parse_model_advice(j).unwrap_err().to_string();
             assert!(!msg.contains("SECRET"), "ошибка цитирует вход: {msg}");

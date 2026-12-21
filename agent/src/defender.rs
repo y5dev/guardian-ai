@@ -4,7 +4,13 @@
 //! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `defender`.
 // data-inventory: DI-001 (docs/DATA_INVENTORY.md)
 
-use guardian_shared_types::{Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity};
+use crate::anonymize::{self, Identity, RawSubject};
+use crate::security_center::{Host, ThirdParty};
+use guardian_shared_types::{
+    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_DEFENDER_ABSENT,
+    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+    SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+};
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
 const STALE_SIGNATURE_DAYS: u32 = 7;
@@ -18,6 +24,8 @@ pub struct RawDefender {
     /// `AMRunningMode`: `Normal`, `Passive`, `SxS Passive mode`, `EDR Block Mode`; в старых версиях — пусто.
     pub running_mode: Option<String>,
     pub signature_age_days: Option<u32>,
+    /// `IsTamperProtected`: защита от подделки (запрет менять настройки Defender в обход его интерфейса).
+    pub tamper_protected: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +44,7 @@ pub struct DefenderStatus {
     pub antivirus_enabled: Option<bool>,
     pub realtime_enabled: Option<bool>,
     pub signature_age_days: Option<u32>,
+    pub tamper_protected: Option<bool>,
 }
 
 /// Чистая классификация сырого ответа; `None` — класс/пространство имён отсутствуют.
@@ -46,6 +55,7 @@ pub fn classify(raw: Option<RawDefender>) -> DefenderStatus {
             antivirus_enabled: None,
             realtime_enabled: None,
             signature_age_days: None,
+            tamper_protected: None,
         };
     };
     let m = r.running_mode.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -64,6 +74,7 @@ pub fn classify(raw: Option<RawDefender>) -> DefenderStatus {
         },
         realtime_enabled: r.realtime_enabled,
         signature_age_days: r.signature_age_days,
+        tamper_protected: r.tamper_protected,
     }
 }
 
@@ -73,39 +84,129 @@ impl DefenderStatus {
     pub fn to_events(
         &self,
         now: &str,
+        new_id: impl FnMut() -> String,
+    ) -> Result<Vec<SecurityEvent>, Error> {
+        self.to_events_with(ThirdParty::Unknown, Host::Client, now, new_id)
+    }
+
+    /// То же с учётом стороннего антивируса из Центра безопасности (`security_center`) и типа Windows (`host`).
+    /// Пассивный или отсутствующий Defender при подтверждённом стороннем антивирусе — отдельное состояние (info,
+    /// subject `third_party_av_active`). Иначе — как выключенная защита (high), в том числе когда Центр безопасности
+    /// не прочитан (`Unknown`): иначе вредонос с правами администратора, запретив службе доступ к Центру, смягчил бы
+    /// оценку. Исключение — серверная Windows без Центра безопасности (`Host::Server` + `Unknown`): там пассивный
+    /// Defender при стороннем антивирусе — норма, оценка medium («не норма, пока не подтверждено»).
+    /// `to_events` — это `Unknown` на клиентской Windows (строже).
+    pub fn to_events_with(
+        &self,
+        av: ThirdParty,
+        host: Host,
+        now: &str,
         mut new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
+        let lenient = host == Host::Server && av == ThirdParty::Unknown;
+        let not_confirmed = if lenient {
+            Severity::Medium
+        } else {
+            Severity::High
+        };
         let mut found = Vec::new();
         match self.mode {
-            Mode::Absent => found.push((EventKind::ProtectionStateChanged, Severity::Medium)),
-            Mode::Passive => found.push((EventKind::ProtectionStateChanged, Severity::Info)),
+            Mode::Absent | Mode::Passive if av == ThirdParty::Confirmed => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Info,
+                Some(SUBJECT_THIRD_PARTY_AV_ACTIVE),
+            )),
+            // Подтверждён всем, кроме защищённого процесса: пометка low — не тревога и не полная защита.
+            Mode::Absent | Mode::Passive if av == ThirdParty::Partial => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Low,
+                Some(SUBJECT_THIRD_PARTY_AV_UNVERIFIED),
+            )),
+            // Отсутствующий Defender не мягче пассивного: оба — не норма, пока сторонний антивирус не подтверждён.
+            Mode::Absent => found.push((
+                EventKind::ProtectionStateChanged,
+                not_confirmed,
+                Some(SUBJECT_DEFENDER_ABSENT),
+            )),
+            Mode::Passive => found.push((
+                EventKind::ProtectionStateChanged,
+                not_confirmed,
+                Some(SUBJECT_DEFENDER_PASSIVE),
+            )),
             Mode::Active => {
+                // Ни антивирус, ни защита в реальном времени не определены или неизвестна защита от подделки —
+                // это не «здоров», а «не проверено» (одно событие на модуль).
+                if (self.antivirus_enabled.is_none() && self.realtime_enabled.is_none())
+                    || self.tamper_protected.is_none()
+                {
+                    found.push((EventKind::CheckFailed, Severity::Info, None));
+                }
                 if self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false) {
-                    found.push((EventKind::ProtectionStateChanged, Severity::High));
+                    found.push((EventKind::ProtectionStateChanged, Severity::High, None));
+                }
+                // Без защиты от подделки вредонос с правами администратора может тихо выключить Defender.
+                if self.tamper_protected == Some(false) {
+                    found.push((
+                        EventKind::ProtectionStateChanged,
+                        Severity::Medium,
+                        Some(SUBJECT_DEFENDER_TAMPER_OFF),
+                    ));
                 }
                 if self
                     .signature_age_days
                     .is_some_and(|d| d >= STALE_SIGNATURE_DAYS)
                 {
-                    found.push((EventKind::UpdateMissing, Severity::Medium));
+                    found.push((EventKind::UpdateMissing, Severity::Medium, None));
                 }
             }
         }
         found
             .into_iter()
-            .map(|(kind, sev)| {
-                SecurityEvent::new(
-                    SchemaVersion::V10,
-                    new_id(),
-                    now.to_owned(),
-                    kind,
-                    Component::Defender,
-                    sev,
-                    None,
-                    true, // в событии нет путей и имён — обезличивать нечего
-                )
-            })
+            .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
             .collect()
+    }
+}
+
+fn event(
+    kind: EventKind,
+    sev: Severity,
+    subject: Option<&str>,
+    now: &str,
+    id: String,
+) -> Result<SecurityEvent, Error> {
+    let subject = subject.map(|n| RawSubject {
+        name: n.to_owned(),
+        publisher: None,
+        path: None,
+    });
+    // `anonymized: true` ставит только `anonymize::event`; subject — наша константа, путей и имён нет.
+    anonymize::event(
+        id,
+        now.to_owned(),
+        kind,
+        Component::Defender,
+        sev,
+        subject,
+        &Identity::default(),
+    )
+}
+
+/// Результат проверки → события. Сбой чтения не теряется: вместо пустого списка — событие «не удалось проверить»
+/// (текст ошибки в событие не попадает).
+pub fn events_from_check<E>(
+    result: Result<DefenderStatus, E>,
+    now: &str,
+    mut new_id: impl FnMut() -> String,
+) -> Result<Vec<SecurityEvent>, Error> {
+    match result {
+        Ok(s) => s.to_events(now, new_id),
+        Err(_) => Ok(vec![event(
+            EventKind::CheckFailed,
+            Severity::Info,
+            None,
+            now,
+            new_id(),
+        )?]),
     }
 }
 
@@ -133,11 +234,12 @@ mod win {
         #[serde(rename = "AMRunningMode")]
         am_running_mode: Option<String>,
         antivirus_signature_age: Option<u32>,
+        is_tamper_protected: Option<bool>,
     }
 
     /// Читает состояние Defender. Ошибка — только если состояние получить не удалось (нет прав, сбой WMI);
-    /// отсутствие Defender — штатный результат `Mode::Absent`.
-    pub fn collect() -> Result<DefenderStatus, WMIError> {
+    /// отсутствие Defender — штатный результат `Mode::Absent`. `ComSecurity` — безопасность COM уже задана.
+    pub fn collect(_com: &crate::com::ComSecurity) -> Result<DefenderStatus, WMIError> {
         let con = match WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Defender") {
             Ok(c) => c,
             Err(WMIError::HResultError { hres }) if hres == WBEM_E_INVALID_NAMESPACE => {
@@ -147,7 +249,7 @@ mod win {
         };
         let rows: Vec<Row> = match con.raw_query(
             "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, AMRunningMode, \
-             AntivirusSignatureAge FROM MSFT_MpComputerStatus",
+             AntivirusSignatureAge, IsTamperProtected FROM MSFT_MpComputerStatus",
         ) {
             Ok(r) => r,
             Err(WMIError::HResultError { hres }) if hres == WBEM_E_INVALID_CLASS => Vec::new(),
@@ -159,6 +261,7 @@ mod win {
             realtime_enabled: r.real_time_protection_enabled,
             running_mode: r.am_running_mode,
             signature_age_days: r.antivirus_signature_age,
+            tamper_protected: r.is_tamper_protected,
         })))
     }
 }
@@ -176,6 +279,7 @@ mod tests {
             realtime_enabled: Some(rt),
             running_mode: Some(mode.into()),
             signature_age_days: Some(age),
+            tamper_protected: Some(true),
         }
     }
 
@@ -222,12 +326,13 @@ mod tests {
     }
 
     #[test]
-    fn passive_mode_is_info_and_not_a_failure() {
+    fn passive_mode_is_not_normal() {
         for m in ["Passive", "SxS Passive mode", "EDR Block Mode", "passive"] {
-            // В пассивном режиме защита реального времени у Defender выключена — это не проблема.
+            // Защита реального времени у пассивного Defender выключена штатно — отдельной находки «выключен» нет.
+            // Без подтверждённого стороннего антивируса на клиентской Windows — high (ветки — в `…_matrix`).
             assert_eq!(
                 events(Some(raw(false, m, 30))),
-                [(EventKind::ProtectionStateChanged, Severity::Info)],
+                [(EventKind::ProtectionStateChanged, Severity::High)],
                 "{m}"
             );
         }
@@ -238,13 +343,87 @@ mod tests {
         assert_eq!(classify(None).mode, Mode::Absent);
         assert_eq!(
             events(None),
-            [(EventKind::ProtectionStateChanged, Severity::Medium)]
+            [(EventKind::ProtectionStateChanged, Severity::High)]
         );
     }
 
     #[test]
-    fn missing_fields_are_not_findings() {
-        assert!(events(Some(RawDefender::default())).is_empty());
+    fn passive_and_absent_are_distinguished_by_our_subject() {
+        let sub = |r| {
+            classify(r)
+                .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+                .unwrap()[0]
+                .subject()
+                .map(|s| s.name().to_owned())
+        };
+        assert_eq!(
+            sub(Some(raw(true, "Passive", 0))).as_deref(),
+            Some(SUBJECT_DEFENDER_PASSIVE)
+        );
+        assert_eq!(sub(None).as_deref(), Some(SUBJECT_DEFENDER_ABSENT));
+    }
+
+    #[test]
+    fn read_failure_becomes_check_failed_event() {
+        let ev = events_from_check::<()>(Err(()), NOW, || {
+            "00000000-0000-4000-8000-000000000001".into()
+        })
+        .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
+        assert_eq!(ev[0].component(), Component::Defender);
+    }
+
+    #[test]
+    fn unknown_state_is_check_failed_not_healthy() {
+        let mut n = 0u32;
+        let ev = classify(Some(RawDefender::default()))
+            .to_events(NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
+        // Известна хотя бы одна из двух величин (и защита от подделки) — это уже проверенное состояние.
+        let r = RawDefender {
+            realtime_enabled: Some(true),
+            tamper_protected: Some(true),
+            ..Default::default()
+        };
+        assert!(events(Some(r)).is_empty());
+    }
+
+    #[test]
+    fn tamper_protection_off_is_medium_with_own_subject() {
+        let mut r = raw(true, "Normal", 0);
+        r.tamper_protected = Some(false);
+        let ev = classify(Some(r))
+            .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind(), EventKind::ProtectionStateChanged);
+        assert_eq!(ev[0].severity(), Severity::Medium);
+        assert_eq!(ev[0].subject().unwrap().name(), SUBJECT_DEFENDER_TAMPER_OFF);
+    }
+
+    #[test]
+    fn unknown_tamper_protection_is_check_failed_once() {
+        let mut r = raw(true, "Normal", 0);
+        r.tamper_protected = None;
+        let ev = classify(Some(r.clone()))
+            .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind(), EventKind::CheckFailed);
+        assert!(ev[0].subject().is_none());
+        // Всё неизвестно — по-прежнему одно событие «не удалось проверить», а не два.
+        assert_eq!(events(Some(RawDefender::default())).len(), 1);
+        // Пассивному Defender защита от подделки не оценивается: находка одна — пассивный режим.
+        r.running_mode = Some("Passive".into());
+        assert_eq!(events(Some(r)).len(), 1);
     }
 
     #[test]
@@ -252,13 +431,90 @@ mod tests {
         assert!(classify(None).to_events("вчера", || "x".into()).is_err());
     }
 
+    /// Все ветки: режим (пассивный / отсутствует) × сторонний антивирус × тип Windows.
+    #[test]
+    fn third_party_av_and_host_matrix() {
+        let ev = |r: Option<RawDefender>, av, host| {
+            classify(r)
+                .to_events_with(av, host, NOW, || {
+                    "00000000-0000-4000-8000-000000000001".into()
+                })
+                .unwrap()
+                .iter()
+                .map(|e| (e.severity(), e.subject().map(|s| s.name().to_owned())))
+                .collect::<Vec<_>>()
+        };
+        let passive = Some(raw(false, "Passive", 0));
+        let ok = vec![(
+            Severity::Info,
+            Some(SUBJECT_THIRD_PARTY_AV_ACTIVE.to_owned()),
+        )];
+        for (r, subject) in [
+            (passive.clone(), SUBJECT_DEFENDER_PASSIVE),
+            (None, SUBJECT_DEFENDER_ABSENT),
+        ] {
+            let sev = |s| vec![(s, Some(subject.to_owned()))];
+            for host in [Host::Client, Host::Server] {
+                assert_eq!(
+                    ev(r.clone(), ThirdParty::Confirmed, host),
+                    ok,
+                    "{subject} {host:?}"
+                );
+                // Подтверждён без защищённого процесса — пометка low, а не info и не high.
+                assert_eq!(
+                    ev(r.clone(), ThirdParty::Partial, host),
+                    vec![(
+                        Severity::Low,
+                        Some(SUBJECT_THIRD_PARTY_AV_UNVERIFIED.to_owned())
+                    )],
+                    "{subject} {host:?}"
+                );
+                // Не подтверждён или не зарегистрирован — как выключенная защита на любой Windows.
+                for av in [ThirdParty::Unconfirmed, ThirdParty::None] {
+                    assert_eq!(
+                        ev(r.clone(), av, host),
+                        sev(Severity::High),
+                        "{subject} {av:?} {host:?}"
+                    );
+                }
+            }
+            // Центр не прочитан: на клиенте не мягче, чем «не подтверждён»; на сервере без WSC — medium.
+            assert_eq!(
+                ev(r.clone(), ThirdParty::Unknown, Host::Client),
+                sev(Severity::High),
+                "{subject}"
+            );
+            assert_eq!(
+                ev(r.clone(), ThirdParty::Unknown, Host::Server),
+                sev(Severity::Medium),
+                "{subject}"
+            );
+        }
+        // `to_events` — Центр не прочитан на клиентской Windows (строже).
+        let def = |r: Option<RawDefender>| {
+            classify(r)
+                .to_events(NOW, || "00000000-0000-4000-8000-000000000001".into())
+                .unwrap()[0]
+                .severity()
+        };
+        assert_eq!(def(passive), Severity::High);
+        assert_eq!(def(None), Severity::High);
+        // Активный Defender от стороннего антивируса и типа Windows не зависит.
+        for host in [Host::Client, Host::Server] {
+            assert!(ev(Some(raw(true, "Normal", 0)), ThirdParty::Confirmed, host).is_empty());
+            assert!(ev(Some(raw(true, "Normal", 0)), ThirdParty::Unknown, host).is_empty());
+        }
+    }
+
     /// Живой запрос только на чтение; ничего не меняет. Окружение без Defender (Absent) — тоже допустимый результат.
     #[cfg(windows)]
     #[test]
     fn live_read_only_smoke() {
-        let s = super::collect().expect("чтение состояния Defender");
+        let com = crate::com::init().expect("безопасность COM");
+        let s = super::collect(com).expect("чтение состояния Defender");
         if s.mode == Mode::Active {
             assert!(s.realtime_enabled.is_some() || s.antivirus_enabled.is_some());
+            assert!(s.tamper_protected.is_some(), "IsTamperProtected читается");
         }
     }
 }

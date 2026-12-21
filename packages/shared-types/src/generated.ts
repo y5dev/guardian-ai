@@ -1,22 +1,41 @@
 // ГЕНЕРИРУЕТСЯ из packages/shared-types/schema/guardian.schema.json (node gen.mjs). Не править руками.
 
-/** Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. */
-export type SchemaVersion = "1.0";
+/** Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed. */
+export type SchemaVersion = "2.0";
 
-export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected";
+/** check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. unusual_connection — сетевое соединение процесса с необычным признаком (T-0026): повод обратить внимание, а не доказательство заражения; адреса в событие не входят. */
+export type EventKind = "protection_state_changed" | "update_missing" | "autostart_added" | "program_installed" | "threat_detected" | "check_failed" | "unusual_connection";
 
 /** Встроенный компонент защиты Windows, к которому относится событие. */
-export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program";
+export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program" | "process" | "network";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
 export type ReportStatus = "ok" | "attention" | "risk";
+
+/** Закрытый перечень действий, которые можно рекомендовать (только усиление защиты). Единый источник для движка правил, исполнителя исправлений и проверки ModelAdvice: идентификатор вне перечня отклоняется при разборе. Параметры действия берутся только из состояния, наблюдённого службой. */
+export type ActionId = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall";
 
 /** Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>). */
 export interface Subject {
   name: string;
   publisher?: string;
   path?: string;
+}
+
+/** Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра. */
+export type ProgramSource = "machine" | "user";
+
+/** Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений. */
+export type HiddenReason = "system_component" | "child_entry" | "kb_update" | "release_type_update";
+
+/** Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются. */
+export interface InstalledProgram {
+  name: string;
+  publisher?: string;
+  source: ProgramSource;
+  hidden?: HiddenReason;
+  version?: string;
 }
 
 export interface SecurityEvent {
@@ -30,6 +49,23 @@ export interface SecurityEvent {
   anonymized: boolean;
 }
 
+/** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
+export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
+
+/** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
+export type InfectionAssessment = "not_assessed" | "indicators_found";
+
+/** Находка движка правил и вычет баллов за неё (Security Score v0). Текста из событий (имена, пути, издатели) здесь нет: только id правила, ссылка на событие и наша метка subject. */
+export interface ReportFinding {
+  rule_id: string;
+  severity: Severity;
+  component?: Component;
+  event_id?: string;
+  subject_label?: SubjectLabel;
+  points: number;
+}
+
+/** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
   report_id: string;
@@ -37,6 +73,10 @@ export interface ScanReport {
   score: number;
   status: ReportStatus;
   events: SecurityEvent[];
+  checked_components: Component[];
+  incomplete_components: Component[];
+  findings: ReportFinding[];
+  infection_assessment: InfectionAssessment;
 }
 
 /** Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние). */
@@ -44,5 +84,40 @@ export interface ModelAdvice {
   schema_version: SchemaVersion;
   event_id: string;
   explanation: string;
-  action_id?: string;
+  action_id?: ActionId;
+}
+
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan";
+
+/** Отказ службы: только фиксированный код, без входных данных. */
+export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
+
+export type ServiceState = "running";
+
+/** Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022). */
+export type ReportState = "no_report";
+
+/** Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния. */
+export interface IpcHello {
+  schema_version: SchemaVersion;
+  token: string;
+  snapshot_id: string;
+}
+
+/** Команда десктопа. Действительна один раз: только с токеном и снимком из IpcHello этого же соединения. */
+export interface IpcRequest {
+  schema_version: SchemaVersion;
+  token: string;
+  snapshot_id: string;
+  command: IpcCommand;
+}
+
+/** Ответ службы: результат команды (service_state или report_state) либо код отказа (error). */
+export interface IpcResponse {
+  schema_version: SchemaVersion;
+  snapshot_id: string;
+  service_state?: ServiceState;
+  report_state?: ReportState;
+  error?: IpcError;
 }

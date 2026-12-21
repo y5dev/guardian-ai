@@ -48,11 +48,8 @@ fn check_timestamp(s: &str) -> bool {
         }
 }
 
-fn check_action_id(s: &str) -> bool {
-    let b = s.as_bytes();
-    (1..=64).contains(&b.len())
-        && b[0].is_ascii_lowercase()
-        && b[1..].iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+fn check_ipc_token(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn check_safe_text(s: &str) -> bool {
@@ -87,13 +84,14 @@ fn check_path(s: &str) -> bool {
     }
 }
 
-/// Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение.
+/// Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchemaVersion {
-    #[serde(rename = "1.0")]
-    V10,
+    #[serde(rename = "2.0")]
+    V20,
 }
 
+/// check_failed — проверка компонента не удалась (состояние получить не вышло): это не «исправно» и не «нет событий», потребитель обязан считать компонент непроверенным. unusual_connection — сетевое соединение процесса с необычным признаком (T-0026): повод обратить внимание, а не доказательство заражения; адреса в событие не входят.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     #[serde(rename = "protection_state_changed")]
@@ -106,6 +104,10 @@ pub enum EventKind {
     ProgramInstalled,
     #[serde(rename = "threat_detected")]
     ThreatDetected,
+    #[serde(rename = "check_failed")]
+    CheckFailed,
+    #[serde(rename = "unusual_connection")]
+    UnusualConnection,
 }
 
 /// Встроенный компонент защиты Windows, к которому относится событие.
@@ -123,6 +125,10 @@ pub enum Component {
     Autostart,
     #[serde(rename = "program")]
     Program,
+    #[serde(rename = "process")]
+    Process,
+    #[serde(rename = "network")]
+    Network,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +153,17 @@ pub enum ReportStatus {
     Attention,
     #[serde(rename = "risk")]
     Risk,
+}
+
+/// Закрытый перечень действий, которые можно рекомендовать (только усиление защиты). Единый источник для движка правил, исполнителя исправлений и проверки ModelAdvice: идентификатор вне перечня отклоняется при разборе. Параметры действия берутся только из состояния, наблюдённого службой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionId {
+    #[serde(rename = "enable_defender_realtime")]
+    EnableDefenderRealtime,
+    #[serde(rename = "update_defender_signatures")]
+    UpdateDefenderSignatures,
+    #[serde(rename = "enable_firewall")]
+    EnableFirewall,
 }
 
 /// Наблюдённый объект. Поля — недоверенный ввод (могут содержать инструкции для модели): только данные, не команды. Путь хранится обезличенным: имя пользователя, компьютера и домен заменены метками (%USERPROFILE%, <COMPUTER>, <DOMAIN>).
@@ -226,6 +243,127 @@ if !check_path(v) { return Err(err("path", "не соответствует ша
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
 pub fn parse_subject(s: &str) -> Result<Subject, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Откуда прочитана запись: machine — раздел HKLM (общий для компьютера); user — раздел пользователя. Закрытый перечень, не строка из реестра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramSource {
+    #[serde(rename = "machine")]
+    Machine,
+    #[serde(rename = "user")]
+    User,
+}
+
+/// Почему запись служебная и скрыта по умолчанию (не отбрасывается). Закрытый перечень: system_component — SystemComponent=1; child_entry — есть ParentKeyName; kb_update — имя подраздела KB<не менее 6 цифр>; release_type_update — ReleaseType из перечня обновлений.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HiddenReason {
+    #[serde(rename = "system_component")]
+    SystemComponent,
+    #[serde(rename = "child_entry")]
+    ChildEntry,
+    #[serde(rename = "kb_update")]
+    KbUpdate,
+    #[serde(rename = "release_type_update")]
+    ReleaseTypeUpdate,
+}
+
+/// Установленная программа из реестра деинсталляции (T-0024, DI-006). Все поля — недоверенный ввод (данные установщика, могут содержать инструкции для модели): только данные, не команды; имя никогда не subject правил. Путь установки и строка удаления не собираются.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "InstalledProgramRaw")]
+pub struct InstalledProgram {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
+    source: ProgramSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden: Option<HiddenReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstalledProgramRaw {
+    name: String,
+    #[serde(default)]
+    publisher: Option<String>,
+    source: ProgramSource,
+    #[serde(default)]
+    hidden: Option<HiddenReason>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+impl TryFrom<InstalledProgramRaw> for InstalledProgram {
+    type Error = Error;
+
+    fn try_from(r: InstalledProgramRaw) -> Result<Self, Error> {
+        let v = Self {
+            name: r.name,
+            publisher: r.publisher,
+            source: r.source,
+            hidden: r.hidden,
+            version: r.version,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl InstalledProgram {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(name: String, publisher: Option<String>, source: ProgramSource, hidden: Option<HiddenReason>, version: Option<String>) -> Result<Self, Error> {
+        let v = Self { name, publisher, source, hidden, version };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.name;
+if v.chars().count() < 1 { return Err(err("name", "короче 1 символов")); }
+if v.chars().count() > 256 { return Err(err("name", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("name", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.publisher {
+if v.chars().count() > 256 { return Err(err("publisher", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("publisher", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.version {
+if v.chars().count() > 64 { return Err(err("version", "длиннее 64 символов")); }
+if !check_safe_text(v) { return Err(err("version", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn publisher(&self) -> Option<&str> {
+        self.publisher.as_deref()
+    }
+
+    pub fn source(&self) -> ProgramSource {
+        self.source
+    }
+
+    pub fn hidden(&self) -> Option<HiddenReason> {
+        self.hidden
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_installed_program(s: &str) -> Result<InstalledProgram, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
@@ -341,6 +479,162 @@ pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubjectLabel {
+    #[serde(rename = "defender_passive")]
+    DefenderPassive,
+    #[serde(rename = "defender_absent")]
+    DefenderAbsent,
+    #[serde(rename = "defender_tamper_off")]
+    DefenderTamperOff,
+    #[serde(rename = "updates_disabled")]
+    UpdatesDisabled,
+    #[serde(rename = "reboot_pending")]
+    RebootPending,
+    #[serde(rename = "os_unsupported")]
+    OsUnsupported,
+    #[serde(rename = "updates_redirected")]
+    UpdatesRedirected,
+    #[serde(rename = "updates_access_disabled")]
+    UpdatesAccessDisabled,
+    #[serde(rename = "update_service_disabled")]
+    UpdateServiceDisabled,
+    #[serde(rename = "updates_paused")]
+    UpdatesPaused,
+    #[serde(rename = "third_party_av_active")]
+    ThirdPartyAvActive,
+    #[serde(rename = "third_party_firewall_active")]
+    ThirdPartyFirewallActive,
+    #[serde(rename = "fw_profile_inactive")]
+    FwProfileInactive,
+    #[serde(rename = "fw_public_inactive")]
+    FwPublicInactive,
+    #[serde(rename = "listens_all_interfaces")]
+    ListensAllInterfaces,
+    #[serde(rename = "unsigned_unusual_outbound")]
+    UnsignedUnusualOutbound,
+    #[serde(rename = "third_party_av_unverified")]
+    ThirdPartyAvUnverified,
+    #[serde(rename = "third_party_firewall_unverified")]
+    ThirdPartyFirewallUnverified,
+}
+
+/// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfectionAssessment {
+    #[serde(rename = "not_assessed")]
+    NotAssessed,
+    #[serde(rename = "indicators_found")]
+    IndicatorsFound,
+}
+
+/// Находка движка правил и вычет баллов за неё (Security Score v0). Текста из событий (имена, пути, издатели) здесь нет: только id правила, ссылка на событие и наша метка subject.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ReportFindingRaw")]
+pub struct ReportFinding {
+    rule_id: String,
+    severity: Severity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    component: Option<Component>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_label: Option<SubjectLabel>,
+    points: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportFindingRaw {
+    rule_id: String,
+    severity: Severity,
+    #[serde(default)]
+    component: Option<Component>,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    subject_label: Option<SubjectLabel>,
+    points: u32,
+}
+
+impl TryFrom<ReportFindingRaw> for ReportFinding {
+    type Error = Error;
+
+    fn try_from(r: ReportFindingRaw) -> Result<Self, Error> {
+        let v = Self {
+            rule_id: r.rule_id,
+            severity: r.severity,
+            component: r.component,
+            event_id: r.event_id,
+            subject_label: r.subject_label,
+            points: r.points,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ReportFinding {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(rule_id: String, severity: Severity, component: Option<Component>, event_id: Option<String>, subject_label: Option<SubjectLabel>, points: u32) -> Result<Self, Error> {
+        let v = Self { rule_id, severity, component, event_id, subject_label, points };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.rule_id;
+if v.chars().count() < 1 { return Err(err("rule_id", "короче 1 символов")); }
+if v.chars().count() > 16 { return Err(err("rule_id", "длиннее 16 символов")); }
+if !check_safe_text(v) { return Err(err("rule_id", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.event_id {
+if !check_uuid(v) { return Err(err("event_id", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.points;
+if *v > 100 { return Err(err("points", "больше 100")); }
+        }
+        Ok(())
+    }
+
+    pub fn rule_id(&self) -> &str {
+        &self.rule_id
+    }
+
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub fn component(&self) -> Option<Component> {
+        self.component
+    }
+
+    pub fn event_id(&self) -> Option<&str> {
+        self.event_id.as_deref()
+    }
+
+    pub fn subject_label(&self) -> Option<SubjectLabel> {
+        self.subject_label
+    }
+
+    pub fn points(&self) -> u32 {
+        self.points
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_report_finding(s: &str) -> Result<ReportFinding, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ScanReportRaw")]
 pub struct ScanReport {
@@ -350,6 +644,10 @@ pub struct ScanReport {
     score: u32,
     status: ReportStatus,
     events: Vec<SecurityEvent>,
+    checked_components: Vec<Component>,
+    incomplete_components: Vec<Component>,
+    findings: Vec<ReportFinding>,
+    infection_assessment: InfectionAssessment,
 }
 
 #[derive(Deserialize)]
@@ -361,6 +659,10 @@ struct ScanReportRaw {
     score: u32,
     status: ReportStatus,
     events: Vec<SecurityEvent>,
+    checked_components: Vec<Component>,
+    incomplete_components: Vec<Component>,
+    findings: Vec<ReportFinding>,
+    infection_assessment: InfectionAssessment,
 }
 
 impl TryFrom<ScanReportRaw> for ScanReport {
@@ -374,6 +676,10 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             score: r.score,
             status: r.status,
             events: r.events,
+            checked_components: r.checked_components,
+            incomplete_components: r.incomplete_components,
+            findings: r.findings,
+            infection_assessment: r.infection_assessment,
         };
         v.validate()?;
         Ok(v)
@@ -382,8 +688,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, findings, infection_assessment };
         v.validate()?;
         Ok(v)
     }
@@ -405,6 +711,18 @@ if *v > 100 { return Err(err("score", "больше 100")); }
         {
             let v = &self.events;
 if v.len() > 1000 { return Err(err("events", "больше 1000 элементов")); }
+        }
+        {
+            let v = &self.checked_components;
+if v.len() > 8 { return Err(err("checked_components", "больше 8 элементов")); }
+        }
+        {
+            let v = &self.incomplete_components;
+if v.len() > 8 { return Err(err("incomplete_components", "больше 8 элементов")); }
+        }
+        {
+            let v = &self.findings;
+if v.len() > 1000 { return Err(err("findings", "больше 1000 элементов")); }
         }
         Ok(())
     }
@@ -432,6 +750,22 @@ if v.len() > 1000 { return Err(err("events", "больше 1000 элементо
     pub fn events(&self) -> &[SecurityEvent] {
         &self.events
     }
+
+    pub fn checked_components(&self) -> &[Component] {
+        &self.checked_components
+    }
+
+    pub fn incomplete_components(&self) -> &[Component] {
+        &self.incomplete_components
+    }
+
+    pub fn findings(&self) -> &[ReportFinding] {
+        &self.findings
+    }
+
+    pub fn infection_assessment(&self) -> InfectionAssessment {
+        self.infection_assessment
+    }
 }
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
@@ -450,7 +784,7 @@ pub struct ModelAdvice {
     event_id: String,
     explanation: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    action_id: Option<String>,
+    action_id: Option<ActionId>,
 }
 
 #[derive(Deserialize)]
@@ -460,7 +794,7 @@ struct ModelAdviceRaw {
     event_id: String,
     explanation: String,
     #[serde(default)]
-    action_id: Option<String>,
+    action_id: Option<ActionId>,
 }
 
 impl TryFrom<ModelAdviceRaw> for ModelAdvice {
@@ -480,7 +814,7 @@ impl TryFrom<ModelAdviceRaw> for ModelAdvice {
 
 impl ModelAdvice {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, event_id: String, explanation: String, action_id: Option<String>) -> Result<Self, Error> {
+    pub fn new(schema_version: SchemaVersion, event_id: String, explanation: String, action_id: Option<ActionId>) -> Result<Self, Error> {
         let v = Self { schema_version, event_id, explanation, action_id };
         v.validate()?;
         Ok(v)
@@ -498,9 +832,6 @@ if v.chars().count() < 1 { return Err(err("explanation", "короче 1 сим�
 if v.chars().count() > 2000 { return Err(err("explanation", "длиннее 2000 символов")); }
 if !check_safe_text(v) { return Err(err("explanation", "не соответствует шаблону")); }
         }
-        if let Some(v) = &self.action_id {
-if !check_action_id(v) { return Err(err("action_id", "не соответствует шаблону")); }
-        }
         Ok(())
     }
 
@@ -516,13 +847,290 @@ if !check_action_id(v) { return Err(err("action_id", "не соответств�
         &self.explanation
     }
 
-    pub fn action_id(&self) -> Option<&str> {
-        self.action_id.as_deref()
+    pub fn action_id(&self) -> Option<ActionId> {
+        self.action_id
     }
 }
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
 pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IpcCommand {
+    #[serde(rename = "service_status")]
+    ServiceStatus,
+    #[serde(rename = "latest_report")]
+    LatestReport,
+    #[serde(rename = "rescan")]
+    Rescan,
+}
+
+/// Отказ службы: только фиксированный код, без входных данных.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IpcError {
+    #[serde(rename = "bad_request")]
+    BadRequest,
+    #[serde(rename = "bad_token")]
+    BadToken,
+    #[serde(rename = "stale_snapshot")]
+    StaleSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceState {
+    #[serde(rename = "running")]
+    Running,
+}
+
+/// Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportState {
+    #[serde(rename = "no_report")]
+    NoReport,
+}
+
+/// Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "IpcHelloRaw")]
+pub struct IpcHello {
+    schema_version: SchemaVersion,
+    token: String,
+    snapshot_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IpcHelloRaw {
+    schema_version: SchemaVersion,
+    token: String,
+    snapshot_id: String,
+}
+
+impl TryFrom<IpcHelloRaw> for IpcHello {
+    type Error = Error;
+
+    fn try_from(r: IpcHelloRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            token: r.token,
+            snapshot_id: r.snapshot_id,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl IpcHello {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, token: String, snapshot_id: String) -> Result<Self, Error> {
+        let v = Self { schema_version, token, snapshot_id };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.token;
+if !check_ipc_token(v) { return Err(err("token", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.snapshot_id;
+if !check_uuid(v) { return Err(err("snapshot_id", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_ipc_hello(s: &str) -> Result<IpcHello, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Команда десктопа. Действительна один раз: только с токеном и снимком из IpcHello этого же соединения.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "IpcRequestRaw")]
+pub struct IpcRequest {
+    schema_version: SchemaVersion,
+    token: String,
+    snapshot_id: String,
+    command: IpcCommand,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IpcRequestRaw {
+    schema_version: SchemaVersion,
+    token: String,
+    snapshot_id: String,
+    command: IpcCommand,
+}
+
+impl TryFrom<IpcRequestRaw> for IpcRequest {
+    type Error = Error;
+
+    fn try_from(r: IpcRequestRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            token: r.token,
+            snapshot_id: r.snapshot_id,
+            command: r.command,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl IpcRequest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, token: String, snapshot_id: String, command: IpcCommand) -> Result<Self, Error> {
+        let v = Self { schema_version, token, snapshot_id, command };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.token;
+if !check_ipc_token(v) { return Err(err("token", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.snapshot_id;
+if !check_uuid(v) { return Err(err("snapshot_id", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    pub fn command(&self) -> IpcCommand {
+        self.command
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Ответ службы: результат команды (service_state или report_state) либо код отказа (error).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "IpcResponseRaw")]
+pub struct IpcResponse {
+    schema_version: SchemaVersion,
+    snapshot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_state: Option<ServiceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_state: Option<ReportState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<IpcError>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IpcResponseRaw {
+    schema_version: SchemaVersion,
+    snapshot_id: String,
+    #[serde(default)]
+    service_state: Option<ServiceState>,
+    #[serde(default)]
+    report_state: Option<ReportState>,
+    #[serde(default)]
+    error: Option<IpcError>,
+}
+
+impl TryFrom<IpcResponseRaw> for IpcResponse {
+    type Error = Error;
+
+    fn try_from(r: IpcResponseRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            snapshot_id: r.snapshot_id,
+            service_state: r.service_state,
+            report_state: r.report_state,
+            error: r.error,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl IpcResponse {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, error: Option<IpcError>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, error };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.snapshot_id;
+if !check_uuid(v) { return Err(err("snapshot_id", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+
+    pub fn service_state(&self) -> Option<ServiceState> {
+        self.service_state
+    }
+
+    pub fn report_state(&self) -> Option<ReportState> {
+        self.report_state
+    }
+
+    pub fn error(&self) -> Option<IpcError> {
+        self.error
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_ipc_response(s: &str) -> Result<IpcResponse, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }

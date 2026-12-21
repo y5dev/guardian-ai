@@ -1,0 +1,18 @@
+[package]
+name = "guardian-cli"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Консольный прототип диагностики (T-0012): запускается обычным пользователем, без сети и без повышения прав.
+[[bin]]
+name = "guardian"
+path = "src/main.rs"
+
+[dependencies]
+guardian-agent = { path = "../../agent" }
+guardian-rules-engine = { path = "../../packages/rules-engine" }
+guardian-shared-types = { path = "../../packages/shared-types/rust" }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

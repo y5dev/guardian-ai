@@ -1,0 +1,22 @@
+{
+  "report_id": "22222222-2222-4222-8222-222222222222",
+  "generated_at": "2026-12-20T10:05:00Z",
+  "events": [
+    {
+      "schema_version": "2.0",
+      "event_id": "00000000-0000-4000-8000-000000000101",
+      "occurred_at": "2026-12-20T10:00:00Z",
+      "kind": "check_failed",
+      "component": "windows_update",
+      "severity": "info",
+      "anonymized": true
+    }
+  ],
+  "checked": [
+    "defender",
+    "firewall",
+    "windows_update",
+    "autostart"
+  ],
+  "incomplete": []
+}

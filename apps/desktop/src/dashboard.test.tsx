@@ -1,0 +1,202 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { Dashboard } from "./pages";
+import { buildView, safeText } from "./report";
+import { describeReport, type ReportLoad } from "./service";
+
+const svc = { text: "работает", alarm: false };
+const html = (load: ReportLoad) => renderToStaticMarkup(<Dashboard service={svc} load={load} />);
+
+const ALL = ["defender", "firewall", "windows_update", "autostart", "program", "process"] as const;
+const report = (o: Partial<ScanReport> = {}): ScanReport => ({
+  schema_version: "2.0",
+  report_id: "22222222-2222-4222-8222-222222222222",
+  generated_at: "2026-12-20T10:05:00Z",
+  score: 100,
+  status: "ok",
+  events: [],
+  checked_components: [...ALL],
+  incomplete_components: [],
+  findings: [],
+  infection_assessment: "not_assessed",
+  ...o,
+});
+const finding = (i: number, o = {}) => ({ rule_id: "DEF-003", severity: "medium" as const, points: i, ...o });
+
+describe("состояния загрузки и ошибки", () => {
+  it("загрузка", () => {
+    expect(html({ kind: "loading" })).toContain("Загрузка отчёта");
+    expect(html({ kind: "loading" })).toContain('aria-busy="true"');
+  });
+
+  it("«отчёта нет» — не «в порядке»", () => {
+    const h = html({ kind: "none" });
+    expect(h).toContain("Проверка ещё не выполнялась");
+    expect(h).not.toMatch(/из 100|проблем не найдено|Оценка/);
+  });
+
+  it("служба недоступна и ошибка — состояние неизвестно, без технических подробностей", () => {
+    for (const k of ["unavailable", "error", "foreign"] as const) {
+      const h = html({ kind: k });
+      expect(h).toContain("неизвестно");
+      expect(h).not.toMatch(/из 100|проблем не найдено/);
+    }
+  });
+
+  it("коды ядра: незнакомое — ошибка, ввод не цитируется", () => {
+    expect(describeReport("no_report")).toEqual({ kind: "none" });
+    expect(describeReport("foreign")).toEqual({ kind: "foreign" });
+    for (const c of ["ok", "", null, undefined, 1, "SECRET"]) expect(describeReport(c)).toEqual({ kind: "error" });
+  });
+
+  it("кнопка повторной проверки есть и блокируется на время проверки", () => {
+    expect(html({ kind: "none" })).toContain("Проверить ещё раз");
+    const busy = renderToStaticMarkup(<Dashboard service={svc} load={{ kind: "none" }} busy />);
+    expect(busy).toMatch(/<button[^>]*disabled/);
+  });
+
+  it("тревога Link::Foreign сохраняется", () => {
+    const h = renderToStaticMarkup(
+      <Dashboard service={{ text: "тревога: x", alarm: true }} load={{ kind: "none" }} />,
+    );
+    expect(h).toContain('role="alert"');
+  });
+});
+
+describe("отчёт", () => {
+  it("«не проверено» и «неполно» не показываются как «проверено»", () => {
+    const r = report({ checked_components: ["defender"], incomplete_components: ["firewall"] });
+    const states = Object.fromEntries(buildView(r).components.map((c) => [c.id, c.text]));
+    expect(states.defender).toBe("проверено");
+    expect(states.firewall).toBe("проверено не полностью");
+    expect(states.windows_update).toBe("не проверено");
+    expect(states.autostart).toBe("не проверено");
+    const h = html({ kind: "report", report: r });
+    expect(h).toContain("не проверено");
+    expect(h).toContain("только по проверенному");
+  });
+
+  it("программы и процессы в incomplete — «список получен не полностью», как в CLI", () => {
+    const v = buildView(report({ checked_components: ["defender"], incomplete_components: ["program", "process", "firewall"] }));
+    const t = Object.fromEntries(v.components.map((c) => [c.id, c.text]));
+    expect(t.program).toBe("список получен не полностью");
+    expect(t.process).toBe("список получен не полностью");
+    expect(t.firewall).toBe("проверено не полностью");
+  });
+
+  it("тексты меток брандмауэра точные", () => {
+    const f = (l: "fw_profile_inactive" | "fw_public_inactive") =>
+      buildView(report({ findings: [{ rule_id: "FW-004", severity: "low", points: 1, subject_label: l }] })).problems[0].label;
+    expect(f("fw_profile_inactive")).toBe("ослаблен неиспользуемый профиль брандмауэра");
+    expect(f("fw_public_inactive")).toBe("ослаблен публичный профиль брандмауэра (сейчас не используется)");
+  });
+
+  it("сторонняя защита без подтверждения PPL — с оговоркой, не «работает»", () => {
+    const f = (l: "third_party_av_unverified" | "third_party_firewall_unverified") =>
+      buildView(report({ findings: [{ rule_id: "DEF-007", severity: "low", points: 1, subject_label: l }] })).problems[0].label;
+    expect(f("third_party_av_unverified")).toContain("подтверждён частично");
+    expect(f("third_party_firewall_unverified")).toContain("подтверждён частично");
+  });
+
+  it("программы и процессы — «список получен, анализ пока не выполняется», как в CLI", () => {
+    const v = buildView(report());
+    for (const id of ["program", "process"]) {
+      expect(v.components.find((c) => c.id === id)!.text).toBe("список получен, анализ пока не выполняется");
+    }
+    expect(v.components.find((c) => c.id === "defender")!.text).toBe("проверено");
+    expect(html({ kind: "report", report: report() })).toContain("только по проверенному");
+  });
+
+  it("признаки заражения: итог не лучше «требует внимания», при любой оценке", () => {
+    const v = buildView(report({ infection_assessment: "indicators_found", score: 100, status: "ok" }));
+    expect(v.verdict).toBe("attention");
+    expect(v.verdictText).not.toMatch(/не найдено/);
+    expect(buildView(report({ infection_assessment: "indicators_found", status: "risk" })).verdict).toBe("risk");
+    const h = html({ kind: "report", report: report({ infection_assessment: "indicators_found" }) });
+    expect(h).toContain('role="alert"');
+    expect(h).toContain("признаки заражения");
+  });
+
+  it("заражение не оценивалось — это не «чисто»", () => {
+    expect(html({ kind: "report", report: report() })).toContain("это не «чисто»");
+  });
+
+  it("топ — не больше 5, по важности; есть «почему» и рекомендация из ru.json", () => {
+    const findings = [
+      finding(1),
+      finding(2),
+      finding(3),
+      finding(4),
+      finding(5),
+      finding(6, { rule_id: "DEF-001", severity: "high" }),
+      finding(7),
+    ];
+    const v = buildView(report({ findings, status: "attention", score: 40 }));
+    expect(v.problems).toHaveLength(5);
+    expect(v.more).toBe(2);
+    expect(v.problems[0].ruleId).toBe("DEF-001");
+    const h = html({ kind: "report", report: report({ findings }) });
+    expect(h).toContain("Почему:");
+    expect(h).toContain("Что сделать вручную:");
+    expect(h).toContain("Защита от вредоносных программ в реальном времени не работает");
+    expect((h.match(/<li><h3>/g) ?? []).length).toBe(5);
+  });
+
+  it("CHK-100 — «не проверено», с названием компонента; неизвестное правило — запасной текст", () => {
+    const v = buildView(
+      report({
+        findings: [
+          { rule_id: "CHK-100", severity: "medium", points: 5, component: "firewall" },
+          { rule_id: "ZZZ-999", severity: "low", points: 1 },
+        ],
+      }),
+    );
+    expect(v.problems[0].title).toBe("Не проверено: Брандмауэр");
+    expect(v.problems[0].why).toContain("не значит, что всё в порядке");
+    expect(v.problems[1].why).toContain("Подробности недоступны");
+  });
+
+  it("метка subject_label — наша; имя объекта обезличено, очищено, ограничено и не вставляется как HTML", () => {
+    const evil = `<img src=x onerror=alert(1)>\u202e${"A".repeat(200)}\u0000`;
+    const r = report({
+      events: [
+        {
+          schema_version: "2.0",
+          event_id: "00000000-0000-4000-8000-000000000001",
+          occurred_at: "2026-12-20T10:00:00Z",
+          kind: "program_installed",
+          component: "program",
+          severity: "low",
+          subject: { name: evil },
+          anonymized: true,
+        },
+      ],
+      findings: [
+        { rule_id: "PRG-001", severity: "low", points: 1, event_id: "00000000-0000-4000-8000-000000000001" },
+        { rule_id: "DEF-001", severity: "high", points: 1, subject_label: "defender_passive" },
+      ],
+    });
+    const v = buildView(r);
+    const obj = v.problems.find((p) => p.ruleId === "PRG-001")!.object!;
+    expect(obj.length).toBeLessThanOrEqual(61);
+    expect(obj).not.toContain("\u202e");
+    expect(obj).not.toContain("\u0000");
+    expect(v.problems.find((p) => p.ruleId === "DEF-001")!.label).toBe("Defender в пассивном режиме");
+    const h = html({ kind: "report", report: r });
+    expect(h).not.toContain("<img");
+    expect(h).toContain("&lt;img");
+  });
+
+  it("safeText: не строка → пусто; управляющие заменяются; лимит", () => {
+    expect(safeText(42)).toBe("");
+    expect(safeText("a\nb")).toBe("a?b");
+    expect(safeText("x".repeat(70))).toHaveLength(61);
+  });
+
+  it("проблем нет, но проверено не всё — нет утверждения «всё в порядке»", () => {
+    const h = html({ kind: "report", report: report({ checked_components: [] }) });
+    expect(h).not.toMatch(/всё в порядке|защищён/);
+    expect(h).toContain("не проверено");
+  });
+});

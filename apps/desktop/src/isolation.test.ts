@@ -1,0 +1,57 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it } from "vitest";
+
+type Hook = (m: unknown) => unknown;
+
+function loadHook(): Hook {
+  const src = readFileSync(new URL("../isolation/index.js", import.meta.url), "utf8");
+  const window: { __TAURI_ISOLATION_HOOK__?: Hook } = {};
+  runInNewContext(src, { window });
+  return window.__TAURI_ISOLATION_HOOK__!;
+}
+
+const msg = (cmd: unknown, payload: unknown = {}) => ({ cmd, callback: 1, error: 2, payload, options: {} });
+
+describe("isolation pattern: хук пропускает только перечень команд без аргументов", () => {
+  const hook = loadHook();
+
+  it("service_status без аргументов проходит без изменений", () => {
+    const m = msg("service_status");
+    expect(hook(m)).toBe(m);
+    expect(hook(msg("service_status", undefined))).toBeTruthy();
+  });
+
+  it("latest_report и rescan без аргументов проходят", () => {
+    for (const c of ["latest_report", "rescan"]) {
+      const m = msg(c);
+      expect(hook(m)).toBe(m);
+      expect(() => hook(msg(c, { path: "C:\\x" }))).toThrow();
+    }
+  });
+
+  it("неизвестные, внутренние и плагинные команды отклоняются", () => {
+    for (const cmd of ["run_action", "plugin:shell|execute", "plugin:fs|read_file", "plugin:event|listen", "", undefined, 1]) {
+      expect(() => hook(msg(cmd))).toThrow();
+    }
+  });
+
+  it("аргументы к команде отклоняются", () => {
+    for (const p of [{ path: "C:\\x" }, [], [1], "x", 1, null]) {
+      expect(() => hook(msg("service_status", p))).toThrow();
+    }
+  });
+
+  it("не-объект отклоняется", () => {
+    for (const m of [null, undefined, "service_status", 1]) {
+      expect(() => hook(m)).toThrow();
+    }
+  });
+
+  it("перечень совпадает с build.rs и capabilities", () => {
+    const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
+    const caps = readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8");
+    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan",])');
+    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan"]);
+  });
+});
