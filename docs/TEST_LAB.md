@@ -169,7 +169,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 2. **Исходное состояние** (до установки службы): журнал Application не должен содержать старых событий источника
    `GuardianAI`, иначе их можно принять за результат прогона. Заодно найти DVD и проверить файлы:
    ```powershell
-   try { @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='GuardianAI'} -ErrorAction Stop).Count }
+   try { @(Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='GuardianAI']]]" -ErrorAction Stop).Count }
    catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { throw } }   # ожидается 0
    Test-Path "$env:windir\System32\VCRUNTIME140.dll"     # ожидается False: образ без VC++ Redistributable
    $v = @(Get-Volume | Where-Object { $_.DriveType -eq 'CD-ROM' -and $_.FileSystemLabel -eq 'GUARDIAN_LAB' })
