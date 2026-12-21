@@ -479,7 +479,7 @@ fn install_start_stop_uninstall() {
     }
     let acl = icacls(&owned);
     assert!(
-        acl.contains("OWNER RIGHTS:(I)(RC)") && !acl.contains("BUILTIN\\Users"),
+        acl.contains("OWNER RIGHTS:(I)(OI)(CI)(Rc,S)") && !acl.contains("BUILTIN\\Users"),
         "у файла нет унаследованного OWNER RIGHTS только на чтение прав:\n{acl}"
     );
     // Убираем ссылки и учётную запись: дальше обычная очистка.
