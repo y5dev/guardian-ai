@@ -1,0 +1,4 @@
+# Статическая CRT: guardian-agent.exe не требует VC++ Redistributable (VCRUNTIME140.dll) на чистой Windows.
+# Проверка — agent/tests/static_crt.rs. Подробности — docs/TEST_LAB.md, «Среда сборки».
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
