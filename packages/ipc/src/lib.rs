@@ -6,8 +6,8 @@
 //! Канал Windows (DACL, проверка сторон, таймауты) — модуль [`pipe`].
 
 use guardian_shared_types::{
-    parse_ipc_request, Error, IpcCommand, IpcError, IpcHello, IpcResponse, SchemaVersion,
-    ServiceState,
+    parse_ipc_request, Error, IpcCommand, IpcError, IpcHello, IpcResponse, ReportState,
+    SchemaVersion, ServiceState,
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -53,30 +53,35 @@ impl Session {
     /// Ответ на запрос клиента. `current_snapshot` — снимок службы на момент исполнения: если состояние изменилось
     /// после `IpcHello`, команда отклоняется. Ошибки — фиксированные коды, без входных данных.
     pub fn answer(self, request: &[u8], current_snapshot: &str) -> IpcResponse {
-        let reply = |state, error| {
+        let reply = |state, report, error| {
             IpcResponse::new(
                 SchemaVersion::V20,
                 current_snapshot.to_owned(),
                 state,
+                report,
                 error,
             )
             .expect("снимок службы — валидный UUID")
         };
         let req = match std::str::from_utf8(request) {
             Ok(s) if s.len() <= MAX_MESSAGE => parse_ipc_request(s),
-            _ => return reply(None, Some(IpcError::BadRequest)),
+            _ => return reply(None, None, Some(IpcError::BadRequest)),
         };
         let Ok(req) = req else {
-            return reply(None, Some(IpcError::BadRequest));
+            return reply(None, None, Some(IpcError::BadRequest));
         };
         if self.issued.elapsed() > TOKEN_TTL || !same(req.token(), &self.token) {
-            return reply(None, Some(IpcError::BadToken));
+            return reply(None, None, Some(IpcError::BadToken));
         }
         if req.snapshot_id() != self.snapshot || self.snapshot != current_snapshot {
-            return reply(None, Some(IpcError::StaleSnapshot));
+            return reply(None, None, Some(IpcError::StaleSnapshot));
         }
         match req.command() {
-            IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None),
+            IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
+            // ponytail: службе пока нечего отдавать — сборка отчёта появится в T-0022; тогда ответ понесёт отчёт.
+            IpcCommand::LatestReport | IpcCommand::Rescan => {
+                reply(None, Some(ReportState::NoReport), None)
+            }
         }
     }
 }
@@ -182,6 +187,25 @@ mod tests {
             parse_ipc_response(&serde_json::to_string(&r).unwrap()).unwrap(),
             r
         );
+    }
+
+    #[test]
+    fn report_commands_say_no_report_not_ok() {
+        let s = snap();
+        for c in [IpcCommand::LatestReport, IpcCommand::Rescan] {
+            let (session, hello) = Session::new(&s).unwrap();
+            let req = IpcRequest::new(
+                SchemaVersion::V20,
+                hello.token().into(),
+                hello.snapshot_id().into(),
+                c,
+            )
+            .unwrap();
+            let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s);
+            assert_eq!(r.report_state(), Some(ReportState::NoReport));
+            assert_eq!(r.service_state(), None);
+            assert_eq!(r.error(), None);
+        }
     }
 
     #[test]

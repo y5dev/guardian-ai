@@ -17,8 +17,8 @@
 
 use crate::{Session, IO_TIMEOUT, MAX_MESSAGE, PIPE_NAME, SERVICE_NAME};
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, IpcCommand, IpcRequest, IpcResponse, SchemaVersion,
-    ServiceState,
+    parse_ipc_hello, parse_ipc_response, IpcCommand, IpcRequest, IpcResponse, ReportState,
+    SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -922,6 +922,42 @@ const SERVER_HOLD: Duration = Duration::from_secs(10);
 /// Состояние службы по каналу по умолчанию.
 pub fn service_link() -> Link {
     link(PIPE_NAME, service_pid, in_console_session(), SERVER_HOLD)
+}
+
+/// Ответ службы на `latest_report` / `rescan` для десктопа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportReply {
+    /// Служба ответила: отчёта нет (не строился). Это не «всё в порядке».
+    NoReport,
+    /// Службы нет, она не ответила или ответила не так — состояние неизвестно.
+    Unavailable,
+    /// Канал держит не служба (тревога, как у [`Link::Foreign`]).
+    Foreign,
+}
+
+/// Команда отчёта службе. Сначала обычная проверка связи (`service_link`): захват имени канала — тревога, а не
+/// «нет отчёта»; ответ сверяется со схемой и привязан к серверу-службе.
+pub fn report_request(command: IpcCommand) -> ReportReply {
+    match service_link() {
+        Link::Foreign => ReportReply::Foreign,
+        Link::Unavailable => ReportReply::Unavailable,
+        Link::Running => match request(PIPE_NAME, command, |pid| {
+            pid != 0 && service_pid() == Some(pid)
+        }) {
+            Ok(r) if r.report_state() == Some(ReportState::NoReport) => ReportReply::NoReport,
+            _ => ReportReply::Unavailable,
+        },
+    }
+}
+
+/// Последний отчёт службы (команда `latest_report`).
+pub fn latest_report() -> ReportReply {
+    report_request(IpcCommand::LatestReport)
+}
+
+/// Повторная проверка (команда `rescan`).
+pub fn rescan() -> ReportReply {
+    report_request(IpcCommand::Rescan)
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).

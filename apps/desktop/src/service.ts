@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ScanReport } from "../../../packages/shared-types/src/generated";
 
 /** Что показать о службе. `alarm` — тревожное состояние (выделяется и объявляется экранным диктором). */
 export type ServiceView = { text: string; alarm: boolean };
@@ -31,3 +32,38 @@ export async function serviceStatus(): Promise<ServiceView> {
     return UNAVAILABLE;
   }
 }
+
+/** Что известно об отчёте. Тексты ошибок без технических подробностей и без цитирования ответа. */
+export type ReportLoad =
+  | { kind: "loading" }
+  | { kind: "none" } // служба ответила: отчёт не строился — «проверка ещё не выполнялась», не «в порядке»
+  | { kind: "unavailable" }
+  | { kind: "foreign" }
+  | { kind: "error" }
+  | { kind: "report"; report: ScanReport };
+
+/** Код из `latest_report`/`rescan` (фиксированный набор, см. src-tauri/src/lib.rs). Всё незнакомое — ошибка. */
+export function describeReport(code: unknown): ReportLoad {
+  switch (code) {
+    case "no_report":
+      return { kind: "none" };
+    case "unavailable":
+      return { kind: "unavailable" };
+    case "foreign":
+      return { kind: "foreign" };
+    default:
+      return { kind: "error" };
+  }
+}
+
+async function ask(cmd: "latest_report" | "rescan"): Promise<ReportLoad> {
+  try {
+    return describeReport(await invoke<string>(cmd));
+  } catch {
+    return { kind: "error" };
+  }
+}
+
+export const latestReport = () => ask("latest_report");
+/** Повторная проверка: просьба службе. Ответ — то же состояние отчёта. */
+export const rescan = () => ask("rescan");
