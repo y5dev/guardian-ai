@@ -382,7 +382,14 @@ fn install_start_stop_uninstall() {
         let st = Command::new("icacls.exe")
             .arg(p)
             .args(extra)
-            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .args([
+                "/grant",
+                if p.is_dir() {
+                    "*S-1-5-32-545:(OI)(CI)M"
+                } else {
+                    "*S-1-5-32-545:M"
+                },
+            ])
             .status()
             .unwrap();
         assert!(st.success(), "icacls grant {p:?}");
