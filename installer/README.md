@@ -100,10 +100,10 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
 Нужны Rust (MSVC) и .NET SDK 8+. Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
 сливаются после явного «да» владельца.
 
-## Проверка на чистых ВМ (владелец, #95)
+## Проверка на чистых ВМ (владелец, #170)
 
 Автоматически проверяется то, что покрывает `service_lifecycle.rs` (скрипты на настоящей службе в CI) и сборка MSI.
-Установку самого MSI на ВМ делает владелец ([docs/TEST_LAB.md](../docs/TEST_LAB.md)) на строках матрицы L01–L04
+Установку самого MSI на ВМ делает владелец (порядок, снимки и что записать — сценарий S3 в [docs/TEST_LAB.md](../docs/TEST_LAB.md)) на строках матрицы L01–L04
 (снимок «чистая» → откат после прогона; MSI на ВМ — по правилам TEST_POLICY, не через буфер RDP).
 
 1. `msiexec /i GuardianAI-0.1.0-unsigned.msi /l*v install.log` от администратора. Ожидание: код 0; `sc qc GuardianAI` — ImagePath в
@@ -121,16 +121,17 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
    корня репозитория:
    ```powershell
    $fake = "$env:TEMP\not-a-service.exe"; Copy-Item "$env:SystemRoot\System32\whoami.exe" $fake
-   installer\out\wix\wix.exe build installer\Package.wxs -arch x64 -o installer\out\GuardianAI-0.2.0-unsigned.msi `
+   installer\out\wix\wix.exe build installer\Package.wxs -arch x64 -o installer\out\GuardianAI-0.2.0-fail.msi `
      -d Version=0.2.0 -d AgentExe=$fake -d ScriptsDir="$PWD\agent\scripts"
    ```
    (те же параметры, что передаёт `build.ps1`, но без десктопа и с другим `AgentExe`; `-d DesktopExe=...` добавляйте, только
-   если ставили 0.1.0 с десктопом). Команда собирает MSI без запуска, проверена сборкой во временном каталоге. MSI завершится ошибкой 1603 и откатится.
+   если ставили 0.1.0 с десктопом). Команда собирает MSI без запуска, проверена сборкой во временном каталоге; файл назван `-fail`, чтобы не затереть
+   настоящий 0.2.0. Установите его поверх 0.1.0: MSI завершится ошибкой 1603 и откатится.
    Ожидание: служба 0.1.0 снова `RUNNING`, файлы 0.1.0 и данные (`report-<uuid>.json`) на месте, второй службы нет. Служба
    прежней версии возвращается, только если в 0.1.0 уже есть `RestoreService` (иначе — ограничение выше).
 5в. Отдельный случай: перед обновлением замените пустой `...\GuardianAI\logs` на junction (`mklink /J`) — скрипт отвергнет
    ссылку, MSI откатится. Ожидание: файлы 0.1.0 на месте, **службы нет** (откат вернуть её не может: ссылку на месте
-   не принимают). Результаты 5б и 5в запишите в #95.
+   не принимают). Результаты 5б и 5в запишите в #170.
 6. `msiexec /x GuardianAI-0.2.0-unsigned.msi /l*v remove.log`: `sc query GuardianAI` — 1060; нет `%ProgramFiles%\GuardianAI`,
    `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `HKLM\...\Run`.
-7. Приложите к #95: `install.log`, `remove.log`, вывод команд, версию и сборку Windows.
+7. Приложите к #170: `install.log`, `remove.log`, вывод команд, версию и сборку Windows.
