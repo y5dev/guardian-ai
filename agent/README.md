@@ -197,7 +197,7 @@
 | Сторонний продукт | Defender пассивен или отсутствует | Брандмауэр Windows выключен |
 |---|---|---|
 | подтверждён | info `third_party_av_active` → DEF-006 | info `third_party_firewall_active` → FW-003 |
-| подтверждён частично (нет PPL) | low `third_party_av_unverified` → DEF-007 | low `third_party_firewall_unverified` → FW-004 |
+| подтверждён частично (нет PPL) | low `third_party_av_unverified` → DEF-007 | low `third_party_firewall_unverified` → FW-006 |
 | не подтверждён / не зарегистрирован | high → DEF-001 (как выключенная защита) | FW-001 / FW-002 (как выключенный) |
 | Центр не прочитан, клиентская Windows | high → DEF-001: запрет доступа к Центру не смягчает оценку | FW-001 / FW-002 |
 | Центр не прочитан, серверная Windows (Центра там нет) | medium → DEF-002 (пассивен) / DEF-004 (отсутствует) | FW-001 / FW-002 |
@@ -215,6 +215,11 @@ SYSTEM обычный пользователь и LocalService открыть, �
 
 Отсутствующий Defender не мягче пассивного. CLI-прототип (`apps/cli`) передаёт сюда результат
 `security_center::collect` и `host()`.
+
+Активность профилей брандмауэра (T-0075): `MSFT_NetConnectionProfile.NetworkCategory`, та же `ComSecurity`. Выключенный
+Domain/Private при подтверждённой неактивности — low `fw_profile_inactive` → FW-004; выключенный Public при неактивности —
+medium `fw_public_inactive` → FW-005 (публичный профиль включается сам; FW-002 такие события не ловит через
+`not_subject_names`). Активность не определена — профиль оценивается как активный (FW-001 / FW-002).
 
 Имя продукта — недоверенный текст: обрезка до 128 символов, `redact`, проверка `SafeText`; путь — только через
 `anonymize::normalize_path`. Ни то ни другое не попадает в события и не служит subject правил. К службе, IPC и UI

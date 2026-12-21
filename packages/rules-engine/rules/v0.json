@@ -63,7 +63,7 @@
     "title": "Брандмауэр защищает не полностью",
     "severity": "medium",
     "reason": "Один из профилей брандмауэра (частный или доменный) выключен или разрешает входящие подключения.",
-    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"] }
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"], "not_subject_names": ["fw_public_inactive"] }
   },
   {
     "id": "FW-003",
@@ -74,6 +74,20 @@
   },
   {
     "id": "FW-004",
+    "title": "Брандмауэр ослаблен в неактивной сети",
+    "severity": "low",
+    "reason": "В профиле брандмауэра, который сейчас не используется (нет подключения к такой сети), защита выключена или разрешает входящие подключения. Риск появится при подключении к сети этого типа.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["low"], "subject_name": "fw_profile_inactive" }
+  },
+  {
+    "id": "FW-005",
+    "title": "Публичный профиль брандмауэра выключен",
+    "severity": "medium",
+    "reason": "Публичный профиль брандмауэра выключен. Сейчас он не используется, но включается сам при подключении к чужой сети (кафе, гостиница, аэропорт), и тогда входящие подключения не фильтруются.",
+    "when": { "kind": "protection_state_changed", "component": "firewall", "event_severity": ["medium"], "subject_name": "fw_public_inactive" }
+  },
+  {
+    "id": "FW-006",
     "title": "Не удалось подтвердить защищённый процесс брандмауэра",
     "severity": "low",
     "reason": "Брандмауэр Windows выключен, вместо него работает другой брандмауэр: Центр безопасности Windows сообщает, что он включён, а его служба запущена из папки Program Files. Подтвердить, что служба работает как защищённый процесс, не удалось. Так бывает и у обычных брандмауэров, поэтому это не тревога, но и не полная проверка.",

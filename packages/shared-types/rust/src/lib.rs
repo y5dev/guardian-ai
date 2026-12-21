@@ -34,6 +34,12 @@ pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 pub const SUBJECT_THIRD_PARTY_AV_ACTIVE: &str = "third_party_av_active";
 /// Брандмауэр Windows выключен, сеть защищает сторонний брандмауэр с подтверждённой активностью (T-0070).
 pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_active";
+/// Профиль брандмауэра с отклонением, но подтверждённо неактивный (нет подключения в этой сети). Имя профиля не
+/// передаётся; активный или неопределённый профиль несёт своё имя (строгая оценка).
+pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
+/// Публичный профиль брандмауэра выключен и сейчас неактивен. Не смягчается до low: публичный профиль включается сам
+/// (кафе, гостиница, аэропорт), без участия пользователя.
+pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
 /// Как `third_party_av_active`, но движок антивируса не подтверждён как защищённый процесс (PPL antimalware, T-0086).
 pub const SUBJECT_THIRD_PARTY_AV_UNVERIFIED: &str = "third_party_av_unverified";
 /// Как `third_party_firewall_active`, но движок брандмауэра не подтверждён как защищённый процесс (T-0086).

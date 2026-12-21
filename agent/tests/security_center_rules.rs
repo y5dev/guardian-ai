@@ -190,7 +190,7 @@ fn confirmed_third_party_firewall_replaces_fw001_fw002() {
     }
 }
 
-/// Без защищённого процесса — «подтверждён частично»: пометка low (DEF-007 / FW-004), а не DEF-006 / FW-003 (info)
+/// Без защищённого процесса — «подтверждён частично»: пометка low (DEF-007 / FW-006), а не DEF-006 / FW-003 (info)
 /// и не тревога DEF-001 / FW-001. Неизвестный уровень защиты — тоже не PPL.
 #[test]
 fn partial_confirmation_is_a_low_mark_not_full_protection() {
@@ -202,7 +202,7 @@ fn partial_confirmation_is_a_low_mark_not_full_protection() {
             assert_eq!(absent_on(ThirdParty::Partial, host), ["DEF-007"]);
         }
         let fw = wsc_probed(Kind::Firewall, "Acme FW", EXE, ON, &[EXE], level);
-        assert_eq!(public_off(fw.third_party(Kind::Firewall)), ["FW-004"]);
+        assert_eq!(public_off(fw.third_party(Kind::Firewall)), ["FW-006"]);
     }
 }
 
