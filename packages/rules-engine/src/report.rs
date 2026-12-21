@@ -26,6 +26,7 @@ use guardian_shared_types::{
     SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 
 const BUILTIN: &str = include_str!("../rules/score-v0.json");
 
@@ -88,6 +89,43 @@ impl Weights {
             Severity::Critical => p.critical,
         }
     }
+}
+
+/// Предел схемы (`maxItems`) для `events` и `findings`.
+const MAX_ITEMS: usize = 1000;
+
+fn rank(s: Severity) -> u8 {
+    match s {
+        Severity::Info => 0,
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+    }
+}
+
+/// Сверх предела схемы отчёт не отменяется, а урезается (иначе один источник событий мог бы нарочно скрыть все
+/// находки): находки — самые серьёзные; события — сначала те, на которые ссылаются оставшиеся находки, затем более
+/// серьёзные. Возвращает `true`, если что-то отброшено (признак `truncated` отчёта). Стабильно: порядок равных не меняется.
+fn cut_to_schema(events: &mut Vec<SecurityEvent>, findings: &mut Vec<ReportFinding>) -> bool {
+    let mut cut = false;
+    if findings.len() > MAX_ITEMS {
+        findings.sort_by_key(|f| std::cmp::Reverse((rank(f.severity()), f.points())));
+        findings.truncate(MAX_ITEMS);
+        cut = true;
+    }
+    if events.len() > MAX_ITEMS {
+        let referenced: HashSet<&str> = findings.iter().filter_map(|f| f.event_id()).collect();
+        events.sort_by_key(|e| {
+            (
+                !referenced.contains(e.event_id()),
+                std::cmp::Reverse(rank(e.severity())),
+            )
+        });
+        events.truncate(MAX_ITEMS);
+        cut = true;
+    }
+    cut
 }
 
 /// Что собрал вызывающий. `checked` — компоненты, чей сборщик отработал до конца; `incomplete` — те, чей сборщик
@@ -275,6 +313,9 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     } else {
         ReportStatus::Ok
     };
+    // Урезание — после расчёта оценки, статуса и признака заражения: они считаются по всем событиям и находкам.
+    let (mut events, mut findings) = (events, findings);
+    let truncated = cut_to_schema(&mut events, &mut findings);
     ScanReport::new(
         SchemaVersion::V20,
         report_id,
@@ -286,6 +327,7 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         incomplete,
         findings,
         infection,
+        truncated.then_some(true),
     )
 }
 
@@ -490,6 +532,79 @@ mod tests {
                 Some(n),
             );
             assert!(subject_label(&e).is_some(), "{n}: нет метки в SubjectLabel");
+        }
+    }
+
+    /// Событие программы с путём: правил на него нет (PRG-001 — только без пути), находок оно не даёт.
+    fn quiet(id: u32) -> SecurityEvent {
+        parse_security_event(&format!(
+            r#"{{"schema_version":"2.0","event_id":"00000000-0000-4000-8000-{id:012}","occurred_at":"2026-12-20T10:00:00Z","kind":"program_installed","component":"program","severity":"info","subject":{{"name":"x","path":"%USERPROFILE%\\x.exe"}},"anonymized":true}}"#
+        ))
+        .unwrap()
+    }
+
+    /// Избыток событий не отменяет отчёт и не прячет находки: одна программа не должна суметь скрыть всё, нагнав
+    /// событий (T-0022). 1500 событий низкой серьёзности и одно высокой.
+    #[test]
+    fn too_many_events_are_cut_not_fatal_and_findings_survive() {
+        let mut events: Vec<_> = (1..=1500).map(quiet).collect();
+        events.push(ev(
+            9000,
+            "protection_state_changed",
+            "defender",
+            "high",
+            None,
+        ));
+        let r = build(&Engine::builtin(), events, &DF);
+        assert_eq!(r.events().len(), 1000);
+        assert_eq!(r.truncated(), Some(true));
+        // Высокая находка и её событие на месте — даже если событие пришло последним.
+        let f = r
+            .findings()
+            .iter()
+            .find(|f| f.rule_id() == "DEF-001")
+            .unwrap();
+        assert_eq!(f.severity(), Severity::High);
+        assert!(r
+            .events()
+            .iter()
+            .any(|e| Some(e.event_id()) == f.event_id()));
+        assert_eq!(r.events()[0].event_id(), f.event_id().unwrap());
+        // Оценка и статус — по находкам, а не по урезанному списку; отметки компонентов полные.
+        assert!(r.score() < 100);
+        assert_eq!(r.status(), ReportStatus::Risk);
+        assert_eq!(r.checked_components().len(), DF.len());
+    }
+
+    #[test]
+    fn report_within_limits_is_not_marked_truncated() {
+        let events = (1..=1000).map(quiet).collect();
+        let r = build(&Engine::builtin(), events, &DF);
+        assert_eq!((r.events().len(), r.truncated()), (1000, None));
+    }
+
+    /// Находок тоже больше предела схемы: отчёт строится, самые серьёзные сохранены, урезание видно.
+    #[test]
+    fn too_many_findings_keep_the_most_severe_and_say_so() {
+        let mut events: Vec<_> = (1..=1500)
+            .map(|i| ev(i, "autostart_added", "autostart", "info", Some("x")))
+            .collect();
+        events.push(ev(
+            9000,
+            "protection_state_changed",
+            "defender",
+            "high",
+            None,
+        ));
+        let r = build(&Engine::builtin(), events, &DF);
+        assert_eq!((r.findings().len(), r.events().len()), (1000, 1000));
+        assert_eq!(r.truncated(), Some(true));
+        assert_eq!(r.findings()[0].rule_id(), "DEF-001");
+        assert_eq!(r.status(), ReportStatus::Risk);
+        // У каждой оставшейся находки событие сохранено.
+        for f in r.findings() {
+            let id = f.event_id().expect("у этих находок есть событие");
+            assert!(r.events().iter().any(|e| e.event_id() == id), "{id}");
         }
     }
 }

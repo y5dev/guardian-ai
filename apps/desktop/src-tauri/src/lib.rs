@@ -30,7 +30,8 @@ fn report_code(rescan: bool) -> &'static str {
     } else {
         latest_report()
     } {
-        ReportReply::NoReport => "no_report",
+        // Сам отчёт и прогресс покажет следующий PR (T-0022, десктоп); пока UI получает только код состояния.
+        ReportReply::Answer(info) => guardian_ipc::state_code(info.state),
         ReportReply::Unavailable => "unavailable",
         ReportReply::Foreign => "foreign",
     }
@@ -46,8 +47,9 @@ fn link_code() -> &'static str {
     "unavailable"
 }
 
-/// Последний отчёт службы по тому же каналу. В UI уходит только код: `no_report` (службе нечего показать — отчёт
-/// не строился; это не «в порядке»), `unavailable`, `foreign` (тревога). Сам отчёт по IPC пока не передаётся (T-0022).
+/// Последний отчёт службы по тому же каналу. В UI уходит только код: состояние отчёта (`no_report` — отчёт не
+/// строился, это не «в порядке»; `report`, `scan_running`, … — см. `guardian_ipc::state_code`), `unavailable`,
+/// `foreign` (тревога). Отчёт и прогресс UI пока не получает; незнакомый код UI показывает как «не удалось получить».
 #[tauri::command(async)]
 fn latest_report() -> &'static str {
     report_code(false)

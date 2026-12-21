@@ -135,6 +135,7 @@ mod tests {
             vec![],
             vec![],
             InfectionAssessment::NotAssessed,
+            None,
         )
         .unwrap()
     }

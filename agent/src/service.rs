@@ -1,14 +1,21 @@
-//! Жизненный цикл Windows-службы: start/stop, события питания (сон/пробуждение) и сервер IPC для десктопа
-//! (`guardian_ipc::pipe`). Логики сбора состояния нет.
+//! Жизненный цикл Windows-службы: start/stop, события питания (сон/пробуждение), сервер IPC для десктопа
+//! (`guardian_ipc::pipe`) и подключение сборки отчёта: [`Scanner`] (проверка по запросу, отмена, ограничение
+//! частоты) и перепроверка брандмауэра при смене сети — оба меняют отчёт только через `LiveReport` (T-0022).
 
+use crate::anonymize::Identity;
+use crate::clock;
 use crate::log::Log;
+use crate::report_state::LiveReport;
+use crate::report_store::ReportStore;
+use crate::scan::{self, Scanner};
+use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use windows_service::service::{
     PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
     ServiceStatus, ServiceType,
@@ -65,7 +72,7 @@ fn ipc_policy() -> ClientPolicy {
 }
 
 /// Сервер IPC до остановки службы. Имя канала занято (канал поднял кто-то другой) — пишем в журнал и пробуем снова.
-fn ipc_thread(stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let log = Log::new(&log_dir());
         // ponytail: снимок — UUID на время работы службы; меняться будет, когда к IPC подключат сборщики.
@@ -91,7 +98,9 @@ fn ipc_thread(stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
                     });
                     let snap = || snapshot.clone();
                     if server
-                        .serve(console_user, policy, &snap, &stop, &|m| log.line(m))
+                        .serve(console_user, policy, &snap, &reports, &stop, &|m| {
+                            log.line(m)
+                        })
                         .is_err()
                     {
                         log.line("ipc: pipe error");
@@ -148,19 +157,54 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         })
     };
 
+    // Состояние отчёта — один владелец (`LiveReport`): его меняют проверка по запросу и перепроверка брандмауэра.
+    // Без COM (не должно случиться: `service_main` уже вышла бы) проверка не запускается — `rescan` ответит
+    // `scan_failed`, а не «чисто».
+    let live = Arc::new(LiveReport::new());
+    let com = crate::com::init().ok();
+    let scan_live = live.clone();
+    let saved_log = Log::new(&log_dir());
+    let scanner = Scanner::new(
+        live.clone(),
+        Box::new(move |run| match com {
+            Some(com) => scan::full_scan(com, &scan_live, run),
+            None => scan::Outcome::Failed,
+        }),
+        // Журнал отчётов (DI-011): сбой записи не ломает проверку; в журнал службы — только фиксированная строка.
+        Box::new(move |report| {
+            let store = ReportStore::new(ReportStore::default_dir());
+            if store.save(report).is_err() {
+                saved_log.line("report: not saved");
+            }
+            let _ = store.prune(SystemTime::now());
+        }),
+    );
     let ipc_stop = Arc::new(AtomicBool::new(false));
-    let ipc = ipc_thread(ipc_stop.clone());
-    // Смена сети → перепроверка брандмауэра (T-0026). Сбой запуска опроса NLM службу не останавливает (строка в
-    // журнале). Состояние пока никуда не сохраняется (хранилища снимков в службе ещё нет): в журнал идёт только
+    let ipc = ipc_thread(ipc_stop.clone(), scanner);
+    // Смена сети → перепроверка брандмауэра (T-0026): результат заменяет устаревшую оценку в отчёте (более свежая
+    // метка побеждает). Сбой запуска опроса NLM службу не останавливает (строка в журнале); в журнал идёт только
     // фиксированная строка.
     let watch_log = Log::new(&log_dir());
-    let watch = crate::com::init().ok().map(|com| {
+    let watch = com.map(|com| {
         let w = crate::network_watch::start(
             com,
             Duration::from_secs(5),
             Duration::from_secs(2),
             Duration::from_secs(15 * 60),
-            move |_| watch_log.line("netwatch: firewall rechecked"),
+            move |fw| {
+                let at = live.stamp();
+                // Сторонний брандмауэр подтверждается так же, как при полной проверке.
+                let wsc = security_center::collect(com, &Identity::from_system());
+                let now = clock::now();
+                let published =
+                    scan::firewall_part(&fw, wsc.third_party(Kind::Firewall), &now, scan::new_id)
+                        .and_then(|p| live.publish_firewall(at, p, &now, scan::new_id));
+                watch_log.line(match published {
+                    Ok(Some(_)) => "netwatch: firewall rechecked, report updated",
+                    Ok(None) => "netwatch: firewall rechecked, kept for the next report",
+                    Err(_) => "netwatch: firewall recheck rejected",
+                });
+            },
         );
         if let Some(hr) = w.nlm_error {
             log.line_code("netwatch: nlm unavailable, timer only", hr);

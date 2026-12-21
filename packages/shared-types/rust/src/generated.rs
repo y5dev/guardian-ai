@@ -433,6 +433,7 @@ if !check_uuid(v) { return Err(err("event_id", "не соответствует 
         }
         {
             let v = &self.occurred_at;
+if v.chars().count() > 40 { return Err(err("occurred_at", "длиннее 40 символов")); }
 if !check_timestamp(v) { return Err(err("occurred_at", "не соответствует шаблону")); }
         }
         Ok(())
@@ -648,6 +649,8 @@ pub struct ScanReport {
     incomplete_components: Vec<Component>,
     findings: Vec<ReportFinding>,
     infection_assessment: InfectionAssessment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -663,6 +666,8 @@ struct ScanReportRaw {
     incomplete_components: Vec<Component>,
     findings: Vec<ReportFinding>,
     infection_assessment: InfectionAssessment,
+    #[serde(default)]
+    truncated: Option<bool>,
 }
 
 impl TryFrom<ScanReportRaw> for ScanReport {
@@ -680,6 +685,7 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             incomplete_components: r.incomplete_components,
             findings: r.findings,
             infection_assessment: r.infection_assessment,
+            truncated: r.truncated,
         };
         v.validate()?;
         Ok(v)
@@ -688,8 +694,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, findings, infection_assessment };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, truncated: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, findings, infection_assessment, truncated };
         v.validate()?;
         Ok(v)
     }
@@ -702,6 +708,7 @@ if !check_uuid(v) { return Err(err("report_id", "не соответствует
         }
         {
             let v = &self.generated_at;
+if v.chars().count() > 40 { return Err(err("generated_at", "длиннее 40 символов")); }
 if !check_timestamp(v) { return Err(err("generated_at", "не соответствует шаблону")); }
         }
         {
@@ -765,6 +772,10 @@ if v.len() > 1000 { return Err(err("findings", "больше 1000 элемент
 
     pub fn infection_assessment(&self) -> InfectionAssessment {
         self.infection_assessment
+    }
+
+    pub fn truncated(&self) -> Option<bool> {
+        self.truncated
     }
 }
 
@@ -860,7 +871,7 @@ pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента.
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -869,6 +880,8 @@ pub enum IpcCommand {
     LatestReport,
     #[serde(rename = "rescan")]
     Rescan,
+    #[serde(rename = "cancel_scan")]
+    CancelScan,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -888,11 +901,25 @@ pub enum ServiceState {
     Running,
 }
 
-/// Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022).
+/// Ответ на latest_report, rescan и cancel_scan. no_report — отчёта ещё нет и проверка не идёт (это не «всё в порядке»). report — последняя проверка завершена, отчёт приложен. scan_started — rescan принят, проверка запущена. scan_running — проверка идёт (rescan не дублирует её; у latest_report — прогресс в scan_progress, а прежний полный отчёт, если он есть, приложен); для cancel_scan — отмена отклонена. too_often — rescan слишком скоро после прошлой проверки (минимальный интервал у службы). scan_canceled — последняя проверка отменена и не заменила прежний отчёт (он приложен, если есть); для cancel_scan — отмена принята. scan_failed — последняя проверка не удалась (прежний отчёт приложен, если есть). not_running — cancel_scan: отменять нечего.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportState {
     #[serde(rename = "no_report")]
     NoReport,
+    #[serde(rename = "report")]
+    Report,
+    #[serde(rename = "scan_started")]
+    ScanStarted,
+    #[serde(rename = "scan_running")]
+    ScanRunning,
+    #[serde(rename = "too_often")]
+    TooOften,
+    #[serde(rename = "scan_canceled")]
+    ScanCanceled,
+    #[serde(rename = "scan_failed")]
+    ScanFailed,
+    #[serde(rename = "not_running")]
+    NotRunning,
 }
 
 /// Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния.
@@ -1059,6 +1086,10 @@ pub struct IpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     report_state: Option<ReportState>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<ScanReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_progress: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<IpcError>,
 }
 
@@ -1072,6 +1103,10 @@ struct IpcResponseRaw {
     #[serde(default)]
     report_state: Option<ReportState>,
     #[serde(default)]
+    report: Option<ScanReport>,
+    #[serde(default)]
+    scan_progress: Option<u32>,
+    #[serde(default)]
     error: Option<IpcError>,
 }
 
@@ -1084,6 +1119,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             snapshot_id: r.snapshot_id,
             service_state: r.service_state,
             report_state: r.report_state,
+            report: r.report,
+            scan_progress: r.scan_progress,
             error: r.error,
         };
         v.validate()?;
@@ -1093,8 +1130,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, error: Option<IpcError>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, error };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error };
         v.validate()?;
         Ok(v)
     }
@@ -1104,6 +1141,9 @@ impl IpcResponse {
         {
             let v = &self.snapshot_id;
 if !check_uuid(v) { return Err(err("snapshot_id", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.scan_progress {
+if *v > 100 { return Err(err("scan_progress", "больше 100")); }
         }
         Ok(())
     }
@@ -1122,6 +1162,14 @@ if !check_uuid(v) { return Err(err("snapshot_id", "не соответствуе
 
     pub fn report_state(&self) -> Option<ReportState> {
         self.report_state
+    }
+
+    pub fn report(&self) -> Option<&ScanReport> {
+        self.report.as_ref()
+    }
+
+    pub fn scan_progress(&self) -> Option<u32> {
+        self.scan_progress
     }
 
     pub fn error(&self) -> Option<IpcError> {
