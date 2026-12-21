@@ -502,6 +502,10 @@ pub enum SubjectLabel {
     ThirdPartyAvActive,
     #[serde(rename = "third_party_firewall_active")]
     ThirdPartyFirewallActive,
+    #[serde(rename = "third_party_av_unverified")]
+    ThirdPartyAvUnverified,
+    #[serde(rename = "third_party_firewall_unverified")]
+    ThirdPartyFirewallUnverified,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.

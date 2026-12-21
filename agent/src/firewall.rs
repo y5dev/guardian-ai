@@ -11,6 +11,7 @@ use crate::anonymize::{self, Identity, RawSubject};
 use crate::security_center::ThirdParty;
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+    SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,9 +135,22 @@ impl FirewallStatus {
                 if unknown {
                     found.push((None, Severity::Info));
                 }
-                let covered = fw == ThirdParty::Confirmed;
-                if covered && states.iter().any(|s| s.enabled == Some(false)) {
-                    found.push((Some(SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE), Severity::Info));
+                // Частичное подтверждение (без защищённого процесса) тоже закрывает выключенные профили, но пометкой
+                // low, а не info: не тревога и не полная защита.
+                let cover = match fw {
+                    ThirdParty::Confirmed => {
+                        Some((SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, Severity::Info))
+                    }
+                    ThirdParty::Partial => {
+                        Some((SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED, Severity::Low))
+                    }
+                    _ => None,
+                };
+                let covered = cover.is_some();
+                if let Some((label, sev)) =
+                    cover.filter(|_| states.iter().any(|s| s.enabled == Some(false)))
+                {
+                    found.push((Some(label), sev));
                 }
                 for s in states {
                     if s.enabled == Some(false) && !covered {
@@ -399,6 +413,17 @@ mod tests {
         ] {
             assert_eq!(ev(tp), events(&s), "{tp:?}");
         }
+        // Подтверждён частично (без защищённого процесса) — пометка low вместо «выключен», не info.
+        assert_eq!(
+            ev(ThirdParty::Partial),
+            [
+                (
+                    Severity::Low,
+                    Some(SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED.to_owned())
+                ),
+                (Severity::Medium, Some("Private".into()))
+            ]
+        );
         // Все профили включены — отдельного события о стороннем брандмауэре нет.
         assert!(classify(&healthy())
             .to_events_with(ThirdParty::Confirmed, NOW, || "x".into())

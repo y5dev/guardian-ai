@@ -19,7 +19,8 @@ use guardian_shared_types::{
     Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
     SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_OS_UNSUPPORTED,
-    SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+    SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
     SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED,
     SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
 };
@@ -117,6 +118,8 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATES_PAUSED => Some(SubjectLabel::UpdatesPaused),
         SUBJECT_THIRD_PARTY_AV_ACTIVE => Some(SubjectLabel::ThirdPartyAvActive),
         SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE => Some(SubjectLabel::ThirdPartyFirewallActive),
+        SUBJECT_THIRD_PARTY_AV_UNVERIFIED => Some(SubjectLabel::ThirdPartyAvUnverified),
+        SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED => Some(SubjectLabel::ThirdPartyFirewallUnverified),
         _ => None,
     }
 }

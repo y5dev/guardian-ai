@@ -34,6 +34,10 @@ pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 pub const SUBJECT_THIRD_PARTY_AV_ACTIVE: &str = "third_party_av_active";
 /// Брандмауэр Windows выключен, сеть защищает сторонний брандмауэр с подтверждённой активностью (T-0070).
 pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_active";
+/// Как `third_party_av_active`, но движок антивируса не подтверждён как защищённый процесс (PPL antimalware, T-0086).
+pub const SUBJECT_THIRD_PARTY_AV_UNVERIFIED: &str = "third_party_av_unverified";
+/// Как `third_party_firewall_active`, но движок брандмауэра не подтверждён как защищённый процесс (T-0086).
+pub const SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED: &str = "third_party_firewall_unverified";
 
 #[cfg(test)]
 mod tests {
