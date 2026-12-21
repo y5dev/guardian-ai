@@ -20,6 +20,7 @@ use std::fmt;
 pub mod report;
 
 const BUILTIN: &str = include_str!("../rules/v0.json");
+const EXPLANATIONS: &str = include_str!("../explanations/ru.json");
 
 /// Что требуется от `subject` события. От пути учитывается только его наличие, не место файла.
 ///
@@ -160,6 +161,14 @@ impl Engine {
             }
         }
         Ok(Self { rules })
+    }
+
+    /// Совет «что сделать» (`todo` из `explanations/ru.json`) для правила этого движка; для чужого кода
+    /// (служебные `CHK-*` и т. п.) — `None`: общий ответ остаётся за вызывающим.
+    pub fn todo(&self, rule_id: &str) -> Option<String> {
+        self.rules.iter().find(|r| r.id == rule_id)?;
+        let v: serde_json::Value = serde_json::from_str(EXPLANATIONS).ok()?;
+        Some(v.get(rule_id)?.get("todo")?.as_str()?.to_owned())
     }
 
     fn matches(w: &When, e: &SecurityEvent) -> bool {
