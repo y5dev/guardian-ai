@@ -10,7 +10,9 @@
 //! с неизвестным действием не разбирается. Движок действие не выполняет.
 #![forbid(unsafe_code)]
 
-use guardian_shared_types::{ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity};
+use guardian_shared_types::{
+    ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity, SubjectLabel,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -49,6 +51,10 @@ pub struct When {
     pub subject_name: Option<String>,
     /// Правило не срабатывает, если имя объекта — одна из этих меток (константы своих сборщиков): так общее правило
     /// по серьёзности не перехватывает событие, у которого есть своё отдельное правило.
+    ///
+    /// Запрет (проверяет `Engine::from_json`): только вместе с `component`, чьи имена объектов — наши метки
+    /// (не `program`, `autostart`, `process`), и только со значениями из `SubjectLabel`. Иначе программа или
+    /// процесс с именем, равным метке, вышла бы из-под правила.
     pub not_subject_names: Option<Vec<String>>,
 }
 
@@ -125,6 +131,21 @@ impl Engine {
             for t in [&r.title, &r.reason] {
                 if t.trim().is_empty() || t.chars().any(char::is_control) {
                     return bad(format!("правило {}: пустой или небезопасный текст", r.id));
+                }
+            }
+            if let Some(names) = &r.when.not_subject_names {
+                let own = r.when.component.is_some_and(|c| {
+                    !matches!(
+                        c,
+                        Component::Program | Component::Autostart | Component::Process
+                    )
+                });
+                let labels = names.iter().all(|n| {
+                    serde_json::from_value::<SubjectLabel>(serde_json::Value::String(n.clone()))
+                        .is_ok()
+                });
+                if !own || !labels {
+                    return bad(format!("правило {}: not_subject_names недопустимо", r.id));
                 }
             }
         }
@@ -399,6 +420,28 @@ mod tests {
     }
 
     #[test]
+    fn not_subject_names_only_for_own_components_and_known_labels() {
+        let rule = |comp: &str, names: &str| {
+            format!(
+                r#"[{{"id":"X-1","title":"t","severity":"low","reason":"r","when":{{"kind":"protection_state_changed","component":{comp},"not_subject_names":{names}}}}}]"#
+            )
+        };
+        assert!(Engine::from_json(&rule(r#""firewall""#, r#"["fw_public_inactive"]"#)).is_ok());
+        for j in [
+            rule(r#""program""#, r#"["fw_public_inactive"]"#),
+            rule(r#""autostart""#, r#"["fw_public_inactive"]"#),
+            rule(r#""process""#, r#"["fw_public_inactive"]"#),
+            rule("null", r#"["fw_public_inactive"]"#),
+            rule(r#""firewall""#, r#"["fw_public_inactve"]"#),
+        ] {
+            assert!(Engine::from_json(&j).is_err(), "{j}");
+        }
+        // Без поля component ключ тоже отклоняется.
+        let j = r#"[{"id":"X-1","title":"t","severity":"low","reason":"r","when":{"kind":"protection_state_changed","not_subject_names":["check_failed"]}}]"#;
+        assert!(Engine::from_json(j).is_err());
+    }
+
+    #[test]
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
@@ -429,6 +472,9 @@ mod tests {
             if let Some(n) = &r.when.subject_name {
                 assert!(known.contains(&n.as_str()), "{}: {n}", r.id);
                 used.insert(n.clone());
+            }
+            for n in r.when.not_subject_names.iter().flatten() {
+                assert!(known.contains(&n.as_str()), "{}: not {n}", r.id);
             }
         }
         assert_eq!(used.len(), known.len(), "константа без правила");
