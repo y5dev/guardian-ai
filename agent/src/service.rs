@@ -178,10 +178,12 @@ fn serve(log: &Log) -> windows_service::Result<()> {
             if last.is_some_and(|t| t.elapsed() < MIN_SAVE_GAP) {
                 return;
             }
-            *last = Some(Instant::now());
-            drop(last);
             let store = ReportStore::new(ReportStore::default_dir());
-            if store.save(report).is_err() {
+            // Метка — только после успешной записи: сбой не «съедает» окно, следующая проверка (не чаще раза в
+            // минуту) попробует снова.
+            if store.save(report).is_ok() {
+                *last = Some(Instant::now());
+            } else {
                 saved_log.line("report: not saved");
             }
             let _ = store.prune(SystemTime::now());
