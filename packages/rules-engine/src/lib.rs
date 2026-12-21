@@ -53,7 +53,7 @@ pub struct When {
     /// по серьёзности не перехватывает событие, у которого есть своё отдельное правило.
     ///
     /// Запрет (проверяет `Engine::from_json`): только вместе с `component`, чьи имена объектов — наши метки
-    /// (не `program`, `autostart`, `process`), и только со значениями из `SubjectLabel`. Иначе программа или
+    /// (разрешающий список `subject_is_our_label`: defender, firewall, smartscreen, windows_update; всё остальное, включая новые компоненты, запрещено, пока не добавлено осознанно), и только со значениями из `SubjectLabel`. Иначе программа или
     /// процесс с именем, равным метке, вышла бы из-под правила.
     pub not_subject_names: Option<Vec<String>>,
 }
@@ -88,6 +88,19 @@ impl fmt::Display for RuleError {
     }
 }
 impl std::error::Error for RuleError {}
+
+/// Разрешающий список: у каких компонентов `subject.name` — только наши метки (`SUBJECT_*`). `not_subject_names`
+/// допустим лишь для них. `match` без `_`: новый компонент (например, сетевые соединения) не скомпилируется, пока
+/// для него не принято осознанное решение; по умолчанию недоверенное имя выходит из-под отрицательного условия.
+fn subject_is_our_label(c: Component) -> bool {
+    match c {
+        Component::Defender
+        | Component::Firewall
+        | Component::Smartscreen
+        | Component::WindowsUpdate => true,
+        Component::Autostart | Component::Program | Component::Process => false,
+    }
+}
 
 fn bad<T>(m: impl Into<String>) -> Result<T, RuleError> {
     Err(RuleError(m.into()))
@@ -134,12 +147,7 @@ impl Engine {
                 }
             }
             if let Some(names) = &r.when.not_subject_names {
-                let own = r.when.component.is_some_and(|c| {
-                    !matches!(
-                        c,
-                        Component::Program | Component::Autostart | Component::Process
-                    )
-                });
+                let own = r.when.component.is_some_and(subject_is_our_label);
                 let labels = names.iter().all(|n| {
                     serde_json::from_value::<SubjectLabel>(serde_json::Value::String(n.clone()))
                         .is_ok()
@@ -416,6 +424,31 @@ mod tests {
             format!(r#"[{{"id":"X-1","title":"t","severity":"low","reason":"r","extra":1,{w}}}]"#),
         ] {
             assert!(Engine::from_json(&j).is_err(), "{j}");
+        }
+    }
+
+    #[test]
+    fn not_subject_names_allowlist_covers_every_component() {
+        use Component::*;
+        for c in [
+            Defender,
+            Firewall,
+            Smartscreen,
+            WindowsUpdate,
+            Autostart,
+            Program,
+            Process,
+        ] {
+            // Исчерпывающий match: новый вариант enum не скомпилируется без решения.
+            let allowed = match c {
+                Defender | Firewall | Smartscreen | WindowsUpdate => true,
+                Autostart | Program | Process => false,
+            };
+            let name = serde_json::to_string(&c).unwrap();
+            let j = format!(
+                r#"[{{"id":"X-1","title":"t","severity":"low","reason":"r","when":{{"kind":"protection_state_changed","component":{name},"not_subject_names":["fw_public_inactive"]}}}}]"#
+            );
+            assert_eq!(Engine::from_json(&j).is_ok(), allowed, "{name}");
         }
     }
 
