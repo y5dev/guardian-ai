@@ -77,6 +77,7 @@ export interface ScanReport {
   incomplete_components: Component[];
   findings: ReportFinding[];
   infection_assessment: InfectionAssessment;
+  truncated?: boolean;
 }
 
 /** Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние). */
@@ -87,16 +88,16 @@ export interface ModelAdvice {
   action_id?: ActionId;
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
 
 export type ServiceState = "running";
 
-/** Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022). */
-export type ReportState = "no_report";
+/** Ответ на latest_report, rescan и cancel_scan. no_report — отчёта ещё нет и проверка не идёт (это не «всё в порядке»). report — последняя проверка завершена, отчёт приложен. scan_started — rescan принят, проверка запущена. scan_running — проверка идёт (rescan не дублирует её; у latest_report — прогресс в scan_progress, а прежний полный отчёт, если он есть, приложен); для cancel_scan — отмена отклонена. too_often — rescan слишком скоро после прошлой проверки (минимальный интервал у службы). scan_canceled — последняя проверка отменена и не заменила прежний отчёт (он приложен, если есть); для cancel_scan — отмена принята. scan_failed — последняя проверка не удалась (прежний отчёт приложен, если есть). not_running — cancel_scan: отменять нечего. */
+export type ReportState = "no_report" | "report" | "scan_started" | "scan_running" | "too_often" | "scan_canceled" | "scan_failed" | "not_running";
 
 /** Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния. */
 export interface IpcHello {
@@ -119,5 +120,7 @@ export interface IpcResponse {
   snapshot_id: string;
   service_state?: ServiceState;
   report_state?: ReportState;
+  report?: ScanReport;
+  scan_progress?: number;
   error?: IpcError;
 }

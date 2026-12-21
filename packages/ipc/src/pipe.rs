@@ -15,10 +15,13 @@
 //! data-inventory: DI-018 (сессия, SID, PID, путь и подпись exe клиента; SID загруженных профилей — только в
 //! памяти, для выбора пользователя консоли).
 
-use crate::{Session, IO_TIMEOUT, MAX_MESSAGE, PIPE_NAME, SERVICE_NAME};
+use crate::{
+    report_info, ReportBackend, ReportInfo, Session, IO_TIMEOUT, MAX_MESSAGE, MAX_REPORT_MESSAGE,
+    PIPE_NAME, SERVICE_NAME,
+};
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, IpcCommand, IpcRequest, IpcResponse, ReportState,
-    SchemaVersion, ServiceState,
+    parse_ipc_hello, parse_ipc_response, IpcCommand, IpcRequest, IpcResponse, SchemaVersion,
+    ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -504,21 +507,30 @@ fn overlapped(
     }
 }
 
-/// Одно сообщение (режим сообщений канала). Больше `MAX_MESSAGE` — ошибка `ERROR_MORE_DATA`.
-fn recv(h: HANDLE) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; MAX_MESSAGE];
-    let n = overlapped(h, IO_TIMEOUT, |ov| unsafe {
-        ReadFile(h, buf.as_mut_ptr(), MAX_MESSAGE as u32, null_mut(), ov)
+/// Одно сообщение (режим сообщений канала). Больше `max` — ошибка `ERROR_MORE_DATA`. `max` — `MAX_MESSAGE`
+/// везде, кроме ответа на `latest_report` (`MAX_REPORT_MESSAGE`, только на клиенте).
+fn recv(h: HANDLE, max: usize) -> io::Result<Vec<u8>> {
+    recv_within(h, max, IO_TIMEOUT)
+}
+
+fn recv_within(h: HANDLE, max: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; max];
+    let n = overlapped(h, timeout, |ov| unsafe {
+        ReadFile(h, buf.as_mut_ptr(), max as u32, null_mut(), ov)
     })?;
     buf.truncate(n as usize);
     Ok(buf)
 }
 
-fn send(h: HANDLE, data: &[u8]) -> io::Result<()> {
-    if data.len() > MAX_MESSAGE {
+fn send(h: HANDLE, data: &[u8], max: usize) -> io::Result<()> {
+    send_within(h, data, max, IO_TIMEOUT)
+}
+
+fn send_within(h: HANDLE, data: &[u8], max: usize, timeout: Duration) -> io::Result<()> {
+    if data.len() > max {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let n = overlapped(h, IO_TIMEOUT, |ov| unsafe {
+    let n = overlapped(h, timeout, |ov| unsafe {
         WriteFile(h, data.as_ptr(), data.len() as u32, null_mut(), ov)
     })?;
     if n as usize != data.len() {
@@ -590,6 +602,7 @@ impl Server {
         expect: impl Fn() -> Result<Peer, &'static str>,
         policy: ClientPolicy,
         snapshot: &dyn Fn() -> String,
+        reports: &dyn ReportBackend,
         stop: &AtomicBool,
         log: &dyn Fn(&'static str),
     ) -> io::Result<()> {
@@ -623,7 +636,7 @@ impl Server {
                 }
             }
             let r = match &peer {
-                Ok(p) => serve_one(h, p, policy, snapshot),
+                Ok(p) => serve_one(h, p, policy, snapshot, reports),
                 Err(_) => Err("ipc: client rejected: no console user"),
             };
             if let Err(reason) = r {
@@ -640,7 +653,15 @@ fn serve_one(
     peer: &Peer,
     policy: ClientPolicy,
     snapshot: &dyn Fn() -> String,
+    reports: &dyn ReportBackend,
 ) -> Result<(), &'static str> {
+    // Общий срок на одного клиента: каждая операция — не дольше остатка срока (и не дольше `IO_TIMEOUT`), поэтому
+    // медленный клиент не держит сервер дольше `CLIENT_DEADLINE` (плюс проверка клиента, она внутри срока).
+    let end = Instant::now() + CLIENT_DEADLINE;
+    let left = || {
+        end.saturating_duration_since(Instant::now())
+            .min(IO_TIMEOUT)
+    };
     let (mut session, mut pid) = (u32::MAX, 0);
     if unsafe { GetNamedPipeClientSessionId(h, &mut session) } == 0 || session != peer.session {
         return Err("ipc: client rejected: session");
@@ -656,14 +677,21 @@ fn serve_one(
     }
     let (s, hello) = Session::new(&snapshot()).map_err(|_| "ipc: client rejected: internal")?;
     let hello = serde_json::to_vec(&hello).map_err(|_| "ipc: client rejected: internal")?;
-    send(h, &hello).map_err(|_| "ipc: client rejected: io")?;
-    let req = recv(h).map_err(|_| "ipc: client rejected: io or oversized")?;
-    let resp = s.answer(&req, &snapshot());
+    send_within(h, &hello, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io")?;
+    let req =
+        recv_within(h, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io or oversized")?;
+    let resp = s.answer(&req, &snapshot(), reports);
     let out = serde_json::to_vec(&resp).map_err(|_| "ipc: client rejected: internal")?;
-    send(h, &out).map_err(|_| "ipc: client rejected: io")?;
+    // Увеличенный предел — только у ответа с отчётом; все остальные сообщения ≤ MAX_MESSAGE.
+    let max = if resp.report().is_some() {
+        MAX_REPORT_MESSAGE
+    } else {
+        MAX_MESSAGE
+    };
+    send_within(h, &out, max, left()).map_err(|_| "ipc: client rejected: io")?;
     // Дождаться, пока клиент прочитает ответ и закроет канал (DisconnectNamedPipe выбросил бы непрочитанное).
     let mut b = [0u8; 1];
-    let _ = overlapped(h, IO_TIMEOUT, |ov| unsafe {
+    let _ = overlapped(h, left(), |ov| unsafe {
         ReadFile(h, b.as_mut_ptr(), 1, null_mut(), ov)
     });
     match resp.error() {
@@ -834,11 +862,16 @@ impl Conn {
     }
 
     pub fn recv(&self) -> io::Result<Vec<u8>> {
-        recv(self.0 .0)
+        recv(self.0 .0, MAX_MESSAGE)
+    }
+
+    /// Чтение ответа `latest_report`: до `MAX_REPORT_MESSAGE`.
+    pub fn recv_report(&self) -> io::Result<Vec<u8>> {
+        recv(self.0 .0, MAX_REPORT_MESSAGE)
     }
 
     pub fn send(&self, data: &[u8]) -> io::Result<()> {
-        send(self.0 .0, data)
+        send(self.0 .0, data, MAX_MESSAGE)
     }
 
     /// Владелец и DACL канала (SDDL).
@@ -868,7 +901,12 @@ pub fn request(
     )
     .map_err(bad)?;
     c.send(&serde_json::to_vec(&req).map_err(bad)?)?;
-    let resp = c.recv()?;
+    // Увеличенный предел — только для `latest_report`: только он несёт отчёт.
+    let resp = if command == IpcCommand::LatestReport {
+        c.recv_report()?
+    } else {
+        c.recv()?
+    };
     parse_ipc_response(std::str::from_utf8(&resp).map_err(bad)?).map_err(bad)
 }
 
@@ -916,27 +954,36 @@ pub enum Link {
     Foreign,
 }
 
-/// Дольше этого наш сервер одного клиента не держит (hello, запрос, ожидание закрытия — по `IO_TIMEOUT`).
+/// Общий срок обслуживания одного клиента на сервере: проверка клиента, hello, запрос, ответ (в том числе большой
+/// отчёт) и ожидание закрытия — всё внутри него, каждая операция ещё и не дольше `IO_TIMEOUT`.
+const CLIENT_DEADLINE: Duration = Duration::from_secs(6);
+
+/// Сколько клиент ждёт, прежде чем счесть, что имя канала держит не служба: заведомо больше `CLIENT_DEADLINE`
+/// (иначе зависший, но честный клиент впереди в очереди давал бы ложную тревогу «канал захвачен»).
 const SERVER_HOLD: Duration = Duration::from_secs(10);
+
+const _: () = assert!(SERVER_HOLD.as_secs() > CLIENT_DEADLINE.as_secs() + 2);
 
 /// Состояние службы по каналу по умолчанию.
 pub fn service_link() -> Link {
     link(PIPE_NAME, service_pid, in_console_session(), SERVER_HOLD)
 }
 
-/// Ответ службы на `latest_report` / `rescan` для десктопа.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ответ службы на команду отчёта для десктопа.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReportReply {
-    /// Служба ответила: отчёта нет (не строился). Это не «всё в порядке».
-    NoReport,
-    /// Службы нет, она не ответила или ответила не так — состояние неизвестно.
+    /// Служба ответила, ответ разобран по схеме и согласован (`report_info`).
+    Answer(Box<ReportInfo>),
+    /// Службы нет, она не ответила или ответила не так (в том числе противоречиво или с отчётом, не прошедшим
+    /// схему) — состояние неизвестно, частично не показываем ничего.
     Unavailable,
     /// Канал держит не служба (тревога, как у [`Link::Foreign`]).
     Foreign,
 }
 
 /// Команда отчёта службе. Сначала обычная проверка связи (`service_link`): захват имени канала — тревога, а не
-/// «нет отчёта»; ответ сверяется со схемой и привязан к серверу-службе.
+/// «нет отчёта»; ответ разбирается только `parse_ipc_response` (вместе с вложенным отчётом: те же проверки, что у
+/// `parse_scan_report`) и сверяется `report_info`; сервер — процесс службы по SCM.
 pub fn report_request(command: IpcCommand) -> ReportReply {
     match service_link() {
         Link::Foreign => ReportReply::Foreign,
@@ -944,8 +991,10 @@ pub fn report_request(command: IpcCommand) -> ReportReply {
         Link::Running => match request(PIPE_NAME, command, |pid| {
             pid != 0 && service_pid() == Some(pid)
         }) {
-            Ok(r) if r.report_state() == Some(ReportState::NoReport) => ReportReply::NoReport,
-            _ => ReportReply::Unavailable,
+            Ok(r) => report_info(&r).map_or(ReportReply::Unavailable, |i| {
+                ReportReply::Answer(Box::new(i))
+            }),
+            Err(_) => ReportReply::Unavailable,
         },
     }
 }
@@ -958,6 +1007,11 @@ pub fn latest_report() -> ReportReply {
 /// Повторная проверка (команда `rescan`).
 pub fn rescan() -> ReportReply {
     report_request(IpcCommand::Rescan)
+}
+
+/// Отмена идущей проверки (команда `cancel_scan`).
+pub fn cancel_scan() -> ReportReply {
+    report_request(IpcCommand::CancelScan)
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
@@ -1039,6 +1093,19 @@ mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         thread::JoinHandle<()>,
     ) {
+        spawn_with(name, expect, policy, Arc::new(crate::NoReports))
+    }
+
+    fn spawn_with(
+        name: &str,
+        expect: fn() -> Result<Peer, &'static str>,
+        policy: ClientPolicy,
+        reports: Arc<dyn ReportBackend + Send>,
+    ) -> (
+        Arc<AtomicBool>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        thread::JoinHandle<()>,
+    ) {
         let server = Server::create(name, expect().ok().map(|p| p.user_sid).as_deref()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1046,7 +1113,7 @@ mod tests {
         let snap = crate::new_uuid().unwrap();
         let t = thread::spawn(move || {
             server
-                .serve(expect, policy, &|| snap.clone(), &s, &|m| {
+                .serve(expect, policy, &|| snap.clone(), &*reports, &s, &|m| {
                     l.lock().unwrap().push(m.to_owned())
                 })
                 .unwrap();
@@ -1439,5 +1506,73 @@ mod tests {
                 .any(|m| m == "ipc: client rejected: io or oversized"),
             "{log:?}"
         );
+    }
+
+    /// Отчёт в несколько сотен килобайт (больше `MAX_MESSAGE`) доходит по настоящему каналу целиком и проходит
+    /// разбор; остальные ответы остаются малыми.
+    #[test]
+    fn large_report_travels_whole_over_the_pipe() {
+        struct Big(guardian_shared_types::ScanReport);
+        impl ReportBackend for Big {
+            fn latest_report(&self) -> crate::ReportAnswer {
+                crate::ReportAnswer {
+                    state: guardian_shared_types::ReportState::Report,
+                    report: Some(self.0.clone()),
+                    progress: None,
+                }
+            }
+            fn rescan(&self) -> crate::ReportAnswer {
+                crate::ReportAnswer::state(guardian_shared_types::ReportState::TooOften)
+            }
+            fn cancel_scan(&self) -> crate::ReportAnswer {
+                crate::ReportAnswer::state(guardian_shared_types::ReportState::NotRunning)
+            }
+        }
+        let events: Vec<_> = (0..500)
+            .map(|i| {
+                serde_json::json!({
+                    "schema_version": "2.0",
+                    "event_id": format!("00000000-0000-4000-8000-{i:012}"),
+                    "occurred_at": "2026-12-20T10:00:00Z",
+                    "kind": "unusual_connection",
+                    "component": "network",
+                    "severity": "high",
+                    "subject": {"name": "я".repeat(250)},
+                    "anonymized": true
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "schema_version": "2.0",
+            "report_id": "22222222-2222-4222-8222-222222222222",
+            "generated_at": "2026-12-20T10:05:00Z",
+            "score": 70,
+            "status": "attention",
+            "events": events,
+            "checked_components": ["network"],
+            "incomplete_components": [],
+            "findings": [],
+            "infection_assessment": "not_assessed"
+        });
+        let report = guardian_shared_types::parse_scan_report(&doc.to_string()).unwrap();
+        assert!(serde_json::to_vec(&report).unwrap().len() > MAX_MESSAGE * 10);
+        let n = name();
+        let srv = spawn_with(
+            &n,
+            me_peer,
+            ClientPolicy::DevAnyPath,
+            Arc::new(Big(report.clone())),
+        );
+        let r = request(&n, IpcCommand::LatestReport, me).unwrap();
+        assert_eq!(r.report(), Some(&report));
+        assert_eq!(report_info(&r).unwrap().report, Some(report));
+        // Команды без отчёта по-прежнему отвечают коротким сообщением.
+        let r = request(&n, IpcCommand::Rescan, me).unwrap();
+        assert_eq!(
+            r.report_state(),
+            Some(guardian_shared_types::ReportState::TooOften)
+        );
+        assert!(r.report().is_none());
+        stop(srv);
     }
 }
