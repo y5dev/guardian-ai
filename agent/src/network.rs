@@ -11,8 +11,8 @@
 //! «обратить внимание», а не заражение:
 //! 1. процесс вне `Program Files`/`Windows` слушает TCP-порт на всех интерфейсах (виден из сети);
 //! 2. неподписанный процесс держит исходящее соединение на публичный адрес по нестандартному порту.
-//!    Подпись — `signature::inspect`; «не удалось проверить» (`Failed`) считается не слабее «не подписан», кроме
-//!    таймаута, занятого файла и не локального диска — там вердикта нет, и компонент помечается неполным.
+//!    Подпись — `signature::inspect`; «не удалось проверить» (`Failed`, в том числе занятый файл и не локальный
+//!    диск) считается не слабее «не подписан»; вердикта нет только при таймауте — компонент помечается неполным.
 //!
 //! Пути процессов — только готовые `ProcessInfo` (нормализатор и обезличивание `process::normalize`, T-0062); сырой
 //! путь используется лишь внутри процесса для проверки подписи и никуда не сохраняется.
@@ -181,7 +181,7 @@ pub struct Unusual {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Analysis {
     pub unusual: Vec<Unusual>,
-    /// Не у всех кандидатов подпись удалось проверить (нет пути, таймаут, занят, не локальный диск): «чисто» утверждать нельзя.
+    /// Не у всех кандидатов подпись удалось проверить (нет прав на путь процесса или таймаут проверки подписи): «чисто» утверждать нельзя.
     pub unverified: bool,
 }
 
@@ -281,8 +281,9 @@ pub fn analyze(
             continue;
         };
         let path = p.subject.path();
-        // Путь не прочитан (нет прав) — судить нельзя. Отброшенный нормализатором путь — «нестандартный или скрыт».
-        if path.is_none() && !(listener && p.path_dropped) {
+        // Путь не прочитан (нет прав) — судить нельзя. Отброшенный нормализатором путь — «нестандартный или скрыт»
+        // (имя файла выбирает автор программы): слушатель и исходящее соединение считаются подозрительными.
+        if path.is_none() && !p.path_dropped {
             out.unverified = true;
             continue;
         }
@@ -293,7 +294,13 @@ pub fn analyze(
             (Label::ListensAllInterfaces, format!("l{}", c.local_port))
         } else {
             let r = outbound.expect("кандидат: слушатель или исходящее");
-            match *verdicts.entry(c.pid).or_insert_with(|| trust(c)) {
+            // Подпись скрытого пути не проверить: не подтверждена — то же, что «не подписан».
+            let verdict = if path.is_none() {
+                Some(true)
+            } else {
+                *verdicts.entry(c.pid).or_insert_with(|| trust(c))
+            };
+            match verdict {
                 Some(true) => (Label::UnsignedUnusualOutbound, format!("o{}", r.port)),
                 Some(false) => continue,
                 None => {
@@ -715,6 +722,29 @@ mod tests {
             Some(true),
         );
         assert_eq!(labels(&a), [Label::UnsignedUnusualOutbound]);
+    }
+
+    /// Невидимый символ в имени exe (путь отброшен нормализатором) не уводит исходящее соединение от NET-002,
+    /// а путь, не прочитанный из-за прав, по-прежнему даёт только «неполно».
+    #[test]
+    fn dropped_path_outbound_is_unsigned_but_unread_path_is_unverified() {
+        let hidden = [proc(600, "x.exe", Some("file:///C:/x.exe"))];
+        assert!(hidden[0].path_dropped);
+        let c = join(vec![out(("203.0.113.9", 4444), 50000, 600)], &hidden);
+        let mut calls = 0;
+        let a = analyze(&c, 'C', |_| {
+            calls += 1;
+            Some(false)
+        });
+        assert_eq!(labels(&a), [Label::UnsignedUnusualOutbound]);
+        assert!(!a.unverified);
+        assert_eq!(calls, 0, "подпись скрытого пути не проверяется");
+
+        let unread = [proc(700, "a.exe", None)];
+        assert!(!unread[0].path_dropped);
+        let c = join(vec![out(("203.0.113.9", 4444), 50000, 700)], &unread);
+        let a = analyze(&c, 'C', |_| Some(true));
+        assert!(a.unusual.is_empty() && a.unverified);
     }
 
     #[test]

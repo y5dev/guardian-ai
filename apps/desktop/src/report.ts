@@ -71,7 +71,7 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   third_party_av_unverified: "сторонний антивирус подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
   third_party_firewall_unverified: "сторонний брандмауэр подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
   listens_all_interfaces: "принимает входящие подключения на всех сетевых интерфейсах",
-  unsigned_unusual_outbound: "неподписанная программа с необычным исходящим соединением",
+  unsigned_unusual_outbound: "программа без подтверждённой подписи с необычным исходящим соединением",
 };
 
 const CHK_NOT_CHECKED = "CHK-100";
