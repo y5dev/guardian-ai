@@ -214,48 +214,136 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 
 ### S3. Установщик MSI, ВМ L01–L04 (#170)
 
-Проверка перед первым выпуском установщика; прогон делает владелец. Команды установки и ожидания каждого шага — в
-[installer/README.md](../installer/README.md), раздел «Проверка на чистых ВМ» (шаги 1–6); здесь — подготовка, порядок и что
-записать. Скрипты службы в CI проверяются автоматически, сам MSI в CI только собирается; здесь он впервые запускается.
-Установщик **не подписан**: SmartScreen предупредит — это ожидаемо. Десктоп в этом сценарии не проверяется.
+Проверка перед первым выпуском установщика; прогон делает владелец. **Все команды для гостя — только здесь**; в
+[installer/README.md](../installer/README.md) (раздел «Проверка на чистых ВМ») — что установщик делает и какие ожидания
+у шагов, а также команды сборки на хосте. Скрипты службы в CI проверяются автоматически, сам MSI в CI только собирается;
+здесь он впервые запускается. Установщик **не подписан**: SmartScreen предупредит — это ожидаемо. Десктоп не проверяется.
+
+**Защита от запуска не там.** Каждый блок для гостя — один `& { ... }` и начинается с трёх одинаковых строк: `Stop` для
+ошибок и проверка, что компьютер — виртуальная машина (Hyper-V «Virtual Machine», VirtualBox, VMware, QEMU/KVM). На обычном
+компьютере блок бросает понятную ошибку **до первой команды** и ничего не меняет. Вставляйте блок целиком: из-за `& { }`
+исключение прерывает весь блок, а не одну строку.
 
 **Подготовка (хост).**
 1. Соберите два MSI из одного коммита: `pwsh installer\build.ps1 -Version 0.1.0` и `-Version 0.2.0` (файлы
-   `installer\out\GuardianAI-<версия>-unsigned.msi`). Для шага 5б соберите третий — «негодный» 0.2.0 командой из README
-   (шаг 5б; выходной файл `GuardianAI-0.2.0-fail.msi`).
-2. Запишите SHA-256 каждого: `Get-FileHash <файл> -Algorithm SHA256` и `git rev-parse HEAD`.
+   `installer\out\GuardianAI-<версия>-unsigned.msi`). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
+   `GuardianAI-0.2.0-fail.msi`).
+2. Запишите SHA-256 каждого (`Get-FileHash <файл> -Algorithm SHA256`) и `git rev-parse HEAD`.
 3. Положите три MSI в пустой каталог и соберите ISO вручную (`tools\make-lab-iso.ps1` кладёт в ISO только службу):
-   `oscdimg -u2 -lGUARDIAN_LAB <каталог> <iso>`; подключите как DVD (см. «ISO для ВМ»). Диск в госте ищите по метке
-   `GUARDIAN_LAB`; сверьте SHA-256 файлов в госте с записанными.
+   `oscdimg -u2 -lGUARDIAN_LAB <каталог> <iso>`; подключите как DVD (см. «ISO для ВМ»).
 
-**Порядок (для каждой ВМ L01–L04; PowerShell и `msiexec` — от администратора гостя, сеть — только `GuardianLab`).**
-1. Снимок `golden` → установка 0.1.0 (README, шаги 1–3). Шаг 4 (занятый `C:\ProgramData\GuardianAI`) — на отдельном откате
-   `golden`. Затем на установленной 0.1.0 положите отчёт (от администратора) и **только после этого** снимите снимок
-   `s3-installed` — в снимок попадает и файл, и работающая служба:
+**Порядок (для каждой ВМ L01–L04; PowerShell — от администратора гостя, сеть — только `GuardianLab`).**
+0. Снимок `golden`. Блок «Копирование»: берёт MSI с диска по метке `GUARDIAN_LAB`, кладёт в `C:\lab-msi`, печатает SHA-256 —
+   сверьте с записанными на хосте. После блока снимите снимок `golden-msi` (в нём уже лежат MSI).
    ```powershell
-   Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $dvd = (Get-Volume -FileSystemLabel GUARDIAN_LAB).DriveLetter + ':'
+      New-Item -ItemType Directory C:\lab-msi, C:\lab-logs -Force | Out-Null
+      Copy-Item "$dvd\GuardianAI-*.msi" C:\lab-msi
+      Get-FileHash C:\lab-msi\*.msi -Algorithm SHA256 | Select-Object Hash, @{n='File';e={Split-Path $_.Path -Leaf}}
+   }
    ```
-2. **5б** (откат не нужен — состояние сразу после снимка): установите «негодный» 0.2.0 поверх. Ожидание: `msiexec` завершается 1603,
-   служба 0.1.0 `RUNNING`, файлы 0.1.0 и `report-<uuid>.json` на месте, второй службы нет. Если службы нет, но файлы на месте —
-   это не 5в, а расхождение: служба прежней версии возвращается только при `RestoreService` в 0.1.0.
-3. **Обязательный откат на `s3-installed` перед 5в** (после 5б состояние другое). **5в**: служба пишет `agent.log` в
-   `logs`, поэтому сначала остановите её, затем замените `logs` на junction на пустой каталог (команды ниже), и установите
-   настоящий 0.2.0. Остановленная служба обновлению не мешает: старая версия сама останавливает и удаляет службу, а
-   скрипт новой версии отвергает junction вместо `logs`. Ожидание: 1603, файлы 0.1.0 на месте, **службы нет**.
+**Перед каждым откатом** (после шагов 1, 3, 4 и 6) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
+
+1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока — сохранение журналов и вывода (см. «Перед каждым откатом»), затем откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
    ```powershell
-   Stop-Service GuardianAI
-   Remove-Item C:\ProgramData\GuardianAI\logs -Recurse -Force
-   New-Item -ItemType Directory C:\guardian-empty | Out-Null
-   cmd /c mklink /J C:\ProgramData\GuardianAI\logs C:\guardian-empty
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      New-Item -ItemType Directory C:\ProgramData\GuardianAI | Out-Null
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.1.0-unsigned.msi','/qn','/l*v','C:\lab-logs\busy.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode)"
+      Get-Service GuardianAI -ErrorAction SilentlyContinue
+      Test-Path 'C:\Program Files\GuardianAI'
+   }
    ```
-4. **Обязательный откат на `s3-installed` перед обновлением** (иначе остался бы junction из 5в). Обновление (README, шаг 5): настоящий 0.2.0 поверх 0.1.0. Ожидание: служба `RUNNING`,
-   `report-<uuid>.json` на месте.
-5. Удаление (README, шаг 6, `msiexec /x` версии, которая стоит). Ожидание: службы нет, каталогов `%ProgramFiles%\GuardianAI` и
-   `%ProgramData%\GuardianAI` нет, ключа источника событий и значений `GuardianAI` в `Run` нет. Откат на `golden`.
+2. **Установка 0.1.0** (README, шаги 1–3; начинайте с `golden-msi`). Затем положите отчёт и **только после этого** снимите снимок `s3-installed` — в него попадут и файл, и работающая служба.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.1.0-unsigned.msi','/qn','/l*v','C:\lab-logs\install.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode)"
+      sc.exe qc GuardianAI
+      sc.exe qsidtype GuardianAI
+      (Get-Service GuardianAI).Status
+      reg query HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI
+      icacls C:\ProgramData\GuardianAI
+      Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+      Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
+   }
+   ```
+3. **5б** (откат не нужен — состояние сразу после снимка): «негодный» 0.2.0 поверх. Ожидание: `msiexec` 1603, служба 0.1.0 `Running`, файлы 0.1.0 и отчёт на месте, второй службы нет. Если службы нет, а файлы на месте — это расхождение: служба прежней версии возвращается только при `RestoreService` в 0.1.0.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-fail.msi','/qn','/l*v','C:\lab-logs\fail.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode)"
+      Get-Service GuardianAI -ErrorAction SilentlyContinue
+      Get-ChildItem 'C:\Program Files\GuardianAI'
+      Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+      Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
+   }
+   ```
+4. **Обязательный откат на `s3-installed` перед 5в** (после 5б состояние другое). **5в**: служба пишет `agent.log` в `logs`, поэтому её останавливают, `logs` заменяют junction на пустой каталог и ставят настоящий 0.2.0. Остановленная служба обновлению не мешает: старая версия сама останавливает и удаляет службу, а скрипт новой версии отвергает junction вместо `logs`. Ожидание: 1603, файлы 0.1.0 на месте, **службы нет**.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      Stop-Service GuardianAI
+      Remove-Item C:\ProgramData\GuardianAI\logs -Recurse -Force
+      New-Item -ItemType Directory C:\guardian-empty | Out-Null
+      cmd /c mklink /J C:\ProgramData\GuardianAI\logs C:\guardian-empty
+      if ($LASTEXITCODE -ne 0) { throw 'mklink не удался' }
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\junction.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode)"
+      Get-Service GuardianAI -ErrorAction SilentlyContinue
+      Get-ChildItem 'C:\Program Files\GuardianAI'
+      Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+   }
+   ```
+5. **Обязательный откат на `s3-installed` перед обновлением** (иначе остался бы junction из 5в). Обновление (README, шаг 5): настоящий 0.2.0 поверх 0.1.0. Ожидание: `msiexec` 0, служба `Running`, отчёт на месте.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\upgrade.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode)"
+      (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
+      Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
+   }
+   ```
+6. **Удаление** (после шага 5, без отката). Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` и `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет. Затем сохранение журналов и вывода и откат на `golden`.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $p = Start-Process msiexec -ArgumentList '/x','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\remove.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode)"
+      Get-Service GuardianAI -ErrorAction SilentlyContinue
+      Test-Path 'C:\Program Files\GuardianAI'
+      Test-Path C:\ProgramData\GuardianAI
+      Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+      (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'GuardianAI'
+   }
+   ```
 
 **Что записать** (в комментарий к #170; имя машины и пользователей не писать): ID ВМ и строку матрицы, сборку Windows гостя
 (`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б и 5в — «пройдено/не пройдено», код выхода
-`msiexec`, вывод проверочных команд из README без имён машины и пользователей. Журналы `install.log`/`remove.log` (`/l*v`) содержат имя
-машины, имя пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только
-код выхода `msiexec` и нужные строки журнала, из которых имена вычищены. Каждое расхождение с
-ожиданием — отдельный тикет через PM со ссылкой на #170; #170 закрывается, когда пройдены все шаги на всех ВМ.
+`msiexec` и вывод блоков без имён машины и пользователей. Журналы `C:\lab-logs\*.log` (`/l*v`) содержат имя машины, имя
+пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только код
+выхода и нужные строки журнала, из которых имена вычищены. Каждое расхождение с ожиданием — отдельный тикет через PM со
+ссылкой на #170; #170 закрывается, когда пройдены все шаги на всех ВМ.
