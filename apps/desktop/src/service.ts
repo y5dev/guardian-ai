@@ -90,7 +90,8 @@ export function parseReply(raw: unknown): Reply | null {
   return reply;
 }
 
-export type Action = "poll" | "rescan" | "cancel";
+/** `refresh` — единственный повторный запрос после `not_running` и `too_often`: как `poll`, но уведомление остаётся. */
+export type Action = "poll" | "rescan" | "cancel" | "refresh";
 
 /** Что сказать о последней проверке, помимо отчёта. */
 export type Notice = "canceled" | "failed" | "too_often" | "not_cancelable" | "nothing_to_cancel";
@@ -138,8 +139,15 @@ function keep(prev: Screen, r: Reply): ReportLoad {
   return prev.load.kind === "report" ? prev.load : { kind: "none" };
 }
 
+/** После этих ответов экран один раз спрашивает `latest_report`: иначе остаётся старый отчёт без пометки. */
+export const needsRefresh = (reply: Reply | null) => reply?.state === "not_running" || reply?.state === "too_often";
+
 /** Новое состояние экрана по ответу ядра на `action`. `null` — ответ не разобран. */
 export function step(prev: Screen, reply: Reply | null, action: Action): Screen {
+  if (action === "refresh") {
+    const r = step(prev, reply, "poll");
+    return { ...r, notice: prev.notice ?? r.notice };
+  }
   const failed = !reply || reply.state === "unavailable";
   if (failed && prev.running && prev.lost < MAX_LOST) {
     // Проверка в службе могла идти, пока один опрос не удался: состояние неизвестно, но экран не сдаётся —

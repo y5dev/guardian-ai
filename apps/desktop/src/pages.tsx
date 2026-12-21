@@ -4,8 +4,8 @@ import { buildView, type DashboardView } from "./report";
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
 
 /** Состояние проверки без отчёта. */
-export type Scan = Omit<Screen, "load" | "lastEnd">;
-export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null, ticks: 0, lost: 0 };
+export type Scan = Omit<Screen, "load">;
+export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null, ticks: 0, lost: 0, lastEnd: "none" };
 
 const NOTICES: Record<Notice, string> = {
   canceled: "Проверка отменена: полный результат не получен. Её могли отменить вы или другой пользователь компьютера.",
@@ -148,7 +148,10 @@ export function Dashboard({
   onCancel?: () => void;
 }) {
   const first = load.kind === "none" && !scan.running;
-  const stale = load.kind === "report" && (scan.running || scan.notice === "canceled" || scan.notice === "failed");
+  // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
+  // «слишком часто» или «нечего отменять» его не отменяют).
+  const ended = !scan.running && (scan.lastEnd === "canceled" || scan.lastEnd === "failed");
+  const stale = load.kind === "report" && (scan.running || ended);
   return (
     <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="dash-h">Dashboard</h1>
@@ -175,16 +178,17 @@ export function Dashboard({
       </p>
       {scan.running && <Progress scan={scan} onCancel={onCancel} />}
       <div role="status" aria-live="polite">
-        {scan.notice && <p>{NOTICES[scan.notice]}</p>}
+        {ended && <p>{NOTICES[scan.lastEnd as "canceled" | "failed"]}</p>}
+        {scan.notice && scan.notice !== "canceled" && scan.notice !== "failed" && <p>{NOTICES[scan.notice]}</p>}
         {load.kind === "loading" && <p>Загрузка отчёта…</p>}
         {load.kind !== "loading" && load.kind !== "report" && <p>{MESSAGES[load.kind]}</p>}
         {stale && load.kind === "report" && (
           <p>
-            Ниже прежний отчёт от {buildView(load.report).generatedAt}: новой полной проверки он не отражает.
+            Ниже прежний отчёт от {buildView(load.report, true).generatedAt}: новой полной проверки он не отражает.
           </p>
         )}
       </div>
-      {load.kind === "report" && <ReportView v={buildView(load.report)} />}
+      {load.kind === "report" && <ReportView v={buildView(load.report, stale)} />}
     </section>
   );
 }

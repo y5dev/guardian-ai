@@ -160,11 +160,16 @@ const VERDICT_TEXT: Record<Verdict, string> = {
 };
 
 const NEXT_PARTIAL =
-  "Часть компонентов не проверена или проверена не полностью. Запустите проверку ещё раз; если не поможет, откройте «Безопасность Windows» и посмотрите состояние там.";
+  "Часть данных службе недоступна (например, программы и автозагрузка вашей учётной записи, пути программ других пользователей), и повторная проверка этого не изменит. Посмотрите состояние сами: откройте «Безопасность Windows» (защита от вирусов, брандмауэр, обновления) и автозагрузку в «Диспетчере задач».";
+const NEXT_TRUNCATED =
+  "Показано не всё: отчёт урезан по размеру, часть событий или находок не видна. Откройте «Безопасность Windows» и посмотрите состояние там.";
+const NEXT_STALE =
+  "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
 const NEXT_CLEAN =
   "Срочных действий нет. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
 
-export function buildView(r: ScanReport): DashboardView {
+/** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
+export function buildView(r: ScanReport, stale = false): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
@@ -172,6 +177,7 @@ export function buildView(r: ScanReport): DashboardView {
     return { id, name, state, text: STATE_TEXT[state], note };
   });
   const partial = components.some((c) => c.state !== "checked");
+  const gaps = components.some((c) => ["not_checked", "incomplete", "list_incomplete"].includes(c.state));
   // При признаках заражения итог не лучше «требует внимания», какой бы ни была оценка.
   const st: ReportStatus = r.status;
   const verdict: Verdict = infected && st === "ok" ? "attention" : st;
@@ -183,7 +189,15 @@ export function buildView(r: ScanReport): DashboardView {
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
     : problems.length > 0
       ? { text: problems[0].todo, from: problems[0].title }
-      : { text: partial ? NEXT_PARTIAL : NEXT_CLEAN };
+      : {
+          text: stale
+            ? NEXT_STALE
+            : gaps
+              ? NEXT_PARTIAL
+              : r.truncated === true
+                ? NEXT_TRUNCATED
+                : NEXT_CLEAN,
+        };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
     verdict,

@@ -311,14 +311,15 @@ fn scan_checks() {
             "{c:?} одновременно проверен и неполон"
         );
     }
-    // Непрочитанное не «проверено»: если процессы закрыты (пути чужих сеансов недоступны LocalService), то и сеть
-    // не проверена полностью; проверенная сеть невозможна без проверенных процессов.
-    if incomplete.contains(&Component::Process) {
-        assert!(!checked.contains(&Component::Network), "{checked:?}");
-    }
-    if checked.contains(&Component::Network) {
-        assert!(checked.contains(&Component::Process), "{checked:?}");
-    }
+    // Под LocalService пути процессов других сеансов недоступны: процессы — «неполно», процессы и сеть не «проверены».
+    assert!(
+        incomplete.contains(&Component::Process),
+        "Process должен быть в incomplete: {incomplete:?}"
+    );
+    assert!(
+        !checked.contains(&Component::Process) && !checked.contains(&Component::Network),
+        "Process и Network не должны быть в checked: {checked:?}"
+    );
     assert!(
         !checked.is_empty(),
         "служба ничего не проверила:\n{}",

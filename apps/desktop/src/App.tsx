@@ -4,6 +4,7 @@ import {
   cancelScan,
   INITIAL,
   latestReport,
+  needsRefresh,
   rescan,
   serviceStatus,
   step,
@@ -34,6 +35,11 @@ export function App() {
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
     const reply = await ask();
     if (alive.current) setScreen((prev) => step(prev, reply, action));
+    if (needsRefresh(reply)) {
+      // Ровно один повторный запрос, без цикла: служба могла успеть закончить или начать проверку.
+      const again = await latestReport();
+      if (alive.current) setScreen((prev) => step(prev, again, "refresh"));
+    }
     serviceStatus().then((s) => alive.current && setStatus(s));
   }, []);
 
