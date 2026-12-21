@@ -1,4 +1,6 @@
-# Собирает неподписанный MSI Guardian AI v0: installer\out\GuardianAI-<версия>.msi. Секретов не требует.
+# Собирает неподписанный MSI Guardian AI v0: installer\out\GuardianAI-<версия>-unsigned.msi. Секретов не требует.
+# -WithDesktop: эта сборка проверяет только упаковку; с приложением она не работает (десктоп и служба не подписаны, а релизная
+# служба пускает по IPC лишь клиента с той же подписью). Ключей и режима «разрешить неподписанное» в релизе нет и не будет.
 #   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]
 # Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
@@ -25,13 +27,14 @@ try {
             Invoke-Native npm @('run', 'build')
         } finally { Pop-Location }
         Push-Location (Join-Path $root 'apps\desktop\src-tauri')
-        try { Invoke-Native cargo @('build', '--release', '--locked') } finally { Pop-Location }
+        # Режим «релиз» у Tauri задаёт фича custom-protocol, а не профиль cargo: без неё окно грузит devUrl (localhost:1420).
+        try { Invoke-Native cargo @('build', '--release', '--locked', '--features', 'tauri/custom-protocol') } finally { Pop-Location }
         $defs += "-dDesktopExe=$root\apps\desktop\src-tauri\target\release\guardian-desktop.exe"
     }
     if (-not (Test-Path (Join-Path $tools 'wix.exe'))) {
         Invoke-Native dotnet @('tool', 'install', 'wix', '--version', $WixVersion, '--tool-path', $tools)
     }
-    $msi = Join-Path $out "GuardianAI-$Version.msi"
+    $msi = Join-Path $out "GuardianAI-$Version-unsigned.msi"
     Invoke-Native (Join-Path $tools 'wix.exe') (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
     Write-Host "Готово: $msi"
 } finally { Pop-Location }

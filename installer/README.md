@@ -1,6 +1,6 @@
 # installer — установщик Guardian AI v0
 
-Один неподписанный MSI на компьютер (`GuardianAI-<версия>.msi`): служба `GuardianAI` и, если собран, десктоп
+Один неподписанный MSI на компьютер (`GuardianAI-<версия>-unsigned.msi` — «unsigned» в имени намеренно): служба `GuardianAI` и, если собран, десктоп
 `guardian-desktop.exe`. Исходник — [Package.wxs](Package.wxs), сборка — [build.ps1](build.ps1).
 
 ## Почему WiX v4 + MSI
@@ -25,6 +25,10 @@
   ней не подключится. MSI v0 проверяет установку и удаление службы, а не связку с десктопом. Подпись и рабочий IPC в
   релизе — отдельное решение владельца.
 
+Ключа подписи, переменной среды или режима «разрешить неподписанное» в релизной сборке нет и не будет. `-WithDesktop`
+собирает десктоп (с фичей `tauri/custom-protocol`, иначе окно грузило бы `devUrl` с localhost); **такая сборка проверяет
+только упаковку и с приложением не работает**.
+
 ## Что делает установка
 
 1. Кладёт `guardian-agent.exe` (и `guardian-desktop.exe`, если собран) и скрипты в `%ProgramFiles%\GuardianAI`.
@@ -38,15 +42,28 @@
    создаёт и ACL не меняет. Если `%ProgramData%\GuardianAI` уже есть (мог создать обычный пользователь), чистая
    установка отказывает.
 
+Службу создаёт отключённой (`Disabled`), автозапуск включается последним шагом — после учётной записи и sidtype. Пути берутся
+через `[Environment]::GetFolderPath`, а не из переменных среды.
+
+**Откат MSI.** У установки и обновления есть парные rollback-действия: если MSI сорвётся или его отменят после запуска
+скрипта, служба и источник событий убираются. При чистой установке заодно убираются данные, которые она создала
+(`-OnlyIfInstalled`: сорванная предпроверка, когда службы ещё нет, ничего не трогает); при обновлении данные остаются.
+Скрипты запускаются с `-KeepFiles`: файлы убирает и при откате возвращает сам MSI.
+**Ограничение:** при неудачном обновлении служба старой версии возвращается только если в ней уже есть действие
+`RestoreService` (то есть начиная со второго релиза MSI); для первого релиза после сорванного обновления нужен ремонт или
+повторная установка. Откат удаления с очисткой данных невозможен — данные уже стёрты. Ни то ни другое на ВМ не проверено.
+
 **Обновление** (MSI с более высокой версией): старая версия удаляется без очистки данных, новая ставится с
-`-KeepData` — отчёты и журнал остаются; каталог принимается, только если его владелец SYSTEM/администраторы и это не ссылка.
+`-KeepData` — отчёты и журнал остаются; каталог принимается, только если его владелец SYSTEM/администраторы и это не ссылка; затем защищённый ACL заново
+задаётся на `%ProgramData%\GuardianAI`, `logs` и `reports`, а у файлов и подкаталогов внутри явные права сбрасываются
+(`icacls /reset /T /L`, ссылки не разыменовываются).
 
 ## Что делает удаление
 
 Удаляет службу, `%ProgramFiles%\GuardianAI`, **источник событий `GuardianAI`**, значения `GuardianAI` в `Run`/`RunOnce`
 (машина и загруженные профили; v0 автозапуск не создаёт — очистка на будущее) и **данные службы**
-`%ProgramData%\GuardianAI`: только свои файлы (`agent.log*`, `report-<uuid>.json[.tmp]`), затем пустые каталоги; ссылки не
-разыменовываются.
+`%ProgramData%\GuardianAI`: только свои файлы (`agent.log*`, `report-<uuid>.json[.tmp]`), затем пустые каталоги (`Directory.Delete` без рекурсии);
+ссылки не разыменовываются, посторонний файл остаётся вместе с каталогом, код выхода 0.
 
 ### Что остаётся у пользователя
 
@@ -65,7 +82,7 @@
 ## Сборка
 
 ```powershell
-pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат: installer\out\GuardianAI-<версия>.msi
+pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат: installer\out\GuardianAI-<версия>-unsigned.msi
 ```
 
 Нужны Rust (MSVC) и .NET SDK 8+. Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
@@ -77,7 +94,7 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
 Установку самого MSI на ВМ делает владелец ([docs/TEST_LAB.md](../docs/TEST_LAB.md)) на строках матрицы L01–L04
 (снимок «чистая» → откат после прогона; MSI на ВМ — по правилам TEST_POLICY, не через буфер RDP).
 
-1. `msiexec /i GuardianAI-0.1.0.msi /l*v install.log` от администратора. Ожидание: код 0; `sc qc GuardianAI` — ImagePath в
+1. `msiexec /i GuardianAI-0.1.0-unsigned.msi /l*v install.log` от администратора. Ожидание: код 0; `sc qc GuardianAI` — ImagePath в
    кавычках, `NT AUTHORITY\LocalService`; `sc qsidtype GuardianAI` — `RESTRICTED`; служба `RUNNING`.
 2. `reg query HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI` — ключ есть.
 3. `icacls C:\ProgramData\GuardianAI` — только SYSTEM, Администраторы, `NT SERVICE\GuardianAI`; обычный пользователь не
@@ -86,6 +103,6 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
    `%ProgramFiles%\GuardianAI`. Каталог потом удалите вручную.
 5. Обновление: `build.ps1 -Version 0.2.0`, положите `report-<uuid>.json` в `...\reports` (от администратора), установите
    поверх — служба `RUNNING`, файл на месте.
-6. `msiexec /x GuardianAI-0.2.0.msi /l*v remove.log`: `sc query GuardianAI` — 1060; нет `%ProgramFiles%\GuardianAI`,
+6. `msiexec /x GuardianAI-0.2.0-unsigned.msi /l*v remove.log`: `sc query GuardianAI` — 1060; нет `%ProgramFiles%\GuardianAI`,
    `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `HKLM\...\Run`.
 7. Приложите к #95: `install.log`, `remove.log`, вывод команд, версию и сборку Windows.

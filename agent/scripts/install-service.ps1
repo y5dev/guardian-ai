@@ -16,14 +16,15 @@ if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Не найде�
 if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба $name уже установлена; сначала uninstall-service.ps1." }
 
 # SID вместо имён — не зависит от локализации Windows: SYSTEM, Администраторы, LocalService, Пользователи.
-$progDir = Join-Path $env:ProgramFiles 'GuardianAI'
-$logDir = Join-Path $env:ProgramData 'GuardianAI\logs'
-$reportDir = Join-Path $env:ProgramData 'GuardianAI\reports'
+# Пути — через API, а не переменные среды (их может подменить запустивший процесс).
+$progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
+$dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GuardianAI'
+$logDir = Join-Path $dataDir 'logs'
+$reportDir = Join-Path $dataDir 'reports'
 
 # Предпроверка (до любых изменений): %ProgramData%\GuardianAI не должен существовать — его мог создать заранее обычный
 # пользователь (подмена/ссылка). Проверять чужое дерево и доверять ему нельзя, поэтому отказ; удалите вручную
 # (uninstall-service.ps1 -PurgeLogs убирает каталог, созданный установщиком).
-$dataDir = Split-Path $logDir
 function Assert-Trusted([string]$p) {
     $item = Get-Item -LiteralPath $p -Force
     $owner = $item.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value  # без Get-Acl: модуль может не загрузиться
@@ -49,7 +50,7 @@ if ((Resolve-Path -LiteralPath $Exe).Path -ne $dest) { Copy-Item -LiteralPath $E
 # ImagePath в кавычках (защита от unquoted path); New-Service передаёт строку в CreateService как есть.
 New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 'Guardian AI' `
     -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' `
-    -StartupType Automatic | Out-Null
+    -StartupType Disabled | Out-Null  # Automatic — последним шагом, когда учётная запись и sidtype уже заданы
 
 # Учётная запись: встроенная LocalService (минимум привилегий). Итоговая модель привилегий — открытый вопрос (docs/ARCHITECTURE.md).
 & sc.exe config $name obj= 'NT AUTHORITY\LocalService' | Out-Null
@@ -70,15 +71,20 @@ if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
 
 # Каталог журналов: создаётся сразу с защищённым ACL (без окна, когда он доступен обычным пользователям): SYSTEM и
 # администраторы — полный доступ, сама служба (её service SID) — запись. Служба каталог не создаёт.
-$sec = New-Object Security.AccessControl.DirectorySecurity
-$sec.SetAccessRuleProtection($true, $false)
-$sec.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
-$flags = 'ContainerInherit,ObjectInherit'
-foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
-    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($who)), 'FullControl', $flags, 'None', 'Allow')))
-}
+# Каждому каталогу — свой объект: DirectorySecurity.SetAccessControl пишет только изменённые разделы, и после первой
+# записи тот же объект для следующих каталогов ничего бы не менял.
 $svcSid = (New-Object Security.Principal.NTAccount("NT SERVICE\$name")).Translate([Security.Principal.SecurityIdentifier])
-$sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcSid, 'Modify', $flags, 'None', 'Allow')))
+function New-DataSecurity {
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+    $flags = 'ContainerInherit,ObjectInherit'
+    foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
+        $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($who)), 'FullControl', $flags, 'None', 'Allow')))
+    }
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcSid, 'Modify', $flags, 'None', 'Allow')))
+    $sec
+}
 # Источник событий GuardianAI в журнале Application (служба пишет в него запасные записи, см. agent/src/log.rs).
 # Ключ наследует ACL родителя (запись — SYSTEM и администраторы). Удаляет его uninstall-service.ps1.
 New-Item -Path $eventKey -Force | Out-Null
@@ -88,31 +94,40 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     # Обновление: каталог данных уже есть. Принимаем, только если его создали мы (владелец — администратор, не ссылка).
     Assert-Trusted $dataDir
     foreach ($d in $logDir, $reportDir) {
-        if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, $sec) | Out-Null }
+        if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, (New-DataSecurity)) | Out-Null }
     }
-    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL (SYSTEM, администраторы, служба) на
-    # три каталога; наследуемые права доходят до файлов внутри.
-    foreach ($d in $dataDir, $logDir, $reportDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl($sec) }
+    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на три каталога, а внутри logs и
+    # reports сбрасываем явные права и отключённое наследование у файлов и подкаталогов (icacls /reset /T /L — ссылки не
+    # разыменовываются, правится сама ссылка).
+    foreach ($d in $dataDir, $logDir, $reportDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl((New-DataSecurity)) }
+    foreach ($d in $logDir, $reportDir) {
+        if (Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
+            & icacls.exe (Join-Path $d '*') /reset /T /L /C | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $d" }
+        }
+    }
 } else {
     if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
-    [IO.Directory]::CreateDirectory($dataDir, $sec) | Out-Null
+    [IO.Directory]::CreateDirectory($dataDir, (New-DataSecurity)) | Out-Null
     $createdData = $true
-    [IO.Directory]::CreateDirectory($logDir, $sec) | Out-Null
+    [IO.Directory]::CreateDirectory($logDir, (New-DataSecurity)) | Out-Null
     # Каталог отчётов (T-0011): тот же защищённый ACL; обычным пользователям доступа нет — отчёт им покажет приложение.
-    [IO.Directory]::CreateDirectory($reportDir, $sec) | Out-Null
+    [IO.Directory]::CreateDirectory($reportDir, (New-DataSecurity)) | Out-Null
 }
 # Проверка результата: оба каталога — не ссылки и принадлежат SYSTEM/администраторам.
 Assert-Trusted $dataDir
 Assert-Trusted $logDir
 Assert-Trusted $reportDir
 
+# Автозапуск включаем последним: до этого служба не стартует сама, даже если установка оборвётся.
+Set-Service -Name $name -StartupType Automatic
 if ($Start) { Start-Service -Name $name }
 } catch {
     # Откат тем же uninstall-service.ps1: служба, источник событий, каталог установки; каталог данных — только если его
     # создали мы (при обновлении там история прошлой версии, её не трогаем).
     $err = $_
     $ErrorActionPreference = 'Continue'
-    try { & "$PSScriptRoot\uninstall-service.ps1" @(if ($createdData) { '-PurgeLogs' }) 2>&1 | Out-Null } catch { }
+    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:$createdData 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
     throw $err
 }
 Write-Host "Служба $name установлена."
