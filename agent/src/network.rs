@@ -384,7 +384,7 @@ impl SignatureBudget {
         elapsed: impl Fn() -> std::time::Duration,
         check: impl FnOnce() -> Option<bool>,
     ) -> Option<bool> {
-        let key = path.to_lowercase();
+        let key = path.to_owned();
         if let Some(v) = self.verdicts.get(&key) {
             return *v;
         }
@@ -625,8 +625,10 @@ mod win {
             // снимка процессов (PID мог смениться между снимком и запросом).
             let raw = process::image_path(c.pid)
                 .filter(|p| normalize_path(p, &id).as_deref() == Some(known))?;
+            // Ключ — сырой путь, который реально проверяется (только в памяти): нормализованный путь у разных
+            // профилей пользователей совпадает и дал бы чужой вердикт.
             budget.verdict(
-                known,
+                &raw,
                 || started.elapsed(),
                 || untrusted(&inspect(Path::new(&raw), &mut cache)),
             )
@@ -960,7 +962,7 @@ mod tests {
             )
         };
         assert_eq!(verdict(&mut b, r"C:\a\x.exe"), Some(true));
-        assert_eq!(verdict(&mut b, r"C:\A\X.exe"), Some(true)); // тот же путь — из кеша, времени не тратит
+        assert_eq!(verdict(&mut b, r"C:\a\x.exe"), Some(true)); // тот же путь — из кеша, времени не тратит
         assert_eq!(verdict(&mut b, r"C:\b\y.exe"), Some(true));
         assert_eq!(verdict(&mut b, r"C:\c\z.exe"), Some(true)); // 8 с < 10 с — ещё в бюджете
         assert_eq!(verdict(&mut b, r"C:\d\w.exe"), None); // 12 с: бюджет исчерпан
