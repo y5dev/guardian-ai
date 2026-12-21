@@ -6,16 +6,16 @@ use crate::anonymize::Identity;
 use crate::clock;
 use crate::log::Log;
 use crate::report_state::LiveReport;
-use crate::report_store::ReportStore;
+use crate::report_store::{ReportStore, MIN_SAVE_GAP};
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows_service::service::{
     PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
     ServiceStatus, ServiceType,
@@ -164,6 +164,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     let com = crate::com::init().ok();
     let scan_live = live.clone();
     let saved_log = Log::new(&log_dir());
+    let last_save: Mutex<Option<Instant>> = Mutex::new(None);
     let scanner = Scanner::new(
         live.clone(),
         Box::new(move |run| match com {
@@ -172,6 +173,13 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         }),
         // Журнал отчётов (DI-011): сбой записи не ломает проверку; в журнал службы — только фиксированная строка.
         Box::new(move |report| {
+            // Не чаще раза в `MIN_SAVE_GAP`: частыми запросами проверки историю не вытеснить и диск не заполнить.
+            let mut last = last_save.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|t| t.elapsed() < MIN_SAVE_GAP) {
+                return;
+            }
+            *last = Some(Instant::now());
+            drop(last);
             let store = ReportStore::new(ReportStore::default_dir());
             if store.save(report).is_err() {
                 saved_log.line("report: not saved");
