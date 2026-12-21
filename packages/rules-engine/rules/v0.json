@@ -164,6 +164,13 @@
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "updates_paused" }
   },
   {
+    "id": "WU-009",
+    "title": "Запрещена связь Windows с интернет-адресами Windows Update",
+    "severity": "low",
+    "reason": "Политика запрещает Windows обращаться к публичным серверам Windows Update, пока обновления идут со своего сервера. В организациях это обычная настройка. Побочно могут перестать работать Microsoft Store и часть служб Windows. Если компьютер личный и вы этого не настраивали, это стоит проверить.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "updates_internet_blocked" }
+  },
+  {
     "id": "CHK-004",
     "title": "Не удалось проверить Windows Update",
     "severity": "medium",
