@@ -440,11 +440,12 @@ mod tests {
             Autostart,
             Program,
             Process,
+            Network,
         ] {
             // Исчерпывающий match: новый вариант enum не скомпилируется без решения.
             let allowed = match c {
                 Defender | Firewall | Smartscreen | WindowsUpdate => true,
-                Autostart | Program | Process => false,
+                Autostart | Program | Process | Network => false,
             };
             let name = serde_json::to_string(&c).unwrap();
             let j = format!(

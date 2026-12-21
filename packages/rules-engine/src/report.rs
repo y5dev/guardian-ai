@@ -130,8 +130,6 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE => Some(SubjectLabel::ThirdPartyFirewallActive),
         SUBJECT_THIRD_PARTY_AV_UNVERIFIED => Some(SubjectLabel::ThirdPartyAvUnverified),
         SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED => Some(SubjectLabel::ThirdPartyFirewallUnverified),
-        SUBJECT_LISTENS_ALL_INTERFACES => Some(SubjectLabel::ListensAllInterfaces),
-        SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND => Some(SubjectLabel::UnsignedUnusualOutbound),
         _ => None,
     }
 }
