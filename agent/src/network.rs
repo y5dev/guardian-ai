@@ -262,13 +262,22 @@ fn rank(s: Severity) -> u8 {
 pub fn analyze(
     conns: &[Connection],
     system_drive: char,
+    trust: impl FnMut(&Connection) -> Option<bool>,
+) -> Analysis {
+    cap(analyze_uncapped(conns, system_drive, trust))
+}
+
+/// `analyze` без предела событий (для отсева уже известных до обрезки, см. `fresh`).
+fn analyze_uncapped(
+    conns: &[Connection],
+    system_drive: char,
     mut trust: impl FnMut(&Connection) -> Option<bool>,
 ) -> Analysis {
     // Слушающие порты — по паре (PID, порт): входящим считается только соединение на порт, который слушает тот же
     // процесс; чужой слушатель на том же номере порта исходящее соединение не прячет.
     let listening: HashSet<(u32, u16)> = conns
         .iter()
-        .filter(|c| c.proto == Proto::Tcp && c.state == State::Listen)
+        .filter(|c| c.proto == Proto::Tcp && c.state == State::Listen && c.reachable)
         .map(|c| (c.pid, c.local_port))
         .collect();
     let mut out = Analysis::default();
@@ -334,28 +343,77 @@ pub fn analyze(
             });
         }
     }
-    // Верхний предел событий модуля: серьёзные признаки не вытесняются менее серьёзными; при обрезке — «неполно».
-    if out.unusual.len() > MAX_UNUSUAL {
-        out.unusual
-            .sort_by_key(|u| std::cmp::Reverse(rank(u.label.severity())));
-        out.unusual.truncate(MAX_UNUSUAL);
-        out.unverified = true;
-    }
     out
 }
 
-/// Оставляет только «новые» необычные соединения: которых не было в `seen` (ключи прошлых снимков). Ключи
-/// дописываются. Первый снимок — без базы: сообщается всё найденное, чтобы уже существующее не скрывалось.
+/// Верхний предел событий модуля: серьёзные признаки не вытесняются менее серьёзными; при обрезке — «неполно».
+fn cap(mut a: Analysis) -> Analysis {
+    if a.unusual.len() > MAX_UNUSUAL {
+        a.unusual
+            .sort_by_key(|u| std::cmp::Reverse(rank(u.label.severity())));
+        a.unusual.truncate(MAX_UNUSUAL);
+        a.unverified = true;
+    }
+    a
+}
+
+/// Общий бюджет времени на проверку подписей за один проход. Вердикт один на полный путь файла: сотни процессов из
+/// одного exe проверяются один раз. Бюджет исчерпан — остальные пути дают `None` («неполно»), найденное сохраняется;
+/// своими многочисленными копиями программа может вытеснить другие проверки, но это видно как «неполно», не «чисто».
+// ponytail: 30 с — запас на сотни обычных файлов (десятки мс каждый) и потолок для службы; один тяжёлый файл
+// (чтение/хеш до 15 с) не растягивает проход бесконечно. Точнее — подбор по замерам на реальных машинах.
+pub const SIGNATURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub struct SignatureBudget {
+    limit: std::time::Duration,
+    verdicts: HashMap<String, Option<bool>>,
+}
+
+impl SignatureBudget {
+    pub fn new(limit: std::time::Duration) -> Self {
+        Self {
+            limit,
+            verdicts: HashMap::new(),
+        }
+    }
+
+    /// `elapsed` — время с начала прохода (часы передаются параметром); `check` вызывается не более раза на путь.
+    pub fn verdict(
+        &mut self,
+        path: &str,
+        elapsed: impl Fn() -> std::time::Duration,
+        check: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let key = path.to_lowercase();
+        if let Some(v) = self.verdicts.get(&key) {
+            return *v;
+        }
+        if elapsed() >= self.limit {
+            return None; // не кешируем: уже проверенное по другим путям не теряется, а этот путь — «неполно»
+        }
+        let v = check();
+        self.verdicts.insert(key, v);
+        v
+    }
+}
+
+/// Оставляет только «новые» необычные соединения: которых не было в `seen` (ключи прошлых снимков). Сначала
+/// отсеиваются известные, потом применяется предел: при постоянном переполнении новая программа не теряется. В `seen`
+/// дописываются только показанные ключи. Первый снимок — без базы: сообщается всё найденное, чтобы уже существующее
+/// не скрывалось.
 // ponytail: база только в памяти службы; после перезапуска всё необычное снова «новое». Хранить — вместе со снимками (F004).
 pub fn fresh(seen: &mut HashSet<String>, found: Analysis) -> Analysis {
-    Analysis {
+    let new = Analysis {
         unusual: found
             .unusual
             .into_iter()
-            .filter(|u| seen.insert(u.key.clone()))
+            .filter(|u| !seen.contains(&u.key))
             .collect(),
         unverified: found.unverified,
-    }
+    };
+    let shown = cap(new);
+    seen.extend(shown.unusual.iter().map(|u| u.key.clone()));
+    shown
 }
 
 impl Analysis {
@@ -559,13 +617,19 @@ mod win {
         let conns = collect(procs)?;
         let mut cache = TrustCache::default();
         let id = Identity::from_system();
-        let found = analyze(&conns, system_drive(), |c| {
+        let started = std::time::Instant::now();
+        let mut budget = SignatureBudget::new(SIGNATURE_BUDGET);
+        let found = analyze_uncapped(&conns, system_drive(), |c| {
             let known = c.process.as_ref()?.subject.path()?;
             // Сырой путь — заново и только для проверки; нормализованный полный путь обязан совпасть с путём из
             // снимка процессов (PID мог смениться между снимком и запросом).
             let raw = process::image_path(c.pid)
                 .filter(|p| normalize_path(p, &id).as_deref() == Some(known))?;
-            untrusted(&inspect(Path::new(&raw), &mut cache))
+            budget.verdict(
+                known,
+                || started.elapsed(),
+                || untrusted(&inspect(Path::new(&raw), &mut cache)),
+            )
         });
         Ok(fresh(seen, found))
     }
@@ -849,18 +913,90 @@ mod tests {
     #[test]
     fn ordinary_outbound_is_not_unusual_and_signature_is_not_even_checked() {
         for c in [
-            out(("203.0.113.9", 443), 50000, 100),  // стандартный порт
-            out(("192.168.0.9", 4444), 50000, 100), // частная сеть
-            out(("127.0.0.1", 4444), 50000, 100),   // loopback
-            out(("203.0.113.9", 51000), 8000, 100), // входящее на наш слушающий порт 8000
+            out(("203.0.113.9", 443), 50000, 200),  // стандартный порт
+            out(("192.168.0.9", 4444), 50000, 200), // частная сеть
+            out(("127.0.0.1", 4444), 50000, 200),   // loopback
+            out(("203.0.113.9", 51000), 8000, 200), // входящее на наш слушающий порт 8000
         ] {
-            let mut listening = vec![raw(Proto::Tcp, State::Listen, "127.0.0.1", 8000, None, 100)];
+            // Слушатель — на всех интерфейсах у программы из Program Files (сама не признак).
+            let mut listening = vec![raw(Proto::Tcp, State::Listen, "0.0.0.0", 8000, None, 200)];
             listening.push(c);
             let a = analyze(&join(listening, &procs()), 'C', |_| {
                 panic!("проверка подписи не нужна")
             });
             assert!(a.unusual.is_empty() && !a.unverified);
         }
+    }
+
+    /// Слушатель на loopback не прячет исходящее соединение с того же порта.
+    #[test]
+    fn loopback_listener_does_not_hide_outbound_from_same_port() {
+        let a = run(
+            vec![
+                raw(Proto::Tcp, State::Listen, "127.0.0.1", 8000, None, 100),
+                out(("203.0.113.9", 4444), 8000, 100),
+            ],
+            Some(true),
+        );
+        assert_eq!(labels(&a), [Label::UnsignedUnusualOutbound]);
+    }
+
+    #[test]
+    fn signature_budget_one_verdict_per_path_and_exhaustion_is_unverified() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let clock = Cell::new(0u64);
+        let calls = Cell::new(0u32);
+        let mut b = SignatureBudget::new(Duration::from_secs(10));
+        let verdict = |b: &mut SignatureBudget, path: &str| {
+            b.verdict(
+                path,
+                || Duration::from_secs(clock.get()),
+                || {
+                    calls.set(calls.get() + 1);
+                    clock.set(clock.get() + 4);
+                    Some(true)
+                },
+            )
+        };
+        assert_eq!(verdict(&mut b, r"C:\a\x.exe"), Some(true));
+        assert_eq!(verdict(&mut b, r"C:\A\X.exe"), Some(true)); // тот же путь — из кеша, времени не тратит
+        assert_eq!(verdict(&mut b, r"C:\b\y.exe"), Some(true));
+        assert_eq!(verdict(&mut b, r"C:\c\z.exe"), Some(true)); // 8 с < 10 с — ещё в бюджете
+        assert_eq!(verdict(&mut b, r"C:\d\w.exe"), None); // 12 с: бюджет исчерпан
+        assert_eq!(verdict(&mut b, r"C:\a\x.exe"), Some(true)); // найденное сохраняется
+        assert_eq!(calls.get(), 3);
+        // В analyze отсутствие вердикта даёт «неполно», а не «чисто».
+        let a = run(vec![out(("203.0.113.9", 4444), 50000, 100)], None);
+        assert!(a.unusual.is_empty() && a.unverified);
+    }
+
+    /// 100 известных и одна новая: новая не теряется из-за предела.
+    #[test]
+    fn new_unusual_is_not_lost_behind_known_ones_at_the_cap() {
+        let mut ps = Vec::new();
+        let mut raws = Vec::new();
+        for i in 1..=101u32 {
+            ps.push(proc(
+                1000 + i,
+                "p.exe",
+                Some(&format!(r"C:\Users\Ivan\Downloads\p{i}.exe")),
+            ));
+            raws.push(raw(
+                Proto::Tcp,
+                State::Listen,
+                "0.0.0.0",
+                3000,
+                None,
+                1000 + i,
+            ));
+        }
+        let all = analyze_uncapped(&join(raws, &ps), 'C', |_| None);
+        assert_eq!(all.unusual.len(), 101);
+        let mut seen: HashSet<String> = all.unusual[..100].iter().map(|u| u.key.clone()).collect();
+        let shown = fresh(&mut seen, all);
+        assert_eq!(shown.unusual.len(), 1);
+        assert!(!shown.unverified);
     }
 
     #[test]
