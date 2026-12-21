@@ -1,0 +1,46 @@
+{
+  "_note": "Синтетические сценарии: выдуманные события без реальных данных пользователей и без вредоносных образцов. Набор маленький и подобран руками — он проверяет логику и ловит регрессии, но НЕ показывает реальную долю ложных срабатываний. Поля события: k=kind, c=component, s=severity, n=имя объекта (по умолчанию нет), p=есть путь.",
+  "scenarios": [
+    { "name": "clean_system", "benign": true, "max": "low", "events": [] },
+    { "name": "third_party_av_and_firewall", "benign": true, "max": "low", "events": [
+      {"k":"protection_state_changed","c":"defender","s":"info","n":"third_party_av_active"},
+      {"k":"protection_state_changed","c":"firewall","s":"info","n":"third_party_firewall_active"} ] },
+    { "name": "third_party_av_not_confirmed", "benign": true, "max": "low", "events": [
+      {"k":"protection_state_changed","c":"defender","s":"low","n":"third_party_av_unverified"} ] },
+    { "name": "corporate_pc_update_server_and_pause", "benign": true, "max": "medium", "events": [
+      {"k":"protection_state_changed","c":"windows_update","s":"medium","n":"updates_redirected"},
+      {"k":"protection_state_changed","c":"windows_update","s":"low","n":"updates_paused"},
+      {"k":"protection_state_changed","c":"defender","s":"info","n":"third_party_av_active"} ] },
+    { "name": "developer_tools_listening_and_unpathed_programs", "benign": true, "max": "low", "events": [
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces"},
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces"},
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces"},
+      {"k":"program_installed","c":"program","s":"info","n":"node.exe"},
+      {"k":"program_installed","c":"program","s":"info","n":"docker.exe"},
+      {"k":"autostart_added","c":"autostart","s":"info","n":"devtool"} ] },
+    { "name": "old_unsigned_program_outbound", "benign": true, "max": "medium", "events": [
+      {"k":"unusual_connection","c":"network","s":"medium","n":"unsigned_unusual_outbound"},
+      {"k":"program_installed","c":"program","s":"info","n":"oldtool.exe"} ] },
+    { "name": "inactive_private_firewall_profile_off", "benign": true, "max": "low", "events": [
+      {"k":"protection_state_changed","c":"firewall","s":"low","n":"fw_profile_inactive"} ] },
+    { "name": "reboot_pending", "benign": true, "max": "low", "events": [
+      {"k":"protection_state_changed","c":"windows_update","s":"low","n":"reboot_pending"} ] },
+    { "name": "sixty_programs_without_path", "benign": true, "max": "low",
+      "repeat": {"k":"program_installed","c":"program","s":"info","n":"app.exe","times":60}, "events": [] },
+    { "name": "defender_realtime_off", "benign": false, "min": "high", "events": [
+      {"k":"protection_state_changed","c":"defender","s":"high"} ] },
+    { "name": "firewall_off", "benign": false, "min": "high", "events": [
+      {"k":"protection_state_changed","c":"firewall","s":"high"} ] },
+    { "name": "defender_off_stale_and_tamper_off", "benign": false, "min": "critical", "events": [
+      {"k":"protection_state_changed","c":"defender","s":"high"},
+      {"k":"update_missing","c":"defender","s":"medium"},
+      {"k":"protection_state_changed","c":"defender","s":"medium","n":"defender_tamper_off"},
+      {"k":"protection_state_changed","c":"defender","s":"medium","n":"defender_passive"} ] },
+    { "name": "threat_reported_by_defender", "benign": false, "min": "critical", "events": [
+      {"k":"threat_detected","c":"defender","s":"critical"} ] },
+    { "name": "defender_check_failed", "benign": false, "min": "medium", "events": [
+      {"k":"check_failed","c":"defender","s":"info"} ] },
+    { "name": "nothing_checked", "benign": false, "min": "medium", "checked": [], "events": [] },
+    { "name": "program_list_incomplete", "benign": false, "min": "medium", "incomplete": ["program"], "events": [] }
+  ]
+}
