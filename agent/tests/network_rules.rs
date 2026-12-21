@@ -111,3 +111,64 @@ fn hidden_process_paths_make_network_incomplete_not_clean() {
     assert!(!r.checked_components().contains(&Component::Network));
     assert_ne!(r.status(), ReportStatus::Ok);
 }
+
+fn many_procs(n: u32) -> Vec<ProcessInfo> {
+    (1..=n)
+        .map(|i| {
+            normalize(
+                RawProcess {
+                    pid: 1000 + i,
+                    parent_pid: 1,
+                    name: format!("p{i}.exe"),
+                    image_path: Some(format!(r"C:\Users\Ivan\Downloads\p{i}.exe")),
+                },
+                &Identity::default(),
+            )
+        })
+        .collect()
+}
+
+fn listen(pid: u32, port: u16) -> RawConn {
+    RawConn {
+        proto: Proto::Tcp,
+        state: State::Listen,
+        local: "0.0.0.0".parse().unwrap(),
+        local_port: port,
+        remote: None,
+        pid,
+    }
+}
+
+/// Один процесс с тысячами слушающих портов — одно событие, отчёт строится и не «неполный».
+#[test]
+fn one_process_with_many_ports_is_one_event_and_report_builds() {
+    let raws: Vec<_> = (1..=1500u16).map(|p| listen(100, 2000 + p)).collect();
+    let a = network::analyze(&join(raws, &procs()), 'C', |_| None);
+    assert_eq!(a.unusual.len(), 1);
+    let r = report(part(a, false));
+    assert_eq!(r.findings().len(), 1);
+    assert!(!r.incomplete_components().contains(&Component::Network));
+}
+
+/// Очень много процессов: событий от сети не больше предела, отчёт строится, компонент «неполный», а более
+/// серьёзный признак не вытеснен менее серьёзными.
+#[test]
+fn many_processes_are_capped_incomplete_and_severity_is_kept() {
+    let mut ps = many_procs(1500);
+    ps.extend(procs());
+    let mut raws: Vec<_> = (1..=1500u32).map(|i| listen(1000 + i, 3000)).collect();
+    raws.push(RawConn {
+        proto: Proto::Tcp,
+        state: State::Active,
+        local: "192.168.0.2".parse().unwrap(),
+        local_port: 50000,
+        remote: Some(("203.0.113.9".parse().unwrap(), 4444)),
+        pid: 100,
+    });
+    let a = network::analyze(&join(raws, &ps), 'C', |_| Some(true));
+    assert!(a.unusual.len() <= 100 && a.unverified);
+    let r = report(part(a, false));
+    let f: Vec<_> = r.findings().iter().map(|f| f.rule_id()).collect();
+    assert!(f.contains(&"NET-002"), "серьёзный признак вытеснен");
+    assert!(r.incomplete_components().contains(&Component::Network));
+}

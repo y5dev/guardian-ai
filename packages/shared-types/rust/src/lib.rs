@@ -40,7 +40,7 @@ pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
 /// Публичный профиль брандмауэра выключен или разрешает входящие по умолчанию и сейчас неактивен. Не смягчается до
 /// low: публичный профиль включается сам (кафе, гостиница, аэропорт), без участия пользователя.
 pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
-/// Процесс вне `Program Files` и `Windows` принимает входящие TCP-подключения на всех сетевых интерфейсах (T-0026).
+/// Процесс вне `Program Files` и `Windows` принимает входящие TCP-подключения из сети: на всех интерфейсах или на конкретном адресе, не loopback (T-0026).
 pub const SUBJECT_LISTENS_ALL_INTERFACES: &str = "listens_all_interfaces";
 /// Неподписанный (или с непроверяемой подписью) процесс держит исходящее соединение на публичный адрес и нестандартный порт (T-0026).
 pub const SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND: &str = "unsigned_unusual_outbound";

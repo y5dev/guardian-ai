@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MSI Guardian AI v0 (WiX v4). Вся логика службы (учётная запись, sidtype RESTRICTED, DACL службы и каталогов данных,
+     источник событий, откат) — в agent/scripts/*.ps1: они же работают без MSI и проверены интеграционным тестом
+     agent/tests/service_lifecycle.rs. MSI только раскладывает файлы и вызывает скрипты от SYSTEM. Подписи нет (см. README). -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Guardian AI" Manufacturer="Guardian AI" Version="$(Version)"
+           UpgradeCode="6f1d3a52-8c4e-4b7a-9d21-5e0c7a3b94f8" Scope="perMachine" Compressed="yes">
+    <!-- afterInstallInitialize: старая версия удаляется внутри транзакции новой, и при срыве обновления откатывается вместе
+         с ней (её rollback-действия, в том числе RestoreService, выполняются). По умолчанию (afterInstallValidate) удаление
+         было бы отдельной завершённой операцией. Порядок: удаление старой службы → файлы → установка новой; откат обратный:
+         сначала новая служба снимается, затем старая версия возвращает свою. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="Уже установлена более новая версия Guardian AI." />
+    <!-- Служба GuardianAI уже есть, а MSI её не ставил (ручной install-service.ps1 или остаток): чистую установку не
+         начинаем, иначе откат снёс бы чужую службу. Обновление, ремонт и удаление условием не затронуты. -->
+    <Property Id="GUARDIANSERVICEKEY">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GuardianAI" Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR NOT GUARDIANSERVICEKEY"
+            Message="Служба GuardianAI уже установлена. Если Guardian AI есть в списке приложений, удалите его там. Если службу ставили скриптом, запустите uninstall-service.ps1 -PurgeLogs. Журнал и отчёты при этом удаляются, нужные скопируйте заранее." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="installfolder" Name="GuardianAI">
+        <Directory Id="scriptsdir" Name="scripts" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Guardian AI">
+      <Component Directory="installfolder" Guid="*">
+        <File Id="AgentExe" Source="$(AgentExe)" Name="guardian-agent.exe" KeyPath="yes" />
+      </Component>
+      <?ifdef DesktopExe?>
+      <Component Directory="installfolder" Guid="*">
+        <File Id="DesktopExe" Source="$(DesktopExe)" Name="guardian-desktop.exe" KeyPath="yes" />
+      </Component>
+      <?endif?>
+      <Component Directory="scriptsdir" Guid="*">
+        <File Id="InstallPs1" Source="$(ScriptsDir)\install-service.ps1" KeyPath="yes" />
+      </Component>
+      <Component Directory="scriptsdir" Guid="*">
+        <File Id="UninstallPs1" Source="$(ScriptsDir)\uninstall-service.ps1" KeyPath="yes" />
+      </Component>
+    </Feature>
+
+    <!-- Каталоги %ProgramData%\GuardianAI MSI не создаёт: их ACL задаёт только install-service.ps1. -->
+    <?define Ps='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File'?>
+    <!-- Id каталогов строчные: заглавные — публичные свойства MSI, их можно задать в командной строке, и скрипты ушли бы
+         от SYSTEM из чужого каталога. Скриптам -KeepFiles: файлы убирает и при откате возвращает сам MSI. -->
+    <?define Run='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File'?>
+    <?define Inst='"[scriptsdir]install-service.ps1" -Exe "[installfolder]guardian-agent.exe" -Start -KeepFiles'?>
+    <?define Uninst='"[scriptsdir]uninstall-service.ps1" -KeepFiles'?>
+    <CustomAction Id="InstallService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Inst)" />
+    <CustomAction Id="UpgradeService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Inst) -KeepData" />
+    <CustomAction Id="RemoveService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Uninst) -PurgeLogs" />
+    <CustomAction Id="RemoveServiceKeepData" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Uninst)" />
+    <!-- Откат (rollback): стоит в расписании перед парным действием. Чистая установка: службу и данные, которые она
+         создала, убираем только если служба уже есть (-OnlyIfInstalled: сорванная предпроверка ничего не трогает).
+         Обновление: данные не трогаем. Отмена удаления с -KeepData возвращает службу прежней версии (файлы к этому
+         моменту уже вернул MSI). Откат удаления с очисткой данных (RemoveService) невозможен: данные стёрты. -->
+    <CustomAction Id="RollbackInstall" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Uninst) -PurgeLogs -OnlyIfInstalled" />
+    <CustomAction Id="RollbackUpgrade" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Uninst) -OnlyIfInstalled" />
+    <CustomAction Id="RestoreService" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Inst) -KeepData" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RestoreService" Before="RemoveServiceKeepData" Condition="REMOVE=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveService" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveServiceKeepData" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE" />
+      <Custom Action="RollbackInstall" After="InstallFiles" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="InstallService" After="RollbackInstall" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="RollbackUpgrade" After="InstallFiles" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+      <Custom Action="UpgradeService" After="RollbackUpgrade" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
