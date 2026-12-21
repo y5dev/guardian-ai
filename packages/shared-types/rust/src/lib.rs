@@ -44,6 +44,10 @@ pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
 pub const SUBJECT_LISTENS_ALL_INTERFACES: &str = "listens_all_interfaces";
 /// Неподписанный (или с непроверяемой подписью) процесс держит исходящее соединение на публичный адрес и нестандартный порт (T-0026).
 pub const SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND: &str = "unsigned_unusual_outbound";
+/// Как `third_party_av_active`, но движок антивируса не подтверждён как защищённый процесс (PPL antimalware, T-0086).
+pub const SUBJECT_THIRD_PARTY_AV_UNVERIFIED: &str = "third_party_av_unverified";
+/// Как `third_party_firewall_active`, но движок брандмауэра не подтверждён как защищённый процесс (T-0086).
+pub const SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED: &str = "third_party_firewall_unverified";
 
 #[cfg(test)]
 mod tests {

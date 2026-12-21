@@ -1,5 +1,15 @@
-body { font-family: "Segoe UI", sans-serif; margin: 0; }
-nav { display: flex; gap: 8px; padding: 8px; border-bottom: 1px solid #ccc; }
-nav button[aria-current="page"] { font-weight: bold; }
-main { padding: 16px; }
+:root { color-scheme: light; }
+body { font-family: "Segoe UI", sans-serif; margin: 0; color: #1a1a1a; background: #fff; }
+nav { display: flex; gap: 8px; padding: 8px; border-bottom: 1px solid #767676; }
+nav button[aria-current="page"] { font-weight: bold; text-decoration: underline; }
+main { padding: 16px; max-width: 760px; }
+button { font: inherit; padding: 6px 12px; color: #1a1a1a; background: #f3f3f3; border: 1px solid #595959; border-radius: 4px; }
+button:disabled { color: #595959; }
+/* Видимый фокус (WCAG 2.4.7): контраст синего с белым ≈ 6,3:1. */
+:focus-visible { outline: 3px solid #0b57d0; outline-offset: 2px; }
 .alarm { color: #a4000f; font-weight: bold; border-left: 4px solid #a4000f; padding-left: 8px; }
+.verdict { font-size: 1.25rem; font-weight: bold; }
+.verdict-risk { color: #a4000f; }
+.verdict-attention { color: #7a4b00; }
+/* Состояние не передаётся одним цветом: у каждого есть текст. */
+.state-not_checked, .state-incomplete, .state-list_only { color: #7a4b00; }

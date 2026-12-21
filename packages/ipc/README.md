@@ -11,8 +11,8 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`, сейчас только
-   `service_status`). Параметров у команд нет.
-3. Служба → `IpcResponse`: результат (`service_state`) или фиксированный код (`bad_request`, `bad_token`,
+   `service_status`, `latest_report`, `rescan`). Параметров у команд нет.
+3. Служба → `IpcResponse`: результат (`service_state`; для `latest_report`/`rescan` — `report_state`: `no_report`, отчёта нет; сам отчёт по IPC пока не передаётся — лимит 4 КБ, сборка отчёта в службе — T-0022) или фиксированный код (`bad_request`, `bad_token`,
    `stale_snapshot`) без входных данных.
 
 Сообщения — типы из [shared-types](../shared-types/README.md) (`parse_ipc_*` + `validate()`, неизвестные поля и

@@ -1,0 +1,177 @@
+import type {
+  Component,
+  ReportFinding,
+  ReportStatus,
+  ScanReport,
+  Severity,
+  SubjectLabel,
+} from "../../../packages/shared-types/src/generated";
+import ru from "../../../packages/rules-engine/explanations/ru.json";
+
+// Модель экрана по ScanReport. Тексты — только наши (ru.json, метки); данные из системы (имена) — обезличены,
+// очищены и ограничены по длине, выводятся текстом JSX.
+
+export const TOP = 5;
+const MAX_TEXT = 60;
+
+/** Показываемые компоненты. Без отметки «проверен» компонент — «не проверено», а не «в порядке». */
+export const SHOWN: [Component, string][] = [
+  ["defender", "Защитник Windows (Defender)"],
+  ["firewall", "Брандмауэр"],
+  ["windows_update", "Обновления Windows"],
+  ["autostart", "Автозагрузка"],
+  ["program", "Установленные программы"],
+  ["process", "Запущенные процессы"],
+  ["network", "Сетевые соединения"],
+];
+
+/** По этим компонентам только получен список, правил анализа нет — «проверено» было бы неправдой (как в CLI). */
+const LIST_ONLY: Component[] = ["program", "process"];
+
+export type ComponentState = "checked" | "list_only" | "incomplete" | "not_checked";
+
+const STATE_TEXT: Record<ComponentState, string> = {
+  checked: "проверено",
+  list_only: "список получен, анализ пока не выполняется",
+  incomplete: "проверено не полностью",
+  not_checked: "не проверено",
+};
+
+export function componentState(r: ScanReport, c: Component): ComponentState {
+  if (r.checked_components.includes(c)) return LIST_ONLY.includes(c) ? "list_only" : "checked";
+  return r.incomplete_components.includes(c) ? "incomplete" : "not_checked";
+}
+
+const SEVERITY_TEXT: Record<Severity, string> = {
+  info: "к сведению",
+  low: "низкая",
+  medium: "средняя",
+  high: "высокая",
+  critical: "критическая",
+};
+const RANK: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+
+const LABEL_TEXT: Record<SubjectLabel, string> = {
+  defender_passive: "Defender в пассивном режиме",
+  defender_absent: "Defender не найден",
+  defender_tamper_off: "защита от подделки выключена",
+  updates_disabled: "обновления выключены",
+  reboot_pending: "нужна перезагрузка",
+  os_unsupported: "версия Windows не поддерживается",
+  updates_redirected: "обновления идут не от Microsoft",
+  updates_access_disabled: "доступ к Windows Update закрыт политикой",
+  update_service_disabled: "служба обновлений отключена",
+  updates_paused: "обновления приостановлены",
+  third_party_av_active: "работает сторонний антивирус",
+  third_party_firewall_active: "работает сторонний брандмауэр",
+  fw_profile_inactive: "выключен один из профилей брандмауэра",
+  fw_public_inactive: "брандмауэр выключен для общедоступных сетей",
+  listens_all_interfaces: "принимает входящие подключения на всех сетевых интерфейсах",
+  unsigned_unusual_outbound: "неподписанная программа с необычным исходящим соединением",
+};
+
+const CHK_NOT_CHECKED = "CHK-100";
+const CHK_INCOMPLETE = "CHK-101";
+const FALLBACK = {
+  what: "Найдена проблема, для которой нет описания.",
+  why: "Подробности недоступны в этой версии программы.",
+  todo: "Откройте «Безопасность Windows» и проверьте состояние вручную.",
+};
+
+type Text = { what: string; why: string; todo: string };
+const TEXTS = ru as Record<string, Text | undefined>;
+
+/** Недоверенный текст как данные: без управляющих и форматирующих символов, с лимитом длины. */
+export function safeText(s: unknown, max = MAX_TEXT): string {
+  if (typeof s !== "string") return "";
+  const bad = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  const chars = Array.from(s, (c) => (bad.test(c) ? "?" : c));
+  return chars.length > max ? chars.slice(0, max).join("") + "…" : chars.join("");
+}
+
+export type Problem = {
+  key: string;
+  ruleId: string;
+  severity: string;
+  title: string;
+  why: string;
+  todo: string;
+  label?: string;
+  object?: string;
+};
+
+function compName(c?: Component): string {
+  return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
+}
+
+function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
+  const t = TEXTS[f.rule_id] ?? FALLBACK;
+  let title = t.what;
+  if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
+  if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;
+  const label = f.subject_label ? LABEL_TEXT[f.subject_label] : undefined;
+  // Имя объекта — данные из системы; нашу метку (subject.name) за объект не выдаём.
+  const name = f.event_id && !f.subject_label ? r.events.find((e) => e.event_id === f.event_id)?.subject?.name : undefined;
+  const object = name ? safeText(name) : undefined;
+  return {
+    key: `${i}-${safeText(f.rule_id, 20)}`,
+    ruleId: safeText(f.rule_id, 20),
+    severity: SEVERITY_TEXT[f.severity] ?? "неизвестна",
+    title,
+    why: t.why,
+    todo: t.todo,
+    label,
+    object,
+  };
+}
+
+export type Verdict = "ok" | "attention" | "risk";
+
+export type DashboardView = {
+  score: number;
+  verdict: Verdict;
+  verdictText: string;
+  infected: boolean;
+  infectionText: string;
+  /** Не всё проверено: «в порядке» про итог утверждать нельзя. */
+  partial: boolean;
+  components: { id: Component; name: string; state: ComponentState; text: string }[];
+  problems: Problem[];
+  more: number;
+  generatedAt: string;
+};
+
+const VERDICT_TEXT: Record<Verdict, string> = {
+  ok: "Среди проверенного проблем не найдено.",
+  attention: "Требует внимания.",
+  risk: "Защита компьютера под риском.",
+};
+
+export function buildView(r: ScanReport): DashboardView {
+  const infected = r.infection_assessment === "indicators_found";
+  const components = SHOWN.map(([id, name]) => {
+    const state = componentState(r, id);
+    return { id, name, state, text: STATE_TEXT[state] };
+  });
+  const partial = components.some((c) => c.state !== "checked");
+  // При признаках заражения итог не лучше «требует внимания», какой бы ни была оценка.
+  const st: ReportStatus = r.status;
+  const verdict: Verdict = infected && st === "ok" ? "attention" : st;
+  const all = r.findings
+    .map((f, i) => ({ f, i }))
+    .sort((a, b) => RANK[b.f.severity] - RANK[a.f.severity] || b.f.points - a.f.points || a.i - b.i);
+  return {
+    score: Math.max(0, Math.min(100, Math.round(r.score))),
+    verdict,
+    verdictText: VERDICT_TEXT[verdict],
+    infected,
+    infectionText: infected
+      ? "Найдены признаки заражения (оценивается отдельно от баллов)."
+      : "Проверка на заражение не выполнялась — это не «чисто».",
+    partial,
+    components,
+    problems: all.slice(0, TOP).map(({ f, i }) => problem(r, f, i)),
+    more: Math.max(0, all.length - TOP),
+    generatedAt: safeText(r.generated_at, 30),
+  };
+}
