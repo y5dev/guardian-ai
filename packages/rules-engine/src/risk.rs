@@ -35,7 +35,7 @@
 //! Веса и пороги — `rules/risk-v1.json`, встроены в сборку; файла пользователя и переменных окружения нет.
 
 use crate::report::Weights;
-use guardian_shared_types::{Component, EventKind, ScanReport, Severity};
+use guardian_shared_types::{Component, EventKind, InfectionAssessment, ScanReport, Severity};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -75,7 +75,7 @@ impl Category {
             Category::Low => "Есть незначительные признаки, подробности в отчёте.",
             Category::Medium => "Есть признаки, на которые стоит обратить внимание. Это не значит, что компьютер заражён — проверьте рекомендацию.",
             Category::High => "Есть серьёзные признаки, на которые нужно обратить внимание. Это не доказательство заражения, но игнорировать их не стоит.",
-            Category::Critical => "Есть несколько серьёзных признаков одновременно. Это не доказательство заражения, но стоит разобраться как можно скорее.",
+            Category::Critical => "Есть самые серьёзные признаки, на которые стоит обратить внимание как можно скорее. Это не доказательство заражения, но откладывать не стоит.",
         }
     }
 
@@ -133,9 +133,11 @@ pub struct Assessment {
     /// По убыванию риска, при равенстве — по компоненту.
     pub incidents: Vec<Incident>,
     pub overall: Category,
-    /// Всё проверено целиком: нет неполных компонентов (любых) и проверены все обязательные. Отчёт, урезанный по
-    /// лимитам (`ScanReport.truncated`, PR #169), после его слияния тоже даёт `false`.
+    /// Проверено целиком: отчёт не урезан (`truncated`), нет неполных компонентов и событий `check_failed` (у любого
+    /// компонента) и проверены все обязательные. Необязательный компонент, которого в отчёте нет вовсе, не считается.
     pub complete: bool,
+    /// Defender сообщил об угрозе (событие `threat_detected` или `infection_assessment = IndicatorsFound`).
+    pub threat_reported: bool,
 }
 
 impl Assessment {
@@ -143,10 +145,12 @@ impl Assessment {
         self.overall.notice()
     }
 
-    /// Общий текст с учётом `complete`: «всё в порядке» не выводится никогда; без признаков, но с неполной проверкой —
+    /// Общий текст с учётом `complete` и сообщения Defender об угрозе: «всё в порядке» не выводится никогда; без признаков, но с неполной проверкой —
     /// честно «не всё удалось проверить».
     pub fn text_ru(&self) -> String {
-        let base = if self.incidents.is_empty() {
+        let base = if self.threat_reported {
+            "Defender сообщил об угрозе. Откройте журнал Defender и проверьте, что с ней сделано."
+        } else if self.incidents.is_empty() {
             "Заметных признаков не найдено."
         } else {
             self.overall.text_ru()
@@ -334,8 +338,31 @@ pub fn assess(
             });
         }
     }
+    let threat_event = report
+        .events()
+        .iter()
+        .any(|e| e.kind() == EventKind::ThreatDetected);
+    let threat_reported =
+        threat_event || report.infection_assessment() == InfectionAssessment::IndicatorsFound;
+    // Урезание могло выбросить событие угрозы вместе с признаком: `infection_assessment` считается по всем событиям.
+    // Тот же `rule_id`, что у признака события, — угроза в любом случае учитывается один раз (без двойного счёта).
+    if threat_reported && !threat_event {
+        signals.push(Signal {
+            component: Some(Component::Defender),
+            rule_id: "THREAT".into(),
+            severity: Severity::Critical,
+        });
+    }
     let incidents = assess_signals(&signals, contexts, weights, cfg);
-    let complete = report.incomplete_components().is_empty()
+    // Проверено целиком: отчёт не урезан, нет неполных компонентов и сбоев проверки (у любого компонента, в том числе
+    // необязательного) и проверены все обязательные. Необязательный компонент, которого в отчёте нет совсем, не
+    // считается: списка ожидаемых компонентов у движка нет.
+    let complete = report.truncated() != Some(true)
+        && report.incomplete_components().is_empty()
+        && !report
+            .events()
+            .iter()
+            .any(|e| e.kind() == EventKind::CheckFailed)
         && weights
             .required_components
             .iter()
@@ -358,6 +385,7 @@ pub fn assess(
         incidents,
         overall,
         complete,
+        threat_reported,
     }
 }
 
@@ -522,6 +550,7 @@ mod tests {
         }
         for c in [Category::High, Category::Critical] {
             assert!(c.text_ru().contains("не доказательство"));
+            assert!(!c.text_ru().contains("несколько"));
         }
     }
 }

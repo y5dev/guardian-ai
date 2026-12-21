@@ -300,3 +300,87 @@ fn optional_incomplete_keeps_category_but_not_complete() {
     assert!(!clean.text_ru().contains("Не всё"));
     assert!(!clean.text_ru().to_lowercase().contains("в порядке"));
 }
+
+/// Сбой необязательного компонента (сеть) — не «проверено целиком», хотя обязательные проверены.
+#[test]
+fn check_failed_of_optional_component_is_not_complete() {
+    let evs = [serde_json::json!({"k":"check_failed","c":"network","s":"info"})];
+    let a = run(&evs, &REQUIRED, &[]);
+    assert!(!a.complete);
+    assert!(a.overall <= Category::Low, "{}", show(&a));
+    assert!(
+        a.text_ru().contains("Не всё удалось проверить"),
+        "{}",
+        a.text_ru()
+    );
+}
+
+/// Урезанный отчёт: complete = false; угроза, выпавшая вместе с событием, всё равно даёт Critical и считается один раз.
+#[test]
+fn truncated_report_with_dropped_threat_event() {
+    let mut evs: Vec<Value> = (0..1100)
+        .map(|_| serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"}))
+        .collect();
+    evs.push(serde_json::json!({"k":"threat_detected","c":"defender","s":"info"}));
+    let w = Weights::builtin();
+    let report = build_report(
+        &Engine::builtin(),
+        &w,
+        ReportInput {
+            report_id: "22222222-2222-4222-8222-222222222222".into(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: evs.iter().enumerate().map(|(i, e)| event(i, e)).collect(),
+            checked: REQUIRED.to_vec(),
+            incomplete: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(report.truncated(), Some(true));
+    assert!(report
+        .events()
+        .iter()
+        .all(|e| e.kind() != guardian_shared_types::EventKind::ThreatDetected));
+    let a = assess(&report, &[], &w, &RiskConfig::builtin());
+    assert!(!a.complete);
+    assert!(a.threat_reported);
+    assert_eq!(a.overall, Category::Critical);
+    let d = a
+        .incidents
+        .iter()
+        .find(|i| i.component == Some(Component::Defender))
+        .unwrap();
+    // Один раз: 40 баллов критической угрозы, не 80.
+    assert_eq!(
+        (d.risk, d.rule_ids.as_slice()),
+        (40, ["THREAT".to_string()].as_slice())
+    );
+}
+
+#[test]
+fn truncated_alone_is_not_complete() {
+    let evs: Vec<Value> = (0..1001)
+        .map(|_| serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"}))
+        .collect();
+    assert!(!run(&evs, &REQUIRED, &[]).complete);
+}
+
+#[test]
+fn defender_threat_text_is_specific_and_does_not_claim_infection() {
+    let s = load()
+        .into_iter()
+        .find(|s| s.name == "threat_reported_by_defender")
+        .unwrap();
+    let a = run_s(&s);
+    let t = a.text_ru();
+    assert!(
+        t.contains("Defender сообщил об угрозе") && t.contains("журнал Defender"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("не доказательство") && !t.contains("заражён"),
+        "{t}"
+    );
+    assert_eq!(a.overall, Category::Critical);
+    // Событие и признак на одной угрозе — один раз.
+    assert_eq!(a.incidents[0].risk, 40);
+}
