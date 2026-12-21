@@ -92,6 +92,13 @@ describe("отчёт", () => {
     expect(f("fw_public_inactive")).toBe("выключен публичный профиль брандмауэра (сейчас не используется)");
   });
 
+  it("сторонняя защита без подтверждения PPL — с оговоркой, не «работает»", () => {
+    const f = (l: "third_party_av_unverified" | "third_party_firewall_unverified") =>
+      buildView(report({ findings: [{ rule_id: "DEF-007", severity: "low", points: 1, subject_label: l }] })).problems[0].label;
+    expect(f("third_party_av_unverified")).toContain("подтверждён частично");
+    expect(f("third_party_firewall_unverified")).toContain("подтверждён частично");
+  });
+
   it("программы и процессы — «список получен, анализ пока не выполняется», как в CLI", () => {
     const v = buildView(report());
     for (const id of ["program", "process"]) {

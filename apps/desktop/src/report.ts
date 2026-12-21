@@ -67,6 +67,8 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   third_party_firewall_active: "работает сторонний брандмауэр",
   fw_profile_inactive: "ослаблен неиспользуемый профиль брандмауэра",
   fw_public_inactive: "выключен публичный профиль брандмауэра (сейчас не используется)",
+  third_party_av_unverified: "сторонний антивирус подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
+  third_party_firewall_unverified: "сторонний брандмауэр подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
 };
 
 const CHK_NOT_CHECKED = "CHK-100";
