@@ -1,7 +1,9 @@
-//! Локальное ядро Guardian AI (Windows-служба). Сейчас — каркас жизненного цикла: логики сбора состояния нет.
+//! Локальное ядро Guardian AI (Windows-служба): сборщики состояния защиты, состояние отчёта (`report_state`),
+//! полная проверка по запросу с отменой и ограничением частоты (`scan`), жизненный цикл службы и IPC для десктопа.
 
 pub mod anonymize;
 pub mod autostart;
+pub mod clock;
 #[cfg(windows)]
 pub mod com;
 pub mod defender;
@@ -14,7 +16,9 @@ pub mod network_watch;
 pub mod part;
 pub mod process;
 pub mod programs;
+pub mod report_state;
 pub mod report_store;
+pub mod scan;
 pub mod security_center;
 #[cfg(windows)]
 pub mod service;
