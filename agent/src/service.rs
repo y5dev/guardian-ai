@@ -154,16 +154,18 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     // журнале). Состояние пока никуда не сохраняется (хранилища снимков в службе ещё нет): в журнал идёт только
     // фиксированная строка.
     let watch_log = Log::new(&log_dir());
-    let watch = crate::com::init().ok().and_then(|com| {
-        crate::network_watch::start(
+    let watch = crate::com::init().ok().map(|com| {
+        let w = crate::network_watch::start(
             com,
             Duration::from_secs(5),
             Duration::from_secs(2),
             Duration::from_secs(15 * 60),
             move |_| watch_log.line("netwatch: firewall rechecked"),
-        )
-        .map_err(|hr| log.line_code("netwatch: nlm start failed", hr))
-        .ok()
+        );
+        if let Some(hr) = w.nlm_error {
+            log.line_code("netwatch: nlm unavailable, timer only", hr);
+        }
+        w
     });
     log.line("service: started");
     set(

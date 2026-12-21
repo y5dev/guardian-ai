@@ -86,7 +86,9 @@ mod win {
     use windows::Win32::Networking::NetworkListManager::{
         INetwork, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
+    };
 
     /// Отпечаток подключённых сетей: (идентификатор, категория, связность), отсортирован. Без имён и адресов.
     type Fingerprint = Vec<(u128, i32, i32)>;
@@ -118,11 +120,16 @@ mod win {
     /// Опрос NLM и поток перепроверки. Drop останавливает оба потока и ждёт их.
     pub struct Watcher {
         stop: Option<Sender<()>>,
+        /// Держит канал событий открытым, даже если опрос не запустился: перепроверка по таймеру не должна гаснуть.
+        keep: Option<Sender<()>>,
+        /// HRESULT, если NLM создать не удалось: работает только перепроверка по таймеру (`max_age`).
+        pub nlm_error: Option<i32>,
         threads: Vec<JoinHandle<()>>,
     }
 
     impl Drop for Watcher {
         fn drop(&mut self) {
+            drop(self.keep.take());
             drop(self.stop.take()); // опрос завершится → закроется канал событий → завершится перепроверка
             for t in self.threads.drain(..) {
                 let _ = t.join();
@@ -131,7 +138,8 @@ mod win {
     }
 
     /// Запускает опрос NLM каждые `interval`; при смене сети (а также раз в `max_age`) вызывает
-    /// `firewall::collect(com)`, передавая результат в `publish`. Ошибка — HRESULT создания NLM. `&ComSecurity`
+    /// `firewall::collect(com)`, передавая результат в `publish`. Если NLM не создался, перепроверка по таймеру
+    /// всё равно работает, причина — в `Watcher::nlm_error`. `&ComSecurity`
     /// гарантирует, что безопасность COM процесса уже задана (`com::init`), до первого COM-вызова отсюда.
     pub fn start(
         com: &'static ComSecurity,
@@ -139,39 +147,44 @@ mod win {
         debounce: Duration,
         max_age: Duration,
         publish: impl FnMut(FirewallStatus) + Send + 'static,
-    ) -> Result<Watcher, i32> {
+    ) -> Watcher {
         let (tx, rx) = mpsc::channel::<()>();
+        let keep = tx.clone();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), i32>>();
         // NLM создаётся в потоке опроса (COM-объект не передаётся между потоками); результат создания — сюда.
         let poller = thread::spawn(move || {
             // SAFETY: активация COM-класса в процессе, где COM уже инициализирован (MTA, `com::init`).
-            let nlm: INetworkListManager =
-                match unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) } {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.code().0));
-                        return;
-                    }
-                };
+            let nlm: INetworkListManager = match unsafe {
+                CoCreateInstance(
+                    &NetworkListManager,
+                    None,
+                    CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+                )
+            } {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.code().0));
+                    return;
+                }
+            };
             let _ = ready_tx.send(Ok(()));
             poll_loop(&stop_rx, interval, || fingerprint(&nlm).ok(), &tx);
         });
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(hr)) => {
-                let _ = poller.join();
-                return Err(hr);
-            }
-            Err(_) => return Err(-1),
-        }
+        let nlm_error = match ready_rx.recv() {
+            Ok(Ok(())) => None,
+            Ok(Err(hr)) => Some(hr),
+            Err(_) => Some(-1),
+        };
         let worker = thread::spawn(move || {
             run_loop(&rx, debounce, max_age, || firewall::collect(com), publish)
         });
-        Ok(Watcher {
+        Watcher {
             stop: Some(stop_tx),
+            keep: Some(keep),
+            nlm_error,
             threads: vec![poller, worker],
-        })
+        }
     }
 
     #[cfg(test)]
@@ -182,8 +195,14 @@ mod win {
         #[test]
         fn nlm_poll_starts_reads_and_stops() {
             let com = crate::com::init().expect("COM");
-            let nlm: INetworkListManager =
-                unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }.expect("NLM");
+            let nlm: INetworkListManager = unsafe {
+                CoCreateInstance(
+                    &NetworkListManager,
+                    None,
+                    CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+                )
+            }
+            .expect("NLM");
             let fp = fingerprint(&nlm).expect("отпечаток сетей");
             assert!(fp.len() < 256);
             let w = start(
@@ -192,8 +211,8 @@ mod win {
                 Duration::from_millis(10),
                 Duration::from_secs(3600),
                 |_| {},
-            )
-            .expect("запуск опроса NLM");
+            );
+            assert_eq!(w.nlm_error, None, "NLM создан");
             std::thread::sleep(Duration::from_millis(100));
             drop(w);
         }

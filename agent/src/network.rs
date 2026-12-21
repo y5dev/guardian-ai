@@ -222,15 +222,19 @@ fn in_trusted_dir(path: &str, system_drive: char) -> bool {
 }
 
 /// Вердикт по подписи: `Some(true)` — не доверяем, `Some(false)` — подписан, `None` — проверить не удалось.
-/// `Failed` не слабее «не подписан» (ошибку проверки может вызвать само содержимое файла), кроме причин, не
-/// связанных с файлом: таймаут, файл занят/недоступен для чтения (`HashStatus::Failed`), не локальный том.
+/// `Failed` не слабее «не подписан»: для образа уже запущенного процесса «занят», «недоступен» и «не локальный том»
+/// (запуск с сетевой папки или флешки, exe без общего доступа на чтение) создаёт сам автор программы, поэтому они
+/// вердикта не снимают. Без вердикта (`None`) — только таймаут.
 pub fn untrusted(t: &FileTrust) -> Option<bool> {
     match t.signature {
         SignatureStatus::Signed => Some(false),
         SignatureStatus::Unsigned | SignatureStatus::Invalid => Some(true),
         SignatureStatus::Failed => match t.hash {
-            HashStatus::TimedOut | HashStatus::NotFixedDrive | HashStatus::Failed => None,
-            HashStatus::Ok | HashStatus::TooLarge => Some(true),
+            HashStatus::TimedOut => None,
+            HashStatus::Ok
+            | HashStatus::TooLarge
+            | HashStatus::NotFixedDrive
+            | HashStatus::Failed => Some(true),
         },
     }
 }
@@ -382,7 +386,8 @@ pub use win::{collect, scan};
 #[cfg(windows)]
 mod win {
     use super::*;
-    use crate::process::{self, file_name_matches};
+    use crate::anonymize::normalize_path;
+    use crate::process;
     use crate::signature::{inspect, TrustCache};
     use std::io;
     use std::path::Path;
@@ -526,11 +531,13 @@ mod win {
     pub fn scan(procs: &[ProcessInfo], seen: &mut HashSet<String>) -> io::Result<Analysis> {
         let conns = collect(procs)?;
         let mut cache = TrustCache::default();
+        let id = Identity::from_system();
         let found = analyze(&conns, system_drive(), |c| {
-            let name = c.process.as_ref()?.subject.name();
-            // Сырой путь — заново и только для проверки; имя файла обязано совпасть с именем процесса (PID мог
-            // смениться между снимком и запросом).
-            let raw = process::image_path(c.pid).filter(|p| file_name_matches(p, name))?;
+            let known = c.process.as_ref()?.subject.path()?;
+            // Сырой путь — заново и только для проверки; нормализованный полный путь обязан совпасть с путём из
+            // снимка процессов (PID мог смениться между снимком и запросом).
+            let raw = process::image_path(c.pid)
+                .filter(|p| normalize_path(p, &id).as_deref() == Some(known))?;
             untrusted(&inspect(Path::new(&raw), &mut cache))
         });
         Ok(fresh(seen, found))
@@ -823,27 +830,22 @@ mod tests {
         }
     }
 
-    /// Правило DI-007: `Failed` не слабее «не подписан», кроме таймаута, занятого/нечитаемого файла и не локального диска.
+    /// Правило DI-007: `Failed` не слабее «не подписан»; вердикта нет только при таймауте. «Занят/недоступен»
+    /// (`Failed`) и не локальный том (`NotFixedDrive`) для запущенного процесса создаёт сам атакующий.
     #[test]
     fn failed_signature_is_not_weaker_than_unsigned_except_for_environmental_causes() {
         use HashStatus::*;
         assert_eq!(untrusted(&trust(SignatureStatus::Unsigned, Ok)), Some(true));
         assert_eq!(untrusted(&trust(SignatureStatus::Invalid, Ok)), Some(true));
         assert_eq!(untrusted(&trust(SignatureStatus::Signed, Ok)), Some(false));
-        for hash in [Ok, TooLarge] {
+        for hash in [Ok, TooLarge, NotFixedDrive, Failed] {
             assert_eq!(
                 untrusted(&trust(SignatureStatus::Failed, hash)),
                 Some(true),
                 "{hash:?}"
             );
         }
-        for hash in [TimedOut, NotFixedDrive, Failed] {
-            assert_eq!(
-                untrusted(&trust(SignatureStatus::Failed, hash)),
-                None,
-                "{hash:?}"
-            );
-        }
+        assert_eq!(untrusted(&trust(SignatureStatus::Failed, TimedOut)), None);
     }
 
     #[test]
