@@ -147,7 +147,13 @@ impl Control {
         g.active = None;
         g.ended = Some(now);
         g.last = Some(outcome);
-        g.protect_next = outcome == Last::Canceled;
+        // Защита снимается только после завершённой проверки: упавшая защищённая не делает следующую отменяемой
+        // (иначе отмена + сбой снимали бы защиту).
+        match outcome {
+            Last::Canceled => g.protect_next = true,
+            Last::Done => g.protect_next = false,
+            Last::Failed | Last::Never => {}
+        }
     }
 
     /// Прогресс идущей проверки; `None` — проверка не идёт.
@@ -314,8 +320,11 @@ impl Scanner {
 impl ReportBackend for Scanner {
     fn latest_report(&self) -> ReportAnswer {
         let sh = &self.0;
+        // Сначала состояние проверки, потом отчёт: `complete()` всегда раньше `end()`. Если проверка кончится между
+        // чтениями, отчёт окажется новее состояния («идёт», с новым отчётом) — но не наоборот («report» со старым).
+        let (progress, last) = (sh.control.progress(), sh.control.last());
         let report = sh.live.latest().map(|r| (*r).clone());
-        let (state, progress) = match (sh.control.progress(), sh.control.last()) {
+        let (state, progress) = match (progress, last) {
             (Some(p), _) => (ReportState::ScanRunning, Some(p)),
             // Отменённая или упавшая проверка не выдаётся за завершённую; прежний полный отчёт, если он есть,
             // приложен как есть — со своей датой.
@@ -524,6 +533,27 @@ mod tests {
             c.end(now, Last::Done);
             now += MIN_INTERVAL;
         }
+    }
+
+    #[test]
+    fn failed_protected_scan_keeps_the_protection() {
+        let c = Control::default();
+        let mut now = t0();
+        assert!(matches!(c.begin(now), Begin::Started(_)));
+        assert_eq!(c.cancel(), CancelResult::Requested);
+        c.end(now, Last::Canceled);
+        now += MIN_INTERVAL;
+        // Защищённая проверка упала — следующая всё ещё защищена.
+        assert!(matches!(c.begin(now), Begin::Started(_)));
+        c.end(now, Last::Failed);
+        now += MIN_INTERVAL;
+        assert!(matches!(c.begin(now), Begin::Started(_)));
+        assert_eq!(c.cancel(), CancelResult::Refused);
+        // После завершённой защита снята.
+        c.end(now, Last::Done);
+        now += MIN_INTERVAL;
+        assert!(matches!(c.begin(now), Begin::Started(_)));
+        assert_eq!(c.cancel(), CancelResult::Requested);
     }
 
     #[test]

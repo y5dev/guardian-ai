@@ -78,7 +78,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             // Окно создаётся в коде, чтобы заблокировать внешнюю навигацию и window.open в ядре.
-            // WebviewUrl::default() — frontendDist; devUrl используется только в debug-сборке.
+            // WebviewUrl::default() — frontendDist; devUrl берётся без фичи tauri/custom-protocol (её включает сборка релиза, см. installer/build.ps1).
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("Guardian AI")
                 .inner_size(960.0, 640.0)

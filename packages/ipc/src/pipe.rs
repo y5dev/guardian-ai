@@ -510,8 +510,12 @@ fn overlapped(
 /// Одно сообщение (режим сообщений канала). Больше `max` — ошибка `ERROR_MORE_DATA`. `max` — `MAX_MESSAGE`
 /// везде, кроме ответа на `latest_report` (`MAX_REPORT_MESSAGE`, только на клиенте).
 fn recv(h: HANDLE, max: usize) -> io::Result<Vec<u8>> {
+    recv_within(h, max, IO_TIMEOUT)
+}
+
+fn recv_within(h: HANDLE, max: usize, timeout: Duration) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; max];
-    let n = overlapped(h, IO_TIMEOUT, |ov| unsafe {
+    let n = overlapped(h, timeout, |ov| unsafe {
         ReadFile(h, buf.as_mut_ptr(), max as u32, null_mut(), ov)
     })?;
     buf.truncate(n as usize);
@@ -519,10 +523,14 @@ fn recv(h: HANDLE, max: usize) -> io::Result<Vec<u8>> {
 }
 
 fn send(h: HANDLE, data: &[u8], max: usize) -> io::Result<()> {
+    send_within(h, data, max, IO_TIMEOUT)
+}
+
+fn send_within(h: HANDLE, data: &[u8], max: usize, timeout: Duration) -> io::Result<()> {
     if data.len() > max {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let n = overlapped(h, IO_TIMEOUT, |ov| unsafe {
+    let n = overlapped(h, timeout, |ov| unsafe {
         WriteFile(h, data.as_ptr(), data.len() as u32, null_mut(), ov)
     })?;
     if n as usize != data.len() {
@@ -647,6 +655,13 @@ fn serve_one(
     snapshot: &dyn Fn() -> String,
     reports: &dyn ReportBackend,
 ) -> Result<(), &'static str> {
+    // Общий срок на одного клиента: каждая операция — не дольше остатка срока (и не дольше `IO_TIMEOUT`), поэтому
+    // медленный клиент не держит сервер дольше `CLIENT_DEADLINE` (плюс проверка клиента, она внутри срока).
+    let end = Instant::now() + CLIENT_DEADLINE;
+    let left = || {
+        end.saturating_duration_since(Instant::now())
+            .min(IO_TIMEOUT)
+    };
     let (mut session, mut pid) = (u32::MAX, 0);
     if unsafe { GetNamedPipeClientSessionId(h, &mut session) } == 0 || session != peer.session {
         return Err("ipc: client rejected: session");
@@ -662,8 +677,9 @@ fn serve_one(
     }
     let (s, hello) = Session::new(&snapshot()).map_err(|_| "ipc: client rejected: internal")?;
     let hello = serde_json::to_vec(&hello).map_err(|_| "ipc: client rejected: internal")?;
-    send(h, &hello, MAX_MESSAGE).map_err(|_| "ipc: client rejected: io")?;
-    let req = recv(h, MAX_MESSAGE).map_err(|_| "ipc: client rejected: io or oversized")?;
+    send_within(h, &hello, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io")?;
+    let req =
+        recv_within(h, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io or oversized")?;
     let resp = s.answer(&req, &snapshot(), reports);
     let out = serde_json::to_vec(&resp).map_err(|_| "ipc: client rejected: internal")?;
     // Увеличенный предел — только у ответа с отчётом; все остальные сообщения ≤ MAX_MESSAGE.
@@ -672,10 +688,10 @@ fn serve_one(
     } else {
         MAX_MESSAGE
     };
-    send(h, &out, max).map_err(|_| "ipc: client rejected: io")?;
+    send_within(h, &out, max, left()).map_err(|_| "ipc: client rejected: io")?;
     // Дождаться, пока клиент прочитает ответ и закроет канал (DisconnectNamedPipe выбросил бы непрочитанное).
     let mut b = [0u8; 1];
-    let _ = overlapped(h, IO_TIMEOUT, |ov| unsafe {
+    let _ = overlapped(h, left(), |ov| unsafe {
         ReadFile(h, b.as_mut_ptr(), 1, null_mut(), ov)
     });
     match resp.error() {
@@ -938,8 +954,15 @@ pub enum Link {
     Foreign,
 }
 
-/// Дольше этого наш сервер одного клиента не держит (hello, запрос, ожидание закрытия — по `IO_TIMEOUT`).
+/// Общий срок обслуживания одного клиента на сервере: проверка клиента, hello, запрос, ответ (в том числе большой
+/// отчёт) и ожидание закрытия — всё внутри него, каждая операция ещё и не дольше `IO_TIMEOUT`.
+const CLIENT_DEADLINE: Duration = Duration::from_secs(6);
+
+/// Сколько клиент ждёт, прежде чем счесть, что имя канала держит не служба: заведомо больше `CLIENT_DEADLINE`
+/// (иначе зависший, но честный клиент впереди в очереди давал бы ложную тревогу «канал захвачен»).
 const SERVER_HOLD: Duration = Duration::from_secs(10);
+
+const _: () = assert!(SERVER_HOLD.as_secs() > CLIENT_DEADLINE.as_secs() + 2);
 
 /// Состояние службы по каналу по умолчанию.
 pub fn service_link() -> Link {
