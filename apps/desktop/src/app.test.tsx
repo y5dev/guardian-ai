@@ -8,13 +8,13 @@ const view = (text: string) => ({ text, alarm: false });
 
 describe("страницы-заглушки", () => {
   it("рендерят заголовки", () => {
-    expect(renderToStaticMarkup(<Dashboard service={view("x")} />)).toContain("Dashboard");
+    expect(renderToStaticMarkup(<Dashboard service={view("x")} load={{ kind: "none" }} />)).toContain("Dashboard");
     expect(renderToStaticMarkup(<Report />)).toContain("Отчёт");
     expect(renderToStaticMarkup(<Settings />)).toContain("Настройки");
   });
 
   it("недоверенная строка выводится как текст, не как HTML", () => {
-    const html = renderToStaticMarkup(<Dashboard service={view("<img src=x onerror=alert(1)>")} />);
+    const html = renderToStaticMarkup(<Dashboard service={view("<img src=x onerror=alert(1)>")} load={{ kind: "none" }} />);
     expect(html).not.toContain("<img");
     expect(html).toContain("&lt;img");
   });
@@ -28,7 +28,7 @@ describe("состояние службы", () => {
     // Честно про оба случая: захват канала и отказ службы по учётной записи (DACL только SYSTEM).
     expect(foreign.text).toContain("посторонней программой");
     expect(foreign.text).toContain("не распознала вашу учётную запись");
-    const html = renderToStaticMarkup(<Dashboard service={foreign} />);
+    const html = renderToStaticMarkup(<Dashboard service={foreign} load={{ kind: "none" }} />);
     expect(html).toContain('role="alert"');
     expect(html).toContain('class="alarm"');
   });
@@ -38,13 +38,13 @@ describe("состояние службы", () => {
       expect(describeService(code)).toEqual({ text: "недоступна — состояние неизвестно", alarm: false });
     }
     expect(describeService("running")).toEqual({ text: "работает", alarm: false });
-    expect(renderToStaticMarkup(<Dashboard service={describeService("unavailable")} />)).not.toContain("alert");
+    expect(renderToStaticMarkup(<Dashboard service={describeService("unavailable")} load={{ kind: "none" }} />)).not.toContain("alert");
   });
 });
 
 describe("УГ-18: исходники фронтенда", () => {
   it("не используют dangerouslySetInnerHTML, innerHTML и eval", () => {
-    for (const f of ["App.tsx", "pages.tsx", "service.ts", "main.tsx"]) {
+    for (const f of ["App.tsx", "pages.tsx", "service.ts", "main.tsx", "report.ts"]) {
       const src = readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
       expect(src).not.toMatch(/dangerouslySetInnerHTML|innerHTML|\beval\(|new Function/);
     }
