@@ -30,6 +30,8 @@ const EXIT_ELEVATED: i32 = 5;
 const TOP: usize = 5;
 /// Предел длины недоверенного текста в выводе.
 const MAX_TEXT: usize = 60;
+/// Предел совета из `ru.json` (в тексты там тот же лимит 400 символов).
+const MAX_HINT: usize = 400;
 
 /// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
 const SHOWN: [(Component, &str); 7] = [
@@ -67,6 +69,10 @@ fn status_text(r: &ScanReport, c: Component) -> &'static str {
 
 /// Недоверенный текст (имена, издатели, пути) — как данные: без управляющих и форматирующих символов, с лимитом.
 fn safe(s: &str) -> String {
+    safe_max(s, MAX_TEXT)
+}
+
+fn safe_max(s: &str, max: usize) -> String {
     let t: String = s
         .chars()
         .map(|c| {
@@ -78,10 +84,10 @@ fn safe(s: &str) -> String {
                 c
             }
         })
-        .take(MAX_TEXT + 1)
+        .take(max + 1)
         .collect();
-    if t.chars().count() > MAX_TEXT {
-        format!("{}…", t.chars().take(MAX_TEXT).collect::<String>())
+    if t.chars().count() > max {
+        format!("{}…", t.chars().take(max).collect::<String>())
     } else {
         t
     }
@@ -164,22 +170,13 @@ fn rank(s: Severity) -> u8 {
     }
 }
 
-/// Что сделать вручную. Тексты наши; программа ничего не меняет.
-fn hint(rule_id: &str) -> &'static str {
-    match rule_id {
-        "DEF-001" => "«Безопасность Windows» → «Защита от вирусов и угроз» → «Параметры защиты» → включите «Защиту в режиме реального времени».",
-        "DEF-002" | "DEF-004" => "Убедитесь, что другой антивирус включён и обновлён; если его нет — включите Защитник Windows в «Безопасности Windows».",
-        "DEF-003" => "«Безопасность Windows» → «Защита от вирусов и угроз» → «Обновления защиты» → «Проверить наличие обновлений».",
-        "DEF-005" => "«Безопасность Windows» → «Защита от вирусов и угроз» → «Параметры защиты» → включите «Защиту от подделки».",
-        "FW-001" | "FW-002" => "«Безопасность Windows» → «Брандмауэр и защита сети» → включите брандмауэр для каждого профиля сети.",
-        "WU-001" | "WU-002" | "WU-003" => "«Параметры» → «Центр обновления Windows» → установите обновления и перезагрузите компьютер.",
-        "WU-004" => "Обновите Windows до поддерживаемой версии (Параметры → Центр обновления Windows).",
-        "AUT-001" | "AUT-002" => "«Диспетчер задач» → «Автозагрузка»: отключите то, что не узнаёте и не запускали сами.",
-        "PRG-001" => "«Параметры» → «Приложения»: удалите программу, которую вы не устанавливали.",
-        RULE_NOT_CHECKED | RULE_INCOMPLETE => "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.",
-        r if r.starts_with("CHK-") => "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.",
-        _ => "Откройте «Безопасность Windows» и проверьте этот раздел вручную.",
-    }
+/// Что сделать вручную: `todo` правила из `explanations/ru.json` (через движок). Для служебных кодов без правила
+/// (`CHK-*`, «не проверено», «неполно») — честный общий ответ, не «всё в порядке». Программа ничего не меняет.
+fn hint(engine: &Engine, rule_id: &str) -> String {
+    let t = engine.todo(rule_id).unwrap_or_else(|| {
+        "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.".into()
+    });
+    safe_max(&t, MAX_HINT)
 }
 
 /// Отчёт неполный: какой-то из показываемых компонентов не проверен целиком (код возврата «частично»).
@@ -299,7 +296,7 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
                 o,
                 "\n   Почему: {}\n   Что сделать вручную: {}",
                 p.reason,
-                hint(&p.rule_id)
+                hint(engine, &p.rule_id)
             );
         }
         if all.len() > TOP {
@@ -609,6 +606,29 @@ mod tests {
         assert!(out.contains("Установленные программы: список получен"));
         let r = build(vec![], vec![Component::Defender]);
         assert_eq!(status_text(&r, Component::Process), "не проверено");
+    }
+
+    #[test]
+    fn hint_is_todo_of_every_rule_and_generic_for_service_codes() {
+        let e = Engine::builtin();
+        // id правил — из v0.json (без serde_json: у CLI его нет); сам `todo` сверяет с ru.json тест движка.
+        let rules = include_str!("../../../packages/rules-engine/rules/v0.json");
+        let ids: Vec<&str> = rules
+            .split("\"id\": \"")
+            .skip(1)
+            .map(|t| t.split('"').next().unwrap())
+            .collect();
+        assert!(ids.len() > 10);
+        for id in ids {
+            let todo = e.todo(id).expect(id);
+            assert!(!todo.is_empty() && todo.chars().count() <= MAX_HINT);
+            assert_eq!(hint(&e, id), todo, "{id}");
+        }
+        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-999", "XXX-999"] {
+            let h = hint(&e, id);
+            assert!(h.contains("проверьте этот раздел вручную"), "{id}");
+            assert!(!h.contains("в порядке"), "{id}");
+        }
     }
 
     #[test]

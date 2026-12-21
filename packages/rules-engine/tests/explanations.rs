@@ -101,3 +101,17 @@ fn texts_are_three_short_clean_parts() {
         }
     }
 }
+
+#[test]
+fn engine_todo_is_ru_json_todo_for_rules_only() {
+    let e = guardian_rules_engine::Engine::builtin();
+    let texts = load("explanations/ru.json");
+    for r in load("rules/v0.json").as_array().unwrap() {
+        let id = r["id"].as_str().unwrap();
+        assert_eq!(e.todo(id).as_deref(), texts[id]["todo"].as_str(), "{id}");
+    }
+    // служебные коды не правила: совет для них даёт вызывающий (общий ответ)
+    for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-999", "NOPE-1"] {
+        assert_eq!(e.todo(id), None, "{id}");
+    }
+}
