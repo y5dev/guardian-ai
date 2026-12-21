@@ -979,12 +979,14 @@ mod tests {
             conns.len(),
             a.unusual.len()
         );
-        panic!("TEMP-BENCH {} conns collect {ms:.1} ms scan {ms2:.1} ms growth {grow:.1} MiB unusual {}", conns.len(), a.unusual.len());
-        #[allow(unreachable_code)]
+        assert!(!conns.is_empty());
         for c in &conns {
             let d = format!("{c:?}");
             assert!(!d.contains("127.0.0.1"), "сырой адрес в Connection");
         }
-        assert!(ms < 2000.0 && grow < 50.0, "сбор: {ms} мс, +{grow} МиБ");
+        assert!(
+            ms < 500.0 && ms2 < 5000.0 && grow < 20.0,
+            "сбор: {ms} мс, с подписями {ms2} мс, +{grow} МиБ"
+        );
     }
 }
