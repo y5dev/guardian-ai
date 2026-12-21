@@ -5,7 +5,7 @@ import { buildView, type DashboardView } from "./report";
 
 /** Состояние проверки без отчёта. */
 export type Scan = Omit<Screen, "load" | "lastEnd">;
-export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null, ticks: 0 };
+export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null, ticks: 0, lost: 0 };
 
 const NOTICES: Record<Notice, string> = {
   canceled: "Проверка отменена: полный результат не получен. Её могли отменить вы или другой пользователь компьютера.",
@@ -104,6 +104,12 @@ function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
         <p>
           Проверка идёт{p === null ? "…" : `: ${p}%`}
           {p !== null && <progress value={p} max={100} aria-label="Ход проверки" />}
+        </p>
+      )}
+      {scan.lost > 0 && (
+        <p role="alert">
+          Состояние проверки неизвестно: служба не ответила. Проверка могла продолжаться — спрашиваем ещё раз
+          (попытка {scan.lost}).
         </p>
       )}
       {scan.ticks >= SLOW_TICKS && (

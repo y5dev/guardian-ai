@@ -110,10 +110,15 @@ export type Screen = {
   lastEnd: "none" | "done" | "canceled" | "failed";
   /** Сколько опросов подряд проверка идёт (≈ секунды): по нему видно, что она тянется необычно долго. */
   ticks: number;
+  /** Сколько опросов подряд не удалось (службы нет или ответ не разобран) во время идущей проверки. */
+  lost: number;
 };
 
 /** Проверка обычно занимает секунды–десятки секунд; дольше этого — предупреждаем (запросы к системе без таймаута). */
 export const SLOW_TICKS = 120;
+
+/** Сколько опросов подряд без ответа переживаем, пока проверка шла: служба могла занять канал, а проверка идёт. */
+export const MAX_LOST = 10;
 
 export const INITIAL: Screen = {
   load: { kind: "loading" },
@@ -124,6 +129,7 @@ export const INITIAL: Screen = {
   notice: null,
   lastEnd: "none",
   ticks: 0,
+  lost: 0,
 };
 
 /** Прежний отчёт сохраняется, пока служба не прислала новый: отменённая или упавшая проверка его не заменяет. */
@@ -134,8 +140,14 @@ function keep(prev: Screen, r: Reply): ReportLoad {
 
 /** Новое состояние экрана по ответу ядра на `action`. `null` — ответ не разобран. */
 export function step(prev: Screen, reply: Reply | null, action: Action): Screen {
+  const failed = !reply || reply.state === "unavailable";
+  if (failed && prev.running && prev.lost < MAX_LOST) {
+    // Проверка в службе могла идти, пока один опрос не удался: состояние неизвестно, но экран не сдаётся —
+    // оставляет всё как есть и переспрашивает (число попыток ограничено). `foreign` — тревога, повторов нет.
+    return { ...prev, lost: prev.lost + 1 };
+  }
   if (!reply) return { ...INITIAL, load: { kind: "error" }, lastEnd: prev.lastEnd };
-  const base = { ...prev, notice: null as Notice | null, ticks: 0 };
+  const base = { ...prev, notice: null as Notice | null, ticks: 0, lost: 0 };
   switch (reply.state) {
     case "unavailable":
     case "foreign":

@@ -45,7 +45,8 @@ export function App() {
   // Опрос идущей проверки (в том числе запущенной другим пользователем или после отмены, пока этап дорабатывает).
   useEffect(() => {
     if (!screen.running) return;
-    const t = setTimeout(() => void run(latestReport, "poll"), POLL_MS);
+    // После неудачного опроса — реже: службе нужно время, а сбой не должен превращаться в частые запросы.
+    const t = setTimeout(() => void run(latestReport, "poll"), screen.lost > 0 ? POLL_MS * 3 : POLL_MS);
     return () => clearTimeout(t);
   }, [screen, run]);
 

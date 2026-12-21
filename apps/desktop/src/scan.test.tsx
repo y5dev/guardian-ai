@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
 import { Dashboard } from "./pages";
 import { buildView } from "./report";
-import { INITIAL, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
+import { INITIAL, MAX_LOST, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
 
 const svc = { text: "работает", alarm: false };
 const report = (o: Partial<ScanReport> = {}): ScanReport => ({
@@ -127,14 +127,17 @@ describe("переходы экрана", () => {
   });
 
   it("служба пропала или канал чужой: отчёта и прогресса нет, состояние неизвестно", () => {
-    const running = run(idleWithOld, "scan_running", "poll", { progress: 50 });
+    // Без идущей проверки сбой сразу даёт «неизвестно»; во время проверки — после предела повторов (см. ниже).
     for (const st of ["unavailable", "foreign"] as const) {
-      const s = run(running, st, "poll");
+      const s = run(idleWithOld, st, "poll");
       expect(s.running).toBe(false);
       expect(s.load.kind).toBe(st);
       expect(view(s)).toContain("неизвестно");
     }
-    expect(step(running, null, "poll").load).toEqual({ kind: "error" });
+    expect(step(idleWithOld, null, "poll").load).toEqual({ kind: "error" });
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 50 });
+    for (let i = 0; i <= MAX_LOST; i++) s = step(s, null, "poll");
+    expect(s.load).toEqual({ kind: "error" });
   });
 });
 
@@ -193,5 +196,49 @@ describe("долгая проверка, неполная сеть, урезан
     const h = view(idleWithOld);
     expect(h).not.toMatch(/Установленные программы: <span[^>]*>проверено</);
     expect(h).toMatch(/HKCU[^<]*не проверено/);
+  });
+});
+
+describe("сбой опроса во время идущей проверки", () => {
+  it("идёт → сбой → снова идёт → отчёт: экран не сдаётся", () => {
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 30 });
+    s = run(s, "unavailable", "poll");
+    expect(s.running).toBe(true);
+    expect(s.lost).toBe(1);
+    expect(s.progress).toBe(30);
+    expect(view(s)).toContain("Состояние проверки неизвестно");
+    expect(view(s)).toContain("попытка 1");
+    s = step(s, null, "poll"); // ответ не разобран — тоже сбой
+    expect(s.running).toBe(true);
+    expect(s.lost).toBe(2);
+    s = run(s, "scan_running", "poll", { progress: 55 });
+    expect(s.lost).toBe(0);
+    expect(view(s)).not.toContain("Состояние проверки неизвестно");
+    s = run(s, "report", "poll", { report: OLD });
+    expect(s.running).toBe(false);
+    expect(s.load).toEqual({ kind: "report", report: OLD });
+  });
+
+  it("предел повторов: после MAX_LOST сбоев — честное «неизвестно» и опрос прекращается", () => {
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 30 });
+    for (let i = 0; i < MAX_LOST; i++) {
+      s = run(s, "unavailable", "poll");
+      expect(s.running).toBe(true);
+    }
+    s = run(s, "unavailable", "poll");
+    expect(s.running).toBe(false);
+    expect(s.load.kind).toBe("unavailable");
+  });
+
+  it("foreign — тревога: повторов нет", () => {
+    const s = run(run(idleWithOld, "scan_running", "poll", { progress: 30 }), "foreign", "poll");
+    expect(s.running).toBe(false);
+    expect(s.load.kind).toBe("foreign");
+  });
+
+  it("сбой без идущей проверки не запускает повторы", () => {
+    const s = run(idleWithOld, "unavailable", "poll");
+    expect(s.running).toBe(false);
+    expect(s.load.kind).toBe("unavailable");
   });
 });
