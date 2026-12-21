@@ -973,6 +973,46 @@ mod tests {
         assert!(a.unusual.is_empty() && a.unverified);
     }
 
+    /// Пути разных профилей обезличиваются одинаково, но проверяются раздельно: вердикт — по сырому пути.
+    #[test]
+    fn budget_verdicts_are_per_raw_path_even_if_anonymized_alike() {
+        use std::time::Duration;
+        let id = Identity {
+            users: vec!["A".into(), "B".into()],
+            ..Identity::default()
+        };
+        let (a, b) = (r"C:\Users\A\x.exe", r"C:\Users\B\x.exe");
+        assert_eq!(
+            crate::anonymize::normalize_path(a, &id),
+            crate::anonymize::normalize_path(b, &id)
+        );
+        let mut budget = SignatureBudget::new(Duration::from_secs(10));
+        let zero = || Duration::ZERO;
+        assert_eq!(budget.verdict(a, zero, || Some(false)), Some(false)); // подписан
+        assert_eq!(budget.verdict(b, zero, || Some(true)), Some(true)); // неподписан — не унаследовал «доверяем»
+    }
+
+    /// Два файла с одним обезличенным путём — одно событие, но неподписанный не теряется из-за подписанного.
+    #[test]
+    fn unsigned_is_not_lost_behind_signed_with_same_anonymized_path() {
+        let same = r"C:\Users\Ivan\Downloads\x.exe";
+        let ps = [
+            proc(100, "x.exe", Some(same)),
+            proc(101, "x.exe", Some(same)),
+        ];
+        for order in [[100, 101], [101, 100]] {
+            let c = join(
+                order
+                    .iter()
+                    .map(|&pid| out(("203.0.113.9", 4444), 50000 + pid as u16, pid))
+                    .collect(),
+                &ps,
+            );
+            let a = analyze(&c, 'C', |c| Some(c.pid == 101));
+            assert_eq!(labels(&a), [Label::UnsignedUnusualOutbound], "{order:?}");
+        }
+    }
+
     /// 100 известных и одна новая: новая не теряется из-за предела.
     #[test]
     fn new_unusual_is_not_lost_behind_known_ones_at_the_cap() {
