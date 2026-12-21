@@ -4,7 +4,7 @@
 use crate::anonymize::{self, Identity};
 use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ReportPart {
     pub events: Vec<SecurityEvent>,
     /// Компонент, чей сборщик отработал до конца. При `Err` пусто.

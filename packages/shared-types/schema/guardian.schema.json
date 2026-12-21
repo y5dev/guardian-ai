@@ -32,8 +32,9 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
     "Timestamp": {
-      "description": "RFC 3339, UTC (суффикс Z).",
+      "description": "RFC 3339, UTC (суффикс Z). Длина ограничена, чтобы максимальный размер отчёта был конечным (предел сообщения IPC).",
       "type": "string",
+      "maxLength": 40,
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
     },
     "SafeText": {
@@ -139,7 +140,8 @@
         "checked_components": { "description": "Компоненты, проверка которых завершилась. Без отметки «проверен» компонент считается непроверенным, даже если событий по нему нет.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
         "incomplete_components": { "description": "Компоненты, чей сборщик вернул неполный результат (часть источников не прочитана): «чисто» по ним утверждать нельзя.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
         "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
-        "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" }
+        "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" },
+        "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" }
       }
     },
     "ModelAdvice": {
@@ -155,9 +157,9 @@
       }
         },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
@@ -169,9 +171,9 @@
       "enum": ["running"]
     },
     "ReportState": {
-      "description": "Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022).",
+      "description": "Ответ на latest_report, rescan и cancel_scan. no_report — отчёта ещё нет и проверка не идёт (это не «всё в порядке»). report — последняя проверка завершена, отчёт приложен. scan_started — rescan принят, проверка запущена. scan_running — проверка идёт (rescan не дублирует её; у latest_report — прогресс в scan_progress, а прежний полный отчёт, если он есть, приложен); для cancel_scan — отмена отклонена. too_often — rescan слишком скоро после прошлой проверки (минимальный интервал у службы). scan_canceled — последняя проверка отменена и не заменила прежний отчёт (он приложен, если есть); для cancel_scan — отмена принята. scan_failed — последняя проверка не удалась (прежний отчёт приложен, если есть). not_running — cancel_scan: отменять нечего.",
       "type": "string",
-      "enum": ["no_report"]
+      "enum": ["no_report", "report", "scan_started", "scan_running", "too_often", "scan_canceled", "scan_failed", "not_running"]
     },
     "IpcToken": {
       "description": "Одноразовый токен соединения: 128 бит случайных данных, 32 шестнадцатеричных символа в нижнем регистре.",
@@ -211,6 +213,8 @@
         "snapshot_id": { "$ref": "#/$defs/Uuid" },
         "service_state": { "$ref": "#/$defs/ServiceState" },
         "report_state": { "$ref": "#/$defs/ReportState" },
+        "report": { "description": "Полный отчёт, целиком (без передачи по кускам): только вместе с report_state report, scan_running, scan_canceled или scan_failed. Лимит ответа latest_report — MAX_REPORT_MESSAGE крейта ipc; общий лимит сообщения не менялся.", "$ref": "#/$defs/ScanReport" },
+        "scan_progress": { "description": "Прогресс идущей проверки, 0–100 (по завершённым этапам). Только при scan_started и scan_running.", "type": "integer", "minimum": 0, "maximum": 100 },
         "error": { "$ref": "#/$defs/IpcError" }
       }
     }

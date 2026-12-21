@@ -131,7 +131,22 @@ mod win {
         fn drop(&mut self) {
             drop(self.keep.take());
             drop(self.stop.take()); // опрос завершится → закроется канал событий → завершится перепроверка
-            for t in self.threads.drain(..) {
+            join_within(self.threads.drain(..), STOP_WAIT);
+        }
+    }
+
+    /// Сколько остановка службы ждёт потоки: поток перепроверки читает Центр безопасности (WMI без таймаута) и
+    /// проверяет подписи, и зависший вызов не должен срывать остановку и удаление через MSI. Не дождавшийся поток
+    /// отпускается (процесс службы всё равно завершается).
+    const STOP_WAIT: Duration = Duration::from_secs(8);
+
+    fn join_within(threads: impl Iterator<Item = JoinHandle<()>>, limit: Duration) {
+        let end = std::time::Instant::now() + limit;
+        for t in threads {
+            while !t.is_finished() && std::time::Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if t.is_finished() {
                 let _ = t.join();
             }
         }
@@ -190,6 +205,15 @@ mod win {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn stuck_thread_does_not_hold_up_the_stop() {
+            let stuck = thread::spawn(|| thread::sleep(Duration::from_secs(30)));
+            let quick = thread::spawn(|| {});
+            let t = std::time::Instant::now();
+            join_within([stuck, quick].into_iter(), Duration::from_millis(300));
+            assert!(t.elapsed() < Duration::from_secs(5));
+        }
 
         /// Опрос стартует, отпечаток читается, остановка не виснет (смену сети в CI не вызвать — лаборатория #95).
         #[test]

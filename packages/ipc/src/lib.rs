@@ -6,9 +6,10 @@
 //! Канал Windows (DACL, проверка сторон, таймауты) — модуль [`pipe`].
 
 use guardian_shared_types::{
-    parse_ipc_request, Error, IpcCommand, IpcError, IpcHello, IpcResponse, ReportState,
-    SchemaVersion, ServiceState,
+    parse_ipc_request, Error, IpcCommand, IpcError, IpcHello, IpcResponse, ReportState, ScanReport,
+    SchemaVersion, SecurityEvent, ServiceState, Severity, MAX_DOCUMENT_BYTES,
 };
+use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -21,10 +22,56 @@ pub const SERVICE_NAME: &str = "GuardianAI";
 pub const PIPE_NAME: &str = r"\\.\pipe\GuardianAI.ipc.v1";
 /// Предел размера одного сообщения (байт); больше — соединение разрывается без ответа.
 pub const MAX_MESSAGE: usize = 4096;
+/// Предел размера ответа службы на `latest_report` — и только его: запрос, `IpcHello` и остальные ответы
+/// ограничены `MAX_MESSAGE`. Равен пределу разбора документа shared-types и с запасом выше самого большого
+/// `ScanReport`, допустимого схемой (тест `worst_case_report_fits_with_margin`). Не помещается — служба урезает
+/// `events` (см. [`Session::answer`]), а не растягивает лимит.
+pub const MAX_REPORT_MESSAGE: usize = MAX_DOCUMENT_BYTES;
 /// Таймаут каждой операции чтения/записи.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Срок жизни токена от `IpcHello` до `IpcRequest`.
 pub const TOKEN_TTL: Duration = Duration::from_secs(5);
+
+/// Что служба отвечает на команды отчёта. Все методы — быстрые и не блокируют поток обслуживания канала: проверка
+/// идёт в отдельном потоке службы, здесь только запуск, отмена и чтение готового.
+pub trait ReportBackend: Sync {
+    fn latest_report(&self) -> ReportAnswer;
+    fn rescan(&self) -> ReportAnswer;
+    fn cancel_scan(&self) -> ReportAnswer;
+}
+
+/// Ответ бэкенда: код состояния, отчёт (если он есть и к состоянию применим) и прогресс идущей проверки, 0–100.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportAnswer {
+    pub state: ReportState,
+    pub report: Option<ScanReport>,
+    pub progress: Option<u32>,
+}
+
+impl ReportAnswer {
+    pub fn state(state: ReportState) -> Self {
+        Self {
+            state,
+            report: None,
+            progress: None,
+        }
+    }
+}
+
+/// Бэкенд без отчётов: на всё отвечает `no_report` (тесты протокола и сервер без сборщиков).
+pub struct NoReports;
+
+impl ReportBackend for NoReports {
+    fn latest_report(&self) -> ReportAnswer {
+        ReportAnswer::state(ReportState::NoReport)
+    }
+    fn rescan(&self) -> ReportAnswer {
+        ReportAnswer::state(ReportState::NoReport)
+    }
+    fn cancel_scan(&self) -> ReportAnswer {
+        ReportAnswer::state(ReportState::NoReport)
+    }
+}
 
 /// Серверная сторона одного соединения. Токен одноразовый по построению: [`Session::answer`] поглощает `self`,
 /// а токен действителен только в своём соединении — перехваченный запрос нельзя повторить ни здесь, ни в другом.
@@ -52,13 +99,20 @@ impl Session {
 
     /// Ответ на запрос клиента. `current_snapshot` — снимок службы на момент исполнения: если состояние изменилось
     /// после `IpcHello`, команда отклоняется. Ошибки — фиксированные коды, без входных данных.
-    pub fn answer(self, request: &[u8], current_snapshot: &str) -> IpcResponse {
+    pub fn answer(
+        self,
+        request: &[u8],
+        current_snapshot: &str,
+        reports: &dyn ReportBackend,
+    ) -> IpcResponse {
         let reply = |state, report, error| {
             IpcResponse::new(
                 SchemaVersion::V20,
                 current_snapshot.to_owned(),
                 state,
                 report,
+                None,
+                None,
                 error,
             )
             .expect("снимок службы — валидный UUID")
@@ -78,12 +132,139 @@ impl Session {
         }
         match req.command() {
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
-            // ponytail: службе пока нечего отдавать — сборка отчёта появится в T-0022; тогда ответ понесёт отчёт.
-            IpcCommand::LatestReport | IpcCommand::Rescan => {
-                reply(None, Some(ReportState::NoReport), None)
+            IpcCommand::LatestReport => report_response(
+                current_snapshot,
+                reports.latest_report(),
+                MAX_REPORT_MESSAGE,
+            ),
+            // Ответ без отчёта: код состояния; сама проверка идёт в потоке службы, не здесь.
+            IpcCommand::Rescan => {
+                report_response(current_snapshot, reports.rescan(), MAX_REPORT_MESSAGE)
+            }
+            IpcCommand::CancelScan => {
+                report_response(current_snapshot, reports.cancel_scan(), MAX_REPORT_MESSAGE)
             }
         }
     }
+}
+
+/// Ответ с отчётом целиком; не помещается в `limit` — урезаны `events` (находки, `checked_components` и
+/// `incomplete_components` не трогаются) и у отчёта выставлен `truncated`. Молча не режем. Даже без событий не
+/// помещается (по схеме невозможно) — отчёта в ответе нет, клиент отвергнет ответ как непоследовательный.
+fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse {
+    let make = |report: Option<ScanReport>| {
+        IpcResponse::new(
+            SchemaVersion::V20,
+            snapshot.to_owned(),
+            None,
+            Some(a.state),
+            report,
+            a.progress.map(|p| p.min(100)),
+            None,
+        )
+        .expect("снимок службы — валидный UUID, прогресс не больше 100")
+    };
+    let fits = |r: &IpcResponse| serde_json::to_vec(r).is_ok_and(|v| v.len() <= limit);
+    let Some(report) = &a.report else {
+        return make(None);
+    };
+    let full = make(Some(report.clone()));
+    if fits(&full) {
+        return full;
+    }
+    let mut keep = report.events().len();
+    while keep > 0 {
+        keep /= 2;
+        let cut = make(Some(cut_events(report, keep)));
+        if fits(&cut) {
+            return cut;
+        }
+    }
+    make(None)
+}
+
+/// Отчёт с первыми `keep` событиями (сначала те, на которые ссылаются находки, затем более серьёзные) и признаком
+/// `truncated`.
+fn cut_events(r: &ScanReport, keep: usize) -> ScanReport {
+    let referenced: HashSet<&str> = r.findings().iter().filter_map(|f| f.event_id()).collect();
+    let rank = |s: Severity| match s {
+        Severity::Info => 0,
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+    };
+    let mut events: Vec<SecurityEvent> = r.events().to_vec();
+    events.sort_by_key(|e| {
+        (
+            !referenced.contains(e.event_id()),
+            std::cmp::Reverse(rank(e.severity())),
+        )
+    });
+    events.truncate(keep);
+    ScanReport::new(
+        r.schema_version(),
+        r.report_id().to_owned(),
+        r.generated_at().to_owned(),
+        r.score(),
+        r.status(),
+        events,
+        r.checked_components().to_vec(),
+        r.incomplete_components().to_vec(),
+        r.findings().to_vec(),
+        r.infection_assessment(),
+        Some(true),
+    )
+    .expect("части проверенного отчёта проходят схему")
+}
+
+/// Имя состояния отчёта для UI (то же, что в JSON протокола). Список закрытый: новое состояние не скомпилируется,
+/// пока его не назовут здесь и не покажут в десктопе (`apps/desktop/src/service.ts`).
+pub fn state_code(s: ReportState) -> &'static str {
+    match s {
+        ReportState::NoReport => "no_report",
+        ReportState::Report => "report",
+        ReportState::ScanStarted => "scan_started",
+        ReportState::ScanRunning => "scan_running",
+        ReportState::TooOften => "too_often",
+        ReportState::ScanCanceled => "scan_canceled",
+        ReportState::ScanFailed => "scan_failed",
+        ReportState::NotRunning => "not_running",
+    }
+}
+
+/// Ответ на команду отчёта после разбора и проверки согласованности (клиент).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportInfo {
+    pub state: ReportState,
+    /// Отчёт; урезан ли он — `report.truncated()`.
+    pub report: Option<ScanReport>,
+    pub progress: Option<u32>,
+}
+
+/// Ответ `IpcResponse` (уже разобранный `parse_ipc_response`: схема, `deny_unknown_fields`, `SafeText`, лимиты —
+/// в том числе у вложенного отчёта) → `ReportInfo`; `None`, если ответ не про отчёт или противоречив: `report`
+/// без отчёта, отчёт там, где его быть не может, прогресс не у идущей проверки. Клиент при `None` говорит «не удалось
+/// получить отчёт» и ничего не показывает частично.
+pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
+    if resp.error().is_some() || resp.service_state().is_some() {
+        return None;
+    }
+    let state = resp.report_state()?;
+    let report = resp.report().cloned();
+    let progress = resp.scan_progress();
+    let report_ok = match state {
+        ReportState::Report => report.is_some(),
+        ReportState::ScanRunning | ReportState::ScanCanceled | ReportState::ScanFailed => true,
+        _ => report.is_none(),
+    };
+    let progress_ok =
+        progress.is_none() || matches!(state, ReportState::ScanStarted | ReportState::ScanRunning);
+    (report_ok && progress_ok).then_some(ReportInfo {
+        state,
+        report,
+        progress,
+    })
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -178,7 +359,7 @@ mod tests {
     fn valid_request_is_answered() {
         let s = snap();
         let (session, hello) = Session::new(&s).unwrap();
-        let r = session.answer(&valid(&hello), &s);
+        let r = session.answer(&valid(&hello), &s, &NoReports);
         assert_eq!(r.service_state(), Some(ServiceState::Running));
         assert_eq!(r.error(), None);
         assert_eq!(r.snapshot_id(), s);
@@ -192,7 +373,11 @@ mod tests {
     #[test]
     fn report_commands_say_no_report_not_ok() {
         let s = snap();
-        for c in [IpcCommand::LatestReport, IpcCommand::Rescan] {
+        for c in [
+            IpcCommand::LatestReport,
+            IpcCommand::Rescan,
+            IpcCommand::CancelScan,
+        ] {
             let (session, hello) = Session::new(&s).unwrap();
             let req = IpcRequest::new(
                 SchemaVersion::V20,
@@ -201,7 +386,7 @@ mod tests {
                 c,
             )
             .unwrap();
-            let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s);
+            let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &NoReports);
             assert_eq!(r.report_state(), Some(ReportState::NoReport));
             assert_eq!(r.service_state(), None);
             assert_eq!(r.error(), None);
@@ -213,10 +398,10 @@ mod tests {
         let s = snap();
         let (first, hello1) = Session::new(&s).unwrap();
         let captured = valid(&hello1);
-        assert_eq!(first.answer(&captured, &s).error(), None);
+        assert_eq!(first.answer(&captured, &s, &NoReports).error(), None);
         let (second, _) = Session::new(&s).unwrap();
         assert_eq!(
-            second.answer(&captured, &s).error(),
+            second.answer(&captured, &s, &NoReports).error(),
             Some(IpcError::BadToken)
         );
     }
@@ -229,7 +414,7 @@ mod tests {
         t.replace_range(..1, if t.starts_with('0') { "1" } else { "0" });
         assert_eq!(
             session
-                .answer(&request(&t, &s, "service_status"), &s)
+                .answer(&request(&t, &s, "service_status"), &s, &NoReports)
                 .error(),
             Some(IpcError::BadToken)
         );
@@ -237,7 +422,7 @@ mod tests {
         let (mut session, hello) = Session::new(&s).unwrap();
         session.issued -= TOKEN_TTL + Duration::from_secs(1);
         assert_eq!(
-            session.answer(&valid(&hello), &s).error(),
+            session.answer(&valid(&hello), &s, &NoReports).error(),
             Some(IpcError::BadToken)
         );
     }
@@ -247,12 +432,16 @@ mod tests {
         let (s, other) = (snap(), snap());
         let (session, hello) = Session::new(&s).unwrap();
         // Состояние изменилось после IpcHello.
-        let r = session.answer(&valid(&hello), &other);
+        let r = session.answer(&valid(&hello), &other, &NoReports);
         assert_eq!(r.error(), Some(IpcError::StaleSnapshot));
         assert_eq!(r.snapshot_id(), other);
         // Клиент подставил чужой снимок.
         let (session, hello) = Session::new(&s).unwrap();
-        let r = session.answer(&request(hello.token(), &other, "service_status"), &s);
+        let r = session.answer(
+            &request(hello.token(), &other, "service_status"),
+            &s,
+            &NoReports,
+        );
         assert_eq!(r.error(), Some(IpcError::StaleSnapshot));
     }
 
@@ -272,7 +461,7 @@ mod tests {
         ];
         for c in cases {
             let (session, _) = Session::new(&s).unwrap();
-            let r = session.answer(&c, &s);
+            let r = session.answer(&c, &s, &NoReports);
             assert_eq!(r.error(), Some(IpcError::BadRequest));
             assert_eq!(r.service_state(), None);
             assert!(!serde_json::to_string(&r).unwrap().contains("SECRET"));
@@ -284,5 +473,295 @@ mod tests {
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "abcd"));
+    }
+
+    // ---- ответы с отчётом: лимит, урезание, согласованность
+
+    const BIG: &str = "\u{1D49C}"; // 4 байта в UTF-8, SafeText допускает
+
+    fn event_json(i: usize, name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": "2.0",
+            "event_id": format!("00000000-0000-4000-8000-{i:012}"),
+            "occurred_at": "2026-12-20T10:00:00Z",
+            "kind": "unusual_connection",
+            "component": "network",
+            "severity": "high",
+            "subject": {"name": name},
+            "anonymized": true
+        })
+    }
+
+    fn report_from(events: Vec<serde_json::Value>, findings: Vec<serde_json::Value>) -> ScanReport {
+        let v = serde_json::json!({
+            "schema_version": "2.0",
+            "report_id": "22222222-2222-4222-8222-222222222222",
+            "generated_at": "2026-12-20T10:05:00Z",
+            "score": 70,
+            "status": "attention",
+            "events": events,
+            "checked_components": ["defender"],
+            "incomplete_components": ["program"],
+            "findings": findings,
+            "infection_assessment": "not_assessed"
+        });
+        guardian_shared_types::parse_scan_report(&v.to_string()).unwrap()
+    }
+
+    fn answer_with(state: ReportState, report: Option<ScanReport>) -> ReportAnswer {
+        ReportAnswer {
+            state,
+            report,
+            progress: None,
+        }
+    }
+
+    /// Самый большой `ScanReport` по схеме (1000 событий с полями максимальной длины из 4-байтовых символов,
+    /// 1000 находок, самые длинные метки времени) помещается в `MAX_REPORT_MESSAGE` с запасом в четверть.
+    /// Предельный размер — около 5 МБ; общий `MAX_MESSAGE` не менялся.
+    #[test]
+    fn worst_case_report_fits_with_margin() {
+        let ts = format!("2026-12-20T10:00:00.{}Z", "9".repeat(19));
+        assert_eq!(ts.chars().count(), 40);
+        let events: Vec<_> = (0..1000)
+            .map(|i| {
+                serde_json::json!({
+                    "schema_version": "2.0",
+                    "event_id": format!("00000000-0000-4000-8000-{i:012}"),
+                    "occurred_at": ts,
+                    "kind": "unusual_connection",
+                    "component": "windows_update",
+                    "severity": "critical",
+                    "subject": {
+                        "name": BIG.repeat(256),
+                        "publisher": BIG.repeat(256),
+                        "path": format!("C:\\{}", BIG.repeat(508)),
+                    },
+                    "anonymized": true
+                })
+            })
+            .collect();
+        let findings: Vec<_> = (0..1000)
+            .map(|i| {
+                serde_json::json!({
+                    "rule_id": BIG.repeat(16),
+                    "severity": "critical",
+                    "component": "windows_update",
+                    "event_id": format!("00000000-0000-4000-8000-{i:012}"),
+                    "subject_label": "unsigned_unusual_outbound",
+                    "points": 100
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "schema_version": "2.0",
+            "report_id": "22222222-2222-4222-8222-222222222222",
+            "generated_at": ts,
+            "score": 0,
+            "status": "risk",
+            "events": events,
+            "checked_components": ["defender","firewall","smartscreen","windows_update","autostart","program","process","network"],
+            "incomplete_components": ["defender","firewall","smartscreen","windows_update","autostart","program","process","network"],
+            "findings": findings,
+            "infection_assessment": "indicators_found"
+        });
+        let text = serde_json::json!({
+            "schema_version": "2.0",
+            "snapshot_id": "11111111-1111-4111-8111-111111111111",
+            "report_state": "report",
+            "report": doc,
+            "scan_progress": 100
+        })
+        .to_string();
+        let resp =
+            guardian_shared_types::parse_ipc_response(&text).expect("максимум допустим схемой");
+        let n = serde_json::to_vec(&resp).unwrap().len();
+        assert!(n + n / 4 <= MAX_REPORT_MESSAGE, "максимум {n} байт");
+        assert!(
+            n > MAX_MESSAGE * 100,
+            "тест строит реально большой отчёт: {n}"
+        );
+    }
+
+    #[test]
+    fn small_report_is_sent_whole() {
+        let r = report_from(vec![event_json(1, "a")], vec![]);
+        let resp = report_response(
+            "11111111-1111-4111-8111-111111111111",
+            answer_with(ReportState::Report, Some(r.clone())),
+            MAX_REPORT_MESSAGE,
+        );
+        assert_eq!(resp.report(), Some(&r));
+        let info = report_info(&resp).unwrap();
+        assert_eq!(info.report.as_ref().unwrap().truncated(), None);
+        assert_eq!(info.report, Some(r));
+    }
+
+    #[test]
+    fn oversized_report_loses_events_not_findings_and_says_so() {
+        let events: Vec<_> = (0..40).map(|i| event_json(i, &"я".repeat(200))).collect();
+        // Находка ссылается на последнее событие: при урезании оно остаётся первым.
+        let finding = serde_json::json!({
+            "rule_id": "NET-001", "severity": "high", "component": "network",
+            "event_id": "00000000-0000-4000-8000-000000000039", "points": 0
+        });
+        let r = report_from(events, vec![finding]);
+        let full = serde_json::to_vec(&r).unwrap().len();
+        let resp = report_response(
+            "11111111-1111-4111-8111-111111111111",
+            answer_with(ReportState::Report, Some(r.clone())),
+            full / 2,
+        );
+        let cut = resp.report().expect("отчёт на месте");
+        assert_eq!(cut.truncated(), Some(true));
+        assert!(cut.events().len() < 40 && !cut.events().is_empty());
+        assert_eq!(
+            cut.events()[0].event_id(),
+            "00000000-0000-4000-8000-000000000039"
+        );
+        assert_eq!(cut.findings(), r.findings());
+        assert_eq!(cut.checked_components(), r.checked_components());
+        assert_eq!(cut.incomplete_components(), r.incomplete_components());
+        assert_eq!(cut.report_id(), r.report_id());
+        assert!(serde_json::to_vec(&resp).unwrap().len() <= full / 2);
+        // Урезанный отчёт клиент видит как урезанный, а не как полный.
+        assert_eq!(
+            report_info(&resp).unwrap().report.unwrap().truncated(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn report_that_cannot_fit_even_without_events_is_not_sent() {
+        let r = report_from(vec![event_json(1, "a")], vec![]);
+        let resp = report_response(
+            "11111111-1111-4111-8111-111111111111",
+            answer_with(ReportState::Report, Some(r)),
+            10,
+        );
+        assert!(resp.report().is_none());
+        // Состояние `report` без отчёта клиент отвергает.
+        assert!(report_info(&resp).is_none());
+    }
+
+    #[test]
+    fn report_info_rejects_inconsistent_answers() {
+        let snap = "11111111-1111-4111-8111-111111111111";
+        let r = report_from(vec![], vec![]);
+        let mk = |state, report: Option<ScanReport>, progress| {
+            IpcResponse::new(
+                SchemaVersion::V20,
+                snap.into(),
+                None,
+                Some(state),
+                report,
+                progress,
+                None,
+            )
+            .unwrap()
+        };
+        let ok = |state, report: Option<&ScanReport>, progress| {
+            report_info(&mk(state, report.cloned(), progress)).is_some()
+        };
+        // Согласованные.
+        assert!(ok(ReportState::Report, Some(&r), None));
+        assert!(ok(ReportState::ScanRunning, Some(&r), Some(40)));
+        assert!(ok(ReportState::ScanRunning, None, Some(40)));
+        assert!(ok(ReportState::ScanCanceled, Some(&r), None));
+        assert!(ok(ReportState::ScanFailed, None, None));
+        assert!(ok(ReportState::TooOften, None, None));
+        // Противоречивые: «report» без отчёта; отчёт при no_report/scan_started/too_often; прогресс вне идущей
+        // проверки.
+        assert!(!ok(ReportState::Report, None, None));
+        assert!(!ok(ReportState::NoReport, Some(&r), None));
+        assert!(!ok(ReportState::ScanStarted, Some(&r), None));
+        assert!(!ok(ReportState::TooOften, Some(&r), None));
+        assert!(!ok(ReportState::Report, Some(&r), Some(5)));
+        assert!(!ok(ReportState::NoReport, None, Some(5)));
+        // Ответ не про отчёт.
+        let status = IpcResponse::new(
+            SchemaVersion::V20,
+            snap.into(),
+            Some(ServiceState::Running),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report_info(&status).is_none());
+        let refused = IpcResponse::new(
+            SchemaVersion::V20,
+            snap.into(),
+            None,
+            None,
+            None,
+            None,
+            Some(IpcError::BadToken),
+        )
+        .unwrap();
+        assert!(report_info(&refused).is_none());
+    }
+
+    /// Бэкенд отвечает на каждую команду своим кодом: `answer` не путает команды.
+    struct Fixed;
+    impl ReportBackend for Fixed {
+        fn latest_report(&self) -> ReportAnswer {
+            ReportAnswer::state(ReportState::ScanFailed)
+        }
+        fn rescan(&self) -> ReportAnswer {
+            ReportAnswer::state(ReportState::TooOften)
+        }
+        fn cancel_scan(&self) -> ReportAnswer {
+            ReportAnswer::state(ReportState::NotRunning)
+        }
+    }
+
+    #[test]
+    fn each_report_command_reaches_its_backend_method() {
+        let s = snap();
+        for (c, want) in [
+            (IpcCommand::LatestReport, ReportState::ScanFailed),
+            (IpcCommand::Rescan, ReportState::TooOften),
+            (IpcCommand::CancelScan, ReportState::NotRunning),
+        ] {
+            let (session, hello) = Session::new(&s).unwrap();
+            let req = IpcRequest::new(
+                SchemaVersion::V20,
+                hello.token().into(),
+                hello.snapshot_id().into(),
+                c,
+            )
+            .unwrap();
+            let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &Fixed);
+            assert_eq!(r.report_state(), Some(want));
+            assert_eq!(r.error(), None);
+        }
+    }
+
+    #[test]
+    fn state_codes_match_the_protocol_names() {
+        for s in [
+            ReportState::NoReport,
+            ReportState::Report,
+            ReportState::ScanStarted,
+            ReportState::ScanRunning,
+            ReportState::TooOften,
+            ReportState::ScanCanceled,
+            ReportState::ScanFailed,
+            ReportState::NotRunning,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", state_code(s))
+            );
+        }
+    }
+
+    #[test]
+    fn request_limit_is_unchanged() {
+        // Лимит ответа latest_report — отдельная константа; запрос по-прежнему ≤ MAX_MESSAGE.
+        assert_eq!(MAX_MESSAGE, 4096);
+        const { assert!(MAX_REPORT_MESSAGE > MAX_MESSAGE) };
     }
 }
