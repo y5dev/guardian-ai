@@ -61,8 +61,12 @@
   `api-ms-win-crt-*.dll`.
 - В ВМ: шаг 2 сценария S1 запускает службу на образе без VC++ Redistributable.
 
+Цена статической CRT: исправления CRT и UCRT больше не приходят в exe через Windows Update — они внутри файла. Правило:
+релиз собирается актуальным MSVC (свежие Build Tools), а при исправлении уязвимости в CRT выпускается новая сборка.
+
 Побочный эффект: `.cargo/config.toml` действует на весь репозиторий, поэтому десктоп (`apps/desktop/src-tauri`) тоже
-собирается со статической CRT; на его работу это не влияет (WebView2 в CRT приложения не зависит).
+собирается со статической CRT. Сборка и тесты десктопа в CI проходят; **запуск релизного окна со статической CRT не
+проверялся** — проверить до первого релиза десктопа.
 
 ### ISO для ВМ
 
@@ -165,14 +169,16 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 2. **Исходное состояние** (до установки службы): журнал Application не должен содержать старых событий источника
    `GuardianAI`, иначе их можно принять за результат прогона. Заодно найти DVD и проверить файлы:
    ```powershell
-   @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='GuardianAI'} -ErrorAction SilentlyContinue).Count   # ожидается 0
+   try { @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='GuardianAI'} -ErrorAction Stop).Count }
+   catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { throw } }   # ожидается 0
    Test-Path "$env:windir\System32\VCRUNTIME140.dll"     # ожидается False: образ без VC++ Redistributable
    $v = @(Get-Volume | Where-Object { $_.DriveType -eq 'CD-ROM' -and $_.FileSystemLabel -eq 'GUARDIAN_LAB' })
    if ($v.Count -ne 1) { throw 'DVD с меткой GUARDIAN_LAB не найден (или их несколько): проверьте ISO, подключённый к ВМ' }
    $d = "$($v[0].DriveLetter):\"
    (Get-FileHash -Algorithm SHA256 "${d}guardian-agent.exe").Hash.ToLower()   # сверить вручную с guardian-lab.iso.sha256 на хосте
    ```
-   Если первая команда выводит не `0` — это не чистый образ: вернуть `golden` и начать шаг 1 заново (журнал руками не
+   «События не найдены» (`NoMatchingEventsFound`) считается нулём независимо от языка Windows; любая другая ошибка чтения журнала
+   показывается и прерывает шаг — это не «чисто». Если первая команда выводит не `0` — это не чистый образ: вернуть `golden` и начать шаг 1 заново (журнал руками не
    чистить). Если `VCRUNTIME140.dll` присутствует — прогон не доказывает отсутствие зависимости от VC++ (её
    проверяет тест `static_crt`, см. «Среда сборки»); отметьте это в журнале прогона. Хеш не совпал — ISO не использовать.
 3. Установить и запустить службу, убедиться, что пишется файловый журнал (дальше все команды в том же окне PowerShell,
