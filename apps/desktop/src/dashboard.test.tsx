@@ -77,6 +77,21 @@ describe("отчёт", () => {
     expect(h).toContain("только по проверенному");
   });
 
+  it("программы и процессы в incomplete — «список получен не полностью», как в CLI", () => {
+    const v = buildView(report({ checked_components: ["defender"], incomplete_components: ["program", "process", "firewall"] }));
+    const t = Object.fromEntries(v.components.map((c) => [c.id, c.text]));
+    expect(t.program).toBe("список получен не полностью");
+    expect(t.process).toBe("список получен не полностью");
+    expect(t.firewall).toBe("проверено не полностью");
+  });
+
+  it("тексты меток брандмауэра точные", () => {
+    const f = (l: "fw_profile_inactive" | "fw_public_inactive") =>
+      buildView(report({ findings: [{ rule_id: "FW-004", severity: "low", points: 1, subject_label: l }] })).problems[0].label;
+    expect(f("fw_profile_inactive")).toBe("ослаблен неиспользуемый профиль брандмауэра");
+    expect(f("fw_public_inactive")).toBe("выключен публичный профиль брандмауэра (сейчас не используется)");
+  });
+
   it("программы и процессы — «список получен, анализ пока не выполняется», как в CLI", () => {
     const v = buildView(report());
     for (const id of ["program", "process"]) {

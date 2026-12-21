@@ -12,4 +12,4 @@ button:disabled { color: #595959; }
 .verdict-risk { color: #a4000f; }
 .verdict-attention { color: #7a4b00; }
 /* Состояние не передаётся одним цветом: у каждого есть текст. */
-.state-not_checked, .state-incomplete, .state-list_only { color: #7a4b00; }
+.state-not_checked, .state-incomplete, .state-list_incomplete, .state-list_only { color: #7a4b00; }
