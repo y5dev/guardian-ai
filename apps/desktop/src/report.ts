@@ -38,6 +38,10 @@ const STATE_TEXT: Record<ComponentState, string> = {
   not_checked: "не проверено",
 };
 
+/** Под службой пути программ пользователей недоступны: сеть почти всегда «не полностью» — говорим это прямо. */
+const NETWORK_NOTE =
+  "служба не видит, какая программа какому пользователю принадлежит, поэтому необычные соединения неподписанных программ она может не заметить; «чисто» здесь не значит «безопасно»";
+
 export function componentState(r: ScanReport, c: Component): ComponentState {
   if (r.checked_components.includes(c)) return LIST_ONLY.includes(c) ? "list_only" : "checked";
   if (r.incomplete_components.includes(c)) return LIST_ONLY.includes(c) ? "list_incomplete" : "incomplete";
@@ -140,10 +144,14 @@ export type DashboardView = {
   infectionText: string;
   /** Не всё проверено: «в порядке» про итог утверждать нельзя. */
   partial: boolean;
-  components: { id: Component; name: string; state: ComponentState; text: string }[];
+  components: { id: Component; name: string; state: ComponentState; text: string; note?: string }[];
   problems: Problem[];
   more: number;
   generatedAt: string;
+  /** Служба урезала отчёт по размеру: показано не всё. */
+  truncated: boolean;
+  /** Следующий шаг: только совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
+  next: { text: string; from?: string };
 };
 
 const VERDICT_TEXT: Record<Verdict, string> = {
@@ -152,19 +160,45 @@ const VERDICT_TEXT: Record<Verdict, string> = {
   risk: "Защита компьютера под риском.",
 };
 
-export function buildView(r: ScanReport): DashboardView {
+const NEXT_PARTIAL =
+  "Часть данных службе недоступна (например, программы и автозагрузка вашей учётной записи, пути программ других пользователей), и повторная проверка этого не изменит. Посмотрите состояние сами: откройте «Безопасность Windows» (защита от вирусов, брандмауэр, обновления) и автозагрузку в «Диспетчере задач».";
+const NEXT_TRUNCATED =
+  "Показано не всё: отчёт урезан по размеру, часть событий или находок не видна. Откройте «Безопасность Windows» и посмотрите состояние там.";
+const NEXT_STALE =
+  "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
+const NEXT_CLEAN =
+  "Срочных действий нет. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
+
+/** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
+export function buildView(r: ScanReport, stale = false): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
-    return { id, name, state, text: STATE_TEXT[state] };
+    const note = id === "network" && state !== "checked" ? NETWORK_NOTE : undefined;
+    return { id, name, state, text: STATE_TEXT[state], note };
   });
   const partial = components.some((c) => c.state !== "checked");
+  const gaps = components.some((c) => ["not_checked", "incomplete", "list_incomplete"].includes(c.state));
   // При признаках заражения итог не лучше «требует внимания», какой бы ни была оценка.
   const st: ReportStatus = r.status;
   const verdict: Verdict = infected && st === "ok" ? "attention" : st;
   const all = r.findings
     .map((f, i) => ({ f, i }))
     .sort((a, b) => RANK[b.f.severity] - RANK[a.f.severity] || b.f.points - a.f.points || a.i - b.i);
+  const problems = all.slice(0, TOP).map(({ f, i }) => problem(r, f, i));
+  const next = infected
+    ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
+    : problems.length > 0
+      ? { text: problems[0].todo, from: problems[0].title }
+      : {
+          text: stale
+            ? NEXT_STALE
+            : gaps
+              ? NEXT_PARTIAL
+              : r.truncated === true
+                ? NEXT_TRUNCATED
+                : NEXT_CLEAN,
+        };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
     verdict,
@@ -175,8 +209,10 @@ export function buildView(r: ScanReport): DashboardView {
       : "Проверка на заражение не выполнялась — это не «чисто».",
     partial,
     components,
-    problems: all.slice(0, TOP).map(({ f, i }) => problem(r, f, i)),
+    problems,
     more: Math.max(0, all.length - TOP),
     generatedAt: safeText(r.generated_at, 30),
+    truncated: r.truncated === true,
+    next,
   };
 }

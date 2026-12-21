@@ -1,4 +1,9 @@
+mod answer;
 mod nav;
+
+#[cfg(not(windows))]
+use answer::only;
+use answer::Answer;
 
 use tauri::webview::NewWindowResponse;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -22,43 +27,50 @@ fn link_code() -> &'static str {
     }
 }
 
-#[cfg(windows)]
-fn report_code(rescan: bool) -> &'static str {
-    use guardian_ipc::pipe::{latest_report, rescan as rescan_cmd, ReportReply};
-    match if rescan {
-        rescan_cmd()
-    } else {
-        latest_report()
-    } {
-        // Сам отчёт и прогресс покажет следующий PR (T-0022, десктоп); пока UI получает только код состояния.
-        ReportReply::Answer(info) => guardian_ipc::state_code(info.state),
-        ReportReply::Unavailable => "unavailable",
-        ReportReply::Foreign => "foreign",
-    }
-}
-
-#[cfg(not(windows))]
-fn report_code(_rescan: bool) -> &'static str {
-    "unavailable"
-}
-
 #[cfg(not(windows))]
 fn link_code() -> &'static str {
     "unavailable"
 }
 
-/// Последний отчёт службы по тому же каналу. В UI уходит только код: состояние отчёта (`no_report` — отчёт не
-/// строился, это не «в порядке»; `report`, `scan_running`, … — см. `guardian_ipc::state_code`), `unavailable`,
-/// `foreign` (тревога). Отчёт и прогресс UI пока не получает; незнакомый код UI показывает как «не удалось получить».
+/// Последний отчёт службы по тому же каналу и состояние проверки (прогресс идущей).
 #[tauri::command(async)]
-fn latest_report() -> &'static str {
-    report_code(false)
+fn latest_report() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::report_answer(guardian_ipc::pipe::latest_report())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
 }
 
-/// Повторная проверка: просьба службе, без параметров. Коды ответа те же, что у `latest_report`.
+/// Повторная проверка: просьба службе, без параметров. Служба сама ограничивает частоту (`too_often`) и не
+/// дублирует идущую проверку (`scan_running`).
 #[tauri::command(async)]
-fn rescan() -> &'static str {
-    report_code(true)
+fn rescan() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::report_answer(guardian_ipc::pipe::rescan())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+/// Отмена идущей проверки, без параметров. `scan_canceled` в ответе — просьба принята: идущий этап дорабатывает,
+/// проверка закончится позже (её состояние — `latest_report`). Проверку после отменённой отменить нельзя.
+#[tauri::command(async)]
+fn cancel_scan() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::report_answer(guardian_ipc::pipe::cancel_scan())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
 }
 
 pub fn run() {
@@ -80,7 +92,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             service_status,
             latest_report,
-            rescan
+            rescan,
+            cancel_scan
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

@@ -1,0 +1,318 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { Dashboard } from "./pages";
+import { buildView } from "./report";
+import { INITIAL, MAX_LOST, needsRefresh, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
+
+const svc = { text: "работает", alarm: false };
+const report = (o: Partial<ScanReport> = {}): ScanReport => ({
+  schema_version: "2.0",
+  report_id: "22222222-2222-4222-8222-222222222222",
+  generated_at: "2026-12-20T10:05:00Z",
+  score: 100,
+  status: "ok",
+  events: [],
+  checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process"],
+  incomplete_components: [],
+  findings: [],
+  infection_assessment: "not_assessed",
+  ...o,
+});
+const OLD = report();
+
+const run = (s: Screen, state: Reply["state"], action: Action, extra: Partial<Reply> = {}) =>
+  step(s, { state, ...extra }, action);
+const idleWithOld: Screen = { ...INITIAL, load: { kind: "report", report: OLD }, lastEnd: "done" };
+const view = (s: Screen) => renderToStaticMarkup(<Dashboard service={svc} load={s.load} scan={s} />);
+
+describe("разбор ответа ядра", () => {
+  it("принимает прогресс 0–100 и отчёт по форме; остальное — null", () => {
+    expect(parseReply({ state: "scan_running", progress: 40 })).toEqual({ state: "scan_running", progress: 40 });
+    expect(parseReply({ state: "report", report: OLD })?.report).toBe(OLD);
+    expect(parseReply({ state: "report", report: { score: 1 } })).toBeNull();
+    expect(parseReply({ state: "scan_running", progress: "40" })).toBeNull();
+    expect(parseReply({ state: "scan_running", progress: -1 })).toBeNull();
+  });
+});
+
+describe("переходы экрана", () => {
+  it("первая проверка: нет отчёта → запуск → идёт → готово", () => {
+    let s = run(INITIAL, "no_report", "poll");
+    expect(s.load).toEqual({ kind: "none" });
+    expect(view(s)).toContain("Первая проверка");
+    expect(view(s)).toContain("Проверить компьютер");
+    expect(view(s)).toMatch(/без учётной записи|не требует учётной записи/);
+    s = run(s, "scan_started", "rescan", { progress: 0 });
+    expect(s.running).toBe(true);
+    s = run(s, "scan_running", "poll", { progress: 40 });
+    expect(s.progress).toBe(40);
+    const h = view(s);
+    expect(h).toContain("Проверка идёт: 40%");
+    expect(h).toContain("Отменить проверку");
+    expect(h).toContain("другой пользователь");
+    s = run(s, "report", "poll", { report: OLD });
+    expect(s.running).toBe(false);
+    expect(s.load).toEqual({ kind: "report", report: OLD });
+  });
+
+  it("отмена: «отменяем», пока этап дорабатывает; потом «отменена», прежний отчёт виден с датой", () => {
+    let s = run(idleWithOld, "scan_started", "rescan", { progress: 0 });
+    s = run(s, "scan_canceled", "cancel");
+    expect(s.canceling).toBe(true);
+    expect(s.running).toBe(true);
+    let h = view(s);
+    expect(h).toContain("Отменяем");
+    expect(h).not.toContain("Отменить проверку");
+    expect(h).not.toMatch(/Проверка отменена/);
+    s = run(s, "scan_running", "poll", { progress: 60, report: OLD });
+    expect(s.canceling).toBe(true);
+    s = run(s, "scan_canceled", "poll", { report: OLD });
+    expect(s.running).toBe(false);
+    expect(s.notice).toBe("canceled");
+    h = view(s);
+    expect(h).toContain("Проверка отменена");
+    expect(h).toContain("другой пользователь");
+    expect(h).toContain("прежний отчёт от 2026-12-20T10:05:00Z");
+  });
+
+  it("проверка после отменённой не отменяется: кнопки нет, сказано честно", () => {
+    let s = run(idleWithOld, "scan_canceled", "poll", { report: OLD });
+    s = run(s, "scan_started", "rescan", { progress: 0 });
+    expect(s.cancelable).toBe(false);
+    const h = view(s);
+    expect(h).not.toContain("Отменить проверку");
+    expect(h).toContain("отменить нельзя");
+  });
+
+  it("если отмену отклонила служба — кнопка пропадает, объяснение остаётся", () => {
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 10 });
+    expect(view(s)).toContain("Отменить проверку");
+    s = run(s, "scan_running", "cancel", { progress: 12 });
+    expect(s.cancelable).toBe(false);
+    expect(s.notice).toBe("not_cancelable");
+    expect(view(s)).not.toContain("Отменить проверку");
+  });
+
+  it("проверку мог запустить другой пользователь: экран подхватывает идущую проверку", () => {
+    const s = run(idleWithOld, "scan_running", "poll", { progress: 30 });
+    expect(s.running).toBe(true);
+    expect(view(s)).toContain("30%");
+  });
+
+  it("too_often: повторить можно примерно через минуту, прежний отчёт остаётся", () => {
+    const s = run(idleWithOld, "too_often", "rescan");
+    expect(s.running).toBe(false);
+    expect(s.load).toEqual({ kind: "report", report: OLD });
+    expect(view(s)).toContain("примерно через минуту");
+  });
+
+  it("упавшая проверка: текст без «всё в порядке», прежний отчёт с датой", () => {
+    const s = run(idleWithOld, "scan_failed", "poll", { report: OLD });
+    const h = view(s);
+    expect(h).toContain("не завершилась из-за ошибки");
+    expect(h).toContain("прежний отчёт от");
+  });
+
+  it("упавшая проверка без прежнего отчёта — нет отчёта, а не «чисто»", () => {
+    const s = run(INITIAL, "scan_failed", "poll");
+    expect(s.load).toEqual({ kind: "none" });
+    expect(view(s)).not.toMatch(/из 100|проблем не найдено/);
+  });
+
+  it("отменять нечего", () => {
+    const s = run(idleWithOld, "not_running", "cancel");
+    expect(s.notice).toBe("nothing_to_cancel");
+    expect(view(s)).toContain("нечего отменять");
+  });
+
+  it("служба пропала или канал чужой: отчёта и прогресса нет, состояние неизвестно", () => {
+    // Без идущей проверки сбой сразу даёт «неизвестно»; во время проверки — после предела повторов (см. ниже).
+    for (const st of ["unavailable", "foreign"] as const) {
+      const s = run(idleWithOld, st, "poll");
+      expect(s.running).toBe(false);
+      expect(s.load.kind).toBe(st);
+      expect(view(s)).toContain("неизвестно");
+    }
+    expect(step(idleWithOld, null, "poll").load).toEqual({ kind: "error" });
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 50 });
+    for (let i = 0; i <= MAX_LOST; i++) s = step(s, null, "poll");
+    expect(s.load).toEqual({ kind: "error" });
+  });
+});
+
+describe("итог", () => {
+  it("урезанный отчёт: видно, что показано не всё", () => {
+    const h = view({ ...INITIAL, load: { kind: "report", report: report({ truncated: true }) } });
+    expect(h).toContain("Показано не всё");
+    expect(view(idleWithOld)).not.toContain("Показано не всё");
+  });
+
+  it("следующий шаг — «что сделать» главной проблемы из ru.json, без автоисправлений", () => {
+    const r = report({
+      status: "risk",
+      findings: [{ rule_id: "DEF-001", severity: "high", points: 30, subject_label: "defender_passive" }],
+    });
+    const v = buildView(r);
+    expect(v.next.text).toBe(v.problems[0].todo);
+    const h = view({ ...INITIAL, load: { kind: "report", report: r } });
+    expect(h).toContain("Следующий шаг");
+    expect(h).toContain("ничего не изменяет");
+  });
+
+  it("проблем нет, но проверено не всё: следующий шаг — перепроверить, а не «всё хорошо»", () => {
+    const v = buildView(report({ checked_components: ["defender"] }));
+    expect(v.next.text).toContain("службе недоступна");
+    expect(v.next.text).toContain("повторная проверка этого не изменит");
+    expect(v.next.text).toContain("Безопасность Windows");
+  });
+
+  it("HKCU: пользовательская автозагрузка и программы — «не проверено»", () => {
+    expect(view(idleWithOld)).toMatch(/HKCU[^<]*не проверено/);
+  });
+});
+
+describe("долгая проверка, неполная сеть, урезание", () => {
+  it("проверка идёт дольше двух минут — видно предупреждение и что делать", () => {
+    let s = run(idleWithOld, "scan_started", "rescan", { progress: 0 });
+    expect(view(s)).not.toContain("необычно долго");
+    for (let i = 0; i < SLOW_TICKS; i++) s = run(s, "scan_running", "poll", { progress: 5 });
+    const h = view(s);
+    expect(h).toContain("необычно долго");
+    expect(h).toContain("Безопасность Windows");
+    s = run(s, "report", "poll", { report: OLD });
+    expect(view(s)).not.toContain("необычно долго");
+  });
+
+  it("сеть неполная — сказано прямо и понятно; проверенная — без оговорки", () => {
+    const part = report({ checked_components: ["defender"], incomplete_components: ["network", "process"] });
+    const net = buildView(part).components.find((c) => c.id === "network")!;
+    expect(net.text).toBe("проверено не полностью");
+    expect(net.note).toContain("служба не видит");
+    expect(view({ ...INITIAL, load: { kind: "report", report: part } })).toContain("«чисто» здесь не значит «безопасно»");
+    const full = report({ checked_components: ["defender", "network"] });
+    expect(buildView(full).components.find((c) => c.id === "network")!.note).toBeUndefined();
+  });
+
+  it("программы под службой: «проверено» не пишется, HKCU — «не проверено»", () => {
+    const h = view(idleWithOld);
+    expect(h).not.toMatch(/Установленные программы: <span[^>]*>проверено</);
+    expect(h).toMatch(/HKCU[^<]*не проверено/);
+  });
+});
+
+describe("сбой опроса во время идущей проверки", () => {
+  it("идёт → сбой → снова идёт → отчёт: экран не сдаётся", () => {
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 30 });
+    s = run(s, "unavailable", "poll");
+    expect(s.running).toBe(true);
+    expect(s.lost).toBe(1);
+    expect(s.progress).toBe(30);
+    expect(view(s)).toContain("Состояние проверки неизвестно");
+    expect(view(s)).toContain("попытка 1");
+    s = step(s, null, "poll"); // ответ не разобран — тоже сбой
+    expect(s.running).toBe(true);
+    expect(s.lost).toBe(2);
+    s = run(s, "scan_running", "poll", { progress: 55 });
+    expect(s.lost).toBe(0);
+    expect(view(s)).not.toContain("Состояние проверки неизвестно");
+    s = run(s, "report", "poll", { report: OLD });
+    expect(s.running).toBe(false);
+    expect(s.load).toEqual({ kind: "report", report: OLD });
+  });
+
+  it("предел повторов: после MAX_LOST сбоев — честное «неизвестно» и опрос прекращается", () => {
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 30 });
+    for (let i = 0; i < MAX_LOST; i++) {
+      s = run(s, "unavailable", "poll");
+      expect(s.running).toBe(true);
+    }
+    s = run(s, "unavailable", "poll");
+    expect(s.running).toBe(false);
+    expect(s.load.kind).toBe("unavailable");
+  });
+
+  it("foreign — тревога: повторов нет", () => {
+    const s = run(run(idleWithOld, "scan_running", "poll", { progress: 30 }), "foreign", "poll");
+    expect(s.running).toBe(false);
+    expect(s.load.kind).toBe("foreign");
+  });
+
+  it("сбой без идущей проверки не запускает повторы", () => {
+    const s = run(idleWithOld, "unavailable", "poll");
+    expect(s.running).toBe(false);
+    expect(s.load.kind).toBe("unavailable");
+  });
+});
+
+const STALE = "новой полной проверки он не отражает";
+
+describe("прежний отчёт не выглядит текущим", () => {
+  it("отмена, затем too_often: пометка и сообщение об отмене остаются", () => {
+    let s = run(idleWithOld, "scan_canceled", "poll", { report: OLD });
+    s = run(s, "too_often", "rescan");
+    expect(s.notice).toBe("too_often");
+    const h = view(s);
+    expect(h).toContain(STALE);
+    expect(h).toContain("Проверка отменена");
+    expect(h).toContain("примерно через минуту");
+    expect(h).not.toContain("Срочных действий нет");
+  });
+
+  it("сбой, затем too_often: то же", () => {
+    let s = run(idleWithOld, "scan_failed", "poll", { report: OLD });
+    s = run(s, "too_often", "rescan");
+    const h = view(s);
+    expect(h).toContain(STALE);
+    expect(h).toContain("не завершилась из-за ошибки");
+    expect(h).toContain("примерно через минуту");
+  });
+
+  it("too_often и not_running запрашивают отчёт один раз и сохраняют уведомление (refresh)", () => {
+    expect(needsRefresh({ state: "too_often" })).toBe(true);
+    expect(needsRefresh({ state: "not_running" })).toBe(true);
+    for (const st of ["report", "scan_running", "scan_started", "scan_canceled", "scan_failed", "unavailable"] as const)
+      expect(needsRefresh({ state: st })).toBe(false);
+    expect(needsRefresh(null)).toBe(false);
+  });
+
+  it("отмена, когда проверка уже закончилась: после not_running на экране новый отчёт и уведомление", () => {
+    let s = run(idleWithOld, "scan_running", "poll", { progress: 90 });
+    const fresh = report({ report_id: "33333333-3333-4333-8333-333333333333", generated_at: "2026-12-21T09:00:00Z" });
+    s = run(s, "not_running", "cancel");
+    expect(s.notice).toBe("nothing_to_cancel");
+    s = run(s, "report", "refresh", { report: fresh });
+    expect(s.running).toBe(false);
+    expect(s.load).toEqual({ kind: "report", report: fresh });
+    const h = view(s);
+    expect(h).toContain("нечего отменять");
+    expect(h).toContain("2026-12-21T09:00:00Z");
+    expect(h).not.toContain(STALE);
+  });
+
+  it("too_often, когда новую проверку провёл другой пользователь: свежий отчёт и уведомление", () => {
+    let s = run(idleWithOld, "too_often", "rescan");
+    const fresh = report({ report_id: "44444444-4444-4444-8444-444444444444", generated_at: "2026-12-21T09:30:00Z" });
+    s = run(s, "report", "refresh", { report: fresh });
+    expect(s.load).toEqual({ kind: "report", report: fresh });
+    const h = view(s);
+    expect(h).toContain("примерно через минуту");
+    expect(h).toContain("2026-12-21T09:30:00Z");
+    expect(h).not.toContain(STALE);
+  });
+
+  it("refresh не стирает уведомление, даже если отчёт ещё нет", () => {
+    const s = run(run(INITIAL, "too_often", "rescan"), "no_report", "refresh");
+    expect(s.notice).toBe("too_often");
+  });
+
+  it("«Срочных действий нет» — только для текущего неурезанного отчёта", () => {
+    const all = ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const;
+    const text = (o: Partial<ScanReport>, stale = false) => buildView(report({ checked_components: [...all], ...o }), stale).next.text;
+    expect(text({})).toContain("Срочных действий нет");
+    expect(text({}, true)).toContain("прежний отчёт");
+    expect(text({ truncated: true })).toContain("Показано не всё");
+    // Сеть не проверена — это не «чисто».
+    expect(buildView(report()).next.text).not.toContain("Срочных действий нет");
+  });
+});

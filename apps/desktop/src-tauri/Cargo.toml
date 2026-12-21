@@ -17,6 +17,10 @@ tauri-build = { version = "2", features = ["isolation"] }
 [dependencies]
 # isolation: каждое сообщение UI → ядро проходит через изолированный iframe (../isolation), УГ-18.
 tauri = { version = "2", features = ["isolation"] }
+serde_json = "1"
 
 [target."cfg(windows)".dependencies]
 guardian-ipc = { path = "../../../packages/ipc" }
+
+[target."cfg(windows)".dev-dependencies]
+guardian-shared-types = { path = "../../../packages/shared-types/rust" }

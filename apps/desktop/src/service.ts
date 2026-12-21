@@ -42,28 +42,188 @@ export type ReportLoad =
   | { kind: "error" }
   | { kind: "report"; report: ScanReport };
 
-/** Код из `latest_report`/`rescan` (фиксированный набор, см. src-tauri/src/lib.rs). Всё незнакомое — ошибка. */
-export function describeReport(code: unknown): ReportLoad {
-  switch (code) {
-    case "no_report":
-      return { kind: "none" };
+/** Коды состояния проверки от службы (`guardian_ipc::state_code`) плюс `unavailable` и `foreign` от ядра. */
+const STATES = [
+  "no_report",
+  "report",
+  "scan_started",
+  "scan_running",
+  "too_often",
+  "scan_canceled",
+  "scan_failed",
+  "not_running",
+  "unavailable",
+  "foreign",
+] as const;
+export type ReplyState = (typeof STATES)[number];
+
+/** Разобранный ответ ядра; всё, что не по форме, — `null` (экран говорит «не удалось получить»). */
+export type Reply = { state: ReplyState; progress?: number; report?: ScanReport };
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Отчёт уже проверен в Rust по схеме; здесь — лишь защита от неожиданной формы, чтобы экран не упал. */
+function looksLikeReport(v: unknown): v is ScanReport {
+  return (
+    isObj(v) &&
+    typeof v.score === "number" &&
+    typeof v.generated_at === "string" &&
+    ["ok", "attention", "risk"].includes(v.status as string) &&
+    Array.isArray(v.events) &&
+    Array.isArray(v.findings) &&
+    Array.isArray(v.checked_components) &&
+    Array.isArray(v.incomplete_components)
+  );
+}
+
+export function parseReply(raw: unknown): Reply | null {
+  if (!isObj(raw) || !STATES.includes(raw.state as ReplyState)) return null;
+  const reply: Reply = { state: raw.state as ReplyState };
+  if (raw.progress !== undefined) {
+    if (typeof raw.progress !== "number" || !(raw.progress >= 0 && raw.progress <= 100)) return null;
+    reply.progress = Math.round(raw.progress);
+  }
+  if (raw.report !== undefined) {
+    if (!looksLikeReport(raw.report)) return null;
+    reply.report = raw.report;
+  }
+  return reply;
+}
+
+/** `refresh` — единственный повторный запрос после `not_running` и `too_often`: как `poll`, но уведомление остаётся. */
+export type Action = "poll" | "rescan" | "cancel" | "refresh";
+
+/** Что сказать о последней проверке, помимо отчёта. */
+export type Notice = "canceled" | "failed" | "too_often" | "not_cancelable" | "nothing_to_cancel";
+
+/** Всё, что показывает экран проверки. Меняется только через [`step`]. */
+export type Screen = {
+  load: ReportLoad;
+  running: boolean;
+  /** 0–100; `null` — служба прогресс не сообщила. */
+  progress: number | null;
+  /** Отмена принята, идущий этап дорабатывает. */
+  canceling: boolean;
+  /** Идущую проверку можно отменить. После отменённой проверки следующая не отменяется (правило службы). */
+  cancelable: boolean;
+  notice: Notice | null;
+  /** Чем кончилась последняя проверка, которую мы видели: нужен, чтобы не показывать нерабочую кнопку отмены. */
+  lastEnd: "none" | "done" | "canceled" | "failed";
+  /** Сколько опросов подряд проверка идёт (≈ секунды): по нему видно, что она тянется необычно долго. */
+  ticks: number;
+  /** Сколько опросов подряд не удалось (службы нет или ответ не разобран) во время идущей проверки. */
+  lost: number;
+};
+
+/** Проверка обычно занимает секунды–десятки секунд; дольше этого — предупреждаем (запросы к системе без таймаута). */
+export const SLOW_TICKS = 120;
+
+/** Сколько опросов подряд без ответа переживаем, пока проверка шла: служба могла занять канал, а проверка идёт. */
+export const MAX_LOST = 10;
+
+export const INITIAL: Screen = {
+  load: { kind: "loading" },
+  running: false,
+  progress: null,
+  canceling: false,
+  cancelable: true,
+  notice: null,
+  lastEnd: "none",
+  ticks: 0,
+  lost: 0,
+};
+
+/** Прежний отчёт сохраняется, пока служба не прислала новый: отменённая или упавшая проверка его не заменяет. */
+function keep(prev: Screen, r: Reply): ReportLoad {
+  if (r.report) return { kind: "report", report: r.report };
+  return prev.load.kind === "report" ? prev.load : { kind: "none" };
+}
+
+/** После этих ответов экран один раз спрашивает `latest_report`: иначе остаётся старый отчёт без пометки. */
+export const needsRefresh = (reply: Reply | null) => reply?.state === "not_running" || reply?.state === "too_often";
+
+/** Новое состояние экрана по ответу ядра на `action`. `null` — ответ не разобран. */
+export function step(prev: Screen, reply: Reply | null, action: Action): Screen {
+  if (action === "refresh") {
+    const r = step(prev, reply, "poll");
+    return { ...r, notice: prev.notice ?? r.notice };
+  }
+  const failed = !reply || reply.state === "unavailable";
+  if (failed && prev.running && prev.lost < MAX_LOST) {
+    // Проверка в службе могла идти, пока один опрос не удался: состояние неизвестно, но экран не сдаётся —
+    // оставляет всё как есть и переспрашивает (число попыток ограничено). `foreign` — тревога, повторов нет.
+    return { ...prev, lost: prev.lost + 1 };
+  }
+  if (!reply) return { ...INITIAL, load: { kind: "error" }, lastEnd: prev.lastEnd };
+  const base = { ...prev, notice: null as Notice | null, ticks: 0, lost: 0 };
+  switch (reply.state) {
     case "unavailable":
-      return { kind: "unavailable" };
     case "foreign":
-      return { kind: "foreign" };
-    default:
-      return { kind: "error" };
+      // Службы нет или канал чужой: ни отчёта, ни прогресса — состояние неизвестно.
+      return { ...INITIAL, load: { kind: reply.state }, lastEnd: prev.lastEnd };
+    case "no_report":
+      return { ...base, load: { kind: "none" }, running: false, progress: null, canceling: false };
+    case "report":
+      return { ...base, load: keep(prev, reply), running: false, progress: null, canceling: false, lastEnd: "done" };
+    case "scan_started":
+    case "scan_running": {
+      // Проверку после отменённой отменить нельзя: если мы это знаем, кнопку не показываем; если служба
+      // отказала в отмене — запоминаем.
+      const started = !prev.running;
+      const cancelable =
+        action === "cancel" ? false : started ? prev.lastEnd !== "canceled" : prev.cancelable;
+      return {
+        ...base,
+        load: keep(prev, reply),
+        running: true,
+        progress: reply.progress ?? prev.progress,
+        canceling: started ? false : prev.canceling,
+        ticks: started ? 0 : prev.ticks + (action === "poll" ? 1 : 0),
+        cancelable,
+        notice: action === "cancel" ? "not_cancelable" : null,
+      };
+    }
+    case "too_often":
+      return { ...base, load: keep(prev, reply), running: false, progress: null, canceling: false, notice: "too_often" };
+    case "scan_canceled":
+      if (action === "cancel") {
+        // Просьба принята, но идущий этап ещё дорабатывает: «отменяем», не «отменено».
+        return { ...base, load: keep(prev, reply), running: true, canceling: true };
+      }
+      return {
+        ...base,
+        load: keep(prev, reply),
+        running: false,
+        progress: null,
+        canceling: false,
+        notice: "canceled",
+        lastEnd: "canceled",
+      };
+    case "scan_failed":
+      return {
+        ...base,
+        load: keep(prev, reply),
+        running: false,
+        progress: null,
+        canceling: false,
+        notice: "failed",
+        lastEnd: "failed",
+      };
+    case "not_running":
+      return { ...base, running: false, progress: null, canceling: false, notice: "nothing_to_cancel" };
   }
 }
 
-async function ask(cmd: "latest_report" | "rescan"): Promise<ReportLoad> {
+async function ask(cmd: "latest_report" | "rescan" | "cancel_scan"): Promise<Reply | null> {
   try {
-    return describeReport(await invoke<string>(cmd));
+    return parseReply(await invoke<unknown>(cmd));
   } catch {
-    return { kind: "error" };
+    return null;
   }
 }
 
 export const latestReport = () => ask("latest_report");
-/** Повторная проверка: просьба службе. Ответ — то же состояние отчёта. */
+/** Повторная проверка: просьба службе (она сама ограничивает частоту и не дублирует идущую). */
 export const rescan = () => ask("rescan");
+/** Отмена идущей проверки. */
+export const cancelScan = () => ask("cancel_scan");

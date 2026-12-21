@@ -248,6 +248,101 @@ fn ipc_checks() {
     set_image_path("service");
 }
 
+/// Полная проверка на настоящей службе (LocalService, ограниченный токен): rescan → ожидание конца → разбор отчёта.
+/// То, что служба под этим токеном прочитать не может (пути процессов других сеансов, HKCU), не должно попасть в
+/// `checked`; файл отчёта записан и разбирается. Клиент — в dev-режиме (путь и подпись клиента не проверяются).
+fn scan_checks() {
+    use guardian_ipc::pipe::{latest_report, rescan, Conn, ReportReply};
+    use guardian_ipc::PIPE_NAME;
+    use guardian_shared_types::{Component, ReportState};
+
+    set_image_path("service --dev-any-client");
+    assert!(Command::new("sc.exe")
+        .args(["start", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("RUNNING");
+    wait_log("ipc: dev mode");
+    let end = Instant::now() + Duration::from_secs(15);
+    while Conn::open(PIPE_NAME, guardian_ipc::pipe::is_guardian_service).is_err() {
+        assert!(Instant::now() < end, "канал службы не появился");
+        sleep(Duration::from_millis(300));
+    }
+    let answer = |r: ReportReply| match r {
+        ReportReply::Answer(a) => *a,
+        other => panic!("служба не ответила по схеме: {other:?}"),
+    };
+    // Отчёта до первой проверки нет — это не «в порядке».
+    assert_eq!(answer(latest_report()).state, ReportState::NoReport);
+    let started = answer(rescan());
+    assert!(
+        matches!(
+            started.state,
+            ReportState::ScanStarted | ReportState::ScanRunning
+        ),
+        "{:?}",
+        started.state
+    );
+    // Ждём конца: полная проверка идёт вне потока канала, `latest_report` отвечает всё это время.
+    let end = Instant::now() + Duration::from_secs(240);
+    let done = loop {
+        let a = answer(latest_report());
+        match a.state {
+            ReportState::Report => break a,
+            ReportState::ScanRunning | ReportState::ScanStarted => {}
+            other => panic!(
+                "проверка закончилась не отчётом: {other:?}\n{}",
+                agent_log()
+            ),
+        }
+        assert!(
+            Instant::now() < end,
+            "проверка не закончилась:\n{}",
+            agent_log()
+        );
+        sleep(Duration::from_millis(500));
+    };
+    let report = done.report.expect("отчёт");
+    let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
+    for c in checked {
+        assert!(
+            !incomplete.contains(c),
+            "{c:?} одновременно проверен и неполон"
+        );
+    }
+    // Под LocalService пути процессов других сеансов недоступны: процессы — «неполно», процессы и сеть не «проверены».
+    assert!(
+        incomplete.contains(&Component::Process),
+        "Process должен быть в incomplete: {incomplete:?}"
+    );
+    assert!(
+        !checked.contains(&Component::Process) && !checked.contains(&Component::Network),
+        "Process и Network не должны быть в checked: {checked:?}"
+    );
+    assert!(
+        !checked.is_empty(),
+        "служба ничего не проверила:\n{}",
+        agent_log()
+    );
+    // Файл отчёта записан и разбирается тем же парсером.
+    let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
+        .join(format!("report-{}.json", report.report_id()));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("файл отчёта {path:?}: {e}"));
+    let saved = guardian_shared_types::parse_scan_report(&text).expect("файл отчёта разбирается");
+    assert_eq!(saved.report_id(), report.report_id());
+    // Сразу вторая проверка — слишком часто, и это отдельный код.
+    assert_eq!(answer(rescan()).state, ReportState::TooOften);
+    assert!(Command::new("sc.exe")
+        .args(["stop", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("STOPPED");
+    set_image_path("service");
+}
+
 #[test]
 fn install_start_stop_uninstall() {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
@@ -350,6 +445,7 @@ fn install_start_stop_uninstall() {
     );
 
     ipc_checks();
+    scan_checks();
 
     // Запасной путь: каталога журналов нет → служба (write-restricted, LocalService) пишет в Event Log, Application.
     // Каталог — собственный, созданный установщиком; удаляем только известные файлы и пустой каталог.
