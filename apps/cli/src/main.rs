@@ -624,7 +624,7 @@ mod tests {
             assert!(!todo.is_empty() && todo.chars().count() <= MAX_HINT);
             assert_eq!(hint(&e, id), todo, "{id}");
         }
-        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-001", "XXX-999"] {
+        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-999", "XXX-999"] {
             let h = hint(&e, id);
             assert!(h.contains("проверьте этот раздел вручную"), "{id}");
             assert!(!h.contains("в порядке"), "{id}");
