@@ -28,18 +28,20 @@ export const SHOWN: [Component, string][] = [
 /** По этим компонентам только получен список, правил анализа нет — «проверено» было бы неправдой (как в CLI). */
 const LIST_ONLY: Component[] = ["program", "process"];
 
-export type ComponentState = "checked" | "list_only" | "incomplete" | "not_checked";
+export type ComponentState = "checked" | "list_only" | "incomplete" | "list_incomplete" | "not_checked";
 
 const STATE_TEXT: Record<ComponentState, string> = {
   checked: "проверено",
   list_only: "список получен, анализ пока не выполняется",
   incomplete: "проверено не полностью",
+  list_incomplete: "список получен не полностью",
   not_checked: "не проверено",
 };
 
 export function componentState(r: ScanReport, c: Component): ComponentState {
   if (r.checked_components.includes(c)) return LIST_ONLY.includes(c) ? "list_only" : "checked";
-  return r.incomplete_components.includes(c) ? "incomplete" : "not_checked";
+  if (r.incomplete_components.includes(c)) return LIST_ONLY.includes(c) ? "list_incomplete" : "incomplete";
+  return "not_checked";
 }
 
 const SEVERITY_TEXT: Record<Severity, string> = {
@@ -64,8 +66,10 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   updates_paused: "обновления приостановлены",
   third_party_av_active: "работает сторонний антивирус",
   third_party_firewall_active: "работает сторонний брандмауэр",
-  fw_profile_inactive: "выключен один из профилей брандмауэра",
-  fw_public_inactive: "брандмауэр выключен для общедоступных сетей",
+  fw_profile_inactive: "ослаблен неиспользуемый профиль брандмауэра",
+  fw_public_inactive: "выключен публичный профиль брандмауэра (сейчас не используется)",
+  third_party_av_unverified: "сторонний антивирус подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
+  third_party_firewall_unverified: "сторонний брандмауэр подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
   listens_all_interfaces: "принимает входящие подключения на всех сетевых интерфейсах",
   unsigned_unusual_outbound: "неподписанная программа с необычным исходящим соединением",
 };
