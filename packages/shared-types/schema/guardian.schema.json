@@ -103,7 +103,7 @@
     "SubjectLabel": {
       "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
       "type": "string",
-      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "third_party_av_active", "third_party_firewall_active", "listens_all_interfaces", "unsigned_unusual_outbound"]
+      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "third_party_av_active", "third_party_firewall_active", "fw_profile_inactive", "fw_public_inactive", "listens_all_interfaces", "unsigned_unusual_outbound"]
     },
     "InfectionAssessment": {
       "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",

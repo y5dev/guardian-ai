@@ -506,6 +506,10 @@ pub enum SubjectLabel {
     ThirdPartyAvActive,
     #[serde(rename = "third_party_firewall_active")]
     ThirdPartyFirewallActive,
+    #[serde(rename = "fw_profile_inactive")]
+    FwProfileInactive,
+    #[serde(rename = "fw_public_inactive")]
+    FwPublicInactive,
     #[serde(rename = "listens_all_interfaces")]
     ListensAllInterfaces,
     #[serde(rename = "unsigned_unusual_outbound")]

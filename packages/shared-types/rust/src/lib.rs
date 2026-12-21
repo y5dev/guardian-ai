@@ -34,6 +34,12 @@ pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 pub const SUBJECT_THIRD_PARTY_AV_ACTIVE: &str = "third_party_av_active";
 /// Брандмауэр Windows выключен, сеть защищает сторонний брандмауэр с подтверждённой активностью (T-0070).
 pub const SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE: &str = "third_party_firewall_active";
+/// Профиль брандмауэра с отклонением, но подтверждённо неактивный (нет подключения в этой сети). Имя профиля не
+/// передаётся; активный или неопределённый профиль несёт своё имя (строгая оценка).
+pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
+/// Публичный профиль брандмауэра выключен и сейчас неактивен. Не смягчается до low: публичный профиль включается сам
+/// (кафе, гостиница, аэропорт), без участия пользователя.
+pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
 /// Процесс вне `Program Files` и `Windows` принимает входящие TCP-подключения на всех сетевых интерфейсах (T-0026).
 pub const SUBJECT_LISTENS_ALL_INTERFACES: &str = "listens_all_interfaces";
 /// Неподписанный (или с непроверяемой подписью) процесс держит исходящее соединение на публичный адрес и нестандартный порт (T-0026).
