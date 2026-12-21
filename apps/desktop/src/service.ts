@@ -108,7 +108,12 @@ export type Screen = {
   notice: Notice | null;
   /** Чем кончилась последняя проверка, которую мы видели: нужен, чтобы не показывать нерабочую кнопку отмены. */
   lastEnd: "none" | "done" | "canceled" | "failed";
+  /** Сколько опросов подряд проверка идёт (≈ секунды): по нему видно, что она тянется необычно долго. */
+  ticks: number;
 };
+
+/** Проверка обычно занимает секунды–десятки секунд; дольше этого — предупреждаем (запросы к системе без таймаута). */
+export const SLOW_TICKS = 120;
 
 export const INITIAL: Screen = {
   load: { kind: "loading" },
@@ -118,6 +123,7 @@ export const INITIAL: Screen = {
   cancelable: true,
   notice: null,
   lastEnd: "none",
+  ticks: 0,
 };
 
 /** Прежний отчёт сохраняется, пока служба не прислала новый: отменённая или упавшая проверка его не заменяет. */
@@ -129,7 +135,7 @@ function keep(prev: Screen, r: Reply): ReportLoad {
 /** Новое состояние экрана по ответу ядра на `action`. `null` — ответ не разобран. */
 export function step(prev: Screen, reply: Reply | null, action: Action): Screen {
   if (!reply) return { ...INITIAL, load: { kind: "error" }, lastEnd: prev.lastEnd };
-  const base = { ...prev, notice: null as Notice | null };
+  const base = { ...prev, notice: null as Notice | null, ticks: 0 };
   switch (reply.state) {
     case "unavailable":
     case "foreign":
@@ -152,6 +158,7 @@ export function step(prev: Screen, reply: Reply | null, action: Action): Screen 
         running: true,
         progress: reply.progress ?? prev.progress,
         canceling: started ? false : prev.canceling,
+        ticks: started ? 0 : prev.ticks + (action === "poll" ? 1 : 0),
         cancelable,
         notice: action === "cancel" ? "not_cancelable" : null,
       };

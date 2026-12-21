@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
 import { Dashboard } from "./pages";
 import { buildView } from "./report";
-import { INITIAL, parseReply, step, type Action, type Reply, type Screen } from "./service";
+import { INITIAL, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
 
 const svc = { text: "работает", alarm: false };
 const report = (o: Partial<ScanReport> = {}): ScanReport => ({
@@ -164,5 +164,34 @@ describe("итог", () => {
 
   it("HKCU: пользовательская автозагрузка и программы — «не проверено»", () => {
     expect(view(idleWithOld)).toMatch(/HKCU[^<]*не проверено/);
+  });
+});
+
+describe("долгая проверка, неполная сеть, урезание", () => {
+  it("проверка идёт дольше двух минут — видно предупреждение и что делать", () => {
+    let s = run(idleWithOld, "scan_started", "rescan", { progress: 0 });
+    expect(view(s)).not.toContain("необычно долго");
+    for (let i = 0; i < SLOW_TICKS; i++) s = run(s, "scan_running", "poll", { progress: 5 });
+    const h = view(s);
+    expect(h).toContain("необычно долго");
+    expect(h).toContain("Безопасность Windows");
+    s = run(s, "report", "poll", { report: OLD });
+    expect(view(s)).not.toContain("необычно долго");
+  });
+
+  it("сеть неполная — сказано прямо и понятно; проверенная — без оговорки", () => {
+    const part = report({ checked_components: ["defender"], incomplete_components: ["network", "process"] });
+    const net = buildView(part).components.find((c) => c.id === "network")!;
+    expect(net.text).toBe("проверено не полностью");
+    expect(net.note).toContain("служба не видит");
+    expect(view({ ...INITIAL, load: { kind: "report", report: part } })).toContain("«чисто» здесь не значит «безопасно»");
+    const full = report({ checked_components: ["defender", "network"] });
+    expect(buildView(full).components.find((c) => c.id === "network")!.note).toBeUndefined();
+  });
+
+  it("программы под службой: «проверено» не пишется, HKCU — «не проверено»", () => {
+    const h = view(idleWithOld);
+    expect(h).not.toMatch(/Установленные программы: <span[^>]*>проверено</);
+    expect(h).toMatch(/HKCU[^<]*не проверено/);
   });
 });

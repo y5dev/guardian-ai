@@ -1,11 +1,11 @@
-import type { Notice, ReportLoad, Screen, ServiceView } from "./service";
+import { SLOW_TICKS, type Notice, type ReportLoad, type Screen, type ServiceView } from "./service";
 import { buildView, type DashboardView } from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
 
 /** Состояние проверки без отчёта. */
 export type Scan = Omit<Screen, "load" | "lastEnd">;
-export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null };
+export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null, ticks: 0 };
 
 const NOTICES: Record<Notice, string> = {
   canceled: "Проверка отменена: полный результат не получен. Её могли отменить вы или другой пользователь компьютера.",
@@ -51,6 +51,7 @@ function ReportView({ v }: { v: DashboardView }) {
           {v.components.map((c) => (
             <li key={c.id}>
               {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
+              {c.note ? ` — ${c.note}` : ""}
             </li>
           ))}
         </ul>
@@ -103,6 +104,13 @@ function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
         <p>
           Проверка идёт{p === null ? "…" : `: ${p}%`}
           {p !== null && <progress value={p} max={100} aria-label="Ход проверки" />}
+        </p>
+      )}
+      {scan.ticks >= SLOW_TICKS && (
+        <p role="alert">
+          Проверка идёт необычно долго (больше двух минут): служба ждёт ответа от системы. Подождите ещё
+          {scan.cancelable && !scan.canceling ? " или отмените её и повторите позже" : ""}; если так и не закончится,
+          откройте «Безопасность Windows» и посмотрите состояние там — здесь оно пока неизвестно.
         </p>
       )}
       <p>Проверка общая для компьютера: её мог запустить или отменить другой пользователь.</p>

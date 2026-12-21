@@ -38,6 +38,10 @@ const STATE_TEXT: Record<ComponentState, string> = {
   not_checked: "не проверено",
 };
 
+/** Под службой пути программ пользователей недоступны: сеть почти всегда «не полностью» — говорим это прямо. */
+const NETWORK_NOTE =
+  "служба не видит, какая программа какому пользователю принадлежит, поэтому необычные соединения неподписанных программ она может не заметить; «чисто» здесь не значит «безопасно»";
+
 export function componentState(r: ScanReport, c: Component): ComponentState {
   if (r.checked_components.includes(c)) return LIST_ONLY.includes(c) ? "list_only" : "checked";
   if (r.incomplete_components.includes(c)) return LIST_ONLY.includes(c) ? "list_incomplete" : "incomplete";
@@ -139,7 +143,7 @@ export type DashboardView = {
   infectionText: string;
   /** Не всё проверено: «в порядке» про итог утверждать нельзя. */
   partial: boolean;
-  components: { id: Component; name: string; state: ComponentState; text: string }[];
+  components: { id: Component; name: string; state: ComponentState; text: string; note?: string }[];
   problems: Problem[];
   more: number;
   generatedAt: string;
@@ -164,7 +168,8 @@ export function buildView(r: ScanReport): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
-    return { id, name, state, text: STATE_TEXT[state] };
+    const note = id === "network" && state !== "checked" ? NETWORK_NOTE : undefined;
+    return { id, name, state, text: STATE_TEXT[state], note };
   });
   const partial = components.some((c) => c.state !== "checked");
   // При признаках заражения итог не лучше «требует внимания», какой бы ни была оценка.
