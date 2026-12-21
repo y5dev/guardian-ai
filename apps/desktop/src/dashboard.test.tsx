@@ -1,9 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
-import { Dashboard } from "./pages";
+import { Dashboard, IDLE } from "./pages";
 import { buildView, safeText } from "./report";
-import { describeReport, type ReportLoad } from "./service";
+import { parseReply, type ReportLoad } from "./service";
 
 const svc = { text: "работает", alarm: false };
 const html = (load: ReportLoad) => renderToStaticMarkup(<Dashboard service={svc} load={load} />);
@@ -44,15 +44,19 @@ describe("состояния загрузки и ошибки", () => {
     }
   });
 
-  it("коды ядра: незнакомое — ошибка, ввод не цитируется", () => {
-    expect(describeReport("no_report")).toEqual({ kind: "none" });
-    expect(describeReport("foreign")).toEqual({ kind: "foreign" });
-    for (const c of ["ok", "", null, undefined, 1, "SECRET"]) expect(describeReport(c)).toEqual({ kind: "error" });
+  it("ответ ядра: незнакомое или не по форме — не разобрано, ввод не цитируется", () => {
+    expect(parseReply({ state: "no_report" })).toEqual({ state: "no_report" });
+    expect(parseReply({ state: "foreign" })).toEqual({ state: "foreign" });
+    for (const c of ["ok", "", null, undefined, 1, "SECRET", { state: "all_good" }, { state: "report", progress: 101 }])
+      expect(parseReply(c)).toBeNull();
   });
 
   it("кнопка повторной проверки есть и блокируется на время проверки", () => {
-    expect(html({ kind: "none" })).toContain("Проверить ещё раз");
-    const busy = renderToStaticMarkup(<Dashboard service={svc} load={{ kind: "none" }} busy />);
+    expect(html({ kind: "none" })).toContain("Проверить компьютер");
+    expect(html({ kind: "report", report: report() })).toContain("Проверить ещё раз");
+    const busy = renderToStaticMarkup(
+      <Dashboard service={svc} load={{ kind: "none" }} scan={{ ...IDLE, running: true, progress: 10 }} />,
+    );
     expect(busy).toMatch(/<button[^>]*disabled/);
   });
 

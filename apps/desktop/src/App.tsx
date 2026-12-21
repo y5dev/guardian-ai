@@ -1,25 +1,53 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Dashboard, Report, Settings } from "./pages";
-import { latestReport, rescan, serviceStatus, type ReportLoad, type ServiceView } from "./service";
+import {
+  cancelScan,
+  INITIAL,
+  latestReport,
+  rescan,
+  serviceStatus,
+  step,
+  type Action,
+  type Reply,
+  type Screen,
+  type ServiceView,
+} from "./service";
 
 const PAGES = { dashboard: "Dashboard", report: "Отчёт", settings: "Настройки" } as const;
 type PageId = keyof typeof PAGES;
 
+/** Пока идёт проверка, спрашиваем у службы её состояние раз в секунду. */
+const POLL_MS = 1000;
+
 export function App() {
   const [page, setPage] = useState<PageId>("dashboard");
   const [status, setStatus] = useState<ServiceView>({ text: "проверка…", alarm: false });
-  const [load, setLoad] = useState<ReportLoad>({ kind: "loading" });
-  const [busy, setBusy] = useState(false);
+  const [screen, setScreen] = useState<Screen>(INITIAL);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
+    const reply = await ask();
+    if (alive.current) setScreen((prev) => step(prev, reply, action));
+    serviceStatus().then((s) => alive.current && setStatus(s));
+  }, []);
+
   useEffect(() => {
     serviceStatus().then(setStatus);
-    latestReport().then(setLoad);
-  }, []);
-  const onRescan = async () => {
-    setBusy(true);
-    setLoad(await rescan());
-    serviceStatus().then(setStatus);
-    setBusy(false);
-  };
+    void run(latestReport, "poll");
+  }, [run]);
+
+  // Опрос идущей проверки (в том числе запущенной другим пользователем или после отмены, пока этап дорабатывает).
+  useEffect(() => {
+    if (!screen.running) return;
+    const t = setTimeout(() => void run(latestReport, "poll"), POLL_MS);
+    return () => clearTimeout(t);
+  }, [screen, run]);
 
   return (
     <>
@@ -31,7 +59,15 @@ export function App() {
         ))}
       </nav>
       <main>
-        {page === "dashboard" && <Dashboard service={status} load={load} busy={busy} onRescan={onRescan} />}
+        {page === "dashboard" && (
+          <Dashboard
+            service={status}
+            load={screen.load}
+            scan={screen}
+            onRescan={() => void run(rescan, "rescan")}
+            onCancel={() => void run(cancelScan, "cancel")}
+          />
+        )}
         {page === "report" && <Report />}
         {page === "settings" && <Settings />}
       </main>

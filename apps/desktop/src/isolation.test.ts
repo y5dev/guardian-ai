@@ -22,8 +22,8 @@ describe("isolation pattern: хук пропускает только переч
     expect(hook(msg("service_status", undefined))).toBeTruthy();
   });
 
-  it("latest_report и rescan без аргументов проходят", () => {
-    for (const c of ["latest_report", "rescan"]) {
+  it("latest_report, rescan и cancel_scan без аргументов проходят", () => {
+    for (const c of ["latest_report", "rescan", "cancel_scan"]) {
       const m = msg(c);
       expect(hook(m)).toBe(m);
       expect(() => hook(msg(c, { path: "C:\\x" }))).toThrow();
@@ -51,7 +51,7 @@ describe("isolation pattern: хук пропускает только переч
   it("перечень совпадает с build.rs и capabilities", () => {
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     const caps = readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8");
-    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan",])');
-    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan"]);
+    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan",])');
+    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan"]);
   });
 });

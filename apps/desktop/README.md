@@ -2,15 +2,18 @@
 
 Tauri v2 + React/TypeScript (Vite), стек — [ADR 0001](../../docs/adr/0001-desktop-stack-tauri-react.md). UI, уведомления, показ рекомендаций и запрос явного согласия; работает от
 обычного пользователя и меняет систему только через службу ([agent](../../agent/README.md)).
-Сейчас: Dashboard (Security Score, статус компонентов, топ‑5 проблем с «почему» и рекомендацией из `rules-engine/explanations/ru.json`, повторная проверка; пока служба не строит отчёт, честно «проверка ещё не выполнялась»), Отчёт и Настройки (заглушки), команды `service_status`, `latest_report`, `rescan` — состояние службы по
+Сейчас: Dashboard (Security Score, статус компонентов, топ‑5 проблем с «почему» и рекомендацией из `rules-engine/explanations/ru.json`, первая проверка без учётной записи, прогресс и отмена, «Следующий шаг» — только совет из ru.json; пока отчёта нет, честно «проверка ещё не выполнялась»), Отчёт и Настройки (заглушки), команды `service_status`, `latest_report`, `rescan`, `cancel_scan` — состояние службы, отчёт и ход проверки по
 защищённому IPC ([packages/ipc](../../packages/ipc/README.md)); служба не ответила или не прошла проверку — «состояние
-неизвестно».
+неизвестно». Команды отчёта возвращают `{state, progress?, report?}`: отчёт — только после проверки в Rust
+(`parse_ipc_response` + `report_info`) и повторной сериализации; UI дополнительно проверяет форму и показывает прежний
+отчёт с датой, если новая проверка отменена, упала или идёт (`src/service.ts`: `step`). Проверка общая для компьютера:
+её может запустить или отменить другой пользователь; после отменённой следующую отменить нельзя (кнопки нет).
 
 ## Безопасность WebView (УГ-18)
 
 - Строгая CSP в `src-tauri/tauri.conf.json`: `default-src 'self'`, без `unsafe-*` и удалённых источников.
 - Только локально собранный фронтенд (`dist`); внешняя навигация и `window.open` блокируются в ядре (`src/lib.rs`, `src/nav.rs`); окно создаётся в коде.
-- Capabilities — разрешения `allow-service-status`, `allow-latest-report`, `allow-rescan` только для окна `main`; плагинов shell/fs/http/open нет.
+- Capabilities — разрешения `allow-service-status`, `allow-latest-report`, `allow-rescan`, `allow-cancel-scan` только для окна `main`; плагинов shell/fs/http/open нет.
 - **Isolation pattern** (`app.security.pattern`, фича `isolation` у `tauri` и `tauri-build`): каждое сообщение UI → ядро
   проходит хук `isolation/index.js` в изолированном iframe — пропускаются только команды из перечня и без аргументов
   (тест `src/isolation.test.ts`). Перечень команд — в `build.rs`, `capabilities/default.json` и хуке одновременно.

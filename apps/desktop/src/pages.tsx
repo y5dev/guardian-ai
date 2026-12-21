@@ -1,7 +1,19 @@
-import type { ReportLoad, ServiceView } from "./service";
+import type { Notice, ReportLoad, Screen, ServiceView } from "./service";
 import { buildView, type DashboardView } from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
+
+/** Состояние проверки без отчёта. */
+export type Scan = Omit<Screen, "load" | "lastEnd">;
+export const IDLE: Scan = { running: false, progress: null, canceling: false, cancelable: true, notice: null };
+
+const NOTICES: Record<Notice, string> = {
+  canceled: "Проверка отменена: полный результат не получен. Её могли отменить вы или другой пользователь компьютера.",
+  failed: "Проверка не завершилась из-за ошибки. Результата нет — это не значит, что всё в порядке.",
+  too_often: "Проверку можно запускать не чаще раза в минуту: повторить можно примерно через минуту.",
+  not_cancelable: "Эту проверку отменить нельзя: она запущена сразу после отменённой. Дождитесь её окончания.",
+  nothing_to_cancel: "Сейчас нечего отменять: проверка уже закончилась.",
+};
 
 const MESSAGES: Record<"none" | "unavailable" | "foreign" | "error", string> = {
   none: "Проверка ещё не выполнялась. Это не значит, что всё в порядке: состояние защиты пока неизвестно.",
@@ -28,6 +40,11 @@ function ReportView({ v }: { v: DashboardView }) {
         <p>{v.infectionText}</p>
         <p>Отчёт от {v.generatedAt}</p>
       </section>
+      {v.truncated && (
+        <p role="note">
+          Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные оставлены).
+        </p>
+      )}
       <section aria-labelledby="comp-h">
         <h2 id="comp-h">Что проверено</h2>
         <ul>
@@ -37,6 +54,10 @@ function ReportView({ v }: { v: DashboardView }) {
             </li>
           ))}
         </ul>
+        <p>
+          Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
+          не «в порядке».
+        </p>
       </section>
       <section aria-labelledby="top-h">
         <h2 id="top-h">Главные проблемы</h2>
@@ -60,36 +81,94 @@ function ReportView({ v }: { v: DashboardView }) {
         )}
         {v.more > 0 && <p>…и ещё {v.more}.</p>}
       </section>
+      <section aria-labelledby="next-h">
+        <h2 id="next-h">Следующий шаг</h2>
+        <p>
+          {v.next.from ? `${v.next.from}: ` : ""}
+          {v.next.text}
+        </p>
+      </section>
       <p>Программа ничего не изменяет на компьютере.</p>
     </>
+  );
+}
+
+function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
+  const p = scan.progress;
+  return (
+    <div role="status" aria-live="polite">
+      {scan.canceling ? (
+        <p>Отменяем: текущий этап дорабатывает, это займёт немного времени. Проверка ещё не остановлена.</p>
+      ) : (
+        <p>
+          Проверка идёт{p === null ? "…" : `: ${p}%`}
+          {p !== null && <progress value={p} max={100} aria-label="Ход проверки" />}
+        </p>
+      )}
+      <p>Проверка общая для компьютера: её мог запустить или отменить другой пользователь.</p>
+      {!scan.canceling && scan.cancelable && (
+        <p>
+          <button type="button" onClick={onCancel}>
+            Отменить проверку
+          </button>
+        </p>
+      )}
+      {!scan.canceling && !scan.cancelable && (
+        <p>Эту проверку отменить нельзя: она запущена сразу после отменённой. Дождитесь её окончания.</p>
+      )}
+    </div>
   );
 }
 
 export function Dashboard({
   service,
   load,
-  busy = false,
+  scan = IDLE,
   onRescan,
+  onCancel,
 }: {
   service: ServiceView;
   load: ReportLoad;
-  busy?: boolean;
+  scan?: Scan;
   onRescan?: () => void;
+  onCancel?: () => void;
 }) {
+  const first = load.kind === "none" && !scan.running;
+  const stale = load.kind === "report" && (scan.running || scan.notice === "canceled" || scan.notice === "failed");
   return (
-    <section aria-labelledby="dash-h" aria-busy={busy || load.kind === "loading"}>
+    <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="dash-h">Dashboard</h1>
       <p role={service.alarm ? "alert" : undefined} className={service.alarm ? "alarm" : undefined}>
         Служба: {service.text}
       </p>
+      {first && (
+        <section aria-labelledby="first-h">
+          <h2 id="first-h">Первая проверка</h2>
+          <p>
+            Проверка только читает состояние защиты Windows, ничего не меняет и не требует учётной записи или
+            интернета. Результат останется на этом компьютере.
+          </p>
+        </section>
+      )}
       <p>
-        <button type="button" onClick={onRescan} disabled={busy || load.kind === "loading"}>
-          {busy ? "Проверка…" : "Проверить ещё раз"}
+        <button
+          type="button"
+          onClick={onRescan}
+          disabled={scan.running || load.kind === "loading" || load.kind === "foreign"}
+        >
+          {scan.running ? "Проверка…" : first ? "Проверить компьютер" : "Проверить ещё раз"}
         </button>
       </p>
+      {scan.running && <Progress scan={scan} onCancel={onCancel} />}
       <div role="status" aria-live="polite">
+        {scan.notice && <p>{NOTICES[scan.notice]}</p>}
         {load.kind === "loading" && <p>Загрузка отчёта…</p>}
         {load.kind !== "loading" && load.kind !== "report" && <p>{MESSAGES[load.kind]}</p>}
+        {stale && load.kind === "report" && (
+          <p>
+            Ниже прежний отчёт от {buildView(load.report).generatedAt}: новой полной проверки он не отражает.
+          </p>
+        )}
       </div>
       {load.kind === "report" && <ReportView v={buildView(load.report)} />}
     </section>

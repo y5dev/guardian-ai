@@ -1214,6 +1214,8 @@ name = "guardian-desktop"
 version = "0.0.0"
 dependencies = [
  "guardian-ipc",
+ "guardian-shared-types",
+ "serde_json",
  "tauri",
  "tauri-build",
 ]

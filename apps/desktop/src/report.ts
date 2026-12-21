@@ -143,6 +143,10 @@ export type DashboardView = {
   problems: Problem[];
   more: number;
   generatedAt: string;
+  /** Служба урезала отчёт по размеру: показано не всё. */
+  truncated: boolean;
+  /** Следующий шаг: только совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
+  next: { text: string; from?: string };
 };
 
 const VERDICT_TEXT: Record<Verdict, string> = {
@@ -150,6 +154,11 @@ const VERDICT_TEXT: Record<Verdict, string> = {
   attention: "Требует внимания.",
   risk: "Защита компьютера под риском.",
 };
+
+const NEXT_PARTIAL =
+  "Часть компонентов не проверена или проверена не полностью. Запустите проверку ещё раз; если не поможет, откройте «Безопасность Windows» и посмотрите состояние там.";
+const NEXT_CLEAN =
+  "Срочных действий нет. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
 
 export function buildView(r: ScanReport): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
@@ -164,6 +173,12 @@ export function buildView(r: ScanReport): DashboardView {
   const all = r.findings
     .map((f, i) => ({ f, i }))
     .sort((a, b) => RANK[b.f.severity] - RANK[a.f.severity] || b.f.points - a.f.points || a.i - b.i);
+  const problems = all.slice(0, TOP).map(({ f, i }) => problem(r, f, i));
+  const next = infected
+    ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
+    : problems.length > 0
+      ? { text: problems[0].todo, from: problems[0].title }
+      : { text: partial ? NEXT_PARTIAL : NEXT_CLEAN };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
     verdict,
@@ -174,8 +189,10 @@ export function buildView(r: ScanReport): DashboardView {
       : "Проверка на заражение не выполнялась — это не «чисто».",
     partial,
     components,
-    problems: all.slice(0, TOP).map(({ f, i }) => problem(r, f, i)),
+    problems,
     more: Math.max(0, all.length - TOP),
     generatedAt: safeText(r.generated_at, 30),
+    truncated: r.truncated === true,
+    next,
   };
 }

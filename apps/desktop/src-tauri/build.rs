@@ -5,6 +5,7 @@ fn main() {
             "service_status",
             "latest_report",
             "rescan",
+            "cancel_scan",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }
