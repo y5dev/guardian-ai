@@ -25,6 +25,22 @@ jobs:
       - run: bash init.sh
         env:
           GUARDIAN_SERVICE_IT: '1'
+  # Неподписанный MSI (T-0034): воспроизводимая сборка без секретов. Не входит в обязательную проверку `check`.
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: pwsh installer/build.ps1 -WithDesktop
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: guardian-ai-msi-unsigned
+          path: installer/out/*.msi
+          if-no-files-found: error
   # Обязательная проверка защищённых веток (имя `check` не менять). Зависит от Windows-прогона.
   check:
     needs: agent-windows
