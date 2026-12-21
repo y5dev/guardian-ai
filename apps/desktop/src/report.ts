@@ -63,6 +63,8 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   updates_paused: "обновления приостановлены",
   third_party_av_active: "работает сторонний антивирус",
   third_party_firewall_active: "работает сторонний брандмауэр",
+  fw_profile_inactive: "выключен один из профилей брандмауэра",
+  fw_public_inactive: "брандмауэр выключен для общедоступных сетей",
 };
 
 const CHK_NOT_CHECKED = "CHK-100";
