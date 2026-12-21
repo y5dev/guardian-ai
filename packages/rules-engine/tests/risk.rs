@@ -256,8 +256,8 @@ fn untrusted_names_do_not_change_assessment() {
 
 #[test]
 fn many_events_from_one_program_do_not_hide_serious_signal() {
-    // 900 одинаковых событий программы без пути + одно серьёзное в другом компоненте и в том же.
-    let mut evs: Vec<Value> = (0..900)
+    // 400 одинаковых (до 1000 находок на отчёт) событий программы без пути + одно серьёзное в другом компоненте и в том же.
+    let mut evs: Vec<Value> = (0..400)
         .map(|_| serde_json::json!({"k":"autostart_added","c":"autostart","s":"info","n":"x"}))
         .collect();
     evs.push(serde_json::json!({"k":"protection_state_changed","c":"firewall","s":"high"}));
