@@ -157,7 +157,7 @@
     "IpcCommand": {
       "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента.",
       "type": "string",
-      "enum": ["service_status"]
+      "enum": ["service_status", "latest_report", "rescan"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
@@ -167,6 +167,11 @@
     "ServiceState": {
       "type": "string",
       "enum": ["running"]
+    },
+    "ReportState": {
+      "description": "Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022).",
+      "type": "string",
+      "enum": ["no_report"]
     },
     "IpcToken": {
       "description": "Одноразовый токен соединения: 128 бит случайных данных, 32 шестнадцатеричных символа в нижнем регистре.",
@@ -197,7 +202,7 @@
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state или report_state) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -205,6 +210,7 @@
         "schema_version": { "$ref": "#/$defs/SchemaVersion" },
         "snapshot_id": { "$ref": "#/$defs/Uuid" },
         "service_state": { "$ref": "#/$defs/ServiceState" },
+        "report_state": { "$ref": "#/$defs/ReportState" },
         "error": { "$ref": "#/$defs/IpcError" }
       }
     }

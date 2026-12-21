@@ -88,12 +88,15 @@ export interface ModelAdvice {
 }
 
 /** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. */
-export type IpcCommand = "service_status";
+export type IpcCommand = "service_status" | "latest_report" | "rescan";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
 
 export type ServiceState = "running";
+
+/** Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022). */
+export type ReportState = "no_report";
 
 /** Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния. */
 export interface IpcHello {
@@ -110,10 +113,11 @@ export interface IpcRequest {
   command: IpcCommand;
 }
 
-/** Ответ службы: результат команды (service_state) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state или report_state) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
   service_state?: ServiceState;
+  report_state?: ReportState;
   error?: IpcError;
 }
