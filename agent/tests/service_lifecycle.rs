@@ -67,6 +67,19 @@ fn app_events(msg: &str) -> usize {
         .count()
 }
 
+/// Источник событий GuardianAI зарегистрирован в журнале Application (ставит установщик, убирает деинсталляция).
+fn event_source_registered() -> bool {
+    Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI",
+        ])
+        .output()
+        .expect("reg.exe")
+        .status
+        .success()
+}
+
 fn start_stop() {
     for (cmd, state) in [("start", "RUNNING"), ("stop", "STOPPED")] {
         assert!(Command::new("sc.exe")
@@ -272,6 +285,10 @@ fn install_start_stop_uninstall() {
     // Токен службы write-restricted: откат на UNRESTRICTED/NONE должен ронять тест, а не проходить молча.
     let sid = sc(&["qsidtype", NAME]);
     assert_eq!(sid_type(&sid), "RESTRICTED", "{sid}");
+    assert!(
+        event_source_registered(),
+        "установщик не зарегистрировал источник GuardianAI"
+    );
     let sd = sc(&["sdshow", NAME]);
     let sd = sd.split("S:").next().unwrap().to_string(); // только DACL, без SACL аудита
     assert_eq!(
@@ -312,5 +329,40 @@ fn install_start_stop_uninstall() {
     assert!(
         sc(&["query", NAME]).contains("1060"),
         "служба должна быть удалена"
+    );
+    assert!(
+        !event_source_registered(),
+        "источник GuardianAI должен быть удалён"
+    );
+    assert!(
+        !Path::new(r"C:\Program Files\GuardianAI").exists(),
+        "каталог установки должен быть удалён"
+    );
+
+    // Обновление: повторная установка с -KeepData принимает каталог данных прошлой версии и не стирает историю.
+    let marker = Path::new(r"C:\ProgramData\GuardianAI\reports")
+        .join("report-00000000-0000-4000-8000-000000000000.json");
+    std::fs::write(&marker, "{}").expect("файл истории");
+    assert!(
+        !ps_ok(
+            "install-service.ps1",
+            &["-Exe", env!("CARGO_BIN_EXE_guardian-agent")]
+        ),
+        "без -KeepData существующий каталог данных — отказ"
+    );
+    assert!(
+        sc(&["query", NAME]).contains("1060"),
+        "отказ не оставляет службу"
+    );
+    ps(
+        "install-service.ps1",
+        &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"],
+    );
+    assert!(marker.exists(), "история должна пережить обновление");
+    ps("uninstall-service.ps1", &["-PurgeLogs"]);
+    assert!(!marker.exists(), "-PurgeLogs удаляет и отчёты");
+    assert!(
+        !Path::new(r"C:\ProgramData\GuardianAI").exists(),
+        "каталог данных должен быть удалён"
     );
 }

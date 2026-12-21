@@ -1,9 +1,13 @@
 ﻿#Requires -RunAsAdministrator
 # Устанавливает службу GuardianAI. Требует прав администратора. Использование:
-#   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start]
+#   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start] [-KeepData]
+# -KeepData — обновление: данные прошлой версии (%ProgramData%\GuardianAI) остаются и принимаются, если создал
+# администратор и они не ссылки; без флага существующий каталог — отказ. Любая ошибка после создания службы откатывает
+# установку (uninstall-service.ps1): половинчатой установки не остаётся.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
-    [switch]$Start
+    [switch]$Start,
+    [switch]$KeepData
 )
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
@@ -27,16 +31,20 @@ function Assert-Trusted([string]$p) {
         throw "$p создан не администратором или является ссылкой."
     }
 }
-if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) {
+if (-not $KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue)) {
     throw "$dataDir уже существует; удалите его вручную (uninstall-service.ps1 -PurgeLogs) и повторите."
 }
 
 # Каталог с исполняемым файлом защищён: менять его могут только SYSTEM и администраторы (иначе — подмена службы).
+$eventKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+$createdData = $false
+try {
 New-Item -ItemType Directory -Force -Path $progDir | Out-Null
 & icacls.exe $progDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'icacls: каталог службы' }
 $dest = Join-Path $progDir 'guardian-agent.exe'
-Copy-Item -LiteralPath $Exe -Destination $dest -Force
+# Установщик MSI кладёт exe в каталог сам (источник и назначение совпадают) — копировать не нужно.
+if ((Resolve-Path -LiteralPath $Exe).Path -ne $dest) { Copy-Item -LiteralPath $Exe -Destination $dest -Force }
 
 # ImagePath в кавычках (защита от unquoted path); New-Service передаёт строку в CreateService как есть.
 New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 'Guardian AI' `
@@ -49,6 +57,9 @@ if ($LASTEXITCODE -ne 0) { throw 'sc config obj' }
 # Recovery: только перезапуск самой службы; внешних команд (run) нет.
 & sc.exe sidtype $name restricted | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc sidtype' }
+# Проверка результата: ровно RESTRICTED (UNRESTRICTED тоже содержит эту подстроку). Иначе служба получит доступ
+# к ресурсам как LocalService — установку прерываем (откат в catch).
+if ((& sc.exe qsidtype $name) -notmatch '(?m)^\s*SERVICE_SID_TYPE:\s+RESTRICTED\s*$') { throw 'sidtype службы не RESTRICTED' }
 & sc.exe failure $name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failure' }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
@@ -68,15 +79,37 @@ foreach ($who in 'S-1-5-18', 'S-1-5-32-544') {
 }
 $svcSid = (New-Object Security.Principal.NTAccount("NT SERVICE\$name")).Translate([Security.Principal.SecurityIdentifier])
 $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcSid, 'Modify', $flags, 'None', 'Allow')))
-if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
-[IO.Directory]::CreateDirectory($dataDir, $sec) | Out-Null
-[IO.Directory]::CreateDirectory($logDir, $sec) | Out-Null
-# Каталог отчётов (T-0011): тот же защищённый ACL; обычным пользователям доступа нет — отчёт им покажет приложение.
-[IO.Directory]::CreateDirectory($reportDir, $sec) | Out-Null
+# Источник событий GuardianAI в журнале Application (служба пишет в него запасные записи, см. agent/src/log.rs).
+# Ключ наследует ACL родителя (запись — SYSTEM и администраторы). Удаляет его uninstall-service.ps1.
+New-Item -Path $eventKey -Force | Out-Null
+New-ItemProperty -Path $eventKey -Name EventMessageFile -Value $dest -PropertyType ExpandString -Force | Out-Null
+New-ItemProperty -Path $eventKey -Name TypesSupported -Value 7 -PropertyType DWord -Force | Out-Null
+if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue)) {
+    # Обновление: каталог данных уже есть. Принимаем, только если его создали мы (владелец — администратор, не ссылка).
+    Assert-Trusted $dataDir
+    foreach ($d in $logDir, $reportDir) {
+        if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, $sec) | Out-Null }
+    }
+} else {
+    if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
+    [IO.Directory]::CreateDirectory($dataDir, $sec) | Out-Null
+    $createdData = $true
+    [IO.Directory]::CreateDirectory($logDir, $sec) | Out-Null
+    # Каталог отчётов (T-0011): тот же защищённый ACL; обычным пользователям доступа нет — отчёт им покажет приложение.
+    [IO.Directory]::CreateDirectory($reportDir, $sec) | Out-Null
+}
 # Проверка результата: оба каталога — не ссылки и принадлежат SYSTEM/администраторам.
 Assert-Trusted $dataDir
 Assert-Trusted $logDir
 Assert-Trusted $reportDir
 
 if ($Start) { Start-Service -Name $name }
+} catch {
+    # Откат тем же uninstall-service.ps1: служба, источник событий, каталог установки; каталог данных — только если его
+    # создали мы (при обновлении там история прошлой версии, её не трогаем).
+    $err = $_
+    $ErrorActionPreference = 'Continue'
+    try { & "$PSScriptRoot\uninstall-service.ps1" @(if ($createdData) { '-PurgeLogs' }) 2>&1 | Out-Null } catch { }
+    throw $err
+}
 Write-Host "Служба $name установлена."

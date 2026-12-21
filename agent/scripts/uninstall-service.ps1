@@ -1,5 +1,7 @@
 ﻿#Requires -RunAsAdministrator
-# Останавливает и удаляет службу GuardianAI и её каталог в Program Files. Журналы остаются; -PurgeLogs удаляет и их.
+# Останавливает и удаляет службу GuardianAI, её каталог в Program Files, источник событий GuardianAI (журнал Application)
+# и записи автозапуска GuardianAI. Данные (журналы и отчёты в %ProgramData%\GuardianAI) остаются; -PurgeLogs удаляет и их.
+# Файлы в профилях пользователей (%LOCALAPPDATA%\GuardianAI\cli) не трогаем: см. installer/README.md.
 param([switch]$PurgeLogs)
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
@@ -15,6 +17,15 @@ if ($svc) {
     if ($LASTEXITCODE -ne 0) { throw 'sc delete' }
 }
 Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'GuardianAI') -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI' -Recurse -Force -ErrorAction SilentlyContinue
+# Автозапуск: значение GuardianAI в Run/RunOnce машины и всех загруженных профилей (v0 его не создаёт — чистим на будущее).
+foreach ($hive in 'HKLM:', 'Registry::HKEY_USERS\*') {
+    foreach ($k in 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce') {
+        foreach ($key in Get-Item -Path (Join-Path $hive $k) -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -LiteralPath $key.PSPath -Name 'GuardianAI' -ErrorAction SilentlyContinue
+        }
+    }
+}
 # Только известные файлы и пустые каталоги, без рекурсии: каталог могли подменить junction-ом.
 if ($PurgeLogs) {
     $d = Join-Path $env:ProgramData 'GuardianAI'
@@ -26,7 +37,7 @@ if ($PurgeLogs) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old') -Force -ErrorAction SilentlyContinue }
-        if ($dir -eq $r) { Get-ChildItem -LiteralPath $r -Force -File -Filter 'report-*.json' -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
+        if ($dir -eq $r) { Get-ChildItem -LiteralPath $r -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^report-[0-9a-f-]{36}\.json(\.tmp)?$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue  # непустой каталог не удалится
     }
 }
