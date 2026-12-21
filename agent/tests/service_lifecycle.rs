@@ -371,6 +371,13 @@ fn install_start_stop_uninstall() {
     // наследованием: после -KeepData этих прав быть не должно нигде.
     let data = Path::new(r"C:\ProgramData\GuardianAI");
     std::fs::create_dir_all(data.join("logs")).expect("logs");
+    // Владелец — Администраторы, как у каталога установщика (иначе Assert-Trusted справедливо откажет).
+    assert!(Command::new("icacls.exe")
+        .arg(data.join("logs"))
+        .args(["/setowner", "*S-1-5-32-544"])
+        .status()
+        .unwrap()
+        .success());
     let grant = |p: &Path, extra: &[&str]| {
         let st = Command::new("icacls.exe")
             .arg(p)
