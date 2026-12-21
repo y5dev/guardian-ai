@@ -382,7 +382,14 @@ fn install_start_stop_uninstall() {
         let st = Command::new("icacls.exe")
             .arg(p)
             .args(extra)
-            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .args([
+                "/grant",
+                if p.is_dir() {
+                    "*S-1-5-32-545:(OI)(CI)M"
+                } else {
+                    "*S-1-5-32-545:M"
+                },
+            ])
             .status()
             .unwrap();
         assert!(st.success(), "icacls grant {p:?}");
@@ -391,6 +398,57 @@ fn install_start_stop_uninstall() {
         grant(&d, &[]);
     }
     grant(&marker, &["/inheritance:d"]);
+
+    // Ссылки наружу (скрипт идёт от SYSTEM): junction в reports на каталог с файлом и жёсткая ссылка agent.log в logs на
+    // файл вне каталога. Явное право «Пользователям» на эти файлы после -KeepData должно сохраниться.
+    let tmp = std::env::temp_dir().join("guardian-it-outside");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("target")).unwrap();
+    let outside = [tmp.join("target").join("a.txt"), tmp.join("hl.txt")];
+    for f in &outside {
+        std::fs::write(f, "x").unwrap();
+        grant(f, &[]);
+    }
+    let before: Vec<String> = outside
+        .iter()
+        .map(|f| {
+            String::from_utf8_lossy(&Command::new("icacls.exe").arg(f).output().unwrap().stdout)
+                .into_owned()
+        })
+        .collect();
+    let junction = data.join("reports").join("jct");
+    let cmd = |args: &[&str]| {
+        assert!(
+            Command::new("cmd.exe")
+                .arg("/c")
+                .args(args)
+                .status()
+                .unwrap()
+                .success(),
+            "{args:?}"
+        )
+    };
+    cmd(&[
+        "mklink",
+        "/J",
+        junction.to_str().unwrap(),
+        tmp.join("target").to_str().unwrap(),
+    ]);
+    let hl = data.join("logs").join("agent.log");
+    cmd(&[
+        "mklink",
+        "/H",
+        hl.to_str().unwrap(),
+        outside[1].to_str().unwrap(),
+    ]);
+    // Файл в reports, владелец которого — обычный пользователь: после сброса он не должен вернуть себе управление правами.
+    let owned = data
+        .join("reports")
+        .join("report-11111111-1111-4111-8111-111111111111.json");
+    std::fs::write(&owned, "{}").unwrap();
+    let pw = format!("Gt-{}-Aa1!", std::process::id());
+    cmd(&["net", "user", "guardianit", &pw, "/add"]);
+    cmd(&["icacls", owned.to_str().unwrap(), "/setowner", "guardianit"]);
     assert!(
         !ps_ok(
             "install-service.ps1",
@@ -407,6 +465,28 @@ fn install_start_stop_uninstall() {
         &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"],
     );
     assert!(marker.exists(), "история должна пережить обновление");
+    let icacls = |p: &Path| {
+        let o = Command::new("icacls.exe").arg(p).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    for f in &outside {
+        assert!(
+            icacls(f).contains("BUILTIN\\Users"),
+            "сброс прав дошёл по ссылке до файла вне каталога: {f:?}\nдо:\n{}\nпосле:\n{}",
+            before[outside.iter().position(|x| x == f).unwrap()],
+            icacls(f)
+        );
+    }
+    let acl = icacls(&owned);
+    assert!(
+        acl.contains("OWNER RIGHTS:(I)(OI)(CI)(Rc,S)") && !acl.contains("BUILTIN\\Users"),
+        "у файла нет унаследованного OWNER RIGHTS только на чтение прав:\n{acl}"
+    );
+    // Убираем ссылки и учётную запись: дальше обычная очистка.
+    std::fs::remove_dir(&junction).expect("убрать junction");
+    std::fs::remove_file(&hl).unwrap();
+    cmd(&["net", "user", "guardianit", "/delete"]);
+    let _ = std::fs::remove_dir_all(&tmp);
     for p in [
         data.to_path_buf(),
         data.join("logs"),

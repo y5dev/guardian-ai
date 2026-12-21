@@ -21,6 +21,72 @@
 Сторонний АВ для L05 — бесплатная или пробная версия любого крупного вендора; фиксируйте название и версию в
 журнале прогона. Новую строку добавляйте, когда в продукте появляется ветвление по новому признаку.
 
+## Среда сборки
+
+Сборка идёт **на хосте** (не в ВМ), в обычном PowerShell, от обычного пользователя. Нужен выход в интернет: Cargo скачивает
+зависимости; из лабораторной сети (`GuardianLab`) этого делать нельзя. Здесь собирается только то, что потом попадёт в ISO.
+Сборка установщика (MSI) описана отдельно — [installer/README.md](../installer/README.md); для лаборатории она не нужна.
+
+1. **Visual Studio Build Tools 2022** с рабочей нагрузкой «Разработка классических приложений на C++»
+   (`Microsoft.VisualStudio.Workload.VCTools`; в ней нужны MSVC v143 x64 и Windows SDK — берутся вместе с «рекомендуемыми»
+   компонентами). Целая Visual Studio не нужна:
+   ```powershell
+   winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   ```
+2. **Rust через rustup**: `winget install --id Rustlang.Rustup`, затем новое окно PowerShell. Версию компилятора задаёт
+   [rust-toolchain.toml](../rust-toolchain.toml) в корне репозитория (сейчас `1.100.1` + `rustfmt`, `clippy`): `rustup`
+   сам доустановит её при первой команде `cargo` в каталоге репозитория. Проверка: `rustc -V` в корне репозитория
+   выводит версию из файла.
+3. **Сборка службы** (из корня репозитория; **в PowerShell, не в Git Bash**: `link` из Git Bash перекрывает компоновщик MSVC):
+   ```powershell
+   cargo build --release --locked -p guardian-agent
+   ```
+   Результат — `target\release\guardian-agent.exe`. `--locked` обязателен: сборка должна идти ровно по `Cargo.lock`.
+4. **Windows ADK** (нужен только для ISO, см. ниже): достаточно компонента «Deployment Tools» —
+   `winget install --id Microsoft.WindowsADK --override "/quiet /features OptionId.DeploymentTools"` (если
+   `--override` не сработал — установщик с GUI и один отмеченный компонент «Deployment Tools»).
+
+### VC++ Redistributable не нужен
+
+`guardian-agent.exe` собирается со **статической CRT**: [.cargo/config.toml](../.cargo/config.toml) включает
+`target-feature=+crt-static` для `x86_64-pc-windows-msvc`. Поэтому на чистой Windows не требуется ни VC++ Redistributable,
+ни `VCRUNTIME140.dll`; в лабораторную ВМ его ставить **не надо** (иначе прогон не докажет отсутствие зависимости).
+Проверки:
+
+- Автоматически: тест `agent/tests/static_crt.rs` читает собранный exe и падает, если в нём есть импорт `VCRUNTIME*`,
+  `MSVCP*`, `api-ms-win-crt-*` или `ucrtbase`. Он входит в `cargo test --workspace` (CI, job `agent-windows`);
+  отдельно: `cargo test --locked -p guardian-agent --test static_crt`.
+- Вручную, в «Developer PowerShell for VS 2022»: `dumpbin /dependents target\release\guardian-agent.exe` — в списке только
+  системные DLL Windows (`KERNEL32.dll`, `ADVAPI32.dll` и т. п.), без `VCRUNTIME140*.dll`, `MSVCP140*.dll`,
+  `api-ms-win-crt-*.dll`.
+- В ВМ: шаг 2 сценария S1 запускает службу на образе без VC++ Redistributable.
+
+Цена статической CRT: исправления CRT и UCRT больше не приходят в exe через Windows Update — они внутри файла. Правило:
+релиз собирается актуальным MSVC (свежие Build Tools), а при исправлении уязвимости в CRT выпускается новая сборка.
+
+Побочный эффект: `.cargo/config.toml` действует на весь репозиторий, поэтому десктоп (`apps/desktop/src-tauri`) тоже
+собирается со статической CRT. Сборка и тесты десктопа в CI проходят; **запуск релизного окна со статической CRT не
+проверялся** — проверить до первого релиза десктопа.
+
+### ISO для ВМ
+
+[tools/make-lab-iso.ps1](../tools/make-lab-iso.ps1) *(появится с PR #160 — скрипт лежит в `tools/` и ждёт «да» владельца; до
+слияния шаг выполняют вручную командой `oscdimg -u2 -lGUARDIAN_LAB <каталог> <iso>` над каталогом с тремя файлами ниже)*
+собирает ISO только из локальных файлов, без сети и без прав администратора:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\make-lab-iso.ps1 [-Exe <путь\к\guardian-agent.exe>] [-Out <каталог>] [-Label GUARDIAN_LAB] [-Oscdimg <путь\к\oscdimg.exe>] [-Force]
+```
+
+- В ISO: `guardian-agent.exe`, `install-service.ps1`, `uninstall-service.ps1` (корень диска). По умолчанию exe берётся из
+  `target\release`, результат — `target\lab-iso\guardian-lab.iso` (каталог `target` в `.gitignore`).
+- `oscdimg` ищется в установленном ADK (реестр, затем `PATH`); если ADK нет, скрипт останавливается с понятной ошибкой.
+- **Метка тома** по умолчанию `GUARDIAN_LAB` — по ней гость находит DVD (буква диска в ВМ может быть любой).
+- Рядом с ISO создаётся `guardian-lab.iso.sha256` — SHA-256 каждого файла внутри и самого ISO, плюс HEAD репозитория на момент сборки (с пометкой о незакоммиченных изменениях). Манифест
+  остаётся на хосте. Сверяйте хеш exe в госте с ним вручную (S1, шаг 2), результат вносите в журнал прогона.
+- Подключить к ВМ: `Set-VMDvdDrive -VMName $n -Path <iso>` (только на выключенной или снятой с «golden» ВМ; ISO лежит на
+  хосте и смонтирован гостю только на чтение).
+
 ## Развёртывание (воспроизводимо)
 
 Всё выполняется на хосте в PowerShell от администратора. Используются официальные образы: ISO Windows
@@ -73,8 +139,8 @@
    # ...прогон: лабораторные тесты сами проверяют, что идут внутри лабораторной ВМ...
    Stop-VM $n -TurnOff; Restore-VMCheckpoint -VMName $n -Name 'golden' -Confirm:$false
    ```
-7. **Передача сборки в ВМ:** только ISO, созданный на хосте (`oscdimg`) и подключённый к ВМ как DVD (носитель только
-   для чтения по природе). Общих папок и буфера обмена не включать. Если для передачи всё же используют VHDX:
+7. **Передача сборки в ВМ:** только ISO, созданный на хосте (`tools\make-lab-iso.ps1`, см. «Среда сборки») и подключённый
+   к ВМ как DVD (носитель только для чтения по природе). Диск в госте ищут по метке тома `GUARDIAN_LAB`, не по букве. Общих папок и буфера обмена не включать. Если для передачи всё же используют VHDX:
    VHDX, подключённый к гостю, на хосте больше не монтировать. EICAR в ISO и VHDX, собираемые на хосте, не попадает.
 
 ## Журнал прогона
@@ -94,20 +160,37 @@
 
 ### S1. Запасной журнал службы (Event Log), ВМ L01
 
-Каталога журналов нет → служба пишет события жизненного цикла в журнал Windows **Application**, источник `GuardianAI`
-не зарегистрирован. Тот же сценарий автоматически идёт в CI (`agent/tests/service_lifecycle.rs`, одноразовый
-GitHub-hosted раннер); в ВМ его подтверждают один раз на чистом образе Windows 11. Сборка — по шагу 7 (ISO),
-PowerShell в госте — от администратора, каталог с `guardian-agent.exe` и скриптами — `E:\` (DVD).
+Каталога журналов нет → служба пишет события жизненного цикла в журнал Windows **Application**, источник `GuardianAI`.
+Источник регистрирует установщик (`install-service.ps1`, он же в составе MSI) и убирает деинсталляция; файла сообщений с
+текстами у него нет — текст события лежит во вставляемой строке. Тот же сценарий автоматически идёт в CI (`agent/tests/service_lifecycle.rs`, одноразовый
+GitHub-hosted раннер); в ВМ его подтверждают один раз на чистом образе Windows 11. Сборка — по шагу 7 (ISO; метка
+тома `GUARDIAN_LAB`), PowerShell в госте — от администратора. Букву DVD не угадывают: её определяют по метке тома (шаг 2).
 
 1. Вернуть снимок `golden`, запустить ВМ, проверить коммутатор `GuardianLab`.
-2. Установить и запустить службу, убедиться, что пишется файловый журнал:
+2. **Исходное состояние** (до установки службы): журнал Application не должен содержать старых событий источника
+   `GuardianAI`, иначе их можно принять за результат прогона. Заодно найти DVD и проверить файлы:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File E:\install-service.ps1 -Exe E:\guardian-agent.exe -Start
+   try { @(Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='GuardianAI']]]" -ErrorAction Stop).Count }
+   catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 0 } else { throw } }   # ожидается 0
+   Test-Path "$env:windir\System32\VCRUNTIME140.dll"     # ожидается False: образ без VC++ Redistributable
+   $v = @(Get-Volume | Where-Object { $_.DriveType -eq 'CD-ROM' -and $_.FileSystemLabel -eq 'GUARDIAN_LAB' })
+   if ($v.Count -ne 1) { throw 'DVD с меткой GUARDIAN_LAB не найден (или их несколько): проверьте ISO, подключённый к ВМ' }
+   $d = "$($v[0].DriveLetter):\"
+   (Get-FileHash -Algorithm SHA256 "${d}guardian-agent.exe").Hash.ToLower()   # сверить вручную с guardian-lab.iso.sha256 на хосте
+   ```
+   «События не найдены» (`NoMatchingEventsFound`) считается нулём независимо от языка Windows; любая другая ошибка чтения журнала
+   показывается и прерывает шаг — это не «чисто». Если первая команда выводит не `0` — это не чистый образ: вернуть `golden` и начать шаг 1 заново (журнал руками не
+   чистить). Если `VCRUNTIME140.dll` присутствует — прогон не доказывает отсутствие зависимости от VC++ (её
+   проверяет тест `static_crt`, см. «Среда сборки»); отметьте это в журнале прогона. Хеш не совпал — ISO не использовать.
+3. Установить и запустить службу, убедиться, что пишется файловый журнал (дальше все команды в том же окне PowerShell,
+   где задана `$d`):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "${d}install-service.ps1" -Exe "${d}guardian-agent.exe" -Start
    sc.exe qsidtype GuardianAI          # SERVICE_SID_TYPE:  RESTRICTED
    Stop-Service GuardianAI
    Get-Content C:\ProgramData\GuardianAI\logs\agent.log   # строки «service: started» и «service: stopped»
    ```
-3. Удалить каталог журналов (только известные файлы и пустой каталог) и запустить службу снова:
+4. Удалить каталог журналов (только известные файлы и пустой каталог) и запустить службу снова:
    ```powershell
    $l = 'C:\ProgramData\GuardianAI\logs'
    Remove-Item "$l\agent.log", "$l\agent.log.old" -ErrorAction SilentlyContinue; Remove-Item $l
@@ -115,15 +198,21 @@ PowerShell в госте — от администратора, каталог �
    Start-Service GuardianAI; Stop-Service GuardianAI
    Test-Path $l                        # False: служба каталог не создаёт
    ```
-4. Найти события:
+5. Найти события:
    ```powershell
    wevtutil qe Application "/q:*[System[Provider[@Name='GuardianAI']]]" /f:text /rd:true /c:4
    ```
-   **Ожидается** (в любом порядке, время — после `$t`): два события, журнал `Application`, источник `GuardianAI`,
+   **Ожидается** (в любом порядке, время — после `$t`): ровно два события, журнал `Application`, источник `GuardianAI`,
    код события `0`, уровень «Сведения», текст (вставляемая строка) `service: started` и `service: stopped`. Просмотр
-   событий покажет «Не найдено описание для события с кодом 0…» — это ожидаемо (источник не зарегистрирован), строка
-   сообщения идёт следом. Других данных в событии нет. Отсутствие событий или ошибка запуска службы — провал.
-5. Удалить службу (`E:\uninstall-service.ps1 -PurgeLogs`), выключить ВМ, вернуть `golden`.
+   событий покажет «Не найдено описание для события с кодом 0…» — это ожидаемо (источник зарегистрирован, но файла
+   сообщений с текстами у него нет), строка сообщения идёт следом. Других данных в событии нет. Отсутствие событий, больше двух событий (значит, шаг 2 дал не 0) или ошибка запуска
+службы — провал.
+6. Удалить службу (`& "${d}uninstall-service.ps1" -PurgeLogs`), выключить ВМ, вернуть `golden`.
 
-Результат записать в журнал прогона (issue или PR): ID ВМ, сборка Windows гостя, коммит Guardian, вывод шага 4 без
+Результат записать в журнал прогона (issue или PR): ID ВМ, сборка Windows гостя, коммит Guardian, вывод шага 5 без
 имени машины, «пройдено/не пройдено».
+
+### S2. Установщик MSI, ВМ L01–L04 (#95)
+
+Установка, удаление, обновление и **сорванное обновление** (откат MSI) — по шагам раздела «Проверка на чистых ВМ» в
+[installer/README.md](../installer/README.md). Скрипты службы проверяет CI; сам MSI в CI только собирается.

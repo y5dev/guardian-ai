@@ -156,6 +156,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "windows",
  "windows-service",
  "windows-sys",
  "wmi",

@@ -98,7 +98,9 @@ fn subject_is_our_label(c: Component) -> bool {
         | Component::Firewall
         | Component::Smartscreen
         | Component::WindowsUpdate => true,
-        Component::Autostart | Component::Program | Component::Process => false,
+        Component::Autostart | Component::Program | Component::Process | Component::Network => {
+            false
+        }
     }
 }
 
@@ -438,11 +440,12 @@ mod tests {
             Autostart,
             Program,
             Process,
+            Network,
         ] {
             // Исчерпывающий match: новый вариант enum не скомпилируется без решения.
             let allowed = match c {
                 Defender | Firewall | Smartscreen | WindowsUpdate => true,
-                Autostart | Program | Process => false,
+                Autostart | Program | Process | Network => false,
             };
             let name = serde_json::to_string(&c).unwrap();
             let j = format!(
@@ -478,10 +481,11 @@ mod tests {
     fn rule_subject_names_are_shared_constants() {
         use guardian_shared_types::{
             SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-            SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_OS_UNSUPPORTED,
-            SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
-            SUBJECT_THIRD_PARTY_AV_UNVERIFIED, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
-            SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED, SUBJECT_UPDATES_ACCESS_DISABLED,
+            SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE,
+            SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+            SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+            SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
+            SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED,
             SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
             SUBJECT_UPDATE_SERVICE_DISABLED,
         };
@@ -500,6 +504,8 @@ mod tests {
             SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
             SUBJECT_FW_PROFILE_INACTIVE,
             SUBJECT_FW_PUBLIC_INACTIVE,
+            SUBJECT_LISTENS_ALL_INTERFACES,
+            SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
             SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
             SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
         ];
