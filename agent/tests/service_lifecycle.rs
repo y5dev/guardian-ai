@@ -265,6 +265,30 @@ fn install_start_stop_uninstall() {
         "GUARDIAN_SERVICE_IT=1 допустим только на одноразовом GitHub-hosted раннере; службу не ставлю"
     );
     let _cleanup = Cleanup;
+
+    // Откат: сбой после создания каталогов (exe не служба, Start-Service падает) → ни службы, ни источника событий, ни
+    // каталога установки, ни данных; повторная установка (ниже) проходит.
+    assert!(
+        !ps_ok(
+            "install-service.ps1",
+            &["-Exe", r"C:\Windows\System32\whoami.exe", "-Start"]
+        ),
+        "установка с exe, не являющимся службой, должна упасть"
+    );
+    assert!(
+        sc(&["query", NAME]).contains("1060"),
+        "откат: служба удалена"
+    );
+    assert!(!event_source_registered(), "откат: источник событий удалён");
+    assert!(
+        !Path::new(r"C:\Program Files\GuardianAI").exists(),
+        "откат: каталог установки удалён"
+    );
+    assert!(
+        !Path::new(r"C:\ProgramData\GuardianAI").exists(),
+        "откат: данные, созданные установкой, удалены"
+    );
+
     ps(
         "install-service.ps1",
         &["-Exe", env!("CARGO_BIN_EXE_guardian-agent")],
@@ -343,6 +367,23 @@ fn install_start_stop_uninstall() {
     let marker = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join("report-00000000-0000-4000-8000-000000000000.json");
     std::fs::write(&marker, "{}").expect("файл истории");
+    // «Пользователям» (S-1-5-32-545) выдано изменение на три каталога и явное право на файл истории с отключённым
+    // наследованием: после -KeepData этих прав быть не должно нигде.
+    let data = Path::new(r"C:\ProgramData\GuardianAI");
+    std::fs::create_dir_all(data.join("logs")).expect("logs");
+    let grant = |p: &Path, extra: &[&str]| {
+        let st = Command::new("icacls.exe")
+            .arg(p)
+            .args(extra)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .status()
+            .unwrap();
+        assert!(st.success(), "icacls grant {p:?}");
+    };
+    for d in [data.to_path_buf(), data.join("logs"), data.join("reports")] {
+        grant(&d, &[]);
+    }
+    grant(&marker, &["/inheritance:d"]);
     assert!(
         !ps_ok(
             "install-service.ps1",
@@ -359,8 +400,27 @@ fn install_start_stop_uninstall() {
         &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"],
     );
     assert!(marker.exists(), "история должна пережить обновление");
+    for p in [
+        data.to_path_buf(),
+        data.join("logs"),
+        data.join("reports"),
+        marker.clone(),
+    ] {
+        let acl = Command::new("icacls.exe").arg(&p).output().unwrap();
+        let acl = String::from_utf8_lossy(&acl.stdout).into_owned();
+        assert!(
+            !acl.contains("BUILTIN\\Users"),
+            "после -KeepData у {p:?} остались права пользователей:\n{acl}"
+        );
+    }
+    // Посторонний файл в каталоге данных: удаление завершается успешно, файл цел, каталог остаётся.
+    let foreign = data.join("foreign.txt");
+    std::fs::write(&foreign, "x").expect("посторонний файл");
     ps("uninstall-service.ps1", &["-PurgeLogs"]);
+    assert!(foreign.exists(), "чужой файл не удаляется");
     assert!(!marker.exists(), "-PurgeLogs удаляет и отчёты");
+    std::fs::remove_file(&foreign).unwrap();
+    ps("uninstall-service.ps1", &["-PurgeLogs"]);
     assert!(
         !Path::new(r"C:\ProgramData\GuardianAI").exists(),
         "каталог данных должен быть удалён"
