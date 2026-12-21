@@ -89,7 +89,7 @@ describe("отчёт", () => {
     const f = (l: "fw_profile_inactive" | "fw_public_inactive") =>
       buildView(report({ findings: [{ rule_id: "FW-004", severity: "low", points: 1, subject_label: l }] })).problems[0].label;
     expect(f("fw_profile_inactive")).toBe("ослаблен неиспользуемый профиль брандмауэра");
-    expect(f("fw_public_inactive")).toBe("выключен публичный профиль брандмауэра (сейчас не используется)");
+    expect(f("fw_public_inactive")).toBe("ослаблен публичный профиль брандмауэра (сейчас не используется)");
   });
 
   it("сторонняя защита без подтверждения PPL — с оговоркой, не «работает»", () => {
