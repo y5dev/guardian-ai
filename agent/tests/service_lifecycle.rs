@@ -402,6 +402,13 @@ fn install_start_stop_uninstall() {
         std::fs::write(f, "x").unwrap();
         grant(f, &[]);
     }
+    let before: Vec<String> = outside
+        .iter()
+        .map(|f| {
+            String::from_utf8_lossy(&Command::new("icacls.exe").arg(f).output().unwrap().stdout)
+                .into_owned()
+        })
+        .collect();
     let junction = data.join("reports").join("jct");
     let cmd = |args: &[&str]| {
         assert!(
@@ -458,7 +465,8 @@ fn install_start_stop_uninstall() {
     for f in &outside {
         assert!(
             icacls(f).contains("BUILTIN\\Users"),
-            "сброс прав дошёл по ссылке до файла вне каталога: {f:?}\n{}",
+            "сброс прав дошёл по ссылке до файла вне каталога: {f:?}\nдо:\n{}\nпосле:\n{}",
+            before[outside.iter().position(|x| x == f).unwrap()],
             icacls(f)
         );
     }

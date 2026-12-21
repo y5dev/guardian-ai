@@ -108,7 +108,12 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     $ours = @{ $logDir = '^agent\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$' }
     foreach ($d in $logDir, $reportDir) {
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
-            $links = if ($f.PSIsContainer) { 0 } else { @(& fsutil.exe hardlink list $f.FullName | Where-Object { $_ }).Count }
+            # Сбой fsutil — «небезопасно» (-1), а не «одна ссылка».
+            $links = 0
+            if (-not $f.PSIsContainer) {
+                $out = @(& fsutil.exe hardlink list $f.FullName | Where-Object { $_ })
+                $links = if ($LASTEXITCODE -eq 0) { $out.Count } else { -1 }
+            }
             if ($f.Name -match $ours[$d] -and -not $f.PSIsContainer -and -not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $links -eq 1) {
                 & icacls.exe $f.FullName /reset /L | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $($f.FullName)" }
