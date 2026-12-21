@@ -18,15 +18,15 @@
     {
       "id": "DI-002",
       "title": "Состояние брандмауэра",
-      "collected": "Включён ли брандмауэр Windows для каждого профиля сети (доменный, частный, общий) и политика по умолчанию для входящих соединений. Какой профиль активен — не собирается (отдельная задача T-0075).",
-      "source": "WMI-класс MSFT_NetFirewallProfile (ROOT\\StandardCimv2), действующее состояние (PolicyStore=ActiveStore). Поля Enabled и DefaultInboundAction по каждому профилю. Только чтение.",
+      "collected": "Включён ли брандмауэр Windows для каждого профиля сети (доменный, частный, общий) и политика по умолчанию для входящих соединений. Какие профили активны сейчас (есть сетевое подключение с такой категорией): только категория подключения (общедоступная, частная, доменная), без имён сетей, адресов и SSID; если определить не удалось — «неизвестно» (оценка строгая, как для активного).",
+      "source": "WMI-класс MSFT_NetFirewallProfile (ROOT\\StandardCimv2), действующее состояние (PolicyStore=ActiveStore). Поля Enabled и DefaultInboundAction по каждому профилю; активность профиля — поле NetworkCategory класса MSFT_NetConnectionProfile (то же пространство имён). Только чтение.",
       "purpose": "Ответ «не отключена ли важная защита» (F003).",
       "storage": "В снимке состояния в хранилище службы.",
       "retention": "В составе истории снимков (90 дней).",
       "leaves_device": "on_consent",
       "anonymization": "Персональных данных нет. Имена сетей не собираются.",
       "access": "Служба — чтение и запись; текущий пользователь — чтение через приложение.",
-      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed; subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)",
+      "schema": "SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — выключенный или разрешающий входящие профиль Domain/Private (или Public с политикой «разрешать») подтверждённо неактивен, severity low; fw_public_inactive — Public выключен и неактивен, severity medium (правило FW-005: публичный профиль включается сам в чужой сети); kind=check_failed без subject — состояние не удалось прочитать); subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)",
       "status": "implemented"
     },
     {
