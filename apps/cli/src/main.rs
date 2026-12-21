@@ -171,10 +171,10 @@ fn rank(s: Severity) -> u8 {
 }
 
 /// Что сделать вручную: `todo` правила из `explanations/ru.json` (через движок). Для служебных кодов без правила
-/// (`CHK-*`, «не проверено», «неполно») — честный общий ответ, не «всё в порядке». Программа ничего не меняет.
+/// (неизвестный код) — честный общий ответ без причины, не «всё в порядке». Программа ничего не меняет.
 fn hint(engine: &Engine, rule_id: &str) -> String {
     let t = engine.todo(rule_id).unwrap_or_else(|| {
-        "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.".into()
+        "Состояние проверить не удалось, посмотрите его вручную.".into()
     });
     safe_max(&t, MAX_HINT)
 }
@@ -624,10 +624,14 @@ mod tests {
             assert!(!todo.is_empty() && todo.chars().count() <= MAX_HINT);
             assert_eq!(hint(&e, id), todo, "{id}");
         }
-        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-999", "XXX-999"] {
+        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE] {
             let h = hint(&e, id);
-            assert!(h.contains("проверьте этот раздел вручную"), "{id}");
-            assert!(!h.contains("в порядке"), "{id}");
+            assert!(h.contains("запустите проверку Guardian ещё раз"), "{id}");
+        }
+        for id in ["CHK-999", "XXX-999"] {
+            let h = hint(&e, id);
+            assert_eq!(h, "Состояние проверить не удалось, посмотрите его вручную.", "{id}");
+            assert!(!h.contains("повышения прав") && !h.contains("в порядке"), "{id}");
         }
     }
 
