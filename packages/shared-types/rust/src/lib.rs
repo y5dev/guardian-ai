@@ -28,6 +28,9 @@ pub const SUBJECT_UPDATES_ACCESS_DISABLED: &str = "updates_access_disabled";
 pub const SUBJECT_UPDATE_SERVICE_DISABLED: &str = "update_service_disabled";
 /// Обновления приостановлены, пауза ещё действует.
 pub const SUBJECT_UPDATES_PAUSED: &str = "updates_paused";
+/// Политика `DoNotConnectToWindowsUpdateInternetLocations` = 1 при заданном своём сервере обновлений: Windows не ходит
+/// за информацией на публичные адреса Windows Update.
+pub const SUBJECT_UPDATES_INTERNET_BLOCKED: &str = "updates_internet_blocked";
 /// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
 pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 /// Defender пассивен или отсутствует, основной антивирус — сторонний, и его активность подтверждена (T-0070).
