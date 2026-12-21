@@ -150,3 +150,52 @@ fn public_off_inactive_is_fw005_only_not_fw002_or_fw004() {
     // Дом: активна частная сеть, публичный выключен — medium, ровно одно правило.
     assert_eq!(with_active(Some(&[Profile::Private])), ["FW-005"]);
 }
+
+#[test]
+fn inactive_profile_gives_exactly_one_rule_public_is_never_low() {
+    const NAMES: [(&str, Profile); 3] = [
+        ("Domain", Profile::Domain),
+        ("Private", Profile::Private),
+        ("Public", Profile::Public),
+    ];
+    // Выключен (0) или включён, но разрешает входящие (1, 2); активен какой-нибудь другой профиль.
+    for (enabled, inbound) in [(0, 4), (0, 2), (1, 2)] {
+        for (weak, profile) in NAMES {
+            let rows = NAMES.map(|(n, _)| {
+                if n == weak {
+                    row(n, enabled, inbound)
+                } else {
+                    row(n, 1, 4)
+                }
+            });
+            let want = if profile == Profile::Public {
+                "FW-005"
+            } else {
+                "FW-004"
+            };
+            for (_, active) in NAMES.into_iter().filter(|(_, a)| *a != profile) {
+                assert_eq!(
+                    ids(&classify_with_active(&rows, Some(&[active]))),
+                    [want],
+                    "{weak} enabled={enabled} inbound={inbound}, активен {active:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn public_allowing_inbound_active_or_unknown_is_fw002_only() {
+    let rows = [
+        row("Domain", 1, 4),
+        row("Private", 1, 4),
+        row("Public", 1, 2),
+    ];
+    for active in [Some(&[Profile::Public][..]), None] {
+        assert_eq!(
+            ids(&classify_with_active(&rows, active)),
+            ["FW-002"],
+            "{active:?}"
+        );
+    }
+}

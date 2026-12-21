@@ -77,7 +77,7 @@
 - **Уходит ли с устройства:** по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя
 - **Обезличивание:** Персональных данных нет. Имена сетей не собираются.
 - **Кто имеет доступ:** Служба — чтение и запись; текущий пользователь — чтение через приложение.
-- **Схема событий:** SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — выключенный или разрешающий входящие профиль Domain/Private (или Public с политикой «разрешать») подтверждённо неактивен, severity low; fw_public_inactive — Public выключен и неактивен, severity medium (правило FW-005: публичный профиль включается сам в чужой сети); kind=check_failed без subject — состояние не удалось прочитать); subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)
+- **Схема событий:** SecurityEvent: component=firewall, kind=protection_state_changed (subject — имя профиля Domain/Private/Public; fw_profile_inactive — выключенный или разрешающий входящие профиль Domain/Private подтверждённо неактивен, severity low; fw_public_inactive — Public выключен или разрешает входящие и неактивен, severity medium (правило FW-005: публичный профиль включается сам в чужой сети); kind=check_failed без subject — состояние не удалось прочитать); subject third_party_firewall_active (info) — брандмауэр Windows выключен, но подтверждён сторонний (DI-019)
 - **Статус:** implemented
 
 ### DI-003. Состояние SmartScreen
