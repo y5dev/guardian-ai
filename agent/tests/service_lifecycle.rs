@@ -289,6 +289,25 @@ fn install_start_stop_uninstall() {
         "откат: данные, созданные установкой, удалены"
     );
 
+    // С -KeepFiles (так зовёт MSI) откат не трогает файлы каталога установки: exe уже лежит там, служба снята, файл цел.
+    let prog = Path::new(r"C:\Program Files\GuardianAI");
+    std::fs::create_dir_all(prog).unwrap();
+    let kept = prog.join("guardian-agent.exe");
+    std::fs::copy(r"C:\Windows\System32\whoami.exe", &kept).unwrap();
+    assert!(!ps_ok(
+        "install-service.ps1",
+        &["-Exe", kept.to_str().unwrap(), "-Start", "-KeepFiles"]
+    ));
+    assert!(
+        sc(&["query", NAME]).contains("1060"),
+        "откат: служба удалена"
+    );
+    assert!(
+        kept.exists(),
+        "-KeepFiles: файлы каталога установки на месте"
+    );
+    std::fs::remove_dir_all(prog).unwrap();
+
     ps(
         "install-service.ps1",
         &["-Exe", env!("CARGO_BIN_EXE_guardian-agent")],
