@@ -678,7 +678,7 @@ mod tests {
                 port: 4444
             })
         );
-        assert!(!c[0].reachable);
+        assert!(c[0].reachable); // локальный адрес 192.168.0.2 — не loopback (важно только для слушателей)
         assert_eq!(c[0].process.as_ref().unwrap().subject.name(), "app.exe");
     }
 
