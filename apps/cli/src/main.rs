@@ -173,9 +173,9 @@ fn rank(s: Severity) -> u8 {
 /// Что сделать вручную: `todo` правила из `explanations/ru.json` (через движок). Для служебных кодов без правила
 /// (неизвестный код) — честный общий ответ без причины, не «всё в порядке». Программа ничего не меняет.
 fn hint(engine: &Engine, rule_id: &str) -> String {
-    let t = engine.todo(rule_id).unwrap_or_else(|| {
-        "Состояние проверить не удалось, посмотрите его вручную.".into()
-    });
+    let t = engine
+        .todo(rule_id)
+        .unwrap_or_else(|| "Состояние проверить не удалось, посмотрите его вручную.".into());
     safe_max(&t, MAX_HINT)
 }
 
@@ -630,8 +630,14 @@ mod tests {
         }
         for id in ["CHK-999", "XXX-999"] {
             let h = hint(&e, id);
-            assert_eq!(h, "Состояние проверить не удалось, посмотрите его вручную.", "{id}");
-            assert!(!h.contains("повышения прав") && !h.contains("в порядке"), "{id}");
+            assert_eq!(
+                h, "Состояние проверить не удалось, посмотрите его вручную.",
+                "{id}"
+            );
+            assert!(
+                !h.contains("повышения прав") && !h.contains("в порядке"),
+                "{id}"
+            );
         }
     }
 
