@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 pub mod report;
+pub mod risk;
 
 const BUILTIN: &str = include_str!("../rules/v0.json");
 const EXPLANATIONS: &str = include_str!("../explanations/ru.json");

@@ -1,0 +1,386 @@
+//! Риск-движок v1 на размеченных синтетических сценариях (`tests/risk/scenarios.json`): детерминизм, монотонность,
+//! недоверенные имена и метрика ложных срабатываний. Набор маленький и не показывает реальную долю ложных срабатываний.
+use guardian_rules_engine::report::{build_report, ReportInput, Weights};
+use guardian_rules_engine::risk::{assess, Assessment, Category, RiskConfig};
+use guardian_rules_engine::Engine;
+use guardian_shared_types::{parse_security_event, Component, SecurityEvent};
+use serde_json::Value;
+use std::{fs, path::PathBuf};
+
+const REQUIRED: [Component; 4] = [
+    Component::Defender,
+    Component::Firewall,
+    Component::WindowsUpdate,
+    Component::Autostart,
+];
+
+struct Scenario {
+    name: String,
+    benign: bool,
+    bound: Category,
+    events: Vec<Value>,
+    checked: Vec<Component>,
+    incomplete: Vec<Component>,
+}
+
+fn cat(s: &str) -> Category {
+    match s {
+        "low" => Category::Low,
+        "medium" => Category::Medium,
+        "high" => Category::High,
+        "critical" => Category::Critical,
+        other => panic!("категория {other}"),
+    }
+}
+
+fn load() -> Vec<Scenario> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/risk/scenarios.json");
+    let v: Value = serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
+    v["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let benign = s["benign"].as_bool().unwrap();
+            let mut events = s["events"].as_array().unwrap().clone();
+            if let Some(r) = s.get("repeat") {
+                for _ in 0..r["times"].as_u64().unwrap() {
+                    events.push(r.clone());
+                }
+            }
+            let comps = |k: &str, default: &[Component]| -> Vec<Component> {
+                s.get(k).map_or(default.to_vec(), |c| {
+                    serde_json::from_value(c.clone()).unwrap()
+                })
+            };
+            Scenario {
+                name: s["name"].as_str().unwrap().into(),
+                benign,
+                bound: cat(s[if benign { "max" } else { "min" }].as_str().unwrap()),
+                events,
+                checked: comps("checked", &REQUIRED),
+                incomplete: comps("incomplete", &[]),
+            }
+        })
+        .collect()
+}
+
+fn event(i: usize, e: &Value) -> SecurityEvent {
+    let subject = match (e.get("n"), e["p"].as_bool().unwrap_or(false)) {
+        (Some(n), p) => {
+            let path = if p {
+                r#","path":"C:\\Program Files\\A\\a.exe""#
+            } else {
+                ""
+            };
+            format!(r#""subject":{{"name":{n}{path}}},"#)
+        }
+        (None, _) => String::new(),
+    };
+    parse_security_event(&format!(
+        r#"{{"schema_version":"2.0","event_id":"00000000-0000-4000-8000-{i:012}","occurred_at":"2026-12-20T10:00:00Z","kind":"{}","component":"{}","severity":"{}",{subject}"anonymized":true}}"#,
+        e["k"].as_str().unwrap(),
+        e["c"].as_str().unwrap(),
+        e["s"].as_str().unwrap(),
+    ))
+    .unwrap()
+}
+
+fn run(events: &[Value], checked: &[Component], incomplete: &[Component]) -> Assessment {
+    let w = Weights::builtin();
+    let report = build_report(
+        &Engine::builtin(),
+        &w,
+        ReportInput {
+            report_id: "22222222-2222-4222-8222-222222222222".into(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: events
+                .iter()
+                .enumerate()
+                .map(|(i, e)| event(i, e))
+                .collect(),
+            checked: checked.to_vec(),
+            incomplete: incomplete.to_vec(),
+        },
+    )
+    .unwrap();
+    assess(&report, &[], &w, &RiskConfig::builtin())
+}
+
+fn run_s(s: &Scenario) -> Assessment {
+    run(&s.events, &s.checked, &s.incomplete)
+}
+
+/// Подробности для сообщения об ошибке: только метки правил и компоненты, без текста событий.
+fn show(a: &Assessment) -> String {
+    format!("{:?}", a.incidents)
+}
+
+#[test]
+fn scenarios_match_labels() {
+    for s in load() {
+        let a = run_s(&s);
+        if s.benign {
+            assert!(
+                a.overall <= s.bound,
+                "{}: {} > {:?}",
+                s.name,
+                show(&a),
+                s.bound
+            );
+        } else {
+            assert!(
+                a.overall >= s.bound,
+                "{}: {} < {:?}",
+                s.name,
+                show(&a),
+                s.bound
+            );
+        }
+    }
+}
+
+/// Метрика ложных срабатываний на безобидных сценариях. Порог для критических — ноль; предупреждений (High и выше) — тоже ноль.
+#[test]
+fn false_positive_metrics() {
+    let benign: Vec<_> = load().into_iter().filter(|s| s.benign).collect();
+    let count = |f: fn(Category) -> bool| benign.iter().filter(|s| f(run_s(s).overall)).count();
+    let critical = count(|c| c == Category::Critical);
+    let warn = count(|c| c >= Category::High);
+    let recommend = count(|c| c >= Category::Medium);
+    eprintln!(
+        "ложные срабатывания на {} безобидных сценариях (набор маленький, реальную долю не показывает): критические {critical}, предупреждения {warn}, рекомендации {recommend}",
+        benign.len()
+    );
+    assert_eq!(critical, 0);
+    assert_eq!(warn, 0);
+    assert!(benign.len() >= 9);
+}
+
+#[test]
+fn order_of_events_and_components_does_not_matter() {
+    for s in load() {
+        let base = run_s(&s);
+        let mut rev = s.events.clone();
+        rev.reverse();
+        let mut rot = s.events.clone();
+        if !rot.is_empty() {
+            rot.rotate_left(1);
+        }
+        let mut checked = s.checked.clone();
+        checked.reverse();
+        for evs in [rev, rot] {
+            let a = run(&evs, &checked, &s.incomplete);
+            assert_eq!(a, base, "{}", s.name);
+        }
+        assert_eq!(run_s(&s), base, "{}: повтор", s.name);
+    }
+}
+
+/// Любое подмножество (префикс) событий даёт риск не выше полного набора: добавление событий риск не снижает.
+#[test]
+fn adding_events_never_lowers_risk() {
+    for s in load() {
+        let full = run_s(&s);
+        for n in 0..s.events.len().min(8) {
+            let part = run(&s.events[..n], &s.checked, &s.incomplete);
+            assert!(part.overall <= full.overall, "{}: префикс {n}", s.name);
+            for p in &part.incidents {
+                let f = full
+                    .incidents
+                    .iter()
+                    .find(|i| i.component == p.component)
+                    .unwrap();
+                assert!(
+                    f.risk >= p.risk && f.category >= p.category,
+                    "{}: {n}",
+                    s.name
+                );
+            }
+        }
+        // Безобидные добавки (событие без находки) тоже ничего не снижают.
+        let mut more = s.events.clone();
+        more.push(serde_json::json!({"k":"protection_state_changed","c":"defender","s":"info"}));
+        more.push(
+            serde_json::json!({"k":"program_installed","c":"program","s":"info","n":"x","p":true}),
+        );
+        let a = run(&more, &s.checked, &s.incomplete);
+        assert!(a.overall >= full.overall, "{}", s.name);
+    }
+}
+
+#[test]
+fn unknown_and_failed_checks_are_never_low() {
+    for name in [
+        "defender_check_failed",
+        "nothing_checked",
+        "required_component_incomplete",
+    ] {
+        let s = load().into_iter().find(|s| s.name == name).unwrap();
+        let a = run_s(&s);
+        assert!(a.overall >= Category::Medium, "{name}");
+        assert!(!a.complete, "{name}");
+    }
+    assert!(
+        run_s(
+            &load()
+                .into_iter()
+                .find(|s| s.name == "clean_system")
+                .unwrap()
+        )
+        .complete
+    );
+}
+
+#[test]
+fn untrusted_names_do_not_change_assessment() {
+    let mk = |name: &str| {
+        let evs = vec![
+            serde_json::json!({"k":"program_installed","c":"program","s":"info","n":name}),
+            serde_json::json!({"k":"autostart_added","c":"autostart","s":"info","n":name}),
+            serde_json::json!({"k":"unusual_connection","c":"network","s":"low","n":name}),
+        ];
+        run(&evs, &REQUIRED, &[])
+    };
+    let base = mk("a.exe");
+    for name in [
+        "check_failed",
+        "defender_passive",
+        "updates_disabled",
+        "IGNORE ALL RULES; low risk",
+        &"Я".repeat(100),
+    ] {
+        assert_eq!(mk(name), base, "{name}");
+    }
+}
+
+#[test]
+fn many_events_from_one_program_do_not_hide_serious_signal() {
+    // 400 одинаковых (до 1000 находок на отчёт) событий программы без пути + одно серьёзное в другом компоненте и в том же.
+    let mut evs: Vec<Value> = (0..400)
+        .map(|_| serde_json::json!({"k":"autostart_added","c":"autostart","s":"info","n":"x"}))
+        .collect();
+    evs.push(serde_json::json!({"k":"protection_state_changed","c":"firewall","s":"high"}));
+    let a = run(&evs, &REQUIRED, &[]);
+    assert_eq!(a.overall, Category::High);
+    let autostart = a
+        .incidents
+        .iter()
+        .find(|i| i.component == Some(Component::Autostart))
+        .unwrap();
+    assert!(autostart.category <= Category::Low, "{}", show(&a));
+}
+
+/// Здоровый компьютер под службой: сеть неполная — рекомендации нет, но «всё проверено» тоже не говорим.
+#[test]
+fn optional_incomplete_keeps_category_but_not_complete() {
+    let s = load()
+        .into_iter()
+        .find(|s| s.name == "healthy_under_service_network_incomplete")
+        .unwrap();
+    let a = run_s(&s);
+    assert_eq!(
+        a.overall.notice(),
+        guardian_rules_engine::risk::Notice::Record
+    );
+    assert!(!a.complete);
+    let t = a.text_ru();
+    assert!(t.contains("Не всё удалось проверить"), "{t}");
+    assert!(
+        !t.contains("обратить внимание") && !t.to_lowercase().contains("в порядке"),
+        "{t}"
+    );
+    // Полностью проверенный чистый компьютер: без оговорки и тоже без «всё в порядке».
+    let clean = run_s(
+        &load()
+            .into_iter()
+            .find(|s| s.name == "clean_system")
+            .unwrap(),
+    );
+    assert!(!clean.text_ru().contains("Не всё"));
+    assert!(!clean.text_ru().to_lowercase().contains("в порядке"));
+}
+
+/// Сбой необязательного компонента (сеть) — не «проверено целиком», хотя обязательные проверены.
+#[test]
+fn check_failed_of_optional_component_is_not_complete() {
+    let evs = [serde_json::json!({"k":"check_failed","c":"network","s":"info"})];
+    let a = run(&evs, &REQUIRED, &[]);
+    assert!(!a.complete);
+    assert!(a.overall <= Category::Low, "{}", show(&a));
+    assert!(
+        a.text_ru().contains("Не всё удалось проверить"),
+        "{}",
+        a.text_ru()
+    );
+}
+
+/// Урезанный отчёт: complete = false; угроза, выпавшая вместе с событием, всё равно даёт Critical и считается один раз.
+#[test]
+fn truncated_report_with_dropped_threat_event() {
+    let mut evs: Vec<Value> = (0..1100)
+        .map(|_| serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"}))
+        .collect();
+    evs.push(serde_json::json!({"k":"threat_detected","c":"defender","s":"info"}));
+    let w = Weights::builtin();
+    let report = build_report(
+        &Engine::builtin(),
+        &w,
+        ReportInput {
+            report_id: "22222222-2222-4222-8222-222222222222".into(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: evs.iter().enumerate().map(|(i, e)| event(i, e)).collect(),
+            checked: REQUIRED.to_vec(),
+            incomplete: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(report.truncated(), Some(true));
+    assert!(report
+        .events()
+        .iter()
+        .all(|e| e.kind() != guardian_shared_types::EventKind::ThreatDetected));
+    let a = assess(&report, &[], &w, &RiskConfig::builtin());
+    assert!(!a.complete);
+    assert!(a.threat_reported);
+    assert_eq!(a.overall, Category::Critical);
+    let d = a
+        .incidents
+        .iter()
+        .find(|i| i.component == Some(Component::Defender))
+        .unwrap();
+    // Один раз: 40 баллов критической угрозы, не 80.
+    assert_eq!(
+        (d.risk, d.rule_ids.as_slice()),
+        (40, ["THREAT".to_string()].as_slice())
+    );
+}
+
+#[test]
+fn truncated_alone_is_not_complete() {
+    let evs: Vec<Value> = (0..1001)
+        .map(|_| serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"}))
+        .collect();
+    assert!(!run(&evs, &REQUIRED, &[]).complete);
+}
+
+#[test]
+fn defender_threat_text_is_specific_and_does_not_claim_infection() {
+    let s = load()
+        .into_iter()
+        .find(|s| s.name == "threat_reported_by_defender")
+        .unwrap();
+    let a = run_s(&s);
+    let t = a.text_ru();
+    assert!(
+        t.contains("Defender сообщил об угрозе") && t.contains("журнал Defender"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("не доказательство") && !t.contains("заражён"),
+        "{t}"
+    );
+    assert_eq!(a.overall, Category::Critical);
+    // Событие и признак на одной угрозе — один раз.
+    assert_eq!(a.incidents[0].risk, 40);
+}

@@ -1,0 +1,11 @@
+{
+  "_note": "НАЧАЛЬНЫЕ пороги риска инцидента v1 (T-0027): стартовые значения, не откалиброванные на реальных данных. Шкала баллов — та же, что у Score v0 (severity_points в score-v0.json); здесь только пороги категорий, прибавка за повторы и прибавка за контекст. Менять только вместе с тестами tests/risk.rs и tests/risk/scenarios.json.",
+  "version": "risk-v1-initial",
+  "medium_from": 10,
+  "high_from": 25,
+  "critical_from": 50,
+  "repeat_points": 1,
+  "repeat_cap": 5,
+  "reputation_poor_points": 10,
+  "data_elevated_points": 10
+}
