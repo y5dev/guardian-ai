@@ -246,7 +246,9 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Get-FileHash C:\lab-msi\*.msi -Algorithm SHA256 | Select-Object Hash, @{n='File';e={Split-Path $_.Path -Leaf}}
    }
    ```
-1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
+**Перед каждым откатом** (после шагов 1, 3, 4 и 6) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
+
+1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока — сохранение журналов и вывода (см. «Перед каждым откатом»), затем откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
@@ -272,6 +274,8 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       (Get-Service GuardianAI).Status
       reg query HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI
       icacls C:\ProgramData\GuardianAI
+      Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
       Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
    }
    ```
@@ -283,8 +287,10 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
       $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-fail.msi','/qn','/l*v','C:\lab-logs\fail.log' -Wait -PassThru
       "msiexec: $($p.ExitCode)"
-      Get-Service GuardianAI
+      Get-Service GuardianAI -ErrorAction SilentlyContinue
       Get-ChildItem 'C:\Program Files\GuardianAI'
+      Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
    }
    ```
@@ -303,6 +309,8 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       "msiexec: $($p.ExitCode)"
       Get-Service GuardianAI -ErrorAction SilentlyContinue
       Get-ChildItem 'C:\Program Files\GuardianAI'
+      Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
    }
    ```
 5. **Обязательный откат на `s3-installed` перед обновлением** (иначе остался бы junction из 5в). Обновление (README, шаг 5): настоящий 0.2.0 поверх 0.1.0. Ожидание: `msiexec` 0, служба `Running`, отчёт на месте.
@@ -313,11 +321,11 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
       $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\upgrade.log' -Wait -PassThru
       "msiexec: $($p.ExitCode)"
-      (Get-Service GuardianAI).Status
+      (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
    }
    ```
-6. **Удаление** (после шага 5, без отката). Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` и `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет. Затем откат на `golden`.
+6. **Удаление** (после шага 5, без отката). Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` и `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет. Затем сохранение журналов и вывода и откат на `golden`.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
@@ -328,8 +336,8 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Get-Service GuardianAI -ErrorAction SilentlyContinue
       Test-Path 'C:\Program Files\GuardianAI'
       Test-Path C:\ProgramData\GuardianAI
-      reg query HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI
-      reg query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run
+      Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+      (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'GuardianAI'
    }
    ```
 
