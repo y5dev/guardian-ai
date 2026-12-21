@@ -16,14 +16,14 @@
 //!   Microsoft не подписывает). Без проверки подписи классификация работает, подпись — дополнительное условие;
 //! - служба движка — защищённый процесс уровня antimalware: так запускается служба антивируса с ELAM-подписью, как
 //!   требует регистрация в WSC через документированный API; обычная подписанная программа так не запустится. Уровень
-//!   берётся у самого процесса (`GetProcessInformation(ProcessProtectionLevelInfo)`, процесс открывается только с
-//!   `PROCESS_QUERY_LIMITED_INFORMATION`); если процесс открыть нельзя (служба SYSTEM, а мы — обычный пользователь
-//!   или LocalService), — из защищённого запуска службы в SCM (`SERVICE_CONFIG_LAUNCH_PROTECTED`). Всё остальное,
-//!   включая непрочитанный уровень, — не PPL («неизвестно» ≠ «защищён»).
+//!   читается у самого процесса службы (`GetProcessInformation(ProcessProtectionLevelInfo)`, процесс открывается
+//!   только с `PROCESS_QUERY_LIMITED_INFORMATION`). Процесс не открылся (служба SYSTEM, а мы — обычный пользователь
+//!   или LocalService) или уровень не прочитан — не PPL («неизвестно» ≠ «защищён»). Защищённый запуск из настроек
+//!   службы в SCM не засчитывается: это конфигурация, а не состояние запущенного процесса.
 //!
 //! Прошёл всё, кроме PPL, — **подтверждён частично** (`Verdict::Partial`): легитимные продукты без PPL бывают, поэтому
 //! это не тревога, но и не полное подтверждение — в оценке low с пометкой (DEF-007 / FW-004), а не info.
-//! Не прошёл остальное — «не подтверждён», и Defender/брандмауэр оцениваются как при выключенной защите. Сбой чтения WSC — это
+//! Не прошёл остальное — «не подтверждён», и Defender/брандмауэр оцениваются как при выключенной защите. Сбой чтения WSC или перечня служб —
 //! `Unavailable` («не удалось проверить»), а не «стороннего продукта нет».
 //! `displayName` и пути — недоверенный текст: имя обрезается, обезличивается (`redact`) и проходит проверку схемы
 //! (`SafeText`), пути — только через `anonymize::normalize_path`. В события и subject правил они не попадают.
@@ -76,18 +76,15 @@ pub struct Service {
     pub pid: u32,
     /// Исполняемый файл службы после `normalize_path`.
     pub path: String,
-    /// `SERVICE_CONFIG_LAUNCH_PROTECTED`; `None` — не прочитан.
-    pub launch_protected: Option<u32>,
 }
 
-/// `PROTECTION_LEVEL_ANTIMALWARE_LIGHT` (уровень процесса) и `SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT` (запуск
-/// службы) — оба 3.
+/// `PROTECTION_LEVEL_ANTIMALWARE_LIGHT` (processthreadsapi.h).
 const ANTIMALWARE_LIGHT: u32 = 3;
 
-/// PPL antimalware: уровень процесса, если прочитан, иначе защищённый запуск службы. Оба неизвестны или любой другой
-/// уровень (в т. ч. `PROTECTION_LEVEL_NONE`) — нет.
-pub fn is_antimalware_ppl(process: Option<u32>, launch: Option<u32>) -> bool {
-    process.or(launch) == Some(ANTIMALWARE_LIGHT)
+/// PPL antimalware по уровню, прочитанному у процесса. Не прочитан (`None`) или любой другой уровень (в т. ч.
+/// `PROTECTION_LEVEL_NONE`) — нет.
+pub fn is_antimalware_ppl(level: Option<u32>) -> bool {
+    level == Some(ANTIMALWARE_LIGHT)
 }
 
 /// Исполняемый файл из командной строки службы (`lpBinaryPathName`): в кавычках — до закрывающей; без кавычек — до
@@ -247,7 +244,7 @@ pub fn classify(
             for p in &trusted {
                 let key = p.to_lowercase();
                 for s in services.iter().filter(|s| s.path.to_lowercase() == key) {
-                    engines.push((p, is_antimalware_ppl(probe(s.pid, p), s.launch_protected)));
+                    engines.push((p, is_antimalware_ppl(probe(s.pid, p))));
                 }
             }
             engines.sort_by_key(|(_, ppl)| !ppl);
@@ -354,7 +351,7 @@ mod win {
         )
     }
 
-    /// Работающие службы Win32 с путём исполняемого файла и защищённым запуском. Только чтение: SCM открывается с
+    /// Работающие службы Win32 с путём исполняемого файла. Только чтение: SCM открывается с
     /// `SC_MANAGER_ENUMERATE_SERVICE`, служба — с `SERVICE_QUERY_CONFIG` (доступно обычному пользователю). Служба, чью
     /// конфигурацию прочитать нельзя, пропускается; сбой перечисления — `None`.
     pub fn services(id: &Identity) -> Option<Vec<Service>> {
@@ -433,8 +430,7 @@ mod win {
     ) -> Option<Service> {
         use std::ptr::null_mut;
         use windows_sys::Win32::System::Services::{
-            CloseServiceHandle, OpenServiceW, QueryServiceConfig2W, QueryServiceConfigW,
-            QUERY_SERVICE_CONFIGW, SERVICE_CONFIG_LAUNCH_PROTECTED, SERVICE_LAUNCH_PROTECTED_INFO,
+            CloseServiceHandle, OpenServiceW, QueryServiceConfigW, QUERY_SERVICE_CONFIGW,
             SERVICE_QUERY_CONFIG,
         };
         // SAFETY: имя — строка из буфера перечисления; только право чтения конфигурации.
@@ -464,27 +460,9 @@ mod win {
                 .map(|c| unsafe { wide(c.lpBinaryPathName) });
             path = cmd.and_then(|c| service_exe(&c).and_then(|e| normalize_path(e, id)));
         }
-        let mut info = SERVICE_LAUNCH_PROTECTED_INFO {
-            dwLaunchProtected: 0,
-        };
-        // SAFETY: info — буфер нужного размера, размер передан.
-        let launch_protected = (unsafe {
-            QueryServiceConfig2W(
-                h,
-                SERVICE_CONFIG_LAUNCH_PROTECTED,
-                (&mut info as *mut SERVICE_LAUNCH_PROTECTED_INFO).cast(),
-                size_of::<SERVICE_LAUNCH_PROTECTED_INFO>() as u32,
-                &mut needed,
-            )
-        } != 0)
-            .then_some(info.dwLaunchProtected);
         // SAFETY: h получен от OpenServiceW и не закрыт.
         unsafe { CloseServiceHandle(h) };
-        Some(Service {
-            pid,
-            path: path?,
-            launch_protected,
-        })
+        Some(Service { pid, path: path? })
     }
 
     /// Строка UTF-16 до нуля.
@@ -565,12 +543,10 @@ mod tests {
         }
     }
 
-    /// Работающая служба с защищённым запуском antimalware.
     fn svc(path: &str) -> Service {
         Service {
             pid: 10,
             path: normalize_path(path, &id()).unwrap_or_else(|| path.into()),
-            launch_protected: Some(ANTIMALWARE_LIGHT),
         }
     }
 
@@ -591,24 +567,17 @@ mod tests {
     const PROTECTION_NONE: u32 = 0xFFFF_FFFE;
 
     fn run(rows: &[(Kind, RawProduct)], svcs: &[&str]) -> SecurityCenter {
-        run_probed(rows, svcs, PPL, Some(ANTIMALWARE_LIGHT))
+        run_probed(rows, svcs, PPL)
     }
 
-    /// `process` — что вернёт чтение уровня процесса, `launch` — защищённый запуск службы в SCM.
+    /// `level` — что вернёт чтение уровня защиты процесса службы.
     fn run_probed(
         rows: &[(Kind, RawProduct)],
         svcs: &[&str],
-        process: Option<u32>,
-        launch: Option<u32>,
+        level: Option<u32>,
     ) -> SecurityCenter {
-        let services: Vec<_> = svcs
-            .iter()
-            .map(|p| Service {
-                launch_protected: launch,
-                ..svc(p)
-            })
-            .collect();
-        classify(rows, &services, &id(), &mut |_| None, &mut |_, _| process)
+        let services: Vec<_> = svcs.iter().map(|p| svc(p)).collect();
+        classify(rows, &services, &id(), &mut |_| None, &mut |_, _| level)
     }
 
     fn verdicts(s: &SecurityCenter) -> Vec<Verdict> {
@@ -849,19 +818,13 @@ mod tests {
 
     #[test]
     fn only_antimalware_ppl_counts_and_unknown_is_not_ppl() {
-        let am = Some(ANTIMALWARE_LIGHT);
-        assert!(is_antimalware_ppl(am, None));
-        assert!(is_antimalware_ppl(None, am));
-        // Уровень процесса, если прочитан, главнее записи SCM.
-        assert!(is_antimalware_ppl(am, Some(0)));
-        assert!(!is_antimalware_ppl(Some(PROTECTION_NONE), am));
+        assert!(is_antimalware_ppl(Some(ANTIMALWARE_LIGHT)));
         // 0 WinTcb-light, 1 Windows, 2 Windows-light, 4 Lsa-light, 5 WinTcb, 6 CodeGen-light, 7 Authenticode, 8 PPL app.
         for l in [0, 1, 2, 4, 5, 6, 7, 8, PROTECTION_NONE, u32::MAX] {
-            assert!(!is_antimalware_ppl(Some(l), None), "{l}");
-            assert!(!is_antimalware_ppl(None, Some(l)), "{l}");
+            assert!(!is_antimalware_ppl(Some(l)), "{l}");
         }
-        // Неизвестно и то и другое — не PPL.
-        assert!(!is_antimalware_ppl(None, None));
+        // Не прочитан (процесс не открылся) — не PPL.
+        assert!(!is_antimalware_ppl(None));
     }
 
     #[test]
@@ -897,25 +860,11 @@ mod tests {
 
     #[test]
     fn service_without_ppl_is_partial_not_confirmed() {
-        for (process, launch) in [
-            (Some(PROTECTION_NONE), None),
-            (Some(PROTECTION_NONE), Some(ANTIMALWARE_LIGHT)),
-            (Some(7), None),
-            (None, Some(0)),
-            (None, None),
-        ] {
-            let s = run_probed(&[av("Acme", EXE, ON)], &[EXE], process, launch);
-            assert_eq!(verdicts(&s), [Verdict::Partial], "{process:?} {launch:?}");
+        for level in [Some(PROTECTION_NONE), Some(7), None] {
+            let s = run_probed(&[av("Acme", EXE, ON)], &[EXE], level);
+            assert_eq!(verdicts(&s), [Verdict::Partial], "{level:?}");
             assert_eq!(s.third_party(Kind::Antivirus), ThirdParty::Partial);
         }
-        // Процесс открыть нельзя (служба SYSTEM), но SCM запустил её защищённой — подтверждён.
-        let s = run_probed(
-            &[av("Acme", EXE, ON)],
-            &[EXE],
-            None,
-            Some(ANTIMALWARE_LIGHT),
-        );
-        assert_eq!(verdicts(&s), [Verdict::Confirmed]);
         // Частичное не перебивает полное: один подтверждённый продукт из двух — `Confirmed`.
         let beta = r"C:\Program Files\Beta\b.exe";
         let rows = [av("Acme", EXE, ON), av("Beta", beta, ON)];
@@ -945,7 +894,7 @@ mod tests {
         // Программа запущена, но не служба — не движок.
         assert_eq!(verdicts(&run(&[r.clone()], &[])), [Verdict::NotRunning]);
         // Обычная служба (у Chrome есть служба обновления) без PPL — только частично, не полное подтверждение.
-        let s = run_probed(&[r], &[chrome], Some(PROTECTION_NONE), Some(0));
+        let s = run_probed(&[r], &[chrome], Some(PROTECTION_NONE));
         assert_eq!(verdicts(&s), [Verdict::Partial]);
         assert_ne!(s.third_party(Kind::Antivirus), ThirdParty::Confirmed);
     }
@@ -966,7 +915,7 @@ mod tests {
     }
 
     /// Живой запрос: службы перечисляются; свой процесс не защищён; сверка пути — чужой путь для своего PID — пусто.
-    /// Служба Defender (`MsMpEng.exe`), если её защищённый запуск прочитан, — antimalware-light.
+    /// Служба Defender (`MsMpEng.exe`), если уровень её процесса прочитан (есть права), — antimalware-light.
     #[cfg(windows)]
     #[test]
     fn live_services_and_probe() {
@@ -987,9 +936,8 @@ mod tests {
             .iter()
             .filter(|s| s.path.to_lowercase().ends_with(r"\msmpeng.exe"))
         {
-            if let Some(l) = s.launch_protected {
-                assert_eq!(l, ANTIMALWARE_LIGHT, "{s:?}");
-            }
+            let level = super::probe(s.pid, &s.path, &id);
+            assert!(level.is_none() || is_antimalware_ppl(level), "{level:?}");
         }
     }
 

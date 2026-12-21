@@ -31,22 +31,21 @@ fn ids_counter() -> impl FnMut() -> String {
     }
 }
 
-/// Защищённый уровень antimalware (и у процесса, и у запуска службы).
+/// Уровень защиты процесса службы прочитан и равен antimalware-light.
 const PPL: Option<u32> = Some(3);
 
 fn wsc(kind: Kind, name: &str, exe: &str, state: u32, services: &[&str]) -> SecurityCenter {
-    wsc_probed(kind, name, exe, state, services, PPL, PPL)
+    wsc_probed(kind, name, exe, state, services, PPL)
 }
 
-/// `services` — работающие службы; `process` — уровень защиты процесса службы, `launch` — защищённый запуск в SCM.
+/// `services` — работающие службы; `level` — прочитанный уровень защиты процесса службы.
 fn wsc_probed(
     kind: Kind,
     name: &str,
     exe: &str,
     state: u32,
     services: &[&str],
-    process: Option<u32>,
-    launch: Option<u32>,
+    level: Option<u32>,
 ) -> SecurityCenter {
     let id = Identity::default();
     let services: Vec<_> = services
@@ -54,7 +53,6 @@ fn wsc_probed(
         .map(|p| Service {
             pid: 100,
             path: normalize_path(p, &id).unwrap(),
-            launch_protected: launch,
         })
         .collect();
     let row = RawProduct {
@@ -68,7 +66,7 @@ fn wsc_probed(
         &services,
         &id,
         &mut |_| None,
-        &mut |_, _| process,
+        &mut |_, _| level,
     )
 }
 
@@ -196,14 +194,14 @@ fn confirmed_third_party_firewall_replaces_fw001_fw002() {
 /// и не тревога DEF-001 / FW-001. Неизвестный уровень защиты — тоже не PPL.
 #[test]
 fn partial_confirmation_is_a_low_mark_not_full_protection() {
-    for (process, launch) in [(Some(0xFFFF_FFFE), None), (None, Some(0)), (None, None)] {
-        let av = wsc_probed(Kind::Antivirus, "Acme", EXE, ON, &[EXE], process, launch);
+    for level in [Some(0xFFFF_FFFE), None] {
+        let av = wsc_probed(Kind::Antivirus, "Acme", EXE, ON, &[EXE], level);
         assert_eq!(av.third_party(Kind::Antivirus), ThirdParty::Partial);
         for host in [Host::Client, Host::Server] {
             assert_eq!(passive_on(ThirdParty::Partial, host), ["DEF-007"]);
             assert_eq!(absent_on(ThirdParty::Partial, host), ["DEF-007"]);
         }
-        let fw = wsc_probed(Kind::Firewall, "Acme FW", EXE, ON, &[EXE], process, launch);
+        let fw = wsc_probed(Kind::Firewall, "Acme FW", EXE, ON, &[EXE], level);
         assert_eq!(public_off(fw.third_party(Kind::Firewall)), ["FW-004"]);
     }
 }
