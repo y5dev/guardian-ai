@@ -22,8 +22,9 @@ const STALE_UPDATE_DAYS: i64 = 60;
 const WAAS_MEDIC_SINCE_BUILD: u32 = 17134;
 /// Сколько дней действует пауза обновлений от даты начала в политике (`PauseQualityUpdatesStartTime`,
 /// `PauseFeatureUpdatesStartTime`): «35 days from the specified start date»
-/// (learn.microsoft.com/windows/client-management/mdm/policy-csp-update). Для функциональных обновлений та же страница
-/// в таблице значений `PauseFeatureUpdates` пишет «60 days» — расхождение в документации; берём 35 из описания политики.
+/// (learn.microsoft.com/windows/client-management/mdm/policy-csp-update). Это верно и для функциональных обновлений:
+/// «60 days» на той же странице относится к старому флагу `PauseFeatureUpdates` (Windows 10 1607); с 1703 пауза считается
+/// как дата начала плюс 35 дней.
 const POLICY_PAUSE_DAYS: i64 = 35;
 
 /// Дни с 1970-01-01 для даты григорианского календаря (алгоритм days_from_civil, H. Hinnant).
