@@ -50,7 +50,7 @@ export interface SecurityEvent {
 }
 
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
-export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
+export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "updates_internet_blocked" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
 
 /** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
 export type InfectionAssessment = "not_assessed" | "indicators_found";

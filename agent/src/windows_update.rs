@@ -9,12 +9,23 @@ use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
     SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
-    SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
+    SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 
 /// Последняя успешная установка обновлений старше стольких дней — «давно». Microsoft выпускает накопительные
 /// обновления безопасности ежемесячно (второй вторник месяца, «Patch Tuesday»); 60 дней — два пропущенных цикла.
 const STALE_UPDATE_DAYS: i64 = 60;
+
+/// Сборка 1803 (17134) — первая, где есть служба `WaaSMedicSvc`. До неё её отсутствие штатно и сигнала не даёт.
+/// Номер сборки — по данным задачи T-0085; в документации Microsoft нет страницы, где это сказано явно.
+const WAAS_MEDIC_SINCE_BUILD: u32 = 17134;
+/// Сколько дней действует пауза обновлений от даты начала в политике (`PauseQualityUpdatesStartTime`,
+/// `PauseFeatureUpdatesStartTime`): «35 days from the specified start date»
+/// (learn.microsoft.com/windows/client-management/mdm/policy-csp-update). Это верно и для функциональных обновлений:
+/// «60 days» на той же странице относится к старому флагу `PauseFeatureUpdates` (Windows 10 1607); с 1703 пауза считается
+/// как дата начала плюс 35 дней.
+const POLICY_PAUSE_DAYS: i64 = 35;
 
 /// Дни с 1970-01-01 для даты григорианского календаря (алгоритм days_from_civil, H. Hinnant).
 const fn ymd(y: i64, m: i64, d: i64) -> i64 {
@@ -208,6 +219,14 @@ pub struct RawUpdate {
     pub waas_medic_start: Val<u32>,
     /// Позднейший день окончания паузы обновлений (`UX\Settings\Pause*`). `Unset` — паузы нет.
     pub pause_end_day: Val<i64>,
+    /// Политики паузы (`HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate`): флаги `PauseFeatureUpdates`,
+    /// `PauseQualityUpdates` (DWORD, 1 — пауза) и даты начала `Pause*UpdatesStartTime` (строка `yyyy-mm-dd`).
+    pub policy_pause_feature: Val<u32>,
+    pub policy_pause_quality: Val<u32>,
+    pub policy_pause_feature_start: Val<i64>,
+    pub policy_pause_quality_start: Val<i64>,
+    /// Политика `DoNotConnectToWindowsUpdateInternetLocations` (1 — не ходить на публичные адреса Windows Update).
+    pub do_not_connect_internet: Val<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +269,22 @@ fn day_of(ts: &str) -> Option<i64> {
     let n = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some(ymd(y, m, d))
+}
+
+/// День окончания паузы по политике: флаг и дата начала. Просроченная пауза — `Unset` (не действует). Флаг 1 без
+/// читаемой даты, нечитаемое значение и дата из будущего (позже завтрашнего дня) — `Unknown`: срок неизвестен.
+/// Дата начала без флага тоже задаёт паузу: страница политики сама рекомендует именно её (Windows 10 1703 и новее).
+fn policy_pause_end(flag: Val<u32>, start: Val<i64>, today: Option<i64>) -> Val<i64> {
+    match (start, flag) {
+        (Val::Unknown, _) => Val::Unknown,
+        (Val::Set(d), _) => match today {
+            Some(t) if d > t + 1 => Val::Unknown,
+            _ => Val::Set(d + POLICY_PAUSE_DAYS),
+        },
+        (Val::Unset, Val::Set(0) | Val::Unset) => Val::Unset,
+        // Флаг 1 без даты, нечитаемый или странный флаг (не 0 и не 1).
+        (Val::Unset, _) => Val::Unknown,
+    }
 }
 
 impl RawUpdate {
@@ -316,9 +351,27 @@ impl RawUpdate {
             )),
             Val::Set(_) | Val::Unset => {}
         }
-        // Служба не найдена (`Unset`) — тоже неизвестно: на поддерживаемой Windows обе службы есть.
+        // Политика «не ходить на публичные адреса» действует только при своём сервере обновлений (документация
+        // «Do not connect to any Windows Update Internet locations»): без UseWUServer = 1 это не находка.
+        match (self.do_not_connect_internet, self.use_wu_server) {
+            (Val::Unknown, _) => unknown = true,
+            (Val::Set(n), _) if n > 1 => unknown = true, // странное значение
+            (Val::Set(1), Val::Set(1)) => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Low,
+                Some(SUBJECT_UPDATES_INTERNET_BLOCKED),
+            )),
+            _ => {}
+        }
+        // Служба не найдена (`Unset`) — неизвестно: на поддерживаемой Windows обе службы есть. Исключение — `WaaSMedicSvc`
+        // на сборках до 1803: её там нет штатно. Номер сборки не прочитан — вывода не делаем и проверку не скрываем.
+        let medic_may_be_absent = self.build.is_some_and(|b| b < WAAS_MEDIC_SINCE_BUILD);
         let svc = [self.uso_start, self.waas_medic_start];
-        if svc.iter().any(|v| matches!(v, Val::Unknown | Val::Unset)) {
+        if self.uso_start == Val::Unknown
+            || self.uso_start == Val::Unset
+            || self.waas_medic_start == Val::Unknown
+            || (self.waas_medic_start == Val::Unset && !medic_may_be_absent)
+        {
             unknown = true;
         }
         if svc.contains(&Val::Set(4)) {
@@ -328,15 +381,34 @@ impl RawUpdate {
                 Some(SUBJECT_UPDATE_SERVICE_DISABLED),
             ));
         }
-        match (self.pause_end_day, today) {
-            (Val::Unknown, _) => unknown = true,
-            (Val::Set(end), Some(t)) if end >= t => found.push((
+        // Пауза из «Параметров» и из политик. Действующая пауза не скрывается нечитаемым соседним значением.
+        let pauses = [
+            self.pause_end_day,
+            policy_pause_end(
+                self.policy_pause_feature,
+                self.policy_pause_feature_start,
+                today,
+            ),
+            policy_pause_end(
+                self.policy_pause_quality,
+                self.policy_pause_quality_start,
+                today,
+            ),
+        ];
+        let mut paused = false;
+        for p in pauses {
+            match (p, today) {
+                (Val::Unknown, _) | (Val::Set(_), None) => unknown = true,
+                (Val::Set(end), Some(t)) if end >= t => paused = true,
+                _ => {}
+            }
+        }
+        if paused {
+            found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Low,
                 Some(SUBJECT_UPDATES_PAUSED),
-            )),
-            (Val::Set(_), None) => unknown = true,
-            _ => {}
+            ));
         }
 
         match (self.last_install_day, today) {
@@ -740,6 +812,14 @@ mod win {
             uso_start: read_dword(USOSVC, "Start"),
             waas_medic_start: read_dword(WAASMEDICSVC, "Start"),
             pause_end_day: pause_end(),
+            policy_pause_feature: read_dword(POLICY_WU, "PauseFeatureUpdates"),
+            policy_pause_quality: read_dword(POLICY_WU, "PauseQualityUpdates"),
+            policy_pause_feature_start: read_day(POLICY_WU, "PauseFeatureUpdatesStartTime"),
+            policy_pause_quality_start: read_day(POLICY_WU, "PauseQualityUpdatesStartTime"),
+            do_not_connect_internet: read_dword(
+                POLICY_WU,
+                "DoNotConnectToWindowsUpdateInternetLocations",
+            ),
             last_install_day: last_install_day(),
             reboot_pending: if reboot.contains(&Some(true)) {
                 Some(true)
@@ -779,6 +859,11 @@ mod tests {
             uso_start: Val::Set(3),
             waas_medic_start: Val::Set(3),
             pause_end_day: Val::Unset,
+            policy_pause_feature: Val::Unset,
+            policy_pause_quality: Val::Unset,
+            policy_pause_feature_start: Val::Unset,
+            policy_pause_quality_start: Val::Unset,
+            do_not_connect_internet: Val::Unset,
             service_start: Some(3),
             last_install_day: Some(today() - 5),
             reboot_pending: Some(false),
@@ -1051,6 +1136,107 @@ mod tests {
         assert!(events(&r).is_empty());
         r.pause_end_day = Val::Unknown;
         assert_eq!(subjects(&r), [CHECK_FAILED]);
+    }
+
+    #[test]
+    fn policy_pause_active_expired_and_unknown() {
+        let d = |n: i64| Val::Set(today() + n);
+        // Флаг + дата начала: пауза 35 дней от даты. Проверяем и «качество», и «функции».
+        type Set = fn(&mut RawUpdate, Val<u32>, Val<i64>);
+        let setters: [Set; 2] = [
+            |r, f, s| {
+                r.policy_pause_quality = f;
+                r.policy_pause_quality_start = s;
+            },
+            |r, f, s| {
+                r.policy_pause_feature = f;
+                r.policy_pause_feature_start = s;
+            },
+        ];
+        for set in setters {
+            let mut r = healthy();
+            set(&mut r, Val::Set(1), d(-10));
+            assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED]);
+            set(&mut r, Val::Set(1), d(-POLICY_PAUSE_DAYS)); // последний день паузы
+            assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED]);
+            set(&mut r, Val::Set(1), d(-POLICY_PAUSE_DAYS - 1)); // просрочена: не пауза
+            assert!(events(&r).is_empty());
+            set(&mut r, Val::Unset, d(-1)); // только дата — тоже пауза
+            assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED]);
+            // Флаг без даты, нечитаемый флаг или дата, дата из будущего, странный флаг — «не удалось проверить».
+            for (f, s) in [
+                (Val::Set(1), Val::Unset),
+                (Val::Unknown, Val::Unset),
+                (Val::Set(7), Val::Unset),
+                (Val::Set(1), Val::Unknown),
+                (Val::Set(1), d(30)),
+            ] {
+                set(&mut r, f, s);
+                assert_eq!(subjects(&r), [CHECK_FAILED], "{f:?} {s:?}");
+            }
+            // Флаг 0 без даты — паузы нет.
+            set(&mut r, Val::Set(0), Val::Unset);
+            assert!(events(&r).is_empty());
+        }
+        // Действующая пауза не скрывается нечитаемым соседним значением.
+        let mut r = healthy();
+        r.policy_pause_quality = Val::Set(1);
+        r.policy_pause_quality_start = d(-1);
+        r.policy_pause_feature = Val::Unknown;
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED, CHECK_FAILED]);
+        // Обе паузы (политика и «Параметры») — одно событие.
+        r = healthy();
+        r.pause_end_day = Val::Set(today() + 3);
+        r.policy_pause_quality = Val::Set(1);
+        r.policy_pause_quality_start = d(-1);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_PAUSED]);
+    }
+
+    #[test]
+    fn no_internet_locations_policy_needs_own_server() {
+        let mut r = healthy();
+        r.do_not_connect_internet = Val::Set(1);
+        // Без своего сервера политика не действует (документация) — не находка.
+        assert!(events(&r).is_empty());
+        r.use_wu_server = Val::Set(1);
+        r.wu_server_set = Val::Set(true);
+        assert_eq!(
+            subjects(&r),
+            [SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_INTERNET_BLOCKED]
+        );
+        r.do_not_connect_internet = Val::Set(0);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_REDIRECTED]);
+        // Нечитаемое или странное значение — «не удалось проверить».
+        for v in [Val::Unknown, Val::Set(2)] {
+            let mut r = healthy();
+            r.do_not_connect_internet = v;
+            assert_eq!(subjects(&r), [CHECK_FAILED]);
+        }
+    }
+
+    #[test]
+    fn missing_waas_medic_is_normal_before_1803_only() {
+        let mut r = healthy();
+        r.waas_medic_start = Val::Unset;
+        // Новая сборка: службы нет — неизвестно.
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
+        // До 1803 (17134) службы нет штатно (10240 — 1507, 15063 — 1703); других проблем нет — только «срок поддержки» этих сборок давно вышел.
+        for b in [10240, 15063] {
+            r.build = Some(b);
+            assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED], "{b}");
+        }
+        r.build = Some(17134);
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED, CHECK_FAILED]);
+        // Номер сборки не прочитан — вывода не делаем, проверку не скрываем.
+        r.build = None;
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
+        // Нечитаемая служба — неизвестно и на старой сборке; отключённая UsoSvc ловится как раньше.
+        r.build = Some(10240);
+        r.waas_medic_start = Val::Unknown;
+        assert!(subjects(&r).contains(&CHECK_FAILED.to_owned()));
+        r.waas_medic_start = Val::Unset;
+        r.uso_start = Val::Set(4);
+        assert!(subjects(&r).contains(&SUBJECT_UPDATE_SERVICE_DISABLED.to_owned()));
     }
 
     #[test]
