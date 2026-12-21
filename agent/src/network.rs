@@ -9,7 +9,7 @@
 //!
 //! Признак для риск-движка — «необычное соединение» (`analyze`), две простые и объяснимые проверки; это повод
 //! «обратить внимание», а не заражение:
-//! 1. процесс вне `Program Files`/`Windows` слушает TCP-порт на всех интерфейсах (виден из сети);
+//! 1. процесс вне `Program Files`/`Windows` слушает TCP-порт не на loopback (на всех интерфейсах или на конкретном адресе): виден из сети;
 //! 2. неподписанный процесс держит исходящее соединение на публичный адрес по нестандартному порту.
 //!    Подпись — `signature::inspect`; «не удалось проверить» (`Failed`, в том числе занятый файл и не локальный
 //!    диск) считается не слабее «не подписан»; вердикта нет только при таймауте — компонент помечается неполным.
@@ -82,8 +82,8 @@ pub struct Connection {
     pub proto: Proto,
     pub state: State,
     pub local_port: u16,
-    /// Локальный адрес — «все интерфейсы» (`0.0.0.0` / `::`).
-    pub all_interfaces: bool,
+    /// Локальный адрес не loopback (`0.0.0.0`, `::` или конкретный адрес): сокет доступен из сети.
+    pub reachable: bool,
     pub remote: Option<Remote>,
     pub pid: u32,
     /// `None` — процесса с таким PID нет в списке (завершился между снимками).
@@ -136,7 +136,7 @@ pub fn join(raw: Vec<RawConn>, procs: &[ProcessInfo]) -> Vec<Connection> {
             proto: r.proto,
             state: r.state,
             local_port: r.local_port,
-            all_interfaces: r.local.is_unspecified(),
+            reachable: scope(r.local) != Scope::Loopback,
             remote: r.remote.map(|(ip, port)| Remote {
                 scope: scope(ip),
                 port,
@@ -239,6 +239,19 @@ pub fn untrusted(t: &FileTrust) -> Option<bool> {
     }
 }
 
+/// Не больше событий от модуля сети за проверку (схема отчёта — до 1000 событий на все модули).
+const MAX_UNUSUAL: usize = 100;
+
+fn rank(s: Severity) -> u8 {
+    match s {
+        Severity::Info => 0,
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+    }
+}
+
 /// Находит необычные соединения. `trust(соединение)` — проверка подписи процесса; вызывается не чаще раза на PID и
 /// только для кандидатов (исходящее на публичный адрес по нестандартному порту).
 ///
@@ -262,7 +275,7 @@ pub fn analyze(
     let mut seen = HashSet::new();
     let mut verdicts: HashMap<u32, Option<bool>> = HashMap::new();
     for c in conns.iter().filter(|c| c.pid > 4) {
-        let listener = c.proto == Proto::Tcp && c.state == State::Listen && c.all_interfaces;
+        let listener = c.proto == Proto::Tcp && c.state == State::Listen && c.reachable;
         let outbound = match (c.proto, c.state, c.remote) {
             (Proto::Tcp, State::Active, Some(r))
                 if r.scope == Scope::Public
@@ -287,13 +300,13 @@ pub fn analyze(
             out.unverified = true;
             continue;
         }
-        let (label, detail) = if listener {
+        let label = if listener {
             if path.is_some_and(|p| in_trusted_dir(p, system_drive)) {
                 continue;
             }
-            (Label::ListensAllInterfaces, format!("l{}", c.local_port))
+            Label::ListensAllInterfaces
         } else {
-            let r = outbound.expect("кандидат: слушатель или исходящее");
+            outbound.expect("кандидат: слушатель или исходящее");
             // Подпись скрытого пути не проверить: не подтверждена — то же, что «не подписан».
             let verdict = if path.is_none() {
                 Some(true)
@@ -301,7 +314,7 @@ pub fn analyze(
                 *verdicts.entry(c.pid).or_insert_with(|| trust(c))
             };
             match verdict {
-                Some(true) => (Label::UnsignedUnusualOutbound, format!("o{}", r.port)),
+                Some(true) => Label::UnsignedUnusualOutbound,
                 Some(false) => continue,
                 None => {
                     out.unverified = true;
@@ -309,10 +322,10 @@ pub fn analyze(
                 }
             }
         };
-        let key = format!(
-            "{label:?}|{}|{detail}",
-            path.unwrap_or("<no-path>").to_lowercase()
-        );
+        // Один процесс и один признак — одно событие, сколько бы портов и соединений ни было (иначе программа
+        // раздует отчёт сверх схемы). Процессы с отброшенным путём различаются по PID.
+        let who = path.map_or_else(|| format!("<pid:{}>", c.pid), str::to_lowercase);
+        let key = format!("{label:?}|{who}");
         if seen.insert(key.clone()) {
             out.unusual.push(Unusual {
                 label,
@@ -320,6 +333,13 @@ pub fn analyze(
                 key,
             });
         }
+    }
+    // Верхний предел событий модуля: серьёзные признаки не вытесняются менее серьёзными; при обрезке — «неполно».
+    if out.unusual.len() > MAX_UNUSUAL {
+        out.unusual
+            .sort_by_key(|u| std::cmp::Reverse(rank(u.label.severity())));
+        out.unusual.truncate(MAX_UNUSUAL);
+        out.unverified = true;
     }
     out
 }
@@ -658,7 +678,7 @@ mod tests {
                 port: 4444
             })
         );
-        assert!(!c[0].all_interfaces);
+        assert!(!c[0].reachable);
         assert_eq!(c[0].process.as_ref().unwrap().subject.name(), "app.exe");
     }
 
@@ -668,7 +688,7 @@ mod tests {
             vec![raw(Proto::Udp, State::Other, "0.0.0.0", 5353, None, 999)],
             &procs(),
         );
-        assert!(c[0].process.is_none() && c[0].all_interfaces);
+        assert!(c[0].process.is_none() && c[0].reachable);
     }
 
     #[test]
@@ -692,6 +712,28 @@ mod tests {
             Some(r"%USERPROFILE%\Downloads\app.exe")
         );
         assert!(!a.unverified);
+    }
+
+    /// Слушатель на конкретном сетевом адресе доступен из сети так же, как на `0.0.0.0`; loopback (в том числе
+    /// IPv4-mapped) — нет.
+    #[test]
+    fn listener_on_specific_address_counts_except_loopback() {
+        for (addr, want) in [
+            ("192.168.1.5", true),
+            ("203.0.113.5", true),
+            ("fe80::1", true),
+            ("127.0.0.1", false),
+            ("127.5.5.5", false),
+            ("::1", false),
+            ("::ffff:127.0.0.1", false),
+            ("::ffff:192.168.1.5", true),
+        ] {
+            let a = run(
+                vec![raw(Proto::Tcp, State::Listen, addr, 8000, None, 100)],
+                None,
+            );
+            assert_eq!(labels(&a).len(), usize::from(want), "{addr}");
+        }
     }
 
     #[test]
@@ -846,7 +888,7 @@ mod tests {
             Some(true)
         });
         assert_eq!(calls, 1);
-        assert_eq!(a.unusual.len(), 2); // разные порты — разные признаки
+        assert_eq!(a.unusual.len(), 1); // разные порты одного процесса — одно событие
     }
 
     fn trust(sig: SignatureStatus, hash: HashStatus) -> FileTrust {
@@ -889,10 +931,8 @@ mod tests {
         let mut seen = HashSet::new();
         assert_eq!(fresh(&mut seen, mk()).unusual.len(), 1);
         assert!(fresh(&mut seen, mk()).unusual.is_empty());
-        let other = run(
-            vec![raw(Proto::Tcp, State::Listen, "0.0.0.0", 8001, None, 100)],
-            None,
-        );
+        // Другой признак того же процесса — новое событие; другой порт того же признака — нет.
+        let other = run(vec![out(("203.0.113.9", 4444), 50000, 100)], Some(true));
         assert_eq!(fresh(&mut seen, other).unusual.len(), 1);
         // «Не проверено» не теряется при фильтрации.
         let a = Analysis {
