@@ -20,8 +20,9 @@ function Find-Oscdimg {
         if (Test-Path -LiteralPath $Oscdimg -PathType Leaf) { return (Resolve-Path -LiteralPath $Oscdimg).Path }
         throw "Не найден oscdimg по пути из -Oscdimg: $Oscdimg"
     }
-    foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots') {
-        $kits = (Get-ItemProperty -LiteralPath $k -Name KitsRoot10 -ErrorAction SilentlyContinue).KitsRoot10
+    # Только путь установки ADK; данные о системе и пользователе не читаются.
+    foreach ($k in 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Kits\Installed Roots', 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots') {
+        $kits = [Microsoft.Win32.Registry]::GetValue($k, 'KitsRoot10', $null)
         if ($kits) {
             $p = Join-Path $kits 'Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe'
             if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
