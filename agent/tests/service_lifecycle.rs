@@ -458,7 +458,8 @@ fn install_start_stop_uninstall() {
     for f in &outside {
         assert!(
             icacls(f).contains("BUILTIN\\Users"),
-            "сброс прав дошёл по ссылке до файла вне каталога: {f:?}"
+            "сброс прав дошёл по ссылке до файла вне каталога: {f:?}\n{}",
+            icacls(f)
         );
     }
     let acl = icacls(&owned);
