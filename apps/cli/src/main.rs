@@ -32,13 +32,34 @@ const TOP: usize = 5;
 const MAX_TEXT: usize = 60;
 
 /// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
-const SHOWN: [(Component, &str); 5] = [
+const SHOWN: [(Component, &str); 7] = [
     (Component::Defender, "Защитник Windows (Defender)"),
     (Component::Firewall, "Брандмауэр"),
     (Component::WindowsUpdate, "Обновления Windows"),
     (Component::Autostart, "Автозагрузка"),
     (Component::Program, "Установленные программы"),
+    (Component::Process, "Запущенные процессы"),
+    (Component::Network, "Сетевые соединения"),
 ];
+
+/// Компоненты, по которым сейчас только получен список, а правил анализа нет: «проверено» про них — неправда
+/// (пользователь прочтёт «вредных нет»). Показываются честно.
+const LIST_ONLY: [Component; 2] = [Component::Program, Component::Process];
+
+/// Строка статуса компонента для вывода.
+fn status_text(r: &ScanReport, c: Component) -> &'static str {
+    if r.checked_components().contains(&c) {
+        if LIST_ONLY.contains(&c) {
+            "список получен, анализ пока не выполняется"
+        } else {
+            "проверено"
+        }
+    } else if r.incomplete_components().contains(&c) {
+        "проверено не полностью"
+    } else {
+        "не проверено"
+    }
+}
 
 /// Недоверенный текст (имена, издатели, пути) — как данные: без управляющих и форматирующих символов, с лимитом.
 fn safe(s: &str) -> String {
@@ -246,13 +267,7 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
     }
     let _ = writeln!(o, "\nЧто проверено:");
     for (c, name) in SHOWN {
-        let s = if r.checked_components().contains(&c) {
-            "проверено"
-        } else if r.incomplete_components().contains(&c) {
-            "проверено не полностью"
-        } else {
-            "не проверено"
-        };
+        let s = status_text(r, c);
         let _ = writeln!(o, "  - {name}: {s}");
     }
     let _ = writeln!(
@@ -297,8 +312,8 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
 #[cfg(windows)]
 fn collect(now: &str) -> Result<ReportInput, String> {
     use guardian_agent::{
-        anonymize::Identity, autostart, defender, firewall, programs, security_center,
-        windows_update,
+        anonymize::Identity, autostart, defender, firewall, network, process, programs,
+        security_center, windows_update,
     };
     use security_center::Kind;
     let com =
@@ -342,13 +357,25 @@ fn collect(now: &str) -> Result<ReportInput, String> {
         autostart::diff_events(None, &snap, now, &Identity::from_system(), uuid_v4).map_err(err)?,
     );
 
-    // Список программ нужен для полноты; событий по нему сборка пока не строит.
-    if let Ok(inv) = programs::collect() {
-        checked.push(Component::Program);
-        if !inv.is_complete() {
-            incomplete.push(Component::Program);
-        }
-    }
+    // Программы и процессы: `Err` → check_failed, неполный перечень → «неполно» (общая логика — agent::part).
+    let (e, c, i) = (&mut events, &mut checked, &mut incomplete);
+    programs::report_part(programs::collect(), now, uuid_v4)
+        .map_err(err)?
+        .merge_into(e, c, i);
+    // Соединения привязываются к процессам по PID; пути процессов не видны (LocalService) → «неполно», не «чисто».
+    let ident = Identity::from_system();
+    let procs = process::collect(&ident);
+    let net = match &procs {
+        Ok(list) => network::scan(list, &mut std::collections::HashSet::new()),
+        Err(_) => Err(std::io::Error::other("нет списка процессов")),
+    };
+    let hidden = procs.as_ref().is_ok_and(|l| process::is_incomplete(l));
+    network::report_part(net, hidden, now, &ident, uuid_v4)
+        .map_err(err)?
+        .merge_into(e, c, i);
+    process::report_part(procs, now, uuid_v4)
+        .map_err(err)?
+        .merge_into(e, c, i);
     Ok(ReportInput {
         report_id: uuid_v4(),
         generated_at: now.to_owned(),
@@ -542,6 +569,22 @@ mod tests {
 
     fn all() -> Vec<Component> {
         SHOWN.iter().map(|(c, _)| *c).collect()
+    }
+
+    #[test]
+    fn list_only_components_are_never_shown_as_checked() {
+        let r = build(vec![], all());
+        for c in LIST_ONLY {
+            let t = status_text(&r, c);
+            assert!(t.contains("анализ пока не выполняется"), "{c:?}: {t}");
+            assert_ne!(t, "проверено");
+        }
+        assert_eq!(status_text(&r, Component::Defender), "проверено");
+        let out = render(&r, &Engine::builtin(), "x.json");
+        assert!(!out.contains("Запущенные процессы: проверено\n"));
+        assert!(out.contains("Установленные программы: список получен"));
+        let r = build(vec![], vec![Component::Defender]);
+        assert_eq!(status_text(&r, Component::Process), "не проверено");
     }
 
     #[test]

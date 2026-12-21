@@ -17,7 +17,7 @@
     "Component": {
       "description": "Встроенный компонент защиты Windows, к которому относится событие.",
       "type": "string",
-      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "network"]
+      "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "process", "network"]
     },
     "Severity": {
       "type": "string",

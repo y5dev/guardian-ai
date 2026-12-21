@@ -6,7 +6,8 @@
 // data-inventory: DI-016 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{normalize_path, redact, Identity};
-use guardian_shared_types::Subject;
+use crate::part::{self, ReportPart};
+use guardian_shared_types::{Component, Subject};
 
 /// Метка вместо имени, не прошедшего проверку схемы (управляющие/невидимые символы и т. п.).
 const BAD_NAME: &str = "<invalid>";
@@ -70,6 +71,37 @@ pub fn normalize(raw: RawProcess, id: &Identity) -> ProcessInfo {
         parent_pid: raw.parent_pid,
         subject,
         path_dropped,
+    }
+}
+
+/// Путь образа не получен (нет прав на открытие процесса) — не то же самое, что путь отброшен (`path_dropped`).
+/// PID 0 и 4 (Idle, System) и их прямые потомки (smss, Registry и т. п.) пути не отдают никогда; исключаем по
+/// PID/родителю, а не по именам (имена недоверенные).
+fn path_unreadable(p: &ProcessInfo) -> bool {
+    p.subject.path().is_none() && !p.path_dropped && p.pid > 4 && p.parent_pid != 4
+}
+
+/// Список неполный, если он пуст (кроме PID 0 и 4 — настоящий снимок так не выглядит) или путь не прочитан хотя бы
+/// у одного процесса. Под ограниченной службой (LocalService) чужие сеансы недоступны — это «неполно», а не «чисто».
+// ponytail: число процессов без пути в отчёт не кладём — для этого нужно поле в схеме; флаг неполноты достаточен.
+pub fn is_incomplete(list: &[ProcessInfo]) -> bool {
+    !list.iter().any(|p| p.pid > 4) || list.iter().any(path_unreadable)
+}
+
+/// Результат сбора → вклад в отчёт. `Err` (нет снимка) — `check_failed` и компонент не «проверен». Событий по
+/// самим процессам нет: в схеме нет такого вида события.
+pub fn report_part<E>(
+    result: Result<Vec<ProcessInfo>, E>,
+    now: &str,
+    new_id: impl FnOnce() -> String,
+) -> Result<ReportPart, guardian_shared_types::Error> {
+    match result {
+        Err(_) => part::failed(Component::Process, now, new_id()),
+        Ok(list) => Ok(ReportPart {
+            checked: Some(Component::Process),
+            incomplete: is_incomplete(&list).then_some(Component::Process),
+            ..ReportPart::default()
+        }),
     }
 }
 

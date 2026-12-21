@@ -125,6 +125,8 @@ pub enum Component {
     Autostart,
     #[serde(rename = "program")]
     Program,
+    #[serde(rename = "process")]
+    Process,
     #[serde(rename = "network")]
     Network,
 }
