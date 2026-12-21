@@ -183,3 +183,19 @@ fn inactive_profile_gives_exactly_one_rule_public_is_never_low() {
         }
     }
 }
+
+#[test]
+fn public_allowing_inbound_active_or_unknown_is_fw002_only() {
+    let rows = [
+        row("Domain", 1, 4),
+        row("Private", 1, 4),
+        row("Public", 1, 2),
+    ];
+    for active in [Some(&[Profile::Public][..]), None] {
+        assert_eq!(
+            ids(&classify_with_active(&rows, active)),
+            ["FW-002"],
+            "{active:?}"
+        );
+    }
+}
