@@ -40,6 +40,10 @@ pub const SUBJECT_FW_PROFILE_INACTIVE: &str = "fw_profile_inactive";
 /// Публичный профиль брандмауэра выключен и сейчас неактивен. Не смягчается до low: публичный профиль включается сам
 /// (кафе, гостиница, аэропорт), без участия пользователя.
 pub const SUBJECT_FW_PUBLIC_INACTIVE: &str = "fw_public_inactive";
+/// Как `third_party_av_active`, но движок антивируса не подтверждён как защищённый процесс (PPL antimalware, T-0086).
+pub const SUBJECT_THIRD_PARTY_AV_UNVERIFIED: &str = "third_party_av_unverified";
+/// Как `third_party_firewall_active`, но движок брандмауэра не подтверждён как защищённый процесс (T-0086).
+pub const SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED: &str = "third_party_firewall_unverified";
 
 #[cfg(test)]
 mod tests {

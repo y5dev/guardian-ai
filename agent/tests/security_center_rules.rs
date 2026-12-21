@@ -1,11 +1,11 @@
 //! Фикстуры Центра безопасности + Defender/брандмауэр → встроенные правила. Подделка регистрации (нет процесса,
-//! противоречивый productState, чужой путь при знакомом имени) оценивается как выключенная защита.
+//! противоречивый productState, чужой путь при знакомом имени, нет службы) оценивается как выключенная защита.
+use guardian_agent::anonymize::normalize_path;
 use guardian_agent::anonymize::Identity;
 use guardian_agent::defender::{self, RawDefender};
 use guardian_agent::firewall::{self, RawProfile};
-use guardian_agent::process::{normalize, RawProcess};
 use guardian_agent::security_center::{
-    classify, Host, Kind, RawProduct, SecurityCenter, ThirdParty,
+    classify, Host, Kind, RawProduct, SecurityCenter, Service, ThirdParty,
 };
 use guardian_rules_engine::Engine;
 use guardian_shared_types::SecurityEvent;
@@ -31,20 +31,28 @@ fn ids_counter() -> impl FnMut() -> String {
     }
 }
 
-fn wsc(kind: Kind, name: &str, exe: &str, state: u32, running: &[&str]) -> SecurityCenter {
+/// Уровень защиты процесса службы прочитан и равен antimalware-light.
+const PPL: Option<u32> = Some(3);
+
+fn wsc(kind: Kind, name: &str, exe: &str, state: u32, services: &[&str]) -> SecurityCenter {
+    wsc_probed(kind, name, exe, state, services, PPL)
+}
+
+/// `services` — работающие службы; `level` — прочитанный уровень защиты процесса службы.
+fn wsc_probed(
+    kind: Kind,
+    name: &str,
+    exe: &str,
+    state: u32,
+    services: &[&str],
+    level: Option<u32>,
+) -> SecurityCenter {
     let id = Identity::default();
-    let procs: Vec<_> = running
+    let services: Vec<_> = services
         .iter()
-        .map(|p| {
-            normalize(
-                RawProcess {
-                    pid: 100,
-                    parent_pid: 4,
-                    name: p.rsplit('\\').next().unwrap().into(),
-                    image_path: Some((*p).into()),
-                },
-                &id,
-            )
+        .map(|p| Service {
+            pid: 100,
+            path: normalize_path(p, &id).unwrap(),
         })
         .collect();
     let row = RawProduct {
@@ -53,7 +61,13 @@ fn wsc(kind: Kind, name: &str, exe: &str, state: u32, running: &[&str]) -> Secur
         reporting_exe: None,
         state: Some(state),
     };
-    classify(&[(kind, row)], &procs, &id, &mut |_| None)
+    classify(
+        &[(kind, row)],
+        &services,
+        &id,
+        &mut |_| None,
+        &mut |_, _| level,
+    )
 }
 
 fn passive_defender(av: ThirdParty) -> Vec<String> {
@@ -174,4 +188,38 @@ fn confirmed_third_party_firewall_replaces_fw001_fw002() {
     ] {
         assert_eq!(public_off(tp), ["FW-001", "FW-002"], "{tp:?}");
     }
+}
+
+/// Без защищённого процесса — «подтверждён частично»: пометка low (DEF-007 / FW-006), а не DEF-006 / FW-003 (info)
+/// и не тревога DEF-001 / FW-001. Неизвестный уровень защиты — тоже не PPL.
+#[test]
+fn partial_confirmation_is_a_low_mark_not_full_protection() {
+    for level in [Some(0xFFFF_FFFE), None] {
+        let av = wsc_probed(Kind::Antivirus, "Acme", EXE, ON, &[EXE], level);
+        assert_eq!(av.third_party(Kind::Antivirus), ThirdParty::Partial);
+        for host in [Host::Client, Host::Server] {
+            assert_eq!(passive_on(ThirdParty::Partial, host), ["DEF-007"]);
+            assert_eq!(absent_on(ThirdParty::Partial, host), ["DEF-007"]);
+        }
+        let fw = wsc_probed(Kind::Firewall, "Acme FW", EXE, ON, &[EXE], level);
+        assert_eq!(public_off(fw.third_party(Kind::Firewall)), ["FW-006"]);
+    }
+}
+
+/// Подделка, указывающая на обычную программу, или остаточная запись WSC с запущенным пользователем интерфейсом:
+/// процесс есть, но службы с этим путём нет — «не подтверждён» и тревога, как при выключенной защите.
+#[test]
+fn not_a_service_is_not_an_engine() {
+    let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    let s = wsc(Kind::Antivirus, "Acme", chrome, ON, &[]);
+    assert_eq!(s.third_party(Kind::Antivirus), ThirdParty::Unconfirmed);
+    assert_eq!(
+        passive_defender(s.third_party(Kind::Antivirus)),
+        ["DEF-001"]
+    );
+    let s = wsc(Kind::Firewall, "Acme FW", EXE, ON, &[]);
+    assert_eq!(
+        public_off(s.third_party(Kind::Firewall)),
+        ["FW-001", "FW-002"]
+    );
 }

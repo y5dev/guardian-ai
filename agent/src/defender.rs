@@ -9,6 +9,7 @@ use crate::security_center::{Host, ThirdParty};
 use guardian_shared_types::{
     Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_DEFENDER_ABSENT,
     SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+    SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
 };
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
@@ -114,6 +115,12 @@ impl DefenderStatus {
                 EventKind::ProtectionStateChanged,
                 Severity::Info,
                 Some(SUBJECT_THIRD_PARTY_AV_ACTIVE),
+            )),
+            // Подтверждён всем, кроме защищённого процесса: пометка low — не тревога и не полная защита.
+            Mode::Absent | Mode::Passive if av == ThirdParty::Partial => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Low,
+                Some(SUBJECT_THIRD_PARTY_AV_UNVERIFIED),
             )),
             // Отсутствующий Defender не мягче пассивного: оба — не норма, пока сторонний антивирус не подтверждён.
             Mode::Absent => found.push((
@@ -451,6 +458,15 @@ mod tests {
                 assert_eq!(
                     ev(r.clone(), ThirdParty::Confirmed, host),
                     ok,
+                    "{subject} {host:?}"
+                );
+                // Подтверждён без защищённого процесса — пометка low, а не info и не high.
+                assert_eq!(
+                    ev(r.clone(), ThirdParty::Partial, host),
+                    vec![(
+                        Severity::Low,
+                        Some(SUBJECT_THIRD_PARTY_AV_UNVERIFIED.to_owned())
+                    )],
                     "{subject} {host:?}"
                 );
                 // Не подтверждён или не зарегистрирован — как выключенная защита на любой Windows.
