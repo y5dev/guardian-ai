@@ -15,8 +15,8 @@
     <Property Id="GUARDIANSERVICEKEY">
       <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GuardianAI" Name="ImagePath" Type="raw" Bitness="always64" />
     </Property>
-    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR REMOVE OR NOT GUARDIANSERVICEKEY"
-            Message="Служба GuardianAI уже существует и не принадлежит этому установщику. Удалите её (uninstall-service.ps1 -PurgeLogs) и повторите установку." />
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR NOT GUARDIANSERVICEKEY"
+            Message="Служба GuardianAI уже установлена. Если Guardian AI есть в списке приложений, удалите его там. Если службу ставили скриптом, запустите uninstall-service.ps1 -PurgeLogs. Журнал и отчёты при этом удаляются, нужные скопируйте заранее." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -47,7 +47,7 @@
     <!-- Id каталогов строчные: заглавные — публичные свойства MSI, их можно задать в командной строке, и скрипты ушли бы
          от SYSTEM из чужого каталога. Скриптам -KeepFiles: файлы убирает и при откате возвращает сам MSI. -->
     <?define Run='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File'?>
-    <?define Inst='"[scriptsdir]install-service.ps1" -Exe "[installfolder]guardian-agent.exe" -Start'?>
+    <?define Inst='"[scriptsdir]install-service.ps1" -Exe "[installfolder]guardian-agent.exe" -Start -KeepFiles'?>
     <?define Uninst='"[scriptsdir]uninstall-service.ps1" -KeepFiles'?>
     <CustomAction Id="InstallService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Inst)" />
     <CustomAction Id="UpgradeService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Inst) -KeepData" />

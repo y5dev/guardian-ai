@@ -1,13 +1,15 @@
 ﻿#Requires -RunAsAdministrator
 # Устанавливает службу GuardianAI. Требует прав администратора. Использование:
-#   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start] [-KeepData]
+#   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start] [-KeepData] [-KeepFiles]
 # -KeepData — обновление: данные прошлой версии (%ProgramData%\GuardianAI) остаются и принимаются, если создал
 # администратор и они не ссылки; без флага существующий каталог — отказ. Любая ошибка после создания службы откатывает
 # установку (uninstall-service.ps1): половинчатой установки не остаётся.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [switch]$Start,
-    [switch]$KeepData
+    [switch]$KeepData,
+    # Файлы в каталоге установки ведёт MSI (кладёт, убирает и возвращает при откате): при сбое откат их не удаляет.
+    [switch]$KeepFiles
 )
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
@@ -143,7 +145,7 @@ if ($Start) { Start-Service -Name $name }
     # создали мы (при обновлении там история прошлой версии, её не трогаем).
     $err = $_
     $ErrorActionPreference = 'Continue'
-    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:$createdData 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
+    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:$createdData -KeepFiles:$KeepFiles 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
     throw $err
 }
 Write-Host "Служба $name установлена."

@@ -168,35 +168,28 @@ impl FirewallStatus {
                     found.push((Some(label), sev));
                 }
                 for s in states {
-                    // Только подтверждённая неактивность смягчает; `None` оценивается как активный профиль.
-                    let inactive = s.active == Some(false);
-                    // Признак активности — в метке: неактивный профиль несёт `SUBJECT_FW_PROFILE_INACTIVE`,
-                    // активный или неопределённый — своё имя (строгое правило).
-                    let label = if inactive {
-                        SUBJECT_FW_PROFILE_INACTIVE
+                    let off = s.enabled == Some(false);
+                    let weak = if off {
+                        !covered
                     } else {
-                        s.profile.label()
+                        s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow)
                     };
-                    if s.enabled == Some(false) && !covered {
-                        // Выключенный публичный профиль не опускается ниже medium даже без подключения: он
-                        // включается сам при входе в чужую сеть.
-                        let (label, sev) = match (inactive, s.profile) {
-                            (true, Profile::Public) => {
-                                (SUBJECT_FW_PUBLIC_INACTIVE, Severity::Medium)
-                            }
-                            (true, _) => (label, Severity::Low),
-                            (false, Profile::Public) => (label, Severity::High),
-                            (false, _) => (label, Severity::Medium),
-                        };
-                        found.push((Some(label), sev));
-                    } else if s.enabled == Some(true) && s.default_inbound == Some(Inbound::Allow) {
-                        let sev = if inactive {
-                            Severity::Low
-                        } else {
-                            Severity::Medium
-                        };
-                        found.push((Some(label), sev));
+                    if !weak {
+                        continue;
                     }
+                    // Только подтверждённая неактивность меняет метку и смягчает; `None` оценивается как активный
+                    // профиль (своё имя, строгое правило). Публичный профиль, выключенный или разрешающий входящие,
+                    // не опускается ниже medium и без подключения: он включается сам при входе в чужую сеть.
+                    found.push(match (s.active == Some(false), s.profile) {
+                        (true, Profile::Public) => {
+                            (Some(SUBJECT_FW_PUBLIC_INACTIVE), Severity::Medium)
+                        }
+                        (true, _) => (Some(SUBJECT_FW_PROFILE_INACTIVE), Severity::Low),
+                        (false, Profile::Public) if off => {
+                            (Some(s.profile.label()), Severity::High)
+                        }
+                        (false, _) => (Some(s.profile.label()), Severity::Medium),
+                    });
                 }
             }
         }
@@ -400,7 +393,7 @@ mod tests {
                 Some(SUBJECT_FW_PUBLIC_INACTIVE.to_owned()),
             )
         };
-        // Public активен — High; активен только Private — Public неактивен, Low.
+        // Public активен — High.
         assert_eq!(
             active(&r, Some(&[Profile::Public])),
             [(Severity::High, Some("Public".into()))]
@@ -411,10 +404,14 @@ mod tests {
         let mut dm = healthy();
         dm[0] = row("Domain", 0, 4);
         assert_eq!(active(&dm, Some(&[Profile::Public])), [inactive()]);
-        // Public «разрешает входящие» при неактивности — low.
+        // Public «разрешает входящие» при неактивности — тоже medium, не мягче, чем при активности.
         let mut pa = healthy();
         pa[2] = row("Public", 1, 2);
-        assert_eq!(active(&pa, Some(&[Profile::Private])), [inactive()]);
+        assert_eq!(active(&pa, Some(&[Profile::Private])), [public_inactive()]);
+        assert_eq!(
+            active(&pa, Some(&[Profile::Public])),
+            [(Severity::Medium, Some("Public".into()))]
+        );
         // Доменный профиль: активный — Medium, неактивный — Low; политика «разрешать» тоже смягчается только так.
         let mut d = healthy();
         d[0] = row("Domain", 1, 2);
