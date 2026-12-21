@@ -83,6 +83,10 @@ function New-DataSecurity {
         $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($who)), 'FullControl', $flags, 'None', 'Allow')))
     }
     $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcSid, 'Modify', $flags, 'None', 'Allow')))
+    # OWNER RIGHTS (S-1-3-4): владелец файла получает только чтение прав, а не неявные WRITE_DAC/READ_CONTROL. Иначе файл,
+    # созданный обычным пользователем при ослабленных правах, остался бы его собственностью, и он вернул бы себе доступ.
+    # Службе хватает права Modify для её service SID (ключ restricted-токена); неявные права владельца ей не нужны.
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-3-4')), 'ReadPermissions', $flags, 'InheritOnly', 'Allow')))
     $sec
 }
 # Источник событий GuardianAI в журнале Application (служба пишет в него запасные записи, см. agent/src/log.rs).
@@ -96,14 +100,21 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     foreach ($d in $logDir, $reportDir) {
         if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, (New-DataSecurity)) | Out-Null }
     }
-    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на три каталога, а внутри logs и
-    # reports сбрасываем явные права и отключённое наследование у файлов и подкаталогов (icacls /reset /T /L — ссылки не
-    # разыменовываются, правится сама ссылка).
+    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на три каталога (logs и reports не
+    # ссылки — это проверил Assert-Trusted выше). Внутри logs и reports права сбрасываем только у обычных файлов с нашими
+    # именами на верхнем уровне: не каталог, не reparse point, ровно одна жёсткая ссылка. Без рекурсии (/T заходит в
+    # junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой пользователь.
     foreach ($d in $dataDir, $logDir, $reportDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl((New-DataSecurity)) }
+    $ours = @{ $logDir = '^agent\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$' }
     foreach ($d in $logDir, $reportDir) {
-        if (Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
-            & icacls.exe (Join-Path $d '*') /reset /T /L /C | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $d" }
+        foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
+            $links = if ($f.PSIsContainer) { 0 } else { @(& fsutil.exe hardlink list $f.FullName | Where-Object { $_ }).Count }
+            if ($f.Name -match $ours[$d] -and -not $f.PSIsContainer -and -not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $links -eq 1) {
+                & icacls.exe $f.FullName /reset /L | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $($f.FullName)" }
+            } else {
+                Write-Warning "Права не сброшены (не наш обычный файл с одной ссылкой): $($f.FullName)"
+            }
         }
     }
 } else {

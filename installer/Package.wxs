@@ -5,7 +5,18 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Guardian AI" Manufacturer="Guardian AI" Version="$(Version)"
            UpgradeCode="6f1d3a52-8c4e-4b7a-9d21-5e0c7a3b94f8" Scope="perMachine" Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="Уже установлена более новая версия Guardian AI." />
+    <!-- afterInstallInitialize: старая версия удаляется внутри транзакции новой, и при срыве обновления откатывается вместе
+         с ней (её rollback-действия, в том числе RestoreService, выполняются). По умолчанию (afterInstallValidate) удаление
+         было бы отдельной завершённой операцией. Порядок: удаление старой службы → файлы → установка новой; откат обратный:
+         сначала новая служба снимается, затем старая версия возвращает свою. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="Уже установлена более новая версия Guardian AI." />
+    <!-- Служба GuardianAI уже есть, а MSI её не ставил (ручной install-service.ps1 или остаток): чистую установку не
+         начинаем, иначе откат снёс бы чужую службу. Обновление, ремонт и удаление условием не затронуты. -->
+    <Property Id="GUARDIANSERVICEKEY">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GuardianAI" Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR REMOVE OR NOT GUARDIANSERVICEKEY"
+            Message="Служба GuardianAI уже существует и не принадлежит этому установщику. Удалите её (uninstall-service.ps1 -PurgeLogs) и повторите установку." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
