@@ -1,16 +1,18 @@
 //! Перепроверка брандмауэра при смене сети (T-0026). Профиль брандмауэра, действующий для сети, меняется вместе с
 //! сетью (домашняя → публичная Wi-Fi), поэтому оценка «профиль неактивен / выключен» старее смены сети устаревает.
-//! Источник событий — Network List Manager (`INetworkEvents`: сеть добавлена, удалена, изменилась связность или
-//! свойства), только чтение: службе нужны сами факты смены, её содержимое (имена сетей, адаптеры) не читается.
 //!
-//! Реакция вынесена в [`run_loop`] — чистая функция над каналом: тест проверяет её без реальной сети (серия событий
-//! сворачивается в одну перепроверку; смена после паузы — новая; сторож без событий всё равно перепроверяет раз в
-//! `max_age`). Живую подписку (`start`) можно проверить только на настоящей смене сети — это лаборатория (#95).
-//! Сбор — существующий `firewall::collect(&ComSecurity)`, без дублирования.
+//! Источник смены — Network List Manager (NLM), только чтение: раз в несколько секунд читается «отпечаток» подключённых
+//! сетей (идентификатор, категория публичная/частная/доменная, связность). Имена сетей и адреса не читаются и дальше
+//! отпечатка (и его сравнения в памяти) не идут. Отпечаток изменился — это «событие смены сети».
 //!
-//! Риск, который проверяет лаборатория: `com::init` пускает входящие COM-вызовы только от SYSTEM, а события NLM
-//! приходят от службы `netprofm` (LocalService). Если COM их отклонит, события не дойдут — для этого и есть
-//! перепроверка раз в `max_age`: оценка не устаревает дольше этого срока в любом случае.
+//! Почему не push-подписка `INetworkEvents`: `com::init` пускает входящие COM-вызовы только от SYSTEM, а события
+//! доставляет `netprofm` (LocalService) — на `Advise` NLM отвечает `E_ACCESSDENIED` (проверено в CI). Разрешить
+//! входящие вызовы от `netprofm` значит ослабить безопасность COM всего процесса — это решение владельца и ревью
+//! безопасности, не часть этой задачи. Опрос идёт исходящими вызовами под нашими параметрами COM и ничего не ослабляет.
+//!
+//! Реакция вынесена в чистые функции [`poll_loop`] и [`run_loop`]: тесты проверяют их без реальной сети (изменение
+//! отпечатка → событие; серия событий сворачивается в одну перепроверку; без событий перепроверка идёт раз в
+//! `max_age`). Живую смену сети проверит лаборатория (#95). Сбор — существующий `firewall::collect(&ComSecurity)`.
 // data-inventory: DI-020 (docs/DATA_INVENTORY.md)
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -52,6 +54,25 @@ pub fn run_loop<T>(
     }
 }
 
+/// Опрашивает источник отпечатка каждые `interval`; при изменении шлёт событие в `tx`. `read` вернул `None` (не
+/// удалось прочитать) — тик пропускается, прежний отпечаток сохраняется. Первый отпечаток — база, не событие.
+/// Завершается, когда `stop` закрыт или получил сообщение, либо закрыт `tx`.
+pub fn poll_loop<T: PartialEq>(
+    stop: &Receiver<()>,
+    interval: Duration,
+    mut read: impl FnMut() -> Option<T>,
+    tx: &std::sync::mpsc::Sender<()>,
+) {
+    let mut prev = read();
+    while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
+        let Some(cur) = read() else { continue };
+        if prev.as_ref().is_some_and(|p| *p != cur) && tx.send(()).is_err() {
+            return;
+        }
+        prev = Some(cur);
+    }
+}
+
 #[cfg(windows)]
 pub use win::{start, Watcher};
 
@@ -62,99 +83,94 @@ mod win {
     use crate::firewall::{self, FirewallStatus};
     use std::sync::mpsc::{self, Sender};
     use std::thread::{self, JoinHandle};
-    use windows::core::{implement, Interface, GUID};
     use windows::Win32::Networking::NetworkListManager::{
-        INetworkEvents, INetworkEvents_Impl, INetworkListManager, NetworkListManager,
-        NLM_CONNECTIVITY, NLM_NETWORK_PROPERTY_CHANGE,
+        INetwork, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
     };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, IConnectionPoint, IConnectionPointContainer, CLSCTX_ALL,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
-    /// Приёмник событий NLM: содержимое события отбрасывается, наружу уходит только факт смены.
-    #[implement(INetworkEvents)]
-    struct Sink(Sender<()>);
+    /// Отпечаток подключённых сетей: (идентификатор, категория, связность), отсортирован. Без имён и адресов.
+    type Fingerprint = Vec<(u128, i32, i32)>;
 
-    impl Sink {
-        fn changed(&self) -> windows::core::Result<()> {
-            let _ = self.0.send(());
-            Ok(())
+    fn fingerprint(nlm: &INetworkListManager) -> windows::core::Result<Fingerprint> {
+        // SAFETY: обычные исходящие вызовы COM к живому объекту NLM; буфер Next — массив из одного Option<INetwork>.
+        let list = unsafe { nlm.GetNetworks(NLM_ENUM_NETWORK_CONNECTED)? };
+        let mut out = Vec::new();
+        loop {
+            let mut one: [Option<INetwork>; 1] = [None];
+            let mut got = 0u32;
+            // S_FALSE (меньше запрошенного) — не ошибка: смотрим на `got`.
+            unsafe { list.Next(&mut one, Some(&mut got))? };
+            let (1, Some(n)) = (got, one[0].take()) else {
+                break;
+            };
+            let id = unsafe { n.GetNetworkId()? };
+            let cat = unsafe { n.GetCategory()? };
+            let con = unsafe { n.GetConnectivity()? };
+            out.push((id.to_u128(), cat.0, con.0));
+            if out.len() >= 256 {
+                break; // защита от бесконечного перечисления
+            }
         }
+        out.sort_unstable();
+        Ok(out)
     }
 
-    #[allow(non_snake_case)]
-    impl INetworkEvents_Impl for Sink_Impl {
-        fn NetworkAdded(&self, _: &GUID) -> windows::core::Result<()> {
-            self.changed()
-        }
-        fn NetworkDeleted(&self, _: &GUID) -> windows::core::Result<()> {
-            self.changed()
-        }
-        fn NetworkConnectivityChanged(
-            &self,
-            _: &GUID,
-            _: NLM_CONNECTIVITY,
-        ) -> windows::core::Result<()> {
-            self.changed()
-        }
-        fn NetworkPropertyChanged(
-            &self,
-            _: &GUID,
-            _: NLM_NETWORK_PROPERTY_CHANGE,
-        ) -> windows::core::Result<()> {
-            self.changed()
-        }
-    }
-
-    /// Подписка и поток перепроверки. Drop отписывается и ждёт завершения потока.
+    /// Опрос NLM и поток перепроверки. Drop останавливает оба потока и ждёт их.
     pub struct Watcher {
-        point: IConnectionPoint,
-        cookie: u32,
-        thread: Option<JoinHandle<()>>,
+        stop: Option<Sender<()>>,
+        threads: Vec<JoinHandle<()>>,
     }
 
     impl Drop for Watcher {
         fn drop(&mut self) {
-            // SAFETY: cookie получен от Advise этой же точки подключения и ещё не отозван.
-            let _ = unsafe { self.point.Unadvise(self.cookie) };
-            // Приёмник освобождён NLM после Unadvise → отправитель закрыт → цикл завершится.
-            if let Some(t) = self.thread.take() {
+            drop(self.stop.take()); // опрос завершится → закроется канал событий → завершится перепроверка
+            for t in self.threads.drain(..) {
                 let _ = t.join();
             }
         }
     }
 
-    /// Подписывается на события NLM и при каждой смене сети (а также раз в `max_age`) вызывает
-    /// `firewall::collect(com)`, передавая результат в `publish`. Ошибка — HRESULT подписки. `&ComSecurity`
+    /// Запускает опрос NLM каждые `interval`; при смене сети (а также раз в `max_age`) вызывает
+    /// `firewall::collect(com)`, передавая результат в `publish`. Ошибка — HRESULT создания NLM. `&ComSecurity`
     /// гарантирует, что безопасность COM процесса уже задана (`com::init`), до первого COM-вызова отсюда.
     pub fn start(
         com: &'static ComSecurity,
+        interval: Duration,
         debounce: Duration,
         max_age: Duration,
         publish: impl FnMut(FirewallStatus) + Send + 'static,
     ) -> Result<Watcher, i32> {
         let (tx, rx) = mpsc::channel::<()>();
-        let sink: INetworkEvents = Sink(tx).into();
-        let sub = (|| -> windows::core::Result<(IConnectionPoint, u32)> {
-            // SAFETY: обычная активация COM-класса в процессе, где COM уже инициализирован (MTA, `com::init`).
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), i32>>();
+        // NLM создаётся в потоке опроса (COM-объект не передаётся между потоками); результат создания — сюда.
+        let poller = thread::spawn(move || {
+            // SAFETY: активация COM-класса в процессе, где COM уже инициализирован (MTA, `com::init`).
             let nlm: INetworkListManager =
-                unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)? };
-            let container: IConnectionPointContainer = nlm.cast()?;
-            // SAFETY: IID — константа типа; sink — живой COM-объект.
-            let point = unsafe { container.FindConnectionPoint(&INetworkEvents::IID)? };
-            let cookie = unsafe { point.Advise(&sink)? };
-            Ok((point, cookie))
-        })()
-        .map_err(|e| e.code().0)?;
-        // Отправитель остался только внутри приёмника (его держит NLM); у нас копии нет.
-        drop(sink);
-        let thread = thread::spawn(move || {
+                match unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) } {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.code().0));
+                        return;
+                    }
+                };
+            let _ = ready_tx.send(Ok(()));
+            poll_loop(&stop_rx, interval, || fingerprint(&nlm).ok(), &tx);
+        });
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(hr)) => {
+                let _ = poller.join();
+                return Err(hr);
+            }
+            Err(_) => return Err(-1),
+        }
+        let worker = thread::spawn(move || {
             run_loop(&rx, debounce, max_age, || firewall::collect(com), publish)
         });
         Ok(Watcher {
-            point: sub.0,
-            cookie: sub.1,
-            thread: Some(thread),
+            stop: Some(stop_tx),
+            threads: vec![poller, worker],
         })
     }
 
@@ -162,17 +178,23 @@ mod win {
     mod tests {
         use super::*;
 
-        /// Подписка создаётся и отзывается без событий (смену сети в CI не вызвать; живая смена — лаборатория #95).
+        /// Опрос стартует, отпечаток читается, остановка не виснет (смену сети в CI не вызвать — лаборатория #95).
         #[test]
-        fn subscribe_and_unsubscribe() {
+        fn nlm_poll_starts_reads_and_stops() {
             let com = crate::com::init().expect("COM");
+            let nlm: INetworkListManager =
+                unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }.expect("NLM");
+            let fp = fingerprint(&nlm).expect("отпечаток сетей");
+            assert!(fp.len() < 256);
             let w = start(
                 com,
+                Duration::from_millis(20),
                 Duration::from_millis(10),
                 Duration::from_secs(3600),
                 |_| {},
             )
-            .expect("подписка на NLM");
+            .expect("запуск опроса NLM");
+            std::thread::sleep(Duration::from_millis(100));
             drop(w);
         }
     }
@@ -259,5 +281,27 @@ mod tests {
         let (tx, rx) = mpsc::channel::<()>();
         drop(tx);
         run_loop(&rx, D, FOREVER, || panic!("перепроверка не нужна"), |()| ());
+    }
+
+    #[test]
+    fn changed_fingerprint_is_an_event_first_read_is_baseline() {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel();
+        let mut reads = vec![Some(1), Some(1), None, Some(2), Some(2), Some(3)].into_iter();
+        let h = thread::spawn(move || {
+            poll_loop(
+                &stop_rx,
+                Duration::from_millis(5),
+                || reads.next().unwrap_or(Some(3)),
+                &tx,
+            )
+        });
+        // Изменения 1→2 и 2→3 — два события; пропущенное чтение (None) и повтор значения событий не дают.
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        thread::sleep(Duration::from_millis(40));
+        drop(stop_tx);
+        h.join().unwrap();
+        assert!(rx.try_recv().is_err());
     }
 }
