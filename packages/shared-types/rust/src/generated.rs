@@ -853,6 +853,10 @@ pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
     ServiceStatus,
+    #[serde(rename = "latest_report")]
+    LatestReport,
+    #[serde(rename = "rescan")]
+    Rescan,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -870,6 +874,13 @@ pub enum IpcError {
 pub enum ServiceState {
     #[serde(rename = "running")]
     Running,
+}
+
+/// Ответ на latest_report и rescan. no_report — службе нечего показать: отчёт ещё не строился (или проверка не запущена). Это не «всё в порядке». Сам отчёт по IPC пока не передаётся (сообщение ≤ 4 КБ, сборка отчёта в службе — T-0022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportState {
+    #[serde(rename = "no_report")]
+    NoReport,
 }
 
 /// Первое сообщение службы в соединении: одноразовый токен и идентификатор текущего снимка состояния.
@@ -1025,7 +1036,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state) либо код отказа (error).
+/// Ответ службы: результат команды (service_state или report_state) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -1033,6 +1044,8 @@ pub struct IpcResponse {
     snapshot_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_state: Option<ServiceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_state: Option<ReportState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<IpcError>,
 }
@@ -1045,6 +1058,8 @@ struct IpcResponseRaw {
     #[serde(default)]
     service_state: Option<ServiceState>,
     #[serde(default)]
+    report_state: Option<ReportState>,
+    #[serde(default)]
     error: Option<IpcError>,
 }
 
@@ -1056,6 +1071,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             schema_version: r.schema_version,
             snapshot_id: r.snapshot_id,
             service_state: r.service_state,
+            report_state: r.report_state,
             error: r.error,
         };
         v.validate()?;
@@ -1065,8 +1081,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, error: Option<IpcError>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, error };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, error: Option<IpcError>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, error };
         v.validate()?;
         Ok(v)
     }
@@ -1090,6 +1106,10 @@ if !check_uuid(v) { return Err(err("snapshot_id", "не соответствуе
 
     pub fn service_state(&self) -> Option<ServiceState> {
         self.service_state
+    }
+
+    pub fn report_state(&self) -> Option<ReportState> {
+        self.report_state
     }
 
     pub fn error(&self) -> Option<IpcError> {

@@ -42,5 +42,5 @@ fn isolation_pattern_is_enabled() {
     assert!(manifest.contains(r#"tauri = { version = "2", features = ["isolation"] }"#));
     let hook = include_str!("../../isolation/index.js");
     assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
-    assert!(hook.contains(r#"Object.freeze(["service_status"])"#));
+    assert!(hook.contains(r#"Object.freeze(["service_status", "latest_report", "rescan"])"#));
 }
