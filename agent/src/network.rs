@@ -979,7 +979,8 @@ mod tests {
             conns.len(),
             a.unusual.len()
         );
-        assert!(!conns.is_empty());
+        panic!("TEMP-BENCH {} conns collect {ms:.1} ms scan {ms2:.1} ms growth {grow:.1} MiB unusual {}", conns.len(), a.unusual.len());
+        #[allow(unreachable_code)]
         for c in &conns {
             let d = format!("{c:?}");
             assert!(!d.contains("127.0.0.1"), "сырой адрес в Connection");
