@@ -59,7 +59,7 @@ if ($LASTEXITCODE -ne 0) { throw 'sc config obj' }
 if ($LASTEXITCODE -ne 0) { throw 'sc sidtype' }
 # Проверка результата: ровно RESTRICTED (UNRESTRICTED тоже содержит эту подстроку). Иначе служба получит доступ
 # к ресурсам как LocalService — установку прерываем (откат в catch).
-if ((& sc.exe qsidtype $name) -notmatch '(?m)^\s*SERVICE_SID_TYPE:\s+RESTRICTED\s*$') { throw 'sidtype службы не RESTRICTED' }
+if (((& sc.exe qsidtype $name) | Out-String) -notmatch '(?m)^\s*SERVICE_SID_TYPE:\s+RESTRICTED\s*$') { throw 'sidtype службы не RESTRICTED' }
 & sc.exe failure $name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failure' }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
@@ -90,6 +90,9 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     foreach ($d in $logDir, $reportDir) {
         if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, $sec) | Out-Null }
     }
+    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL (SYSTEM, администраторы, служба) на
+    # три каталога; наследуемые права доходят до файлов внутри.
+    foreach ($d in $dataDir, $logDir, $reportDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl($sec) }
 } else {
     if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
     [IO.Directory]::CreateDirectory($dataDir, $sec) | Out-Null
