@@ -25,6 +25,7 @@
       {"k":"protection_state_changed","c":"firewall","s":"low","n":"fw_profile_inactive"} ] },
     { "name": "reboot_pending", "benign": true, "max": "low", "events": [
       {"k":"protection_state_changed","c":"windows_update","s":"low","n":"reboot_pending"} ] },
+    { "name": "healthy_under_service_network_incomplete", "benign": true, "max": "low", "incomplete": ["network"], "events": [] },
     { "name": "sixty_programs_without_path", "benign": true, "max": "low",
       "repeat": {"k":"program_installed","c":"program","s":"info","n":"app.exe","times":60}, "events": [] },
     { "name": "defender_realtime_off", "benign": false, "min": "high", "events": [
@@ -41,6 +42,6 @@
     { "name": "defender_check_failed", "benign": false, "min": "medium", "events": [
       {"k":"check_failed","c":"defender","s":"info"} ] },
     { "name": "nothing_checked", "benign": false, "min": "medium", "checked": [], "events": [] },
-    { "name": "program_list_incomplete", "benign": false, "min": "medium", "incomplete": ["program"], "events": [] }
+    { "name": "required_component_incomplete", "benign": false, "min": "medium", "incomplete": ["firewall"], "events": [] }
   ]
 }

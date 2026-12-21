@@ -214,7 +214,7 @@ fn unknown_and_failed_checks_are_never_low() {
     for name in [
         "defender_check_failed",
         "nothing_checked",
-        "program_list_incomplete",
+        "required_component_incomplete",
     ] {
         let s = load().into_iter().find(|s| s.name == name).unwrap();
         let a = run_s(&s);
@@ -269,4 +269,34 @@ fn many_events_from_one_program_do_not_hide_serious_signal() {
         .find(|i| i.component == Some(Component::Autostart))
         .unwrap();
     assert!(autostart.category <= Category::Low, "{}", show(&a));
+}
+
+/// Здоровый компьютер под службой: сеть неполная — рекомендации нет, но «всё проверено» тоже не говорим.
+#[test]
+fn optional_incomplete_keeps_category_but_not_complete() {
+    let s = load()
+        .into_iter()
+        .find(|s| s.name == "healthy_under_service_network_incomplete")
+        .unwrap();
+    let a = run_s(&s);
+    assert_eq!(
+        a.overall.notice(),
+        guardian_rules_engine::risk::Notice::Record
+    );
+    assert!(!a.complete);
+    let t = a.text_ru();
+    assert!(t.contains("Не всё удалось проверить"), "{t}");
+    assert!(
+        !t.contains("обратить внимание") && !t.to_lowercase().contains("в порядке"),
+        "{t}"
+    );
+    // Полностью проверенный чистый компьютер: без оговорки и тоже без «всё в порядке».
+    let clean = run_s(
+        &load()
+            .into_iter()
+            .find(|s| s.name == "clean_system")
+            .unwrap(),
+    );
+    assert!(!clean.text_ru().contains("Не всё"));
+    assert!(!clean.text_ru().to_lowercase().contains("в порядке"));
 }
