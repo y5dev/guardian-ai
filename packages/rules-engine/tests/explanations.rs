@@ -110,8 +110,11 @@ fn engine_todo_is_ru_json_todo_for_rules_only() {
         let id = r["id"].as_str().unwrap();
         assert_eq!(e.todo(id).as_deref(), texts[id]["todo"].as_str(), "{id}");
     }
-    // служебные коды не правила: совет для них даёт вызывающий (общий ответ)
-    for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-999", "NOPE-1"] {
+    // служебные находки отчёта — тоже из ru.json; неизвестный код: общий ответ даёт вызывающий
+    for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE] {
+        assert_eq!(e.todo(id).as_deref(), texts[id]["todo"].as_str(), "{id}");
+    }
+    for id in ["CHK-999", "NOPE-1"] {
         assert_eq!(e.todo(id), None, "{id}");
     }
 }

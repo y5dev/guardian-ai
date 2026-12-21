@@ -3,6 +3,7 @@
 //! исправляет: подсказки — только текстом. JSON-отчёт сохраняется в каталог пользователя, не в каталог службы.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
+use guardian_agent::clock::now;
 use guardian_agent::report_store::ReportStore;
 use guardian_rules_engine::report::{
     build_report, ReportInput, Weights, RULE_INCOMPLETE, RULE_NOT_CHECKED,
@@ -14,7 +15,7 @@ use guardian_shared_types::{
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// Коды возврата (описаны в README).
 const EXIT_OK: i32 = 0;
@@ -117,32 +118,6 @@ fn uuid_v4() -> String {
     )
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` по секундам Unix (григорианский календарь, алгоритм Говарда Хиннанта).
-fn utc(secs: u64) -> String {
-    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
-fn now() -> String {
-    utc(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()))
-}
-
 fn component_name(c: Component) -> &'static str {
     SHOWN
         .iter()
@@ -171,11 +146,11 @@ fn rank(s: Severity) -> u8 {
 }
 
 /// Что сделать вручную: `todo` правила из `explanations/ru.json` (через движок). Для служебных кодов без правила
-/// (`CHK-*`, «не проверено», «неполно») — честный общий ответ, не «всё в порядке». Программа ничего не меняет.
+/// (неизвестный код) — честный общий ответ без причины, не «всё в порядке». Программа ничего не меняет.
 fn hint(engine: &Engine, rule_id: &str) -> String {
-    let t = engine.todo(rule_id).unwrap_or_else(|| {
-        "Откройте «Безопасность Windows» и проверьте этот раздел вручную: программа не смогла сделать это без повышения прав.".into()
-    });
+    let t = engine
+        .todo(rule_id)
+        .unwrap_or_else(|| "Состояние проверить не удалось, посмотрите его вручную.".into());
     safe_max(&t, MAX_HINT)
 }
 
@@ -275,6 +250,12 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
         o,
         "  Пользовательская автозагрузка и программы текущего пользователя CLI не собирает."
     );
+    if r.truncated() == Some(true) {
+        let _ = writeln!(
+            o,
+            "  Отчёт урезан: событий или находок больше предела, показаны самые серьёзные; оценка посчитана по всем."
+        );
+    }
     let all = problems(r, engine);
     if all.is_empty() {
         let _ = writeln!(o, "\nПроблем в проверенном не найдено.");
@@ -537,6 +518,7 @@ fn main() {
 mod tests {
     use super::*;
     use guardian_agent::anonymize::{event, Identity, RawSubject};
+    use guardian_agent::clock::utc;
     use guardian_shared_types::EventKind;
 
     fn ev(kind: EventKind, c: Component, s: Severity, name: &str) -> SecurityEvent {
@@ -624,10 +606,20 @@ mod tests {
             assert!(!todo.is_empty() && todo.chars().count() <= MAX_HINT);
             assert_eq!(hint(&e, id), todo, "{id}");
         }
-        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE, "CHK-999", "XXX-999"] {
+        for id in [RULE_NOT_CHECKED, RULE_INCOMPLETE] {
             let h = hint(&e, id);
-            assert!(h.contains("проверьте этот раздел вручную"), "{id}");
-            assert!(!h.contains("в порядке"), "{id}");
+            assert!(h.contains("запустите проверку Guardian ещё раз"), "{id}");
+        }
+        for id in ["CHK-999", "XXX-999"] {
+            let h = hint(&e, id);
+            assert_eq!(
+                h, "Состояние проверить не удалось, посмотрите его вручную.",
+                "{id}"
+            );
+            assert!(
+                !h.contains("повышения прав") && !h.contains("в порядке"),
+                "{id}"
+            );
         }
     }
 
