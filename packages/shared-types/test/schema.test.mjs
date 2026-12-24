@@ -17,7 +17,18 @@ const load = (dir) => readdirSync(join(root, "examples", dir)).map((f) => [f, JS
 const gapsConsistent = ({ incomplete_components: ic = [], incomplete_reasons: ir = [] }) =>
   ic.every((c) => ir.some((g) => g.component === c)) &&
   ir.every((g) => ic.includes(g.component));
-const accepts = (f, doc) => validatorFor(f)(doc) && (!/^(sem-)?report-/.test(f) || gapsConsistent(doc));
+const reportOf = (f, doc) => (/^(sem-)?report-/.test(f) ? doc : /^(sem-)?response-/.test(f) ? doc.report : undefined);
+const accepts = (f, doc) => validatorFor(f)(doc) && (reportOf(f, doc) === undefined || gapsConsistent(reportOf(f, doc)));
 
 for (const [f, doc] of load("valid")) test(`valid/${f} принимается`, () => assert.ok(accepts(f, doc)));
 for (const [f, doc] of load("invalid")) test(`invalid/${f} отклоняется`, () => assert.equal(accepts(f, doc), false));
+
+// В памяти: ответ с отчётом, у которого неполнота не согласована, отклоняется.
+test("response с несогласованной неполнотой в report отклоняется", () => {
+  const ok = JSON.parse(readFileSync(join(root, "examples/valid/response-report.json"), "utf8"));
+  assert.ok(accepts("response-report.json", ok));
+  const bad = structuredClone(ok);
+  bad.report.incomplete_components = ["firewall"];
+  bad.report.incomplete_reasons = [];
+  assert.equal(accepts("response-x.json", bad), false);
+});
