@@ -83,36 +83,59 @@ pub fn recent(dir: &Path, now: SystemTime) -> bool {
         .is_some_and(|d| d < MIN_GAP)
 }
 
-/// Каталог, а не ссылка на него: на Windows — без reparse point (junction, symlink), как `Assert-Trusted` в
-/// `install-service.ps1`.
-fn is_real_dir(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok_and(|m| {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            // 0x400 — FILE_ATTRIBUTE_REPARSE_POINT.
-            if m.file_attributes() & 0x400 != 0 {
-                return false;
-            }
-        }
-        m.is_dir()
-    })
+/// Удерживает каталог на месте, пока открыт журнал. `None` — это не каталог, а ссылка (на Windows — любой reparse
+/// point, как `Assert-Trusted` в `install-service.ps1`). Без `FILE_SHARE_DELETE` каталог нельзя переименовать или
+/// удалить, а значит и подменить.
+#[cfg(windows)]
+fn pin(p: &Path) -> Option<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        .open(p)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    // 0x400 — FILE_ATTRIBUTE_REPARSE_POINT.
+    (m.file_attributes() & 0x400 == 0 && m.is_dir()).then_some(f)
+}
+
+// ponytail: на Unix (только тесты, продукт — Windows) каталог не удерживается.
+#[cfg(unix)]
+fn pin(p: &Path) -> Option<File> {
+    fs::symlink_metadata(p)
+        .ok()?
+        .is_dir()
+        .then(|| File::open(p).ok())?
+}
+
+/// Открытый журнал лежит именно в удерживаемом `logs`: пустой каталог можно сделать junction прямо на месте, уже
+/// после проверки, — тогда конечный путь файла по дескриптору окажется чужим.
+#[cfg(windows)]
+fn inside(file: &File, dir: &File) -> bool {
+    use crate::update::{final_path, same_path};
+    final_path(file)
+        .zip(final_path(dir))
+        .is_some_and(|(f, d)| f.parent().is_some_and(|p| same_path(p, &d)))
+}
+
+#[cfg(unix)]
+fn inside(_file: &File, _dir: &File) -> bool {
+    true
 }
 
 /// Открывает журнал на дозапись (с ротацией). `None` — каталога нет или файл небезопасен: помощник тогда ничего
 /// не меняет (действие без записи в журнал не выполняется). `dir` — `…\GuardianAI\logs`: у службы есть Modify на
 /// каталог данных, поэтому ни `logs`, ни `GuardianAI` не должны быть ссылками.
 pub fn open(dir: &Path) -> Option<Journal> {
-    // ponytail: проверка по пути, не атомарна с открытием; закрыть окно — открывать по дескрипторам каталогов.
-    if !is_real_dir(dir) || !dir.parent().is_some_and(is_real_dir) {
-        return None;
-    }
+    let pins = [pin(dir.parent()?)?, pin(dir)?];
     let p = path(dir);
     let old = p.with_extension("log.old");
     if fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) && is_safe(&p) && is_safe(&old) {
         let _ = fs::rename(&p, &old);
     }
-    open_checked(&p, true).map(Journal)
+    let file = open_checked(&p, true)?;
+    inside(&file, &pins[1]).then_some(Journal { file, _pins: pins })
 }
 
 /// Чтение журнала для команды `action_log` службы (без WMI и системных вызовов кроме чтения файла).
@@ -124,12 +147,15 @@ impl guardian_ipc::ActionJournal for Reader {
     }
 }
 
-pub struct Journal(File);
+pub struct Journal {
+    file: File,
+    _pins: [File; 2],
+}
 
 impl Journal {
     pub fn write(&mut self, r: &ActionRecord) {
         if let Some(l) = line(r) {
-            let _ = writeln!(self.0, "{l}");
+            let _ = writeln!(self.file, "{l}");
         }
     }
 }
@@ -265,6 +291,19 @@ pub(crate) mod tests {
             let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_dir_cannot_be_swapped() {
+        let base = tmp("pin");
+        let (logs, moved) = (base.join("logs"), base.join("moved"));
+        fs::create_dir_all(&logs).unwrap();
+        let held = pin(&logs).unwrap();
+        assert!(fs::rename(&logs, &moved).is_err());
+        assert!(fs::remove_dir(&logs).is_err());
+        drop(held);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

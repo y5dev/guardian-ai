@@ -246,7 +246,7 @@ fn system_path(f: unsafe extern "system" fn(PWSTR, u32) -> u32) -> Option<PathBu
 }
 
 /// Конечный путь открытого файла (после всех ссылок и junction) в виде `C:\…`. Сетевой путь — `None`.
-fn final_path(f: &File) -> Option<PathBuf> {
+pub(crate) fn final_path(f: &File) -> Option<PathBuf> {
     let mut buf = vec![0u16; 32 * 1024];
     // SAFETY: буфер и длина валидны, дескриптор открыт. Флаги 0: FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
     let n = unsafe {
@@ -260,7 +260,7 @@ fn final_path(f: &File) -> Option<PathBuf> {
     (!local.starts_with(r"UNC\")).then(|| PathBuf::from(local))
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
