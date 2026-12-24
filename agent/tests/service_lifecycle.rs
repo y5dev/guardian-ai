@@ -254,7 +254,8 @@ fn ipc_checks() {
 fn scan_checks() {
     use guardian_ipc::pipe::{latest_report, rescan, Conn, ReportReply};
     use guardian_ipc::PIPE_NAME;
-    use guardian_shared_types::{Component, ReportState};
+    use guardian_rules_engine::report::Weights;
+    use guardian_shared_types::{Component, EventKind, ReportState};
 
     set_image_path("service --dev-any-client");
     assert!(Command::new("sc.exe")
@@ -326,6 +327,32 @@ fn scan_checks() {
         "служба ничего не проверила:\n{}",
         agent_log()
     );
+    // Каждый обязательный компонент отмечен: проверен, неполон или есть `check_failed` — иначе он молча пропал.
+    let failed: Vec<Component> = report
+        .events()
+        .iter()
+        .filter(|e| e.kind() == EventKind::CheckFailed)
+        .map(|e| e.component())
+        .collect();
+    for c in &Weights::builtin().required_components {
+        assert!(
+            checked.contains(c) || incomplete.contains(c) || failed.contains(c),
+            "обязательный компонент {c:?} пропал из отчёта без отметки: checked={checked:?} incomplete={incomplete:?} failed={failed:?}"
+        );
+    }
+    // HKCU не читается: Autostart и Program неполны и не «проверены», пока константы выключены.
+    if !guardian_agent::autostart::USER_SOURCES_COLLECTED {
+        assert!(
+            incomplete.contains(&Component::Autostart) && !checked.contains(&Component::Autostart),
+            "Autostart: в incomplete, не в checked: {incomplete:?} / {checked:?}"
+        );
+    }
+    if !guardian_agent::programs::USER_SOURCE_COLLECTED {
+        assert!(
+            incomplete.contains(&Component::Program) && !checked.contains(&Component::Program),
+            "Program: в incomplete, не в checked: {incomplete:?} / {checked:?}"
+        );
+    }
     // Файл отчёта записан и разбирается тем же парсером.
     let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join(format!("report-{}.json", report.report_id()));
@@ -333,6 +360,11 @@ fn scan_checks() {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("файл отчёта {path:?}: {e}"));
     let saved = guardian_shared_types::parse_scan_report(&text).expect("файл отчёта разбирается");
     assert_eq!(saved.report_id(), report.report_id());
+    assert_eq!(
+        saved.incomplete_components(),
+        incomplete,
+        "incomplete в файле расходится с ответом службы"
+    );
     // Сразу вторая проверка — слишком часто, и это отдельный код.
     assert_eq!(answer(rescan()).state, ReportState::TooOften);
     assert!(Command::new("sc.exe")
