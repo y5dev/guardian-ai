@@ -1,12 +1,15 @@
-// Стенд для разработки: экраны с выдуманными отчётами, без службы и без Tauri. В `vite build` не входит.
+// Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { report } from "./fixtures";
-import { Dashboard, IDLE, type Scan } from "./pages";
-import { describeService, type ReportLoad, type ServiceView } from "./service";
+import { ActionLog, Dashboard, IDLE, type Scan, Settings } from "./pages";
+import { describeService, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
 
-type State = { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView };
+type State =
+  | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
+  | { title: string; log: LogLoad }
+  | { title: string; settings: true };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
 const RISK = {
@@ -40,6 +43,21 @@ export const STATES = {
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
+  logEmpty: { title: "Журнал: пусто", log: { kind: "log", log: [] } },
+  logEntries: {
+    title: "Журнал: записи",
+    log: {
+      kind: "log",
+      log: (["done", "already_done", "managed_by_policy", "rolled_back", "failed"] as const).map((outcome, i) => ({
+        action_id: "enable_firewall",
+        target: i % 2 ? "firewall_private" : "firewall_public",
+        at: `2026-12-2${4 - i}T10:15:00Z`,
+        outcome,
+      })),
+    },
+  },
+  logUnavailable: { title: "Журнал: служба недоступна", log: { kind: "unavailable" } },
+  settings: { title: "Настройки", settings: true },
 } satisfies Record<string, State>;
 
 type Id = keyof typeof STATES;
@@ -70,13 +88,19 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
         </label>
       </nav>
       <main>
-        <Dashboard
-          key={id}
-          service={s.service ?? describeService("running")}
-          load={s.load}
-          scan={{ ...IDLE, ...s.scan }}
-          onFix={async () => "cancelled"}
-        />
+        {"log" in s ? (
+          <ActionLog key={id} load={s.log} />
+        ) : "settings" in s ? (
+          <Settings />
+        ) : (
+          <Dashboard
+            key={id}
+            service={s.service ?? describeService("running")}
+            load={s.load}
+            scan={{ ...IDLE, ...s.scan }}
+            onFix={async () => "cancelled"}
+          />
+        )}
       </main>
     </>
   );
