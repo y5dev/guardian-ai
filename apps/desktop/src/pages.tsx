@@ -159,6 +159,13 @@ function ReportView({
           Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
         </p>
       )}
+      {v.diagnosticOnly && (
+        <p role="alert" className="alarm">
+          Эта версия Windows не поддерживается, поэтому Guardian работает в режиме диагностики: показывает состояние
+          защиты и ничего не исправляет. Перейдите на поддерживаемую версию Windows (если у вас действуют расширенные
+          обновления ESU, предупреждение может быть лишним).
+        </p>
+      )}
       <section aria-labelledby="score-h">
         <h2 id="score-h">Состояние защиты</h2>
         <p className={`verdict verdict-${v.verdict}`}>{v.verdictText}</p>
