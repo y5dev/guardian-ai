@@ -20,6 +20,11 @@ Tauri v2 + React/TypeScript (Vite), стек — [ADR 0001](../../docs/adr/0001-
 - Недоверенные строки — только текстом JSX, без `dangerouslySetInnerHTML` (ESLint `react/no-danger` = error в CI + тест).
 - Devtools: cargo-фича `devtools` не включена, в release-сборке выключены.
 
+## Стенд состояний (только dev)
+
+`npm run dev` → <http://localhost:1420/preview.html>: экраны с выдуманными отчётами (`src/fixtures.ts`) без службы и Tauri; состояние —
+переключателем или якорем (`#risk`). В `vite build` не входит (тест `src/preview.test.tsx`).
+
 ## Команды
 
 ```

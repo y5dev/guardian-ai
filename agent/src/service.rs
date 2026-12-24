@@ -3,14 +3,18 @@
 //! частоты) и перепроверка брандмауэра при смене сети — оба меняют отчёт только через `LiveReport` (T-0022).
 
 use crate::anonymize::Identity;
+use crate::baseline::{self, Baseline};
 use crate::clock;
 use crate::log::Log;
+use crate::monitor::{self, Signal};
 use crate::report_journal::Journal;
 use crate::report_state::LiveReport;
 use crate::report_store::ReportStore;
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
+use guardian_ipc::ReportBackend;
+use guardian_shared_types::ReportState;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +125,15 @@ fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()>
     })
 }
 
+/// Фоновый мониторинг (T-0037): расписание запускает обычную проверку; поток кончается по `Signal::Stop`.
+fn monitor_thread(signals: mpsc::Receiver<Signal>, reports: Scanner) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        monitor::run(&signals, monitor::TICK, monitor::Timing::default(), || {
+            reports.rescan().state == ReportState::ScanStarted
+        })
+    })
+}
+
 fn power_event_name(p: &PowerEventParam) -> &'static str {
     match p {
         PowerEventParam::Suspend => "power: suspend",
@@ -210,13 +223,18 @@ fn com_failure_status(hr: i32) -> ServiceStatus {
 fn serve(log: &Log) -> windows_service::Result<()> {
     let (tx, rx) = mpsc::channel::<()>();
     let handler_log = Log::new(&log_dir());
+    let (wake_tx, wake_rx) = mpsc::channel::<Signal>();
     let handler = move |ctrl| match ctrl {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            let _ = wake_tx.send(Signal::Stop);
             let _ = tx.send(());
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::PowerEvent(p) => {
             handler_log.line(power_event_name(&p));
+            if power_event_name(&p) == "power: resume" {
+                let _ = wake_tx.send(Signal::Resumed);
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -247,13 +265,19 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         saved_log.line(m)
     }));
     let offer_journal = journal.clone();
+    // База фонового мониторинга — рядом с отчётами, под тем же ACL.
+    let base = Arc::new(Baseline::load_logged(
+        ReportStore::default_dir().join(baseline::FILE_NAME),
+        |m| Log::new(&log_dir()).line(m),
+    ));
     let scanner = Scanner::new(
         live.clone(),
-        Box::new(move |run| scan::full_scan(com, &scan_live, run)),
+        Box::new(move |run| scan::full_scan(com, &scan_live, &base, run)),
         Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
     let ipc_stop = Arc::new(AtomicBool::new(false));
-    let ipc = ipc_thread(ipc_stop.clone(), scanner);
+    let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
+    let background = monitor_thread(wake_rx, scanner);
     // Смена сети → перепроверка брандмауэра (T-0026): результат заменяет устаревшую оценку в отчёте (более свежая
     // метка побеждает). Сбой запуска опроса NLM службу не останавливает (строка в журнале); в журнал идёт только
     // фиксированная строка.
@@ -323,6 +347,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         ServiceControlAccept::empty(),
         Duration::from_secs(20),
     )?;
+    let _ = background.join(); // получил `Signal::Stop`; запуск проверки не блокирует
     ipc_stop.store(true, Ordering::Relaxed);
     let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
     journal.flush_on_stop(Duration::from_secs(5)); // SCM ждёт: запись не дольше 5 с

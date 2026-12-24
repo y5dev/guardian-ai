@@ -125,7 +125,7 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     # расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами, ссылка или жёсткая ссылка недопустимы;
     # служба просто зарегистрируется заново. Remove-Item удаляет саму ссылку, а не её цель.
     Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cloud-device\.bin(\.tmp)?$' } | Remove-Item -Force
-    $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
+    $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
     foreach ($d in $logDir, $reportDir, $updatesDir) {
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
             # Сбой fsutil — «небезопасно» (-1), а не «одна ссылка».
