@@ -1,7 +1,27 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
-import { SLOW_TICKS, type Notice, type ReportLoad, type Screen, type ServiceView } from "./service";
-import { buildView, type DashboardView } from "./report";
+import {
+  actionLog,
+  enableFirewall,
+  SLOW_TICKS,
+  type FixReply,
+  type LogLoad,
+  type Notice,
+  type ReportLoad,
+  type Screen,
+  type ServiceView,
+} from "./service";
+import {
+  ACTION_NAME,
+  buildView,
+  FIX_RESULT,
+  FIX_TEXT,
+  OUTCOME_SHORT,
+  safeText,
+  TARGET_TEXT,
+  type DashboardView,
+  type FixId,
+} from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
 
@@ -24,7 +44,68 @@ const MESSAGES: Record<"none" | "unavailable" | "foreign" | "error", string> = {
   error: "Не удалось получить отчёт. Состояние защиты неизвестно — попробуйте ещё раз.",
 };
 
-function ReportView({ v }: { v: DashboardView }) {
+/** Шаг исправления: кнопка → экран «что изменится» с подтверждением → выполнение → итог. */
+export type FixStep = "idle" | "confirm" | "running" | FixReply;
+
+/**
+ * Исправление с подтверждением. Экран здесь — объяснение для человека; само подтверждение — окно UAC Windows вне
+ * WebView (THREAT_MODEL, УГ-03): помощник с правами администратора запускает только Windows после «Да».
+ */
+export function Fix({
+  fix,
+  apply = enableFirewall,
+  initial = "idle",
+}: {
+  fix: FixId;
+  apply?: () => Promise<FixReply>;
+  initial?: FixStep;
+}) {
+  const [step, setStep] = useState<FixStep>(initial);
+  const t = FIX_TEXT[fix];
+  if (step === "idle")
+    return (
+      <p>
+        <button type="button" onClick={() => setStep("confirm")}>
+          {t.button}
+        </button>
+      </p>
+    );
+  if (step === "confirm")
+    return (
+      <div role="group" aria-label="Подтверждение исправления">
+        <p>
+          <strong>Что изменится:</strong> {t.change}
+        </p>
+        <p>
+          <strong>Окно Windows:</strong> {t.rights}
+        </p>
+        <p>
+          <strong>Как вернуть:</strong> {t.undo}
+        </p>
+        <p>
+          <button
+            type="button"
+            onClick={() => {
+              setStep("running");
+              void apply().then(setStep);
+            }}
+          >
+            {t.confirm}
+          </button>{" "}
+          <button type="button" onClick={() => setStep("idle")}>
+            Не менять
+          </button>
+        </p>
+      </div>
+    );
+  return (
+    <p role="status" aria-live="polite">
+      {step === "running" ? "Ждём ответа в окне Windows и результата исправления…" : FIX_RESULT[step]}
+    </p>
+  );
+}
+
+function ReportView({ v, apply }: { v: DashboardView; apply?: () => Promise<FixReply> }) {
   return (
     <>
       {v.infected && (
@@ -78,6 +159,7 @@ function ReportView({ v }: { v: DashboardView }) {
                 </p>
                 <p>Почему: {p.why}</p>
                 <p>Что сделать вручную: {p.todo}</p>
+                {p.fix && <Fix fix={p.fix} apply={apply} />}
               </li>
             ))}
           </ol>
@@ -91,7 +173,7 @@ function ReportView({ v }: { v: DashboardView }) {
           {v.next.text}
         </p>
       </section>
-      <p>Программа ничего не изменяет на компьютере.</p>
+      <p>Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
     </>
   );
 }
@@ -142,12 +224,14 @@ export function Dashboard({
   scan = IDLE,
   onRescan,
   onCancel,
+  onFix,
 }: {
   service: ServiceView;
   load: ReportLoad;
   scan?: Scan;
   onRescan?: () => void;
   onCancel?: () => void;
+  onFix?: () => Promise<FixReply>;
 }) {
   const first = load.kind === "none" && !scan.running;
   // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
@@ -190,7 +274,7 @@ export function Dashboard({
           </p>
         )}
       </div>
-      {load.kind === "report" && <ReportView v={buildView(load.report, stale, scan.running)} />}
+      {load.kind === "report" && <ReportView v={buildView(load.report, stale, scan.running)} apply={onFix} />}
     </section>
   );
 }
@@ -200,6 +284,48 @@ export function Report() {
     <section>
       <h1>Отчёт</h1>
       <p>Отчёт о состоянии системы появится здесь. Заглушка.</p>
+    </section>
+  );
+}
+
+const LOG_MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = {
+  loading: "Загрузка журнала…",
+  unavailable: "Служба недоступна — журнал получить не удалось.",
+  foreign: "Связь со службой заблокирована (см. тревогу на главной) — журнал получить не удалось.",
+};
+
+/** Журнал действий службы: что изменено, когда и чем кончилось. Только наши тексты по кодам из перечней. */
+export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; get?: () => Promise<LogLoad> }) {
+  const [load, setLoad] = useState<LogLoad>(initial ?? { kind: "loading" });
+  useEffect(() => {
+    if (initial) return;
+    let alive = true;
+    void get().then((l) => alive && setLoad(l));
+    return () => {
+      alive = false;
+    };
+  }, [initial, get]);
+  return (
+    <section aria-labelledby="log-h">
+      <h1 id="log-h">Журнал действий</h1>
+      <p>
+        Здесь — изменения, которые помощник Guardian пытался сделать по вашему подтверждению в окне Windows, и чем
+        это кончилось. Журнал хранится там, куда без прав администратора записать нельзя; удалить записи из программы
+        нельзя.
+      </p>
+      {load.kind !== "log" ? (
+        <p role="status">{LOG_MESSAGES[load.kind]}</p>
+      ) : load.log.length === 0 ? (
+        <p>Изменений не было.</p>
+      ) : (
+        <ol>
+          {load.log.map((r, i) => (
+            <li key={i}>
+              {safeText(r.at, 40)} — {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}): {OUTCOME_SHORT[r.outcome]}
+            </li>
+          ))}
+        </ol>
+      )}
     </section>
   );
 }

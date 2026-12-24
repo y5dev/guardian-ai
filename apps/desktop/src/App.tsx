@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { loadSettings, notify, observe, retract, type Memory } from "./notify";
-import { Dashboard, Report, Settings } from "./pages";
+import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import {
   cancelScan,
   exchange,
@@ -14,7 +14,7 @@ import {
   type ServiceView,
 } from "./service";
 
-const PAGES = { dashboard: "Dashboard", report: "Отчёт", settings: "Настройки" } as const;
+const PAGES = { dashboard: "Dashboard", report: "Отчёт", actions: "Журнал действий", settings: "Настройки" } as const;
 type PageId = keyof typeof PAGES;
 
 /** Пока идёт проверка, спрашиваем у службы её состояние раз в секунду. */
@@ -85,6 +85,7 @@ export function App() {
           />
         )}
         {page === "report" && <Report />}
+        {page === "actions" && <ActionLog />}
         {page === "settings" && <Settings />}
       </main>
     </>

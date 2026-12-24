@@ -93,9 +93,16 @@ fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()>
                     });
                     let snap = || snapshot.clone();
                     if server
-                        .serve(console_user, policy, &snap, &reports, &stop, &|m| {
-                            log.line(m)
-                        })
+                        .serve(
+                            console_user,
+                            policy,
+                            &snap,
+                            &reports,
+                            // Журнал действий пишет помощник исправлений; служба его только читает (T-0033).
+                            &crate::journal::Reader(log_dir()),
+                            &stop,
+                            &|m| log.line(m),
+                        )
                         .is_err()
                     {
                         log.line("ipc: pipe error");

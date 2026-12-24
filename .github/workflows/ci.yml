@@ -10,18 +10,35 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 # Секретов, подписи и доступа к продуктивной инфраструктуре здесь нет и быть не должно.
+# Только self-hosted раннеры (на раннерах GitHub ничего не запускаем; гейт — tools/check-harness.mjs). Раннеры постоянные:
+# между прогонами остаются ~/.cargo, кэш инструментов и всё, что прерванный прогон не убрал за собой.
+# Код репозитория на них выполняется только из этого репозитория: job'ы с кодом пропускают PR из форков, а `check` на
+# пропуске падает. Это не единственный барьер: PR из форка может поправить и этот файл — см. настройки Actions репо.
 jobs:
   # Rust-агент собираем и тестируем на Windows — целевой платформе продукта.
+  # Windows-раннера пока может не быть: без переменной репозитория GUARDIAN_WINDOWS_RUNNER=true job skipped, не ждёт в очереди.
   agent-windows:
-    runs-on: windows-latest
+    if: vars.GUARDIAN_WINDOWS_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, windows, x64, guardian]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # cache-bin: false — иначе rust-cache после job удаляет из ~/.cargo/bin всё, что там было до него (cargo, rustc).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Интеграционный тест службы ставит и удаляет настоящую службу — только на одноразовом раннере.
+        with:
+          cache-bin: 'false'
+      # Прерванный прогон (отмена, таймаут) мог оставить службу GuardianAI, её каталоги и источник событий.
+      - name: снять остатки службы
+        shell: pwsh
+        run: ./agent/scripts/uninstall-service.ps1 -PurgeLogs
+      # Интеграционный тест службы ставит и удаляет настоящую службу. TEST_POLICY п. 5 пока допускает это только на
+      # GitHub-hosted раннере: на self-hosted тест падает, не ставя службу. Включать GUARDIAN_WINDOWS_RUNNER — после
+      # решения владельца по п. 5 для выделенного Windows-раннера.
       # Параллельно сэмплер (T-0017, docs/PERF_BASELINE.md) пишет CPU/память процесса службы; это только замер,
       # на результат шага он не влияет.
       - name: init.sh + замер службы
@@ -40,15 +57,36 @@ jobs:
           if (-not $s.WaitForExit(30000)) { $s.Kill() }
           exit $rc
       - if: always()
+        name: снять службу после прогона
+        shell: pwsh
+        run: ./agent/scripts/uninstall-service.ps1 -PurgeLogs
+      - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: perf-baseline
           path: ${{ runner.temp }}/perf.json
           retention-days: 14
           if-no-files-found: ignore
+  # Тот же гейт на Linux — параллельно с Windows, не дожидаясь его.
+  agent-linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, guardian]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: 'false'
+      - run: bash init.sh
   # Неподписанный MSI (T-0034): воспроизводимая сборка без секретов. Не входит в обязательную проверку `check`.
   installer:
-    runs-on: windows-latest
+    if: vars.GUARDIAN_WINDOWS_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, windows, x64, guardian]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -58,10 +96,12 @@ jobs:
         with:
           node-version: 22
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: 'false'
       # -WithDesktop: эта сборка проверяет только упаковку; с приложением она не работает (ничего не подписано, служба
       # в релизе пускает по IPC лишь клиента с той же подписью). Ключей и режима «разрешить неподписанное» нет.
       - run: pwsh installer/build.ps1 -WithDesktop
-      # Репозиторий публичный: в PR (включая форки) MSI только собираем, в Actions его не выкладываем — иначе неподписанный
+      # Репозиторий публичный: в PR MSI только собираем, в Actions его не выкладываем — иначе неподписанный
       # установщик лежал бы под именем проекта. Артефакт — только из push в develop, и ненадолго.
       - if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -70,19 +110,30 @@ jobs:
           path: installer/out/*-unsigned.msi
           retention-days: 3
           if-no-files-found: error
-  # Обязательная проверка защищённых веток (имя `check` не менять). Зависит от Windows-прогона.
+  # Обязательная проверка защищённых веток (имя `check` не менять). Код репозитория не выполняет. Зелёная, только если
+  # agent-linux прошёл, а agent-windows прошёл (при GUARDIAN_WINDOWS_RUNNER=true) или пропущен (без неё — с предупреждением).
+  # always(): иначе при падении или пропуске зависимостей check был бы skipped, а skipped обязательная проверка считается
+  # пройденной. PR из форка — падение.
   check:
-    needs: agent-windows
-    # always(): иначе при падении agent-windows check будет skipped, а skipped обязательная проверка считается пройденной.
+    needs: [agent-windows, agent-linux]
     if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: [self-hosted, linux, x64, guardian]
+    timeout-minutes: 5
     steps:
-      - if: needs.agent-windows.result != 'success'
-        run: exit 1
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: bash init.sh
+      - env:
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          WINDOWS_RUNNER: ${{ vars.GUARDIAN_WINDOWS_RUNNER == 'true' }}
+          WINDOWS: ${{ needs.agent-windows.result }}
+          LINUX: ${{ needs.agent-linux.result }}
+        run: |
+          echo "fork: $FORK, windows runner: $WINDOWS_RUNNER, agent-windows: $WINDOWS, agent-linux: $LINUX"
+          if [ "$FORK" = true ]; then echo "::error::PR из форка: на self-hosted раннерах код форков не выполняется"; exit 1; fi
+          if [ "$LINUX" != success ]; then echo "::error::agent-linux: $LINUX"; exit 1; fi
+          if [ "$WINDOWS_RUNNER" = true ]; then
+            if [ "$WINDOWS" != success ]; then echo "::error::agent-windows: $WINDOWS"; exit 1; fi
+            exit 0
+          fi
+          if [ "$WINDOWS" != skipped ]; then echo "::error::agent-windows: $WINDOWS при выключенном Windows-раннере"; exit 1; fi
+          msg="Windows-проверка не выполнялась: нет Windows-раннера (GUARDIAN_WINDOWS_RUNNER != true). PR с Windows-кодом проверяется локально на Windows, результат — в PR (AGENTS.md, «Верификация»)."
+          echo "::warning::$msg"
+          echo "### ⚠️ $msg" >> "$GITHUB_STEP_SUMMARY"
