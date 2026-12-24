@@ -1,7 +1,26 @@
 // Порты ядра. Ядро не импортирует API Workers (ADR 0002, «Переносимость»): всё платформенное — в src/platform.
 export interface Config {
   maxBodyBytes: number;
+  /** Секрет сервера для HMAC токенов в D1 (ADR 0004). Смена ключа отзывает все токены. */
+  tokenHashKey: string;
+  /** Минимальная версия агента "x.y.z"; ниже — 426. Версия проверяется и не сохраняется. */
+  minAgentVersion: string;
 }
+
+/** Хранилище D1: только хеш токена + срок и одноразовое значение + отметка (решение владельца, #35). */
+export interface TokenStore {
+  add(hash: string, expiresAt: number): Promise<void>;
+  isValid(hash: string, now: number): Promise<boolean>;
+  /** Атомарно: новый хеш появляется, только если старый ещё действовал; старый удаляется. */
+  replace(oldHash: string, newHash: string, expiresAt: number, now: number): Promise<boolean>;
+  remove(hash: string): Promise<void>;
+  purgeExpired(now: number): Promise<void>;
+  /** false — значение уже было (повтор). Заодно удаляет значения с отметкой старше `oldest`. */
+  useNonce(nonce: string, ts: number, oldest: number): Promise<boolean>;
+}
+
+/** true — запрос в пределах лимита. Ключ — непрозрачная строка (хеш адреса или токена), не сохраняется. */
+export type Limiter = (key: string) => Promise<boolean>;
 
 /** Строка журнала приложения: только поля из этого списка, ничего из запроса. */
 export interface LogLine {

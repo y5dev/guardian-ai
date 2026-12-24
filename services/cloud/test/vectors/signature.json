@@ -1,0 +1,11 @@
+{
+  "_comment": "Контрольный пример подписи запроса устройства (ADR 0004). Значения выдуманы, не секрет. Подпись посчитана независимо (node:crypto): HMAC-SHA256, ключ — строка токена (UTF-8), данные — method, path, timestamp, nonce, SHA-256 тела (hex) через \\n.",
+  "token": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "method": "POST",
+  "path": "/v1/events/check",
+  "timestamp": "1767225600",
+  "nonce": "0123456789abcdef0123456789abcdef",
+  "body": "{\"a\":1}",
+  "bodySha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862",
+  "signature": "dd6f8fa41c60e67bf74d2d29badca4e43526f8b552706bda902b6da7c1c92d78"
+}
