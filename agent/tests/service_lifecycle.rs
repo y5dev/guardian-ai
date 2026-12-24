@@ -533,6 +533,26 @@ fn install_start_stop_uninstall() {
         "откат: данные, созданные установкой, удалены"
     );
 
+    // Сорванное обновление (-KeepData), каталога данных не было: откат не трогает запись HKLM о принятых манифестах.
+    assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    assert!(!ps_ok(
+        "install-service.ps1",
+        &[
+            "-Exe",
+            r"C:\Windows\System32\whoami.exe",
+            "-Start",
+            "-KeepData"
+        ]
+    ));
+    assert!(
+        reg_ok(&["query", UPDATE_KEY]),
+        "откат обновления стёр запись HKLM"
+    );
+    assert!(reg_ok(&["delete", UPDATE_KEY, "/f"]));
+    // Каталог данных, созданный сорванным обновлением, остаётся (как при RollbackUpgrade): убираем его полной очисткой.
+    ps("uninstall-service.ps1", &["-PurgeLogs"]);
+    assert!(!Path::new(r"C:\ProgramData\GuardianAI").exists());
+
     // С -KeepFiles (так зовёт MSI) откат не трогает файлы каталога установки: exe уже лежит там, служба снята, файл цел.
     let prog = Path::new(r"C:\Program Files\GuardianAI");
     std::fs::create_dir_all(prog).unwrap();

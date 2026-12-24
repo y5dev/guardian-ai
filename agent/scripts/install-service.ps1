@@ -158,7 +158,9 @@ if ($Start) { Start-Service -Name $name }
     # создали мы (при обновлении там история прошлой версии, её не трогаем).
     $err = $_
     $ErrorActionPreference = 'Continue'
-    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:$createdData -KeepFiles:$KeepFiles 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
+    # При обновлении (-KeepData) -PurgeLogs нет никогда, даже если каталог данных создали мы: он убрал бы и staging (там пакет,
+    # который сейчас ставит msiexec), и запись HKLM о принятых манифестах (защита от понижения версии).
+    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:($createdData -and -not $KeepData) -KeepFiles:$KeepFiles 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
     throw $err
 }
 Write-Host "Служба $name установлена."
