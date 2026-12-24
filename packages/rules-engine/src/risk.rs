@@ -558,4 +558,49 @@ mod tests {
             assert!(!c.text_ru().contains("несколько"));
         }
     }
+
+    /// T-0094, обход: правило info/low покрывает событие угрозы, признак THREAT не добавляется, остаётся низкая
+    /// находка. Без пола по `threat_reported` категория была бы Low. (Здесь, а не в `tests/`: `Engine::from_json`
+    /// намеренно не `pub` — правила приходят только из сборки.)
+    #[test]
+    fn threat_covered_by_low_rule_still_floors_at_medium() {
+        use crate::report::{build_report, ReportInput};
+        use crate::Engine;
+        use guardian_shared_types::parse_security_event;
+        for sev in ["info", "low"] {
+            let engine = Engine::from_json(&format!(
+                r#"[{{"id":"X-001","title":"t","severity":"{sev}","reason":"r","when":{{"kind":"threat_detected"}}}}]"#
+            ))
+            .unwrap();
+            let w = Weights::builtin();
+            let ev = parse_security_event(&format!(
+                r#"{{"schema_version":"2.0","event_id":"00000000-0000-4000-8000-000000000000","occurred_at":"2026-12-20T10:00:00Z","kind":"threat_detected","component":"defender","severity":"{sev}","anonymized":true}}"#
+            ))
+            .unwrap();
+            let report = build_report(
+                &engine,
+                &w,
+                ReportInput {
+                    report_id: "44444444-4444-4444-8444-444444444444".into(),
+                    generated_at: "2026-12-20T10:05:00Z".into(),
+                    events: vec![ev],
+                    checked: w.required_components.clone(),
+                    incomplete: vec![],
+                },
+            )
+            .unwrap();
+            let threat_id = report.events()[0].event_id();
+            assert!(
+                report
+                    .findings()
+                    .iter()
+                    .any(|f| f.rule_id() == "X-001" && f.event_id() == Some(threat_id)),
+                "{sev}: находка должна ссылаться на событие угрозы"
+            );
+            let a = assess(&report, &[], &w, &RiskConfig::builtin());
+            assert!(a.threat_reported, "{sev}");
+            assert!(a.incidents.iter().all(|i| i.rule_ids == ["X-001"]), "{sev}");
+            assert!(a.overall >= Category::Medium, "{sev}");
+        }
+    }
 }

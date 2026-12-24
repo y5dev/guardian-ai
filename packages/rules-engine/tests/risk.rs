@@ -407,49 +407,6 @@ fn dropped_threat_event_still_floors_at_medium() {
     assert!(a.overall >= Category::Medium, "{}", show(&a));
 }
 
-/// T-0094, обход: правило info/low покрывает событие угрозы, признак THREAT не добавляется, остаётся низкая находка.
-/// Без пола по `threat_reported` категория была бы Low.
-#[test]
-fn threat_covered_by_low_rule_still_floors_at_medium() {
-    for sev in ["info", "low"] {
-        let engine = Engine::from_json(&format!(
-            r#"[{{"id":"X-001","title":"t","severity":"{sev}","reason":"r","when":{{"kind":"threat_detected"}}}}]"#
-        ))
-        .unwrap();
-        let w = Weights::builtin();
-        let report = build_report(
-            &engine,
-            &w,
-            ReportInput {
-                report_id: "44444444-4444-4444-8444-444444444444".into(),
-                generated_at: "2026-12-20T10:05:00Z".into(),
-                events: vec![event(
-                    0,
-                    &serde_json::json!({"k":"threat_detected","c":"defender","s":sev}),
-                )],
-                checked: REQUIRED.to_vec(),
-                incomplete: vec![],
-            },
-        )
-        .unwrap();
-        let threat = report
-            .events()
-            .iter()
-            .find(|e| e.kind() == guardian_shared_types::EventKind::ThreatDetected)
-            .unwrap();
-        assert!(
-            report
-                .findings()
-                .iter()
-                .any(|f| f.rule_id() == "X-001" && f.event_id() == Some(threat.event_id())),
-            "{sev}: находка должна ссылаться на событие угрозы"
-        );
-        let a = assess(&report, &[], &w, &RiskConfig::builtin());
-        assert!(a.threat_reported, "{sev}");
-        assert!(a.overall >= Category::Medium, "{sev}: {}", show(&a));
-    }
-}
-
 #[test]
 fn truncated_alone_is_not_complete() {
     let evs: Vec<Value> = (0..1001)
