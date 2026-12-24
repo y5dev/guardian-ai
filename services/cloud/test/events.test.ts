@@ -45,6 +45,8 @@ describe("пакет по общей схеме", () => {
     expect(await reply(r)).toEqual({ status: 200, ok: true, received: 2 });
   });
 
+  it("примеры найдены", () => expect(Object.keys(examples).length).toBeGreaterThan(10));
+
   // Каждое событие из общих примеров — в пакете: проходит, только если оно валидно, обезличено и из каталога.
   for (const [path, json] of Object.entries(examples)) {
     const name = path.split("/examples/")[1];
@@ -186,6 +188,7 @@ describe("объёмные и вредоносные payload", () => {
 
   it("не объект, не JSON, глубокая вложенность → 400, не 500", async () => {
     const { post } = await device();
+    expect(await reply(await post("{"))).toMatchObject({ status: 400, error: "bad_json" });
     const deep = `{"schema_version":"2.0","events":[${"[".repeat(20000)}${"]".repeat(20000)}]}`;
     for (const body of ["{", "null", "[]", '"x"', "42", deep, JSON.stringify({ schema_version: "2.0", events: "x".repeat(1000) })])
       expect((await post(body)).status).toBe(400);

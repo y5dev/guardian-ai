@@ -11,7 +11,6 @@ const schema = JSON.parse(readFileSync(join(root, "../../packages/shared-types/s
 const ajv = new Ajv({ strict: true, allErrors: false, code: { source: true, esm: true } });
 ajv.addSchema(schema);
 const code = standaloneCode(ajv, {
-  validateSecurityEvent: `${schema.$id}#/$defs/SecurityEvent`,
   validateEventBatch: `${schema.$id}#/$defs/EventBatch`,
 });
 const out = join(root, "src/generated/validators.js");

@@ -4,10 +4,10 @@
   "keyId": "0123456789abcdef0123456789abcdef",
   "secret": "790a941dee6986c632ca6975744120be216a72f9941edb407d4766319148f05e",
   "method": "POST",
-  "path": "/v1/events/check",
+  "path": "/v1/events/batch",
   "timestamp": "1767225600",
   "nonce": "fedcba9876543210fedcba9876543210",
   "body": "{\"a\":1}",
   "bodySha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862",
-  "signature": "783c8ba6395c6519c55c1b1428e88303835838020622074711c943cd8fa8b1ce"
+  "signature": "7e63d573fecd36d20664f2333673e02fd65f4039ab46e39f50bed71632987b37"
 }
