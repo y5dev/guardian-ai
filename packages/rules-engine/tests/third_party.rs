@@ -26,7 +26,14 @@ fn third_party_scenarios_give_expected_findings() {
         if let Some(n) = s["subject"].as_str() {
             ev["subject"] = json!({ "name": n });
         }
-        let component: Component = serde_json::from_value(s["component"].clone()).unwrap();
+        // Проверены все компоненты: иначе непроверенные дали бы свои находки CHK-*, не относящиеся к сценарию.
+        let checked: Vec<Component> = serde_json::from_value(json!([
+            "defender",
+            "firewall",
+            "windows_update",
+            "autostart"
+        ]))
+        .unwrap();
         let report = build_report(
             &Engine::builtin(),
             &Weights::builtin(),
@@ -34,7 +41,7 @@ fn third_party_scenarios_give_expected_findings() {
                 report_id: "22222222-2222-4222-8222-222222222222".into(),
                 generated_at: "2026-12-20T10:05:00Z".into(),
                 events: vec![parse_security_event(&ev.to_string()).unwrap()],
-                checked: vec![component],
+                checked,
                 incomplete: Vec::<(Component, IncompleteReason)>::new(),
             },
         )
