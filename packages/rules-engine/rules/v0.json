@@ -153,7 +153,7 @@
     "id": "WU-007",
     "title": "Служба обновления Windows отключена",
     "severity": "high",
-    "reason": "Одна из служб, которые устанавливают и поддерживают обновления Windows (Update Orchestrator или Windows Update Medic), отключена. Без неё обновления не устанавливаются или не восстанавливаются после сбоев.",
+    "reason": "Одна из служб, которые устанавливают и поддерживают обновления Windows (Update Orchestrator, Windows Update Medic, BITS, CryptSvc или TrustedInstaller), отключена. Без неё обновления не устанавливаются или не восстанавливаются после сбоев.",
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "update_service_disabled" }
   },
   {
@@ -169,6 +169,20 @@
     "severity": "low",
     "reason": "Политика запрещает Windows обращаться к публичным серверам Windows Update, пока обновления идут со своего сервера. В организациях это обычная настройка. Побочно могут перестать работать Microsoft Store и часть служб Windows. Если компьютер личный и вы этого не настраивали, это стоит проверить.",
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["low"], "subject_name": "updates_internet_blocked" }
+  },
+  {
+    "id": "WU-010",
+    "title": "Для обновлений Windows указан свой сервер, но адрес не задан",
+    "severity": "medium",
+    "reason": "Политика требует брать обновления со своего сервера, но адрес сервера не указан, поэтому Windows некуда за ними обращаться. Это похоже на ошибку настройки или на приём, которым останавливают обновления. Адрес сервера Guardian не читает и не передаёт.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_server_missing" }
+  },
+  {
+    "id": "WU-011",
+    "title": "Серверы обновлений Windows закрыты файлом hosts или брандмауэром",
+    "severity": "medium",
+    "reason": "Файл hosts направляет адреса Windows Update в никуда, либо правило брандмауэра запрещает исходящие подключения службы обновлений. Так останавливают обновления, не трогая их настройки. Содержимое hosts и правил Guardian не передаёт.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_servers_blocked" }
   },
   {
     "id": "CHK-004",
