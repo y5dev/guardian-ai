@@ -271,7 +271,7 @@ export function Dashboard({
           </p>
         )}
       </div>
-      {load.kind === "report" && <ReportView v={buildView(load.report, stale)} apply={onFix} />}
+      {load.kind === "report" && <ReportView v={buildView(load.report, stale, scan.running)} apply={onFix} />}
     </section>
   );
 }

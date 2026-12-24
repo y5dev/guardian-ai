@@ -2,12 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import {
   cancelScan,
+  exchange,
   INITIAL,
   latestReport,
-  needsRefresh,
   rescan,
   serviceStatus,
-  step,
   type Action,
   type Reply,
   type Screen,
@@ -33,13 +32,7 @@ export function App() {
   }, []);
 
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
-    const reply = await ask();
-    if (alive.current) setScreen((prev) => step(prev, reply, action));
-    if (needsRefresh(reply)) {
-      // Ровно один повторный запрос, без цикла: служба могла успеть закончить или начать проверку.
-      const again = await latestReport();
-      if (alive.current) setScreen((prev) => step(prev, again, "refresh"));
-    }
+    await exchange(ask, action, (f) => alive.current && setScreen(f));
     serviceStatus().then((s) => alive.current && setStatus(s));
   }, []);
 

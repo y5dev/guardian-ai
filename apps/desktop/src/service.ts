@@ -290,3 +290,21 @@ export async function actionLog(): Promise<LogLoad> {
     return { kind: "unavailable" };
   }
 }
+
+/**
+ * Один обмен со службой: ответ на `action` и, если нужно, ровно один повторный `latest_report` (без цикла:
+ * служба могла успеть закончить или начать проверку). `apply` вызывается только пока экран жив.
+ */
+export async function exchange(
+  ask: () => Promise<Reply | null>,
+  action: Action,
+  apply: (f: (prev: Screen) => Screen) => void,
+  again: () => Promise<Reply | null> = latestReport,
+) {
+  const reply = await ask();
+  apply((prev) => step(prev, reply, action));
+  if (needsRefresh(reply)) {
+    const next = await again();
+    apply((prev) => step(prev, next, "refresh"));
+  }
+}
