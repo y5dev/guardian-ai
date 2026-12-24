@@ -4,12 +4,16 @@
 //! прочие значения не читаются и не сохраняются; пути не собираются (до нормализатора T-0062, #78).
 //! Всё прочитанное — недоверенный ввод установщика: ограничение длины и проверка `SafeText` схемы
 //! (`InstalledProgram::new`). Имя программы никогда не используется как subject правил. Ничего не пишется в журналы.
-//! Библиотека не подключена к хранилищу, IPC и модели (по условию ревью — только после T-0062).
+//! В отчёт службы попадают только новые программы ([`changes`], T-0037) — событиями через `anonymize::event`.
 // data-inventory: DI-006 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::{self, Identity, RawSubject};
+use crate::baseline::Baseline;
+use crate::clock;
 use crate::part::{self, ReportPart};
 use guardian_shared_types::{
-    Component, HiddenReason, IncompleteReason, InstalledProgram, ProgramSource,
+    Component, Error, EventKind, HiddenReason, IncompleteReason, InstalledProgram, ProgramSource,
+    SecurityEvent, Severity,
 };
 
 const MAX_NAME_CHARS: usize = 256;
@@ -163,6 +167,65 @@ fn build(raw: Vec<RawProgram>, hklm64_ok: bool, hklm32_ok: bool) -> std::io::Res
         programs: normalize(raw),
         missing,
     })
+}
+
+/// Новое ПО относительно базы (T-0037): события `program_installed` о программах, появившихся за последние
+/// [`crate::baseline::RECENT_SECS`]. Ключ — издатель и имя: обновление версии новой программой не считается.
+/// Скрытые (служебные) записи и удаление событий не дают. Пути программ не собираются (DI-006).
+/// Второе значение — новых больше [`crate::autostart::MAX_ADDED_EVENTS`] и лишние не выпущены: вклад «неполный».
+pub fn changes(
+    baseline: &Baseline,
+    inv: &Inventory,
+    now: u64,
+    ident: &Identity,
+    mut new_id: impl FnMut() -> String,
+) -> Result<(Vec<SecurityEvent>, bool), Error> {
+    let mut shown: Vec<(String, &InstalledProgram)> = inv
+        .programs
+        .iter()
+        .filter(|p| p.hidden().is_none() && p.source() == ProgramSource::Machine)
+        .map(|p| {
+            let publisher = p.publisher().unwrap_or("").to_lowercase();
+            (format!("{publisher}\0{}", p.name().to_lowercase()), p)
+        })
+        .collect();
+    shown.sort_by(|a, b| a.0.cmp(&b.0));
+    shown.dedup_by(|a, b| a.0 == b.0);
+    let keys: Vec<String> = shown.iter().map(|(k, _)| k.clone()).collect();
+    let added = baseline.observe(
+        "programs:machine",
+        &keys,
+        inv.is_complete(),
+        now,
+        &mut new_id,
+    );
+    let over = added.iter().flatten().count() > crate::autostart::MAX_ADDED_EVENTS;
+    let events = shown
+        .iter()
+        .zip(added)
+        .filter_map(|((_, p), a)| a.map(|a| (p, a)))
+        .take(crate::autostart::MAX_ADDED_EVENTS)
+        .map(|(p, a)| {
+            let event = |name: &str, publisher: Option<&str>| {
+                anonymize::event(
+                    a.event_id.clone(),
+                    clock::utc(a.at),
+                    EventKind::ProgramInstalled,
+                    Component::Program,
+                    Severity::Info,
+                    Some(RawSubject {
+                        name: name.to_owned(),
+                        publisher: publisher.map(str::to_owned),
+                        path: None,
+                    }),
+                    ident,
+                )
+            };
+            // Метки вместо имён могут удлинить строку сверх схемы — программа не теряется и проверку не роняет.
+            event(p.name(), p.publisher()).or_else(|_| event("<invalid>", None))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((events, over))
 }
 
 /// Результат сбора → вклад в отчёт. `Err` — `check_failed`, компонент не «проверен»; неполный перечень

@@ -1,0 +1,318 @@
+//! Фоновый мониторинг (T-0037): изменения относительно базового состояния, перезагрузка, сон, отсутствие сети.
+//! Сборщики подменены: проверяется то, что служба делает с их результатами.
+use guardian_agent::anonymize::Identity;
+use guardian_agent::autostart::{self, RawEntry, Snapshot, Source};
+use guardian_agent::baseline::{Baseline, RECENT_SECS};
+use guardian_agent::monitor::{self, Schedule, Signal, INTERVAL, RESUME_DELAY, START_DELAY};
+use guardian_agent::programs::{self, Inventory, MissingSource, RawProgram};
+use guardian_agent::report_state::Parts;
+use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Run};
+use guardian_shared_types::{Component, EventKind, ProgramSource, SecurityEvent};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const DAY0: u64 = 1_790_000_000;
+
+fn ids() -> impl FnMut() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    || {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+}
+
+fn snap(names: &[&str], failed: Vec<Source>) -> Snapshot {
+    let raw = names
+        .iter()
+        .map(|n| RawEntry {
+            source: Source::RunHklm,
+            name: (*n).into(),
+            command: Some(format!("\"C:\\Program Files\\{n}\\{n}.exe\"")),
+            content: None,
+        })
+        .collect();
+    autostart::normalize(raw, failed)
+}
+
+fn inv(names: &[&str], missing: Vec<MissingSource>) -> Inventory {
+    let raw = names
+        .iter()
+        .map(|n| RawProgram {
+            key_name: (*n).into(),
+            display_name: Some((*n).into()),
+            source: Some(ProgramSource::Machine),
+            ..RawProgram::default()
+        })
+        .collect();
+    Inventory {
+        programs: programs::normalize(raw),
+        missing,
+    }
+}
+
+fn autostart_at(b: &Baseline, s: &Snapshot, at: u64) -> Vec<SecurityEvent> {
+    autostart::report_part(b, s, at, &Identity::default(), ids())
+        .unwrap()
+        .events
+}
+
+fn programs_at(b: &Baseline, i: &Inventory, at: u64) -> Vec<SecurityEvent> {
+    programs::changes(b, i, at, &Identity::default(), ids())
+        .unwrap()
+        .0
+}
+
+fn names(ev: &[SecurityEvent]) -> Vec<&str> {
+    ev.iter()
+        .filter_map(|e| e.subject())
+        .map(|s| s.name())
+        .collect()
+}
+
+fn file(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("guardian-baseline-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.join("baseline.json")
+}
+
+fn cleanup(file: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn first_scan_is_the_baseline_then_new_items_become_events() {
+    let b = Baseline::in_memory();
+    assert!(autostart_at(&b, &snap(&["a"], vec![]), DAY0).is_empty());
+    assert!(programs_at(&b, &inv(&["p"], vec![]), DAY0).is_empty());
+
+    let ev = autostart_at(&b, &snap(&["a", "evil"], vec![]), DAY0 + 60);
+    assert_eq!(names(&ev), ["evil"]);
+    assert_eq!(ev[0].kind(), EventKind::AutostartAdded);
+    let ev = programs_at(&b, &inv(&["p", "Toolbar"], vec![]), DAY0 + 60);
+    assert_eq!(names(&ev), ["Toolbar"]);
+    assert_eq!(ev[0].kind(), EventKind::ProgramInstalled);
+    assert_eq!(ev[0].component(), Component::Program);
+}
+
+/// Перезагрузка: новый экземпляр читает тот же файл и видит то, что изменилось, пока служба не работала. Событие то
+/// же самое (id и время) в каждой проверке — иначе десктоп уведомлял бы повторно, — и пропадает через сутки.
+#[test]
+fn baseline_survives_restart_and_event_is_stable_for_a_day() {
+    let path = file("restart");
+    let b = Baseline::load(&path);
+    autostart_at(&b, &snap(&["a"], vec![]), DAY0);
+    programs_at(&b, &inv(&["p"], vec![]), DAY0);
+    drop(b);
+
+    let b = Baseline::load(&path);
+    let first = autostart_at(&b, &snap(&["a", "new"], vec![]), DAY0 + 100);
+    let prog = programs_at(&b, &inv(&["p", "New"], vec![]), DAY0 + 100);
+    assert_eq!((first.len(), prog.len()), (1, 1));
+    drop(b);
+
+    let b = Baseline::load(&path);
+    let again = autostart_at(&b, &snap(&["a", "new"], vec![]), DAY0 + 200);
+    assert_eq!(again, first);
+    assert_eq!(
+        programs_at(&b, &inv(&["p", "New"], vec![]), DAY0 + 200),
+        prog
+    );
+
+    let later = DAY0 + 100 + RECENT_SECS;
+    assert!(autostart_at(&b, &snap(&["a", "new"], vec![]), later).is_empty());
+    assert!(programs_at(&b, &inv(&["p", "New"], vec![]), later).is_empty());
+
+    // На диске — только хеши: ни имён, ни путей.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("new") && !text.contains("Program Files"),
+        "{text}"
+    );
+    cleanup(&path);
+}
+
+/// Непрочитанный источник не даёт ни базу, ни ложные «новые» после восстановления, ни забывание записей.
+#[test]
+fn unread_source_neither_forgets_nor_invents_changes() {
+    let b = Baseline::in_memory();
+    let unread = vec![Source::RunHklm];
+    assert!(autostart_at(&b, &snap(&[], unread.clone()), DAY0)
+        .iter()
+        .all(|e| e.kind() == EventKind::CheckFailed));
+    assert!(autostart_at(&b, &snap(&["a"], vec![]), DAY0 + 1).is_empty());
+    autostart_at(&b, &snap(&[], unread), DAY0 + 2);
+    assert!(autostart_at(&b, &snap(&["a"], vec![]), DAY0 + 3).is_empty());
+
+    let missing = vec![MissingSource::Hklm32];
+    assert!(programs_at(&b, &inv(&["p"], missing.clone()), DAY0).is_empty());
+    assert!(programs_at(&b, &inv(&["p", "q"], vec![]), DAY0 + 1).is_empty());
+    assert!(programs_at(&b, &inv(&["p"], missing), DAY0 + 2).is_empty());
+    assert!(programs_at(&b, &inv(&["p", "q"], vec![]), DAY0 + 3).is_empty());
+}
+
+#[test]
+fn hidden_entries_are_not_new_software() {
+    let b = Baseline::in_memory();
+    programs_at(&b, &inv(&["p"], vec![]), DAY0);
+    let mut i = inv(&["p"], vec![]);
+    i.programs.extend(programs::normalize(vec![RawProgram {
+        key_name: "KB5000000".into(),
+        display_name: Some("Update".into()),
+        source: Some(ProgramSource::Machine),
+        ..RawProgram::default()
+    }]));
+    assert!(programs_at(&b, &i, DAY0 + 1).is_empty());
+}
+
+#[test]
+fn damaged_or_unwritable_baseline_does_not_stop_monitoring() {
+    let path = file("damaged");
+    std::fs::write(&path, b"{not json").unwrap();
+    let b = Baseline::load(&path);
+    assert!(autostart_at(&b, &snap(&["a"], vec![]), DAY0).is_empty());
+    assert_eq!(
+        autostart_at(&b, &snap(&["a", "b"], vec![]), DAY0 + 1).len(),
+        1
+    );
+
+    let b = Baseline::load(path.join("no-such-dir").join("baseline.json"));
+    autostart_at(&b, &snap(&["a"], vec![]), DAY0);
+    assert_eq!(
+        autostart_at(&b, &snap(&["a", "b"], vec![]), DAY0 + 1).len(),
+        1
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn schedule_runs_after_start_then_every_interval() {
+    let t = Instant::now();
+    let mut s = Schedule::new(t);
+    assert!(!s.due(t));
+    assert!(s.due(t + START_DELAY));
+    s.started(t + START_DELAY);
+    assert!(!s.due(t + START_DELAY + INTERVAL - Duration::from_secs(1)));
+    assert!(s.due(t + START_DELAY + INTERVAL));
+}
+
+/// Сон: пробуждение приносит одну скорую проверку, сколько бы событий питания ни пришло и сколько бы часов ни прошло
+/// (пропущенные интервалы не догоняются).
+#[test]
+fn resume_and_long_sleep_give_exactly_one_scan() {
+    let t = Instant::now();
+    let mut s = Schedule::new(t);
+    s.started(t);
+    let wake = t + Duration::from_secs(60);
+    s.resumed(wake);
+    s.resumed(wake + Duration::from_secs(2)); // ResumeSuspend после ResumeAutomatic
+    assert!(!s.due(wake));
+    assert!(s.due(wake + RESUME_DELAY));
+
+    let next_day = t + Duration::from_secs(16 * 3600);
+    assert!(s.due(next_day));
+    s.started(next_day);
+    assert!(!s.due(next_day + Duration::from_secs(1)));
+}
+
+/// Цикл: пробуждение ускоряет проверку, отказ (проверка уже идёт) повторяется, остановка не виснет.
+#[test]
+fn loop_reacts_to_resume_retries_and_stops() {
+    let (tx, rx) = mpsc::channel();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let fast = monitor::Timing {
+        start: Duration::from_secs(3600),
+        interval: Duration::from_secs(3600),
+        resume: Duration::from_millis(20),
+        retry: Duration::from_millis(20),
+    };
+    let h = std::thread::spawn(move || {
+        let mut refused = false;
+        monitor::run(&rx, Duration::from_millis(5), fast, move || {
+            let started = refused;
+            refused = true;
+            seen_tx.send(started).unwrap();
+            started
+        })
+    });
+    assert!(seen_rx.recv_timeout(Duration::from_millis(100)).is_err());
+    tx.send(Signal::Resumed).unwrap();
+    let wait = Duration::from_secs(5);
+    assert!(!seen_rx.recv_timeout(wait).unwrap());
+    assert!(seen_rx.recv_timeout(wait).unwrap());
+    tx.send(Signal::Stop).unwrap();
+    h.join().unwrap();
+}
+
+/// Нет сети: сборщик соединений не удался — это только его `check_failed`, изменения всё равно замечаются, и
+/// расписанию сеть не нужна (сигналы — только питание и часы).
+#[test]
+fn offline_network_stage_failure_does_not_hide_changes() {
+    let base = Baseline::in_memory();
+    programs_at(&base, &inv(&["p"], vec![]), DAY0);
+    let now = inv(&["p", "Toolbar"], vec![]);
+    let seen = now.clone();
+    let out = run_stages(&Run::default(), 3, move |st| {
+        let parts = inventory_parts(
+            st,
+            move || Ok(now),
+            || Ok(vec![]),
+            |_, _| Err(std::io::ErrorKind::NetworkDown.into()),
+            "2026-12-20T10:00:00Z",
+            std::sync::Arc::new(Identity::default()),
+        )?;
+        Ok(Parts {
+            firewall: None,
+            other: parts,
+        })
+    });
+    let Outcome::Done(parts) = out else {
+        panic!("проверка не завершилась")
+    };
+    assert!(parts
+        .other
+        .iter()
+        .flat_map(|p| &p.events)
+        .any(|e| e.component() == Component::Network && e.kind() == EventKind::CheckFailed));
+    assert_eq!(names(&programs_at(&base, &seen, DAY0 + 1)), ["Toolbar"]);
+}
+
+/// Имя программы — недоверенный ввод: метки вместо имени пользователя удлиняют его сверх предела схемы — это не
+/// должно ронять проверку и не должно прятать новую программу.
+#[test]
+fn name_that_breaks_the_schema_after_redaction_is_still_reported() {
+    let ident = Identity {
+        users: vec!["bob".into()],
+        ..Identity::default()
+    };
+    let b = Baseline::in_memory();
+    programs_at(&b, &inv(&["p"], vec![]), DAY0);
+    let long = "bob ".repeat(64);
+    let (ev, _) =
+        programs::changes(&b, &inv(&["p", &long], vec![]), DAY0 + 1, &ident, ids()).unwrap();
+    assert_eq!(names(&ev), ["<invalid>"]);
+}
+
+/// Новых программ больше предела: событий не больше предела, и это видно как «неполно», а не молчаливая обрезка.
+#[test]
+fn too_many_new_programs_are_reported_as_incomplete() {
+    let b = Baseline::in_memory();
+    programs_at(&b, &inv(&[], vec![]), DAY0);
+    let max = autostart::MAX_ADDED_EVENTS;
+    let many: Vec<String> = (0..=max).map(|i| format!("p{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let run = |n: usize| {
+        programs::changes(
+            &b,
+            &inv(&many[..n], vec![]),
+            DAY0 + 1,
+            &Identity::default(),
+            ids(),
+        )
+        .unwrap()
+    };
+    let (ev, over) = run(max);
+    assert_eq!((ev.len(), over), (max, false));
+    let (ev, over) = run(max + 1);
+    assert_eq!((ev.len(), over), (max, true));
+}
