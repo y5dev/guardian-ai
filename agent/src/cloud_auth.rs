@@ -239,11 +239,17 @@ pub mod store {
 
         /// `None` — файла нет (устройство ещё не регистрировалось). Испорченный файл — ошибка.
         pub fn load(&self) -> io::Result<Option<Credentials>> {
-            let blob = match fs::read(self.path()) {
-                Ok(b) => b,
+            self.check_dir()?;
+            // Ссылку не читаем: файл подменили бы ссылкой на чужой блоб. Права файла чинит установщик (удаляет его).
+            match fs::symlink_metadata(self.path()) {
+                Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
+                    return Err(bad("учётные данные не обычный файл"))
+                }
+                Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
-            };
+            }
+            let blob = fs::read(self.path())?;
             let plain = dpapi::unprotect(&blob, ENTROPY)?;
             let s = std::str::from_utf8(&plain).map_err(|_| bad("учётные данные"))?;
             Credentials::from_plain(s)
@@ -564,6 +570,14 @@ mod tests {
             let s = CredentialStore::new(&d);
             fs::write(d.join(FILE), b"plain text is not a DPAPI blob").unwrap();
             assert!(s.load().is_err());
+            fs::remove_file(d.join(FILE)).unwrap();
+            fs::create_dir(d.join(FILE)).unwrap(); // не обычный файл
+            assert!(s.load().is_err());
+            fs::remove_dir(d.join(FILE)).unwrap();
+            assert!(
+                CredentialStore::new(d.join("nope")).load().is_err(),
+                "без каталога — ошибка, а не «нет данных»"
+            );
             let missing = CredentialStore::new(d.join("nope"));
             assert!(
                 missing.save(&creds(1)).is_err(),
