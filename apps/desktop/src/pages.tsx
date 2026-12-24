@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
-import type { ActionOutcome } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Component, Severity } from "../../../packages/shared-types/src/generated";
+import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName } from "./icons";
-import { expire, loadNormal, saveNormal, type Mark } from "./normal";
+import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
 import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
 import {
   actionLog,
+  clearHistory,
   enableFirewall,
+  history,
   SLOW_TICKS,
   type FixReply,
+  type HistoryLoad,
   type LogLoad,
   type Notice,
   type ReportLoad,
@@ -17,10 +21,14 @@ import {
 import {
   ACTION_NAME,
   buildView,
+  CLEAR_RESULT,
+  compName,
   FIX_RESULT,
   FIX_TEXT,
   OUTCOME_SHORT,
   safeText,
+  SEVERITY_TEXT,
+  SHOWN,
   TARGET_TEXT,
   type DashboardView,
   type FixId,
@@ -138,6 +146,12 @@ function ReportView({
   apply?: () => Promise<FixReply>;
 }) {
   const [stored, setStored] = useState(loadNormal);
+  // App снял отметки по истории службы — перечитать, иначе экран записал бы их обратно.
+  useEffect(() => {
+    const reload = () => setStored(loadNormal());
+    window.addEventListener(NORMAL_CHANGED, reload);
+    return () => window.removeEventListener(NORMAL_CHANGED, reload);
+  }, []);
   // Снятые отчётом отметки не показываем; из хранилища их убирает App (`syncNormal`) — и когда экран не открыт.
   const marks = expire(stored, report);
   useEffect(() => {
@@ -150,7 +164,7 @@ function ReportView({
     setStored(next);
     saveNormal(next);
   };
-  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
+  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), { ...m, at: new Date().toISOString() }]);
   const v: DashboardView = buildView(report, stale, running, new Set(marks.map((m) => m.key)));
   return (
     <>
@@ -443,6 +457,228 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
           </ol>
         )}
       </section>
+    </section>
+  );
+}
+
+const HISTORY_MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = {
+  loading: "Загрузка истории…",
+  unavailable: "Служба недоступна — историю получить не удалось.",
+  foreign: "Связь со службой заблокирована (см. тревогу на главной) — историю получить не удалось.",
+};
+
+const LEVEL_TONE: Record<Severity, [IconName, "ok" | "info" | "warn" | "danger"]> = {
+  info: ["info", "info"],
+  low: ["info", "info"],
+  medium: ["warning", "warn"],
+  high: ["warning", "danger"],
+  critical: ["warning", "danger"],
+};
+
+function HistoryText({ r }: { r: HistoryRow }) {
+  return (
+    <>
+      <strong>{r.title}</strong>
+      <br />
+      Важность: {r.severity} ({r.ruleId}){r.label ? ` — ${r.label}` : ""}
+      {r.object ? ` — объект: ${r.object}` : ""}
+      <br />
+      Замечено: с {safeText(r.firstSeen, 40)} по {safeText(r.lastSeen, 40)}
+      {r.goneAt ? `. Пропало по проверке от ${safeText(r.goneAt, 40)}.` : ""}
+    </>
+  );
+}
+
+/** Удаление истории: экран «что произойдёт» → окно UAC Windows → итог. */
+function ClearHistory({ apply, onDone }: { apply: () => Promise<FixReply>; onDone: () => void }) {
+  const [step, setStep] = useState<FixStep>("idle");
+  if (step === "confirm")
+    return (
+      <div role="group" aria-label="Подтверждение удаления истории">
+        <p>
+          <strong>Что произойдёт:</strong> все сохранённые отчёты будут удалены без возможности восстановления. Запись о
+          том, что историю удалили, останется в журнале действий. Текущее состояние защиты не изменится.
+        </p>
+        <p>
+          <strong>Окно Windows:</strong> удалять отчёты могут только администраторы, поэтому Windows спросит разрешение.
+        </p>
+        <p>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              setStep("running");
+              void apply().then((reply) => {
+                setStep(reply);
+                onDone();
+              });
+            }}
+          >
+            Удалить историю
+          </button>{" "}
+          <button type="button" onClick={() => setStep("idle")}>
+            Не удалять
+          </button>
+        </p>
+      </div>
+    );
+  return (
+    <>
+      <p>
+        <button type="button" disabled={step === "running"} onClick={() => setStep("confirm")}>
+          Удалить историю…
+        </button>
+      </p>
+      {step !== "idle" && (
+        <p role="status" aria-live="polite">
+          {step === "running" ? "Ждём ответа в окне Windows…" : CLEAR_RESULT[step]}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** История событий и инцидентов: поиск, фильтры, удаление по запросу. */
+export function HistoryPage({
+  load: initial,
+  get = history,
+  clear = clearHistory,
+}: {
+  load?: HistoryLoad;
+  get?: () => Promise<HistoryLoad>;
+  clear?: () => Promise<FixReply>;
+}) {
+  const [load, setLoad] = useState<HistoryLoad>(initial ?? { kind: "loading" });
+  const [filter, setFilter] = useState<Filter>(NO_FILTER);
+  const [round, setRound] = useState(0);
+  useEffect(() => {
+    if (initial) return;
+    let alive = true;
+    void get().then((l) => alive && setLoad(l));
+    return () => {
+      alive = false;
+    };
+  }, [initial, get, round]);
+  const set = (p: Partial<Filter>) => setFilter((f) => ({ ...f, ...p }));
+  const all = load.kind === "history" ? load.history.items.map(toRow) : [];
+  const found = incidents(all.filter((r) => matches(r, filter)));
+  return (
+    <section aria-labelledby="history-h">
+      <h1 id="history-h">История</h1>
+      <section>
+        <p>
+          События и инциденты: находки проверок за последние 90 дней; более старые отчёты удаляются автоматически. История хранится только на
+          этом компьютере и удаляется вместе с приложением. Отчёты сохраняются не чаще раза в час (ухудшения — сразу),
+          поэтому кратковременные изменения могут сюда не попасть.
+        </p>
+      </section>
+      {load.kind !== "history" ? (
+        <p role="status">{HISTORY_MESSAGES[load.kind]}</p>
+      ) : (
+        <>
+          <section aria-label="Поиск и фильтры">
+            <div className="filters">
+              <label>
+                Поиск
+                <input
+                  type="search"
+                  maxLength={100}
+                  value={filter.text}
+                  onChange={(e) => set({ text: e.target.value })}
+                />
+              </label>
+              <label>
+                Компонент
+                <select value={filter.component} onChange={(e) => set({ component: e.target.value as Component | "" })}>
+                  <option value="">все</option>
+                  {SHOWN.map(([id]) => (
+                    <option key={id} value={id}>
+                      {compName(id)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Важность
+                <select value={filter.level} onChange={(e) => set({ level: e.target.value as Severity | "" })}>
+                  <option value="">любая</option>
+                  {(Object.keys(SEVERITY_TEXT) as Severity[]).map((s) => (
+                    <option key={s} value={s}>
+                      {SEVERITY_TEXT[s]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Состояние
+                <select value={filter.state} onChange={(e) => set({ state: e.target.value as Filter["state"] })}>
+                  <option value="">любое</option>
+                  <option value="present">не пропадало</option>
+                  <option value="gone">пропало</option>
+                </select>
+              </label>
+              <label>
+                Период
+                <select value={filter.days} onChange={(e) => set({ days: Number(e.target.value) })}>
+                  <option value={0}>всё время</option>
+                  <option value={1}>сутки</option>
+                  <option value={7}>7 дней</option>
+                  <option value={30}>30 дней</option>
+                </select>
+              </label>
+            </div>
+          </section>
+          <section aria-label="Находки">
+            {load.history.truncated && <p role="note">Показана не вся история: только самое новое.</p>}
+            {found.length === 0 ? (
+              <p>{all.length === 0 ? "Находок в сохранённых отчётах нет." : "По этим условиям ничего не найдено."}</p>
+            ) : (
+              <ol className="rows">
+                {found.map(([head, ...rest]) => {
+                  const [icon, tone] = LEVEL_TONE[head.level];
+                  return (
+                    <li key={head.key}>
+                      <span className={`row-icon tone-${tone}`}>
+                        <Icon name={icon} size={20} />
+                      </span>
+                      <div className="row-text">
+                        <HistoryText r={head} />
+                        {rest.length > 0 && (
+                          <>
+                            <p>Связано с тем же объектом:</p>
+                            <ul>
+                              {rest.map((r) => (
+                                <li key={r.key}>
+                                  <div>
+                                    <HistoryText r={r} />
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </section>
+          {load.history.unread.length > 0 && (
+            <section aria-labelledby="unread-h">
+              <h2 id="unread-h">Не прочитано</h2>
+              <ul>
+                {load.history.unread.map((t, i) => (
+                  <li key={i}>Отчёт от {safeText(t, 40)} — не прочитан (повреждён или другой версии).</li>
+                ))}
+              </ul>
+            </section>
+          )}
+          <section aria-label="Удаление истории">
+            <ClearHistory apply={clear} onDone={() => setRound((n) => n + 1)} />
+          </section>
+        </>
+      )}
     </section>
   );
 }

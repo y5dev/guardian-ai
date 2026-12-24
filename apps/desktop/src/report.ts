@@ -1,8 +1,8 @@
 import type {
-  ActionId,
   ActionOutcome,
   ActionTarget,
   Component,
+  RecordedAction,
   ReportFinding,
   ReportStatus,
   ScanReport,
@@ -53,7 +53,7 @@ export function componentState(r: ScanReport, c: Component): ComponentState {
   return "not_checked";
 }
 
-const SEVERITY_TEXT: Record<Severity, string> = {
+export const SEVERITY_TEXT: Record<Severity, string> = {
   info: "к сведению",
   low: "низкая",
   medium: "средняя",
@@ -147,16 +147,34 @@ export const FIX_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "u
   unknown: "Неизвестно, выполнено ли исправление. Посмотрите журнал действий или запустите проверку ещё раз.",
 };
 
+/** Итог удаления истории (коды помощника и ядра). */
+export const CLEAR_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "unknown", string> = {
+  done: "История удалена. Новые проверки начнут её заново (сохранение — не чаще раза в час).",
+  already_done: "Удалять было нечего.",
+  not_applicable: "Удалять было нечего: сохранённых отчётов нет.",
+  managed_by_policy: "Удаление запрещено политикой. Ничего не изменено.",
+  not_effective: "Историю удалить не удалось.",
+  rolled_back: "Историю удалить не удалось.",
+  no_permission: "Не хватило прав администратора. Ничего не удалено.",
+  too_often: "Не чаще раза в минуту после другого действия помощника. Ничего не удалено — попробуйте чуть позже.",
+  failed: "Удалить удалось не всё или не удалось совсем. Обновите список и попробуйте ещё раз.",
+  cancelled: "Вы отказали в окне Windows — история не удалена.",
+  not_started: "Помощник Guardian не запустился (возможно, установка повреждена). История не удалена.",
+  unknown: "Неизвестно, удалена ли история. Обновите список.",
+};
+
 /** Журнал действий: только наши тексты по кодам из перечней схемы. */
-export const ACTION_NAME: Record<ActionId, string> = {
+export const ACTION_NAME: Record<RecordedAction, string> = {
   enable_defender_realtime: "включить защиту Defender в реальном времени",
   update_defender_signatures: "обновить базы Defender",
   enable_firewall: "включить брандмауэр",
+  clear_history: "удалить историю проверок",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
   firewall_private: "частный профиль",
   firewall_public: "публичный профиль",
+  history: "сохранённые отчёты",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",
@@ -194,7 +212,7 @@ export type Problem = {
 /** Инцидент: главный признак и остальные признаки того же объекта (обезличенный путь). */
 export type Incident = Problem & { related: Problem[] };
 
-function compName(c?: Component): string {
+export function compName(c?: Component): string {
   return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
 }
 
@@ -213,7 +231,7 @@ const THIRD_PARTY_FW = ["third_party_firewall_active", "third_party_firewall_unv
 const thirdPartyFirewall = (r: ScanReport) =>
   r.events.some((e) => e.component === "firewall" && THIRD_PARTY_FW.includes(e.subject?.name ?? ""));
 
-function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
+export function describeItem(r: ScanReport, f: ReportFinding, i: number): Problem {
   const base = TEXTS[f.rule_id] ?? FALLBACK;
   const all = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
   const reset = all.includes("baseline_reset");
@@ -322,8 +340,8 @@ export function buildView(
   }
   const incidents = [...groups.values()];
   const problems = incidents.slice(0, TOP).map(([head, ...rest]) => ({
-    ...problem(r, head.f, head.i),
-    related: rest.map(({ f, i }) => problem(r, f, i)),
+    ...describeItem(r, head.f, head.i),
+    related: rest.map(({ f, i }) => describeItem(r, f, i)),
   }));
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }

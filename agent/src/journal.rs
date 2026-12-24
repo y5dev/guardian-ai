@@ -119,7 +119,7 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guardian_shared_types::{ActionId, ActionOutcome, ActionTarget};
+    use guardian_shared_types::{ActionOutcome, ActionTarget, RecordedAction};
 
     fn tmp(name: &str) -> PathBuf {
         let d =
@@ -131,7 +131,7 @@ mod tests {
 
     fn rec(at: &str, o: ActionOutcome) -> ActionRecord {
         ActionRecord::new(
-            ActionId::EnableFirewall,
+            RecordedAction::EnableFirewall,
             ActionTarget::FirewallPublic,
             at.into(),
             o,

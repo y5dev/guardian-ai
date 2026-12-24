@@ -20,8 +20,8 @@ use crate::{
     MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
 };
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, ActionRecord, IpcCommand, IpcRequest, IpcResponse,
-    SchemaVersion, ServiceState,
+    parse_ipc_hello, parse_ipc_response, ActionRecord, History, IpcCommand, IpcRequest,
+    IpcResponse, SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -907,8 +907,8 @@ pub fn request(
     )
     .map_err(bad)?;
     c.send(&serde_json::to_vec(&req).map_err(bad)?)?;
-    // Увеличенный предел — только для `latest_report`: только он несёт отчёт.
-    let resp = if command == IpcCommand::LatestReport {
+    // Увеличенный предел — только для `latest_report` и `history`: только они несут отчёты.
+    let resp = if matches!(command, IpcCommand::LatestReport | IpcCommand::History) {
         c.recv_report()?
     } else {
         c.recv()?
@@ -1057,6 +1057,11 @@ fn service_request<T>(command: IpcCommand, pick: fn(&IpcResponse) -> Option<T>) 
 /// Журнал действий (`action_log`) — его читает служба, пишет помощник исправлений; от старых записей к новым.
 pub fn action_log() -> ServiceReply<Vec<ActionRecord>> {
     service_request(IpcCommand::ActionLog, crate::action_log)
+}
+
+/// История находок (`history`): служба строит её по своим отчётам.
+pub fn history() -> ServiceReply<History> {
+    service_request(IpcCommand::History, crate::history)
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).

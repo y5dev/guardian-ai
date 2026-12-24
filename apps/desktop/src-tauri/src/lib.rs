@@ -137,6 +137,41 @@ fn action_log() -> Answer {
     }
 }
 
+/// История находок за срок хранения (служба строит по своим отчётам), без параметров.
+#[tauri::command(async)]
+fn history() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::history_answer(guardian_ipc::pipe::history())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+static CLEAR_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Удаление истории по запросу пользователя: тот же помощник `guardian-fix.exe` и окно UAC (УГ-05), без параметров.
+#[tauri::command(async)]
+fn clear_history() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut CLEAR_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
+    #[cfg(windows)]
+    {
+        answer::action_answer(guardian_ipc::fix::launch_clear_history())
+    }
+    #[cfg(not(windows))]
+    {
+        only("not_started")
+    }
+}
+
 pub fn run() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
@@ -161,7 +196,9 @@ pub fn run() {
             cancel_scan,
             notify_change,
             enable_firewall,
-            action_log
+            action_log,
+            history,
+            clear_history
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

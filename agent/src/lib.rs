@@ -14,6 +14,7 @@ pub mod cloud_events;
 pub mod com;
 pub mod defender;
 pub mod firewall;
+pub mod history;
 #[cfg(windows)]
 pub mod identity;
 pub mod journal;

@@ -1,9 +1,11 @@
 // Отметки «это нормально» (T-0038): что пользователь считает обычным для этого компьютера. Хранятся только в
 // localStorage окна приложения; служба, оценка и отчёт о них не знают — отметка лишь убирает пункт из списка и
 // уведомлений этого пользователя. data-inventory: DI-022
-import type { Component, ReportFinding, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
+import type { Component, HistoryItem, ReportFinding, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
 
 const KEY = "guardian.normal.v1";
+/** Событие окна: отметки в хранилище изменились не из открытого экрана. */
+export const NORMAL_CHANGED = "guardian:normal";
 const MAX_MARKS = 200;
 const COMPONENTS: readonly string[] = [
   "defender",
@@ -18,7 +20,8 @@ const COMPONENTS: readonly string[] = [
 const MARKABLE = ["info", "low", "medium"];
 const unmarkableRule = (id: string) => id.startsWith("CHK-") || id.startsWith("FW-");
 
-export type Mark = { key: string; title: string; object?: string };
+/** `at` — когда отмечено (по нему история службы снимает отметку с пропадавшей находки). */
+export type Mark = { key: string; title: string; object?: string; at?: string };
 
 export const eventOf = (r: ScanReport, f: ReportFinding): SecurityEvent | undefined =>
   f.event_id ? r.events.find((e) => e.event_id === f.event_id) : undefined;
@@ -78,6 +81,19 @@ export function expire(marks: Mark[], r: ScanReport): Mark[] {
   });
 }
 
+/**
+ * То же по истории службы (все отчёты после времени метки, а не только последний): находка пропадала после отметки —
+ * отметка снимается, даже если успела вернуться, пока окно было закрыто. `keyOf` — ключ отметки пункта истории.
+ */
+export function expireByHistory(marks: Mark[], items: HistoryItem[], keyOf: (i: HistoryItem) => string | null): Mark[] {
+  const gone = new Map<string, number>();
+  for (const i of items) {
+    const key = i.gone_at === undefined ? null : keyOf(i);
+    if (key !== null) gone.set(key, Date.parse(i.gone_at!));
+  }
+  return marks.filter((m) => !(m.at !== undefined && (gone.get(m.key) ?? 0) > Date.parse(m.at)));
+}
+
 /** Отметки с учётом нового отчёта; снятые убираются и из хранилища. */
 export function syncNormal(r: ScanReport): Mark[] {
   const marks = loadNormal();
@@ -93,7 +109,14 @@ export function loadNormal(storage: Pick<Storage, "getItem"> | undefined = globa
     return (raw as (Partial<Mark> | null)[])
       .flatMap((m) =>
         typeof m?.key === "string" && parseKey(m.key) && typeof m.title === "string"
-          ? [{ key: m.key, title: m.title, ...(typeof m.object === "string" ? { object: m.object } : {}) }]
+          ? [
+              {
+                key: m.key,
+                title: m.title,
+                ...(typeof m.object === "string" ? { object: m.object } : {}),
+                ...(typeof m.at === "string" ? { at: m.at } : {}),
+              },
+            ]
           : [],
       )
       .slice(-MAX_MARKS);
