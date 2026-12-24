@@ -28,14 +28,16 @@ jobs:
         shell: pwsh
         env:
           GUARDIAN_SERVICE_IT: '1'
+          GUARDIAN_PERF_DIR: ${{ runner.temp }}
+          GUARDIAN_PERF_IDLE_SECS: '60'
         run: |
           $stop = Join-Path $env:RUNNER_TEMP 'perf.stop'
           $out = Join-Path $env:RUNNER_TEMP 'perf.json'
-          $s = Start-Process pwsh -PassThru -NoNewWindow -ArgumentList '-NoProfile','-File','agent/scripts/perf-sample.ps1','-OutFile',$out,'-StopFile',$stop
+          $s = Start-Process pwsh -PassThru -NoNewWindow -ArgumentList '-NoProfile','-File','agent/scripts/perf-sample.ps1','-OutFile',$out,'-StopFile',$stop,'-ReadyFile',(Join-Path $env:RUNNER_TEMP 'perf.report-ready')
           bash init.sh
           $rc = $LASTEXITCODE
           New-Item -ItemType File -Force $stop | Out-Null
-          $s.WaitForExit(30000) | Out-Null
+          if (-not $s.WaitForExit(30000)) { $s.Kill() }
           exit $rc
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

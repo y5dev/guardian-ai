@@ -248,6 +248,24 @@ fn ipc_checks() {
     set_image_path("service");
 }
 
+/// T-0017 (замер, docs/PERF_BASELINE.md): только если CI задал `GUARDIAN_PERF_DIR`. `hold == false` — кладёт маркер
+/// «отчёт готов» (с него сэмплер считает фазу «простой»); `hold == true` — держит службу в простое
+/// `GUARDIAN_PERF_IDLE_SECS` секунд, не пересоздавая её. Без переменных не делает ничего.
+fn perf_phase(hold: bool) {
+    let Some(dir) = std::env::var_os("GUARDIAN_PERF_DIR") else {
+        return;
+    };
+    if !hold {
+        std::fs::write(Path::new(&dir).join("perf.report-ready"), b"").expect("маркер замера");
+        return;
+    }
+    let secs: u64 = std::env::var("GUARDIAN_PERF_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    sleep(Duration::from_secs(secs));
+}
+
 /// Полная проверка на настоящей службе (LocalService, ограниченный токен): rescan → ожидание конца → разбор отчёта.
 /// То, что служба под этим токеном прочитать не может (пути процессов других сеансов, HKCU), не должно попасть в
 /// `checked`; файл отчёта записан и разбирается. Клиент — в dev-режиме (путь и подпись клиента не проверяются).
@@ -305,6 +323,7 @@ fn scan_checks() {
         sleep(Duration::from_millis(500));
     };
     let report = done.report.expect("отчёт");
+    perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(
@@ -374,6 +393,7 @@ fn scan_checks() {
     );
     // Сразу вторая проверка — слишком часто, и это отдельный код.
     assert_eq!(answer(rescan()).state, ReportState::TooOften);
+    perf_phase(true);
     assert!(Command::new("sc.exe")
         .args(["stop", NAME])
         .status()
