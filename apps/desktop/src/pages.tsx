@@ -188,7 +188,7 @@ export function Dashboard({
           </p>
         )}
       </div>
-      {load.kind === "report" && <ReportView v={buildView(load.report, stale)} />}
+      {load.kind === "report" && <ReportView v={buildView(load.report, stale, scan.running)} />}
     </section>
   );
 }

@@ -113,8 +113,16 @@ function compName(c?: Component): string {
   return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
 }
 
+/** Профиль пользователя служба пока не читает (T-0080): повторная проверка этого не изменит, и совет «запустите ещё раз» был бы пустым. */
+const PROFILE_GAP: Text = {
+  what: "",
+  why: "Автозагрузка и программы вашего профиля пока не проверяются; это ограничение версии, а не проблема компьютера.",
+  todo: "Автозагрузка и программы вашего профиля пока не проверяются; это ограничение версии, а не проблема компьютера. Повторять проверку не нужно: это ничего не изменит. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
+};
+
 function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
-  const t = TEXTS[f.rule_id] ?? FALLBACK;
+  const profile = f.rule_id === CHK_INCOMPLETE && (f.component === "autostart" || f.component === "program");
+  const t = profile ? { ...PROFILE_GAP, what: TEXTS[f.rule_id]?.what ?? FALLBACK.what } : (TEXTS[f.rule_id] ?? FALLBACK);
   let title = t.what;
   if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
   if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;
@@ -166,11 +174,12 @@ const NEXT_TRUNCATED =
   "Показано не всё: отчёт урезан по размеру, часть событий или находок не видна. Откройте «Безопасность Windows» и посмотрите состояние там.";
 const NEXT_STALE =
   "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
+const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
 const NEXT_CLEAN =
-  "Срочных действий нет. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
+  "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
 
 /** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
-export function buildView(r: ScanReport, stale = false): DashboardView {
+export function buildView(r: ScanReport, stale = false, running = false): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
@@ -192,7 +201,9 @@ export function buildView(r: ScanReport, stale = false): DashboardView {
       ? { text: problems[0].todo, from: problems[0].title }
       : {
           text: stale
-            ? NEXT_STALE
+            ? running
+              ? NEXT_WAIT
+              : NEXT_STALE
             : gaps
               ? NEXT_PARTIAL
               : r.truncated === true
