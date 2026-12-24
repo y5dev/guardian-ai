@@ -268,18 +268,26 @@ impl<K: Hash + Eq + Copy> Drop for Slot<K> {
     }
 }
 
-/// Работа в своём потоке с пределом времени и одним местом на ключ: место занято (поток прежнего вызова жив) или
-/// поток не запустился — `Ok(None)`, `work` не запускается. Ошибка, паника или превышение `limit` — тоже `Ok(None)`;
-/// `Err(Canceled)` — отмена. Зависший поток не ждут и не убивают: он доработает сам и освободит место.
+/// Итог работы в потоке с пределом: сделано, не удалось (ошибка, паника, предел, поток не запустился) или место
+/// занято (поток прежнего вызова жив, `work` не запускался).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Got<T> {
+    Done(T),
+    Failed,
+    Busy,
+}
+
+/// Работа в своём потоке с пределом времени и одним местом на ключ: место занято — `Busy`, `work` не запускается.
+/// Ошибка, паника или превышение `limit` — `Failed`; `Err(Canceled)` — отмена. Зависший поток не ждут и не убивают: он доработает сам и освободит место.
 fn bounded<K: Hash + Eq + Copy + Send + 'static, T: Send + 'static>(
     busy: &Busy<K>,
     key: K,
     limit: Duration,
     cancel: &AtomicBool,
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
-) -> Result<Option<T>, Stop> {
+) -> Result<Got<T>, Stop> {
     if !lock(busy).insert(key) {
-        return Ok(None);
+        return Ok(Got::Busy);
     }
     let slot = Slot(busy.clone(), key);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -297,7 +305,7 @@ fn bounded<K: Hash + Eq + Copy + Send + 'static, T: Send + 'static>(
             let _ = tx.send(got);
         });
     if spawned.is_err() {
-        return Ok(None);
+        return Ok(Got::Failed);
     }
     let deadline = Instant::now() + limit;
     loop {
@@ -306,12 +314,12 @@ fn bounded<K: Hash + Eq + Copy + Send + 'static, T: Send + 'static>(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Ok(None);
+            return Ok(Got::Failed);
         }
         match rx.recv_timeout(left.min(POLL)) {
-            Ok(v) => return Ok(v),
+            Ok(v) => return Ok(v.map_or(Got::Failed, Got::Done)),
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Ok(Got::Failed),
         }
     }
 }
@@ -322,17 +330,15 @@ fn bounded<K: Hash + Eq + Copy + Send + 'static, T: Send + 'static>(
 pub struct Rechecks(Busy<Recheck>);
 
 impl Rechecks {
-    /// `None` — перепроверка не удалась: не уложилась в `limit`, упала, или поток прежней ещё жив.
+    /// `Failed` — перепроверка не уложилась в `limit` или упала; `Busy` — поток прежней ещё жив, эта не запускалась.
     pub fn run<T: Send + 'static>(
         &self,
         key: Recheck,
         limit: Duration,
         work: impl FnOnce() -> Result<T, Error> + Send + 'static,
-    ) -> Option<T> {
+    ) -> Got<T> {
         // Отмены у перепроверки нет: остановку службы ограничивает `network_watch` (STOP_WAIT).
-        bounded(&self.0, key, limit, &AtomicBool::new(false), work)
-            .ok()
-            .flatten()
+        bounded(&self.0, key, limit, &AtomicBool::new(false), work).unwrap_or(Got::Failed)
     }
 
     /// Сколько потоков перепроверки сейчас живо (включая брошенные зависшими).
@@ -341,16 +347,21 @@ impl Rechecks {
     }
 }
 
-/// Вклад брандмауэра после перепроверки. Перепроверка не удалась (`None`) — прежний результат больше не свежий:
-/// вместо него `check_failed` («неизвестно», а не «здорово»), и сборка отчёта снимает отметку «проверен».
+/// Вклад брандмауэра после перепроверки, с меткой свежести. `started` — метка момента начала перепроверки.
+/// Сделано — вклад со своей меткой (взятой сразу после чтения). Не удалось (`Failed`) — прежний результат больше не
+/// свежий: вместо него `check_failed` («неизвестно», а не «здорово») с меткой начала перепроверки, а не отказа;
+/// сборка отчёта снимает отметку «проверен». Место занято (`Busy`) — публиковать нечего: `check_failed` от прежней
+/// перепроверки уже стоит, и новая метка не должна его перекрывать.
 pub fn recheck_part(
-    got: Option<ReportPart>,
+    got: Got<(u64, ReportPart)>,
+    started: u64,
     now: &str,
     new_id: impl FnOnce() -> String,
-) -> Result<ReportPart, Error> {
+) -> Result<Option<(u64, ReportPart)>, Error> {
     match got {
-        Some(p) => Ok(p),
-        None => part::failed(Component::Firewall, now, new_id()),
+        Got::Done(v) => Ok(Some(v)),
+        Got::Failed => part::failed(Component::Firewall, now, new_id()).map(|p| Some((started, p))),
+        Got::Busy => Ok(None),
     }
 }
 
@@ -380,7 +391,10 @@ impl Steps<'_> {
             Ordering::Relaxed,
         );
         self.done += 1;
-        bounded(&run.busy, stage, limit, &run.cancel, work)
+        Ok(match bounded(&run.busy, stage, limit, &run.cancel, work)? {
+            Got::Done(v) => Some(v),
+            Got::Failed | Got::Busy => None,
+        })
     }
 
     /// Этап одного компонента: не удался — `check_failed` этого компонента, а не «проверен» и не «чисто».
@@ -1146,8 +1160,10 @@ mod tests {
             }
         };
         let limit = Duration::from_millis(20);
-        for _ in 0..3 {
-            assert_eq!(places.run(Recheck::Firewall, limit, hang()), None);
+        for i in 0..3 {
+            // Первый вызов упирается в предел, следующие видят занятое место: это разные исходы.
+            let want = if i == 0 { Got::Failed } else { Got::Busy };
+            assert_eq!(places.run(Recheck::Firewall, limit, hang()), want);
             assert_eq!(
                 places.threads(),
                 1,
@@ -1163,7 +1179,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(places.threads(), 0, "зависший поток не кончился");
-        assert_eq!(places.run(Recheck::Firewall, LONG, || Ok(7)), Some(7));
+        assert_eq!(places.run(Recheck::Firewall, LONG, || Ok(7)), Got::Done(7));
     }
 
     /// Неизвестно ≠ здорово: перепроверка зависла — прежний «проверенный» брандмауэр в отчёте устаревает
@@ -1188,14 +1204,35 @@ mod tests {
                 let _ = gate.lock().unwrap().recv_timeout(LONG);
                 ok(Component::Firewall)
             });
-        assert!(hung.is_none());
-        let stale = recheck_part(hung, NOW, id).unwrap();
+        assert_eq!(hung, Got::Failed);
+        // Метка — момент начала перепроверки (20), а не отказа.
+        let (at, stale) = recheck_part(hung, 20, NOW, id).unwrap().unwrap();
+        assert_eq!(at, 20, "при отказе метка — начало перепроверки");
         assert_eq!(stale.checked, None);
-        let report = live.publish_firewall(20, stale, id).unwrap().unwrap();
+        let report = live.publish_firewall(at, stale, id).unwrap().unwrap();
         assert!(
             !checked(&report),
             "прежний результат не должен оставаться свежим"
         );
         assert!(!checked(&live.latest().unwrap()));
+    }
+
+    /// Место занято: ничего не публикуется, прежний `check_failed` остаётся (новая метка его не перекрывает).
+    #[test]
+    fn busy_recheck_publishes_nothing_and_keeps_previous_check_failed() {
+        let live = LiveReport::new();
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let healthy = Parts {
+            firewall: Some((10, ok(Component::Firewall).unwrap())),
+            other: vec![ok(Component::Defender).unwrap()],
+        };
+        live.complete(healthy, NOW, id).unwrap();
+        let (at, failed) = recheck_part(Got::Failed, 20, NOW, id).unwrap().unwrap();
+        let before = live.publish_firewall(at, failed, id).unwrap().unwrap();
+
+        assert!(recheck_part(Got::Busy, 30, NOW, id).unwrap().is_none());
+        let after = live.latest().unwrap();
+        assert!(Arc::ptr_eq(&before, &after), "отчёт не менялся");
+        assert!(!after.checked_components().contains(&Component::Firewall));
     }
 }
