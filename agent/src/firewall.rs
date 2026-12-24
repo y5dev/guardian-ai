@@ -288,18 +288,15 @@ mod win {
     /// Читает состояние брандмауэра. Никогда не падает: любой сбой даёт `FirewallStatus::Unavailable`.
     /// `ComSecurity` — безопасность COM процесса уже задана (`com::init`).
     pub fn collect(_com: &crate::com::ComSecurity) -> FirewallStatus {
-        let rows: Result<Vec<Row>, WMIError> =
-            connect().and_then(|mut con| {
-                // Без контекста класс отдаёт PersistentStore (без групповой политики). Если контекст задать не
-                // удалось — это сбой, а не повод молча читать не то хранилище.
-                con.ctx().set_value(
-                    "PolicyStore",
-                    ContextValueType::String("ActiveStore".to_owned()),
-                )?;
-                con.raw_query(
-                    "SELECT Name, Enabled, DefaultInboundAction FROM MSFT_NetFirewallProfile",
-                )
-            });
+        let rows: Result<Vec<Row>, WMIError> = connect().and_then(|mut con| {
+            // Без контекста класс отдаёт PersistentStore (без групповой политики). Если контекст задать не
+            // удалось — это сбой, а не повод молча читать не то хранилище.
+            con.ctx().set_value(
+                "PolicyStore",
+                ContextValueType::String("ActiveStore".to_owned()),
+            )?;
+            con.raw_query("SELECT Name, Enabled, DefaultInboundAction FROM MSFT_NetFirewallProfile")
+        });
         match rows {
             Ok(rows) => classify_with_active(
                 &rows

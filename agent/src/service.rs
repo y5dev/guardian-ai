@@ -216,12 +216,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     };
     let status_handle = service_control_handler::register(SERVICE_NAME, handler)?;
     let set = |state, accept, wait| {
-        status_handle.set_service_status(status(
-            state,
-            accept,
-            wait,
-            ServiceExitCode::Win32(0),
-        ))
+        status_handle.set_service_status(status(state, accept, wait, ServiceExitCode::Win32(0)))
     };
 
     // Безопасность COM — до любого WMI-запроса любого модуля (см. com.rs), но после `register`, чтобы сбой можно
@@ -399,7 +394,10 @@ mod tests {
             assert_eq!(recheck_log_line(k, Published::Rejected), RECHECK_REJECTED);
         }
         assert_eq!(RecheckKind::of(&scan::Got::<u8>::Busy), RecheckKind::Busy);
-        assert_eq!(RecheckKind::of(&scan::Got::<u8>::Failed), RecheckKind::Failed);
+        assert_eq!(
+            RecheckKind::of(&scan::Got::<u8>::Failed),
+            RecheckKind::Failed
+        );
         assert_eq!(RecheckKind::of(&scan::Got::Done(1u8)), RecheckKind::Done);
     }
 
