@@ -29,6 +29,16 @@ const EXTS: &[&str] = &[
 /// собрано», а не «чисто». Правило как у `programs::USER_SOURCE_COLLECTED`.
 pub const USER_SOURCES_COLLECTED: bool = false;
 
+/// Автозагрузка неполна, пока пользовательские источники не читаются: отметка «проверен» не ставится (её снимает
+/// сборка отчёта), находки по прочитанным источникам остаются. Снимается вместе с [`USER_SOURCES_COLLECTED`].
+pub const fn incomplete() -> Option<Component> {
+    if USER_SOURCES_COLLECTED {
+        None
+    } else {
+        Some(Component::Autostart)
+    }
+}
+
 /// Откуда прочитана запись. Только внутренняя метка (в события не попадает).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
