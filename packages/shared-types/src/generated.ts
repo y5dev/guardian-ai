@@ -50,7 +50,7 @@ export interface SecurityEvent {
 }
 
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
-export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "updates_internet_blocked" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
+export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "updates_internet_blocked" | "updates_server_missing" | "updates_servers_blocked" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
 
 /** Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected. */
 export type InfectionAssessment = "not_assessed" | "indicators_found";
@@ -65,6 +65,15 @@ export interface ReportFinding {
   points: number;
 }
 
+/** Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей). */
+export type IncompleteReason = "user_profile_unread" | "source_unread" | "limit_reached";
+
+/** Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей. */
+export interface IncompleteGap {
+  component: Component;
+  reason: IncompleteReason;
+}
+
 /** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
@@ -75,6 +84,7 @@ export interface ScanReport {
   events: SecurityEvent[];
   checked_components: Component[];
   incomplete_components: Component[];
+  incomplete_reasons: IncompleteGap[];
   findings: ReportFinding[];
   infection_assessment: InfectionAssessment;
   truncated?: boolean;

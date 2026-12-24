@@ -13,7 +13,9 @@
 
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::part::ReportPart;
-use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity, Subject};
+use guardian_shared_types::{
+    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
+};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -32,11 +34,11 @@ pub const USER_SOURCES_COLLECTED: bool = false;
 
 /// Автозагрузка неполна, пока пользовательские источники не читаются: отметка «проверен» не ставится (её снимает
 /// сборка отчёта), находки по прочитанным источникам остаются. Снимается вместе с [`USER_SOURCES_COLLECTED`].
-pub const fn incomplete() -> Option<Component> {
+pub const fn incomplete() -> Option<IncompleteReason> {
     if USER_SOURCES_COLLECTED {
         None
     } else {
-        Some(Component::Autostart)
+        Some(IncompleteReason::UserProfileUnread)
     }
 }
 
@@ -200,7 +202,12 @@ pub fn diff_events(
     Ok(ReportPart {
         events,
         checked: Some(Component::Autostart),
-        incomplete: over.then_some(Component::Autostart).or(incomplete()),
+        incomplete: over
+            .then_some(IncompleteReason::LimitReached)
+            .into_iter()
+            .chain(incomplete())
+            .map(|r| (Component::Autostart, r))
+            .collect(),
     })
 }
 
@@ -640,9 +647,17 @@ mod tests {
         // Превышение — «неполно» во вкладе (независимо от пользовательских источников).
         let p = part(Some(&empty), &many(MAX_ADDED_EVENTS + 1));
         assert_eq!(p.events.len(), MAX_ADDED_EVENTS);
-        assert_eq!(p.incomplete, Some(Component::Autostart));
+        assert_eq!(
+            p.incomplete[0],
+            (Component::Autostart, IncompleteReason::LimitReached)
+        );
         assert_eq!(p.checked, Some(Component::Autostart));
-        assert_eq!(part(Some(&empty), &many(1)).incomplete, incomplete());
+        // Без превышения остаётся только причина про пользовательские источники (пока они не читаются).
+        let expected: Vec<_> = incomplete()
+            .map(|r| (Component::Autostart, r))
+            .into_iter()
+            .collect();
+        assert_eq!(part(Some(&empty), &many(1)).incomplete, expected);
     }
 
     #[test]

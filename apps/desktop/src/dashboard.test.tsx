@@ -18,6 +18,7 @@ const report = (o: Partial<ScanReport> = {}): ScanReport => ({
   events: [],
   checked_components: [...ALL],
   incomplete_components: [],
+  incomplete_reasons: [],
   findings: [],
   infection_assessment: "not_assessed",
   ...o,

@@ -432,7 +432,7 @@ pub fn firewall_part(
     Ok(ReportPart {
         events: status.to_events_with(third_party, now, new_id)?,
         checked: Some(Component::Firewall),
-        incomplete: None,
+        incomplete: vec![],
     })
 }
 
@@ -686,7 +686,7 @@ mod win {
                     Ok(ReportPart {
                         events,
                         checked,
-                        incomplete: None,
+                        incomplete: vec![],
                     })
                 },
             )?);
@@ -707,15 +707,7 @@ mod win {
                 Component::WindowsUpdate,
                 STAGE_TIMEOUT,
                 &now,
-                move || {
-                    let u = windows_update::collect();
-                    let checked = u.is_ok().then_some(Component::WindowsUpdate);
-                    Ok(ReportPart {
-                        events: windows_update::events_from_check(u, &t, new_id)?,
-                        checked,
-                        incomplete: None,
-                    })
-                },
+                move || windows_update::report_part(windows_update::collect(), &t, new_id),
             )?);
 
             // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками

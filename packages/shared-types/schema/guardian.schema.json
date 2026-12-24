@@ -104,7 +104,7 @@
     "SubjectLabel": {
       "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
       "type": "string",
-      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "updates_internet_blocked", "third_party_av_active", "third_party_firewall_active", "fw_profile_inactive", "fw_public_inactive", "listens_all_interfaces", "unsigned_unusual_outbound", "third_party_av_unverified", "third_party_firewall_unverified"]
+      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "updates_internet_blocked", "updates_server_missing", "updates_servers_blocked", "third_party_av_active", "third_party_firewall_active", "fw_profile_inactive", "fw_public_inactive", "listens_all_interfaces", "unsigned_unusual_outbound", "third_party_av_unverified", "third_party_firewall_unverified"]
     },
     "InfectionAssessment": {
       "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",
@@ -125,11 +125,26 @@
         "points": { "description": "Сколько баллов снято за находку.", "type": "integer", "minimum": 0, "maximum": 100 }
       }
     },
+    "IncompleteReason": {
+      "description": "Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей).",
+      "type": "string",
+      "enum": ["user_profile_unread", "source_unread", "limit_reached"]
+    },
+    "IncompleteGap": {
+      "description": "Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component", "reason"],
+      "properties": {
+        "component": { "$ref": "#/$defs/Component" },
+        "reason": { "$ref": "#/$defs/IncompleteReason" }
+      }
+    },
     "ScanReport": {
       "description": "Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».",
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events", "checked_components", "incomplete_components", "findings", "infection_assessment"],
+      "required": ["schema_version", "report_id", "generated_at", "score", "status", "events", "checked_components", "incomplete_components", "incomplete_reasons", "findings", "infection_assessment"],
       "properties": {
         "schema_version": { "$ref": "#/$defs/SchemaVersion" },
         "report_id": { "$ref": "#/$defs/Uuid" },
@@ -139,6 +154,7 @@
         "events": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/SecurityEvent" } },
         "checked_components": { "description": "Компоненты, проверка которых завершилась. Без отметки «проверен» компонент считается непроверенным, даже если событий по нему нет.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
         "incomplete_components": { "description": "Компоненты, чей сборщик вернул неполный результат (часть источников не прочитана): «чисто» по ним утверждать нельзя.", "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/Component" } },
+        "incomplete_reasons": { "description": "Причины неполноты: у каждого компонента из incomplete_components есть хотя бы одна запись; причин у компонента может быть несколько.", "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/IncompleteGap" } },
         "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
         "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" },
         "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" }

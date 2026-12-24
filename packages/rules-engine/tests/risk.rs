@@ -3,7 +3,7 @@
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::risk::{assess, Assessment, Category, RiskConfig};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{parse_security_event, Component, SecurityEvent};
+use guardian_shared_types::{parse_security_event, Component, IncompleteReason, SecurityEvent};
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
@@ -100,7 +100,10 @@ fn run(events: &[Value], checked: &[Component], incomplete: &[Component]) -> Ass
                 .map(|(i, e)| event(i, e))
                 .collect(),
             checked: checked.to_vec(),
-            incomplete: incomplete.to_vec(),
+            incomplete: incomplete
+                .iter()
+                .map(|c| (*c, IncompleteReason::SourceUnread))
+                .collect(),
         },
     )
     .unwrap();
@@ -285,9 +288,11 @@ fn optional_incomplete_keeps_category_but_not_complete() {
     );
     assert!(!a.complete);
     let t = a.text_ru();
-    assert!(t.contains("Не всё удалось проверить"), "{t}");
+    assert!(t.contains("Проверено не всё"), "{t}");
     assert!(
-        !t.contains("обратить внимание") && !t.to_lowercase().contains("в порядке"),
+        !t.contains("обратить внимание")
+            && !t.contains("незначительные")
+            && !t.to_lowercase().contains("в порядке"),
         "{t}"
     );
     // Полностью проверенный чистый компьютер: без оговорки и тоже без «всё в порядке».
@@ -434,4 +439,62 @@ fn defender_threat_text_is_specific_and_does_not_claim_infection() {
     assert_eq!(a.overall, Category::Critical);
     // Событие и признак на одной угрозе — один раз.
     assert_eq!(a.incidents[0].risk, 40);
+}
+
+/// T-0098: Medium только из-за неполноты — текст про «проверено не всё», без «признаков» и «всё в порядке».
+#[test]
+fn medium_only_from_incompleteness_says_not_everything_checked() {
+    let checked = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+    ];
+    let a = run(&[], &checked, &[Component::Autostart]);
+    assert_eq!(a.overall, Category::Medium, "{}", show(&a));
+    assert!(!a.complete);
+    let t = a.text_ru();
+    assert!(t.contains("Проверено не всё"), "{t}");
+    assert!(
+        !t.contains("обратить внимание")
+            && !t.contains("незначительные")
+            && !t.to_lowercase().contains("в порядке"),
+        "{t}"
+    );
+}
+
+/// T-0098: неполнота плюс другой признак — текст про признаки остаётся.
+#[test]
+fn medium_from_incompleteness_and_other_signs_keeps_signs_text() {
+    let checked = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+    ];
+    let evs = [serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"})];
+    let a = run(&evs, &checked, &[Component::Autostart]);
+    assert_eq!(a.overall, Category::Medium, "{}", show(&a));
+    let t = a.text_ru();
+    assert!(t.contains("обратить внимание"), "{t}");
+    assert!(!t.contains("Проверено не всё"), "{t}");
+}
+
+/// T-0098: не проверен обязательный компонент (CHK-100) — оценка неполная, «проблемы нет» и «не заражён» не говорим.
+#[test]
+fn unchecked_required_component_text_is_neutral() {
+    let a = run(
+        &[],
+        &[
+            Component::Firewall,
+            Component::WindowsUpdate,
+            Component::Autostart,
+        ],
+        &[],
+    );
+    assert!(!a.complete);
+    let t = a.text_ru();
+    assert!(t.contains("оценка неполная"), "{t}");
+    for bad in ["нет проблем", "не значит", "заражён", "в порядке"]
+    {
+        assert!(!t.to_lowercase().contains(bad), "{t}");
+    }
 }
