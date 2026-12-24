@@ -6,6 +6,7 @@ use guardian_agent::baseline::{Baseline, RECENT_SECS};
 use guardian_agent::monitor::{self, Schedule, Signal, INTERVAL, RESUME_DELAY, START_DELAY};
 use guardian_agent::programs::{self, Inventory, MissingSource, RawProgram};
 use guardian_agent::report_state::{LiveReport, Parts};
+use guardian_agent::report_store::RETENTION_DAYS;
 use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Run, Scanner};
 use guardian_ipc::ReportBackend;
 use guardian_shared_types::{Component, EventKind, IncompleteReason, ProgramSource, SecurityEvent};
@@ -97,7 +98,8 @@ fn first_scan_is_the_baseline_then_new_items_become_events() {
 }
 
 /// Перезагрузка: новый экземпляр читает тот же файл и видит то, что изменилось, пока служба не работала. Событие то
-/// же самое (id и время) в каждой проверке — иначе десктоп уведомлял бы повторно, — и пропадает через сутки.
+/// же самое (id и время) в каждой проверке — иначе десктоп уведомлял бы повторно, — и пропадает через сутки
+/// после передачи приложению.
 #[test]
 fn baseline_survives_restart_and_event_is_stable_for_a_day() {
     let path = file("restart");
@@ -120,6 +122,9 @@ fn baseline_survives_restart_and_event_is_stable_for_a_day() {
         prog
     );
 
+    // Сутки идут с передачи отчёта приложению (T-0149).
+    b.events_delivered(&first, DAY0 + 100);
+    b.events_delivered(&prog, DAY0 + 100);
     let later = DAY0 + 100 + RECENT_SECS;
     assert!(autostart_at(&b, &snap(&["a", "new"], vec![]), later).is_empty());
     assert!(programs_at(&b, &inv(&["p", "New"], vec![]), later).is_empty());
@@ -449,4 +454,128 @@ fn reset_mark_survives_restart_until_delivered_to_the_app() {
     assert!(gaps(&base).is_empty());
     assert!(gaps(&Baseline::load(&path)).is_empty());
     cleanup(&path);
+}
+
+// --- Новая, пока отчёт не отдан приложению (T-0149) ---
+
+const HOUR: u64 = 60 * 60;
+
+/// База с одной записью `new`, замеченной в `DAY0`.
+fn with_new_entry(b: &Baseline) -> Vec<SecurityEvent> {
+    autostart_at(b, &snap(&["a"], vec![]), DAY0 - 1);
+    autostart_at(b, &snap(&["a", "new"], vec![]), DAY0)
+}
+
+fn now_names(b: &Baseline, at: u64) -> Vec<String> {
+    names(&autostart_at(b, &snap(&["a", "new"], vec![]), at))
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn undelivered_entry_is_still_new_after_three_days() {
+    let b = Baseline::in_memory();
+    let first = with_new_entry(&b);
+    programs_at(&b, &inv(&["p"], vec![]), DAY0 - 1);
+    let prog = programs_at(&b, &inv(&["p", "New"], vec![]), DAY0);
+    let later = DAY0 + 72 * HOUR;
+    assert_eq!(autostart_at(&b, &snap(&["a", "new"], vec![]), later), first);
+    assert_eq!(programs_at(&b, &inv(&["p", "New"], vec![]), later), prog);
+}
+
+#[test]
+fn entry_stops_being_new_a_day_after_first_delivery_across_restarts() {
+    let path = file("delivery");
+    let b = Baseline::load(&path);
+    let first = with_new_entry(&b);
+    let at = DAY0 + 72 * HOUR;
+    b.events_delivered(&first, at);
+    // Повторная передача срок не продлевает.
+    b.events_delivered(&first, at + HOUR);
+    drop(b);
+
+    let b = Baseline::load(&path);
+    let before = autostart_at(&b, &snap(&["a", "new"], vec![]), at + RECENT_SECS - 1);
+    assert_eq!(before, first);
+    assert!(now_names(&b, at + RECENT_SECS).is_empty());
+    cleanup(&path);
+}
+
+#[test]
+fn removed_entry_leaves_the_report() {
+    let b = Baseline::in_memory();
+    with_new_entry(&b);
+    assert!(autostart_at(&b, &snap(&["a"], vec![]), DAY0 + HOUR).is_empty());
+}
+
+#[test]
+fn undelivered_entry_expires_after_ninety_days_and_clock_rollback_is_harmless() {
+    let limit = RETENTION_DAYS * 24 * HOUR;
+    let b = Baseline::in_memory();
+    let first = with_new_entry(&b);
+    assert_eq!(now_names(&b, DAY0 + limit - 1), ["new"]);
+    assert!(now_names(&b, DAY0 + limit).is_empty());
+    // Часы назад — ни паники, ни переполнения: возраст считается нулевым.
+    assert_eq!(now_names(&b, DAY0 - 72 * HOUR), ["new"]);
+    b.events_delivered(&first, DAY0 + 72 * HOUR);
+    assert_eq!(now_names(&b, DAY0), ["new"]);
+}
+
+#[test]
+fn baseline_without_delivery_mark_is_read_and_not_damaged() {
+    let path = used_dir("no-mark");
+    let b = Baseline::load(&path);
+    with_new_entry(&b);
+    drop(b);
+    let old = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace(",\"delivered\":null", "");
+    assert!(!old.contains("delivered"), "{old}");
+    std::fs::write(&path, old).unwrap();
+
+    let (b, journal) = load_journaled(&path);
+    assert!(journal.is_empty() || journal == ["baseline: missing, starting over"]);
+    assert_eq!(now_names(&b, DAY0 + HOUR), ["new"]);
+    cleanup(&path);
+}
+
+/// Передача службой отчёта приложению (IPC) запускает суточный срок; сборка отчёта без передачи — нет.
+#[test]
+fn delivering_the_report_starts_the_day() {
+    let base = Arc::new(Baseline::in_memory());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let found = now - 72 * HOUR;
+    autostart_at(&base, &snap(&["a"], vec![]), found - 1);
+    let job = base.clone();
+    let scanner = Scanner::new(
+        Arc::new(LiveReport::new()),
+        Box::new(move |_| {
+            let part = autostart::report_part(
+                &job,
+                &snap(&["a", "new"], vec![]),
+                found,
+                &Identity::default(),
+                ids(),
+            )
+            .unwrap();
+            Outcome::Done(Parts {
+                firewall: None,
+                other: vec![part],
+            })
+        }),
+        Box::new(|_| {}),
+    );
+    scanner.watch_baseline(base.clone());
+    scanner.rescan();
+    assert!(scanner.wait_idle(Duration::from_secs(10)));
+    let report = scanner.latest_report().report.unwrap();
+    assert_eq!(now_names(&base, now + 2 * RECENT_SECS), ["new"]);
+
+    scanner.delivered(&report);
+    assert_eq!(now_names(&base, now + HOUR), ["new"]);
+    assert!(now_names(&base, now + RECENT_SECS + HOUR).is_empty());
 }
