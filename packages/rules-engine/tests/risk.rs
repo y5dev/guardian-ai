@@ -3,9 +3,7 @@
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::risk::{assess, Assessment, Category, RiskConfig};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{
-    parse_security_event, Component, IncompleteReason, SecurityEvent,
-};
+use guardian_shared_types::{parse_security_event, Component, IncompleteReason, SecurityEvent};
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
