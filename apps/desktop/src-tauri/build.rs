@@ -6,6 +6,7 @@ fn main() {
             "latest_report",
             "rescan",
             "cancel_scan",
+            "notify_change",
             "enable_firewall",
             "action_log",
         ]));

@@ -30,7 +30,17 @@ describe("isolation pattern: хук пропускает только переч
     }
   });
 
-  it("исправление и журнал действий — только без аргументов: объект действия выбирает служба", () => {
+  it("notify_change проходит только с одним category из перечня", () => {
+    for (const c of ["defender", "firewall", "windows_update", "autostart"]) {
+      const m = msg("notify_change", { category: c });
+      expect(hook(m)).toBe(m);
+    }
+    for (const p of [undefined, {}, { category: "program" }, { category: "<b>x</b>" }, { category: 1 }, { category: "defender", title: "x" }, { title: "x" }, "defender", null, ["defender"]]) {
+      expect(() => hook(msg("notify_change", p))).toThrow();
+    }
+  });
+
+  it("исправление и журнал действий — только без аргументов: объект действия определяет помощник", () => {
     for (const c of ["enable_firewall", "action_log"]) {
       const m = msg(c);
       expect(hook(m)).toBe(m);
@@ -61,16 +71,7 @@ describe("isolation pattern: хук пропускает только переч
   it("перечень совпадает с build.rs и capabilities", () => {
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     const caps = readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8");
-    expect(build.replace(/\s+/g, "")).toContain(
-      'commands(&["service_status","latest_report","rescan","cancel_scan","enable_firewall","action_log",])',
-    );
-    expect(JSON.parse(caps).permissions).toEqual([
-      "allow-service-status",
-      "allow-latest-report",
-      "allow-rescan",
-      "allow-cancel-scan",
-      "allow-enable-firewall",
-      "allow-action-log",
-    ]);
+    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan","notify_change","enable_firewall","action_log",])');
+    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-change", "allow-enable-firewall", "allow-action-log"]);
   });
 });

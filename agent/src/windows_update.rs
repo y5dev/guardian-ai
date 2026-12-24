@@ -7,9 +7,10 @@
 
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
+    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
     SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
     SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATES_SERVERS_BLOCKED, SUBJECT_UPDATES_SERVER_MISSING,
     SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 
@@ -26,6 +27,30 @@ const WAAS_MEDIC_SINCE_BUILD: u32 = 17134;
 /// «60 days» на той же странице относится к старому флагу `PauseFeatureUpdates` (Windows 10 1607); с 1703 пауза считается
 /// как дата начала плюс 35 дней.
 const POLICY_PAUSE_DAYS: i64 = 35;
+
+/// Источник паузы через MDM (`PausedQualityStatus`, `PausedFeatureStatus` в `UpdatePolicy\Settings`) в лабораторной ВМ
+/// **не подтверждён** (T-0093): покрывают ли эти значения паузу, заданную через MDM/PolicyManager, и какие значения они
+/// принимают — предположение. Пока `false`, значения читаются, но на вердикт не влияют. После проверки в ВМ
+/// (сценарий — docs/TEST_LAB.md, S4) переключить на `true`.
+const MDM_PAUSE_SOURCE_VERIFIED: bool = false;
+
+/// Домены Windows Update: запись в `hosts` на адрес-заглушку для них (или их поддомена) закрывает обновления.
+/// Список — основные адреса из документации Microsoft «Windows Update endpoints»; полным не является.
+#[cfg(any(windows, test))]
+const UPDATE_DOMAINS: &[&str] = &[
+    "windowsupdate.com",
+    "windowsupdate.microsoft.com",
+    "update.microsoft.com",
+    "delivery.mp.microsoft.com",
+];
+
+/// Службы обновлений, для которых блокирующее правило брандмауэра считается остановкой обновлений.
+#[cfg(any(windows, test))]
+const UPDATE_SERVICES: &[&str] = &["wuauserv", "usosvc", "bits", "waasmedicsvc"];
+
+/// Верхняя граница размера читаемого `hosts` (файлы со списками блокировки бывают в несколько МБ).
+#[cfg(windows)]
+const HOSTS_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Дни с 1970-01-01 для даты григорианского календаря (алгоритм days_from_civil, H. Hinnant).
 const fn ymd(y: i64, m: i64, d: i64) -> i64 {
@@ -227,6 +252,280 @@ pub struct RawUpdate {
     pub policy_pause_quality_start: Val<i64>,
     /// Политика `DoNotConnectToWindowsUpdateInternetLocations` (1 — не ходить на публичные адреса Windows Update).
     pub do_not_connect_internet: Val<u32>,
+    /// Тип запуска служб `BITS`, `CryptSvc`, `TrustedInstaller` (4 — отключена; «по требованию» — штатно).
+    pub bits_start: Val<u32>,
+    pub crypt_start: Val<u32>,
+    pub installer_start: Val<u32>,
+    /// Кандидаты на источник паузы через MDM: `UpdatePolicy\Settings\PausedQualityStatus` / `PausedFeatureStatus`.
+    /// Учитываются только при `MDM_PAUSE_SOURCE_VERIFIED`.
+    pub mdm_pause_quality: Val<u32>,
+    pub mdm_pause_feature: Val<u32>,
+    /// В `hosts` есть запись-заглушка для домена Windows Update. Содержимое файла не сохраняется — только признак.
+    /// `Unset` — файла нет (штатно).
+    pub hosts_blocks_updates: Val<bool>,
+    /// Есть активное исходящее блокирующее правило брандмауэра для службы обновлений. Правила не сохраняются.
+    pub firewall_blocks_updates: Val<bool>,
+}
+
+/// Адрес-заглушка: пустой или loopback, в том числе IPv4 внутри IPv6 (`::ffff:127.0.0.1`).
+#[cfg(any(windows, test))]
+fn is_sinkhole(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// Содержимое `hosts` → блокирует ли он домены Windows Update. Заглушка (`0.0.0.0`, `::`, `127.*`, `::1`) для
+/// такого домена — `Set(true)`; запись на реальный адрес (прокси, зеркало организации) и посторонние домены —
+/// `Set(false)`; адрес, который не разобрался, при домене Windows Update — `Unknown` (находка важнее неизвестного).
+#[cfg(any(windows, test))]
+fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
+    let mut unknown = false;
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let Some(addr) = parts.next() else {
+            continue;
+        };
+        let hits = parts.any(|h| {
+            let h = h.trim_end_matches('.').to_ascii_lowercase();
+            UPDATE_DOMAINS
+                .iter()
+                .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+        });
+        if !hits {
+            continue;
+        }
+        match addr
+            .split('%')
+            .next()
+            .unwrap_or(addr)
+            .parse::<std::net::IpAddr>()
+        {
+            Ok(ip) if is_sinkhole(ip) => return Val::Set(true),
+            Ok(_) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    if unknown {
+        Val::Unknown
+    } else {
+        Val::Set(false)
+    }
+}
+
+/// Правило брандмауэра (`v2.x|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|…`) → блокирует ли оно исходящие
+/// подключения службы обновлений: `Svc` — служба обновлений; либо `Svc=*`, либо службы нет и программа — `svchost.exe`
+/// (все службы), но только без ограничения по удалённым адресам. Порты (`RPort*`, поле может повторяться): правило с
+/// портами блокирует, если среди них 80, 443 или диапазон/маска; непонятный синтаксис считается блокирующим. Правила,
+/// суженные по протоколу (кроме TCP) и т. п., блокировкой не считаются. Адреса (`RA4`/`RA6`): сужением считаются
+/// только одиночные хосты, частные диапазоны и `LocalSubnet`/`Intranet` ([`ra_scope`]); широкий диапазон, `Internet`,
+/// `DefaultGateway` — блокировка; нечитаемое или неожиданное значение — `Unknown` (если остальное правило блокирует).
+/// Адреса из правила наружу не выходят (DI-004).
+#[cfg(any(windows, test))]
+fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
+    let (mut block, mut active, mut out) = (false, false, false);
+    let (mut svc, mut app_svchost) = (None::<String>, false);
+    let (mut app_seen, mut narrow) = (false, false);
+    let (mut ports_seen, mut ports_hit) = (false, false);
+    let mut addr = RaScope::Absent;
+    for f in rule.split('|') {
+        let Some((k, v)) = f.split_once('=') else {
+            continue;
+        };
+        let k = k.to_ascii_lowercase();
+        match k.as_str() {
+            "action" => block = v.eq_ignore_ascii_case("block"),
+            "active" => active = v.eq_ignore_ascii_case("true"),
+            "dir" => out = v.eq_ignore_ascii_case("out"),
+            "svc" => svc = Some(v.to_ascii_lowercase()),
+            "app" => {
+                app_seen = true;
+                app_svchost = v.to_ascii_lowercase().ends_with("\\svchost.exe");
+            }
+            // Правило, суженное по протоколу (кроме TCP), локальному порту, пакету или пользователю, не «всё исходящее».
+            "protocol" => narrow |= v != "6",
+            "lport" | "lport2_10" | "apppkgid" | "luauth" | "lowner" | "ruauth" => narrow = true,
+            "ra4" | "ra6" => addr = addr.merge(ra_scope(v)),
+            _ if k.starts_with("rport") => {
+                ports_seen = true;
+                ports_hit |= v.split(',').any(|p| {
+                    let p = p.trim();
+                    !p.bytes().all(|b| b.is_ascii_digit()) || matches!(p, "80" | "443")
+                });
+            }
+            _ => {}
+        }
+    }
+    let scope = !narrow
+        && match svc.as_deref() {
+            Some(s) => s == "*" || UPDATE_SERVICES.contains(&s),
+            // Без службы: правило для всех программ или для svchost.exe (в нём работают службы обновлений).
+            None => !app_seen || app_svchost,
+        };
+    if !(block && active && out && scope && (!ports_seen || ports_hit)) {
+        return Val::Set(false);
+    }
+    match addr {
+        RaScope::Absent | RaScope::Wide => Val::Set(true),
+        RaScope::Narrow => Val::Set(false),
+        RaScope::Unknown => Val::Unknown,
+    }
+}
+
+/// Итог разбора удалённых адресов правила. `Wide` сильнее `Unknown`, `Unknown` сильнее `Narrow`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RaScope {
+    Absent,
+    Narrow,
+    Unknown,
+    Wide,
+}
+
+#[cfg(any(windows, test))]
+impl RaScope {
+    fn merge(self, o: Self) -> Self {
+        use RaScope::*;
+        match (self, o) {
+            (Absent, x) | (x, Absent) => x,
+            (Wide, _) | (_, Wide) => Wide,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            _ => Narrow,
+        }
+    }
+}
+
+/// Пределы разбора недоверенного текста правила: больше — «неизвестно», без обхода всей строки.
+#[cfg(any(windows, test))]
+const RA_MAX_LEN: usize = 4096;
+#[cfg(any(windows, test))]
+const RA_MAX_ITEMS: usize = 64;
+
+/// Значение `RA4`/`RA6` (список через запятую) → сужает ли оно правило. Сужение — только одиночные хосты, диапазоны
+/// и подсети внутри частных блоков (10/8, 172.16/12, 192.168/16, fc00::/7, fe80::/10), `LocalSubnet`, `Intranet`.
+#[cfg(any(windows, test))]
+fn ra_scope(v: &str) -> RaScope {
+    if v.len() > RA_MAX_LEN {
+        return RaScope::Unknown;
+    }
+    let mut n = 0;
+    let mut res = RaScope::Narrow;
+    for item in v.split(',') {
+        n += 1;
+        if n > RA_MAX_ITEMS {
+            return RaScope::Unknown;
+        }
+        res = res.merge(ra_item(item.trim()));
+    }
+    res
+}
+
+#[cfg(any(windows, test))]
+fn ra_item(t: &str) -> RaScope {
+    use std::net::IpAddr;
+    let kw = t.to_ascii_lowercase();
+    match kw.as_str() {
+        "localsubnet" | "intranet" => return RaScope::Narrow,
+        "internet" | "defaultgateway" => return RaScope::Wide,
+        _ => {}
+    }
+    let ip = |s: &str| s.trim().parse::<IpAddr>().ok();
+    if let Some((a, b)) = t.split_once('-') {
+        ip(a)
+            .zip(ip(b))
+            .map_or(RaScope::Unknown, |(a, b)| range_scope(a, b))
+    } else if let Some((a, m)) = t.split_once('/') {
+        ip(a)
+            .and_then(|a| prefix_len(a, m.trim()).map(|p| net_scope(a, p)))
+            .unwrap_or(RaScope::Unknown)
+    } else {
+        ip(t).map_or(RaScope::Unknown, |_| RaScope::Narrow)
+    }
+}
+
+/// Длина префикса: число (`/24`, `/64`) или непрерывная маска IPv4 (`/255.255.255.0`).
+#[cfg(any(windows, test))]
+fn prefix_len(a: std::net::IpAddr, m: &str) -> Option<u32> {
+    let max = if a.is_ipv4() { 32 } else { 128 };
+    if let Ok(n) = m.parse::<u32>() {
+        return (n <= max).then_some(n);
+    }
+    let mask = u32::from(m.parse::<std::net::Ipv4Addr>().ok()?);
+    (a.is_ipv4() && mask.leading_ones() + mask.trailing_zeros() == 32).then(|| mask.leading_ones())
+}
+
+/// Частные блоки: (адрес как число, длина префикса). IPv4 — в нижних 32 битах.
+#[cfg(any(windows, test))]
+fn private_block(ip: std::net::IpAddr) -> Option<(u128, u32)> {
+    use std::net::IpAddr::*;
+    match ip {
+        V4(a) => {
+            let o = a.octets();
+            let blk = match o {
+                [10, ..] => (10u32 << 24, 8),
+                [172, 16..=31, ..] => (0xAC10_0000, 12),
+                [192, 168, ..] => (0xC0A8_0000, 16),
+                _ => return None,
+            };
+            Some((blk.0 as u128, blk.1))
+        }
+        V6(a) => {
+            let x = u128::from(a);
+            match () {
+                _ if x >> 121 == 0x7E => Some((0xFC << 120, 7)),
+                _ if x >> 118 == 0x3FA => Some((0xFE80 << 112, 10)),
+                _ => None,
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn num(ip: std::net::IpAddr) -> u128 {
+    match ip {
+        std::net::IpAddr::V4(a) => u32::from(a) as u128,
+        std::net::IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+/// Подсеть `a/p`: хост (полный префикс) — сужение; иначе вся подсеть должна лежать в одном частном блоке.
+#[cfg(any(windows, test))]
+fn net_scope(a: std::net::IpAddr, p: u32) -> RaScope {
+    let bits = if a.is_ipv4() { 32 } else { 128 };
+    if p == bits {
+        return RaScope::Narrow;
+    }
+    match private_block(a) {
+        Some((_, bp)) if p >= bp => RaScope::Narrow,
+        _ => RaScope::Wide,
+    }
+}
+
+/// Диапазон `a-b`: одиночный хост или оба конца в одном частном блоке, иначе широкий; перевёрнутый — неизвестен.
+#[cfg(any(windows, test))]
+fn range_scope(a: std::net::IpAddr, b: std::net::IpAddr) -> RaScope {
+    if a.is_ipv4() != b.is_ipv4() || num(a) > num(b) {
+        return RaScope::Unknown;
+    }
+    if a == b {
+        return RaScope::Narrow;
+    }
+    match (private_block(a), private_block(b)) {
+        (Some(x), Some(y)) if x == y => RaScope::Narrow,
+        _ => RaScope::Wide,
+    }
+}
+
+/// Пауза через MDM по кандидатам-значениям (предположение: 0 — нет паузы, 1 — пауза; иное — неизвестно).
+fn mdm_pause(v: Val<u32>) -> Val<bool> {
+    match v {
+        Val::Unset | Val::Set(0) => Val::Set(false),
+        Val::Set(1) => Val::Set(true),
+        Val::Set(_) | Val::Unknown => Val::Unknown,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,18 +586,107 @@ fn policy_pause_end(flag: Val<u32>, start: Val<i64>, today: Option<i64>) -> Val<
     }
 }
 
+/// Какое поле [`RawUpdate`] дало «неизвестно» и тем самым `check_failed`. Только фиксированное имя варианта: значения,
+/// пути и тексты ОС в причину не попадают (журнал службы публичен для локальных администраторов, DI-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnknownField {
+    OsSupport,
+    PolicyUnknown,
+    ServiceStart,
+    UseWuServer,
+    WuServerSet,
+    DisableWuAccess,
+    DoNotConnectInternet,
+    UsoStart,
+    WaasMedicStart,
+    BitsStart,
+    CryptStart,
+    InstallerStart,
+    PauseEndDay,
+    PolicyPauseFeature,
+    PolicyPauseQuality,
+    MdmPauseQuality,
+    MdmPauseFeature,
+    HostsBlocksUpdates,
+    LastInstallDay,
+    RebootPending,
+}
+
+impl UnknownField {
+    /// Строка журнала службы: фиксированная, по одной на поле.
+    pub const fn log_line(self) -> &'static str {
+        match self {
+            Self::OsSupport => "windows_update: unknown OsSupport",
+            Self::PolicyUnknown => "windows_update: unknown PolicyUnknown",
+            Self::ServiceStart => "windows_update: unknown ServiceStart",
+            Self::UseWuServer => "windows_update: unknown UseWuServer",
+            Self::WuServerSet => "windows_update: unknown WuServerSet",
+            Self::DisableWuAccess => "windows_update: unknown DisableWuAccess",
+            Self::DoNotConnectInternet => "windows_update: unknown DoNotConnectInternet",
+            Self::UsoStart => "windows_update: unknown UsoStart",
+            Self::WaasMedicStart => "windows_update: unknown WaasMedicStart",
+            Self::BitsStart => "windows_update: unknown BitsStart",
+            Self::CryptStart => "windows_update: unknown CryptStart",
+            Self::InstallerStart => "windows_update: unknown InstallerStart",
+            Self::PauseEndDay => "windows_update: unknown PauseEndDay",
+            Self::PolicyPauseFeature => "windows_update: unknown PolicyPauseFeature",
+            Self::PolicyPauseQuality => "windows_update: unknown PolicyPauseQuality",
+            Self::MdmPauseQuality => "windows_update: unknown MdmPauseQuality",
+            Self::MdmPauseFeature => "windows_update: unknown MdmPauseFeature",
+            Self::HostsBlocksUpdates => "windows_update: unknown HostsBlocksUpdates",
+            Self::LastInstallDay => "windows_update: unknown LastInstallDay",
+            Self::RebootPending => "windows_update: unknown RebootPending",
+        }
+    }
+}
+
+/// Что дописать в журнал службы: набор причин `check_failed` в журнал идёт только когда он изменился с прошлой
+/// проверки (повторные проверки с тем же набором журнал не растят). Возвращает новые строки и запоминает набор.
+pub fn journal_lines(last: &mut Vec<UnknownField>, now: &[UnknownField]) -> Vec<&'static str> {
+    if last.as_slice() == now {
+        return Vec::new();
+    }
+    *last = now.to_vec();
+    now.iter().map(|f| f.log_line()).collect()
+}
+
 impl RawUpdate {
+    /// Результат неполон: правила брандмауэра не прочитались, признак «серверы закрыты брандмауэром» не проверен.
+    /// Это не «здорово»: компонент не отмечается проверенным, а находки по остальным признакам сохраняются.
+    pub fn is_incomplete(&self) -> bool {
+        self.firewall_blocks_updates == Val::Unknown
+    }
+
     /// Находки в формате схемы. Исправное состояние — пустой список. `now` — метка `…Z`; `new_id` даёт UUID
     /// события (оба — от вызывающего: модуль сам не ходит за временем и случайностью).
     pub fn to_events(
         &self,
         now: &str,
-        mut new_id: impl FnMut() -> String,
+        new_id: impl FnMut() -> String,
     ) -> Result<Vec<SecurityEvent>, Error> {
+        self.to_events_with(now, new_id, MDM_PAUSE_SOURCE_VERIFIED)
+    }
+
+    fn to_events_with(
+        &self,
+        now: &str,
+        new_id: impl FnMut() -> String,
+        mdm_verified: bool,
+    ) -> Result<Vec<SecurityEvent>, Error> {
+        self.analyze(now, new_id, mdm_verified).map(|(e, _)| e)
+    }
+
+    /// Находки и поля, давшие «неизвестно» (причина `check_failed`; пусто — события без `check_failed`).
+    fn analyze(
+        &self,
+        now: &str,
+        mut new_id: impl FnMut() -> String,
+        mdm_verified: bool,
+    ) -> Result<(Vec<SecurityEvent>, Vec<UnknownField>), Error> {
         let today = day_of(now);
         let mut found: Vec<(EventKind, Severity, Option<&str>)> = Vec::new();
         // Хоть одно не определившееся поле — это «не проверено», а не «всё в порядке».
-        let mut unknown = false;
+        let mut unknown: Vec<UnknownField> = Vec::new();
 
         let support = today.map_or(OsSupport::Unknown, |t| os_support(self, t));
         match support {
@@ -307,13 +695,15 @@ impl RawUpdate {
                 Severity::High,
                 Some(SUBJECT_OS_UNSUPPORTED),
             )),
-            OsSupport::Unknown => unknown = true,
+            OsSupport::Unknown => unknown.push(UnknownField::OsSupport),
             OsSupport::Supported => {}
         }
 
-        unknown |= self.policy_unknown;
+        if self.policy_unknown {
+            unknown.push(UnknownField::PolicyUnknown);
+        }
         match self.service_start {
-            None => unknown = true,
+            None => unknown.push(UnknownField::ServiceStart),
             Some(start) => {
                 let off = start == 4
                     || self.policy_no_auto_update == Some(1)
@@ -330,32 +720,39 @@ impl RawUpdate {
 
         // Перенаправление на свой сервер: UseWUServer = 1 и задан непустой WUServer/WUStatusServer. Адрес не читаем.
         match self.use_wu_server {
-            Val::Unknown => unknown = true,
+            Val::Unknown => unknown.push(UnknownField::UseWuServer),
             Val::Set(1) => match (self.wu_server_set, self.wu_status_server_set) {
                 (Val::Set(true), _) | (_, Val::Set(true)) => found.push((
                     EventKind::ProtectionStateChanged,
                     Severity::Medium,
                     Some(SUBJECT_UPDATES_REDIRECTED),
                 )),
-                (Val::Unknown, _) | (_, Val::Unknown) => unknown = true,
-                _ => {}
+                (Val::Unknown, _) | (_, Val::Unknown) => unknown.push(UnknownField::WuServerSet),
+                // Свой сервер включён, а адреса нет: Windows некуда ходить за обновлениями.
+                _ => found.push((
+                    EventKind::ProtectionStateChanged,
+                    Severity::Medium,
+                    Some(SUBJECT_UPDATES_SERVER_MISSING),
+                )),
             },
-            Val::Set(_) | Val::Unset => {}
+            Val::Set(0) | Val::Unset => {}
+            Val::Set(_) => unknown.push(UnknownField::UseWuServer), // странное значение — не «всё в порядке»
         }
         match self.disable_wu_access {
-            Val::Unknown => unknown = true,
+            Val::Unknown => unknown.push(UnknownField::DisableWuAccess),
             Val::Set(1) => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Medium,
                 Some(SUBJECT_UPDATES_ACCESS_DISABLED),
             )),
-            Val::Set(_) | Val::Unset => {}
+            Val::Set(0) | Val::Unset => {}
+            Val::Set(_) => unknown.push(UnknownField::DisableWuAccess),
         }
         // Политика «не ходить на публичные адреса» действует только при своём сервере обновлений (документация
         // «Do not connect to any Windows Update Internet locations»): без UseWUServer = 1 это не находка.
         match (self.do_not_connect_internet, self.use_wu_server) {
-            (Val::Unknown, _) => unknown = true,
-            (Val::Set(n), _) if n > 1 => unknown = true, // странное значение
+            (Val::Unknown, _) => unknown.push(UnknownField::DoNotConnectInternet),
+            (Val::Set(n), _) if n > 1 => unknown.push(UnknownField::DoNotConnectInternet), // странное значение
             (Val::Set(1), Val::Set(1)) => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Low,
@@ -367,14 +764,27 @@ impl RawUpdate {
         // на сборках до 1803: её там нет штатно. Номер сборки не прочитан — вывода не делаем и проверку не скрываем.
         let medic_may_be_absent = self.build.is_some_and(|b| b < WAAS_MEDIC_SINCE_BUILD);
         let svc = [self.uso_start, self.waas_medic_start];
-        if self.uso_start == Val::Unknown
-            || self.uso_start == Val::Unset
-            || self.waas_medic_start == Val::Unknown
+        if self.uso_start == Val::Unknown || self.uso_start == Val::Unset {
+            unknown.push(UnknownField::UsoStart);
+        }
+        if self.waas_medic_start == Val::Unknown
             || (self.waas_medic_start == Val::Unset && !medic_may_be_absent)
         {
-            unknown = true;
+            unknown.push(UnknownField::WaasMedicStart);
         }
-        if svc.contains(&Val::Set(4)) {
+        // BITS, CryptSvc, TrustedInstaller: «по требованию» (3) и «автоматически» (2) — штатно, находка только при 4.
+        // Нет службы, нечитаемо или тип вне 0..=4 — неизвестно.
+        let deps = [self.bits_start, self.crypt_start, self.installer_start];
+        for (v, f) in deps.iter().zip([
+            UnknownField::BitsStart,
+            UnknownField::CryptStart,
+            UnknownField::InstallerStart,
+        ]) {
+            if matches!(v, Val::Unknown | Val::Unset | Val::Set(5..)) {
+                unknown.push(f);
+            }
+        }
+        if svc.contains(&Val::Set(4)) || deps.contains(&Val::Set(4)) {
             found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::High,
@@ -383,22 +793,40 @@ impl RawUpdate {
         }
         // Пауза из «Параметров» и из политик. Действующая пауза не скрывается нечитаемым соседним значением.
         let pauses = [
-            self.pause_end_day,
-            policy_pause_end(
-                self.policy_pause_feature,
-                self.policy_pause_feature_start,
-                today,
+            (self.pause_end_day, UnknownField::PauseEndDay),
+            (
+                policy_pause_end(
+                    self.policy_pause_feature,
+                    self.policy_pause_feature_start,
+                    today,
+                ),
+                UnknownField::PolicyPauseFeature,
             ),
-            policy_pause_end(
-                self.policy_pause_quality,
-                self.policy_pause_quality_start,
-                today,
+            (
+                policy_pause_end(
+                    self.policy_pause_quality,
+                    self.policy_pause_quality_start,
+                    today,
+                ),
+                UnknownField::PolicyPauseQuality,
             ),
         ];
         let mut paused = false;
-        for p in pauses {
+        if mdm_verified {
+            for (v, f) in [
+                (self.mdm_pause_quality, UnknownField::MdmPauseQuality),
+                (self.mdm_pause_feature, UnknownField::MdmPauseFeature),
+            ] {
+                match mdm_pause(v) {
+                    Val::Set(true) => paused = true,
+                    Val::Unknown => unknown.push(f),
+                    _ => {}
+                }
+            }
+        }
+        for (p, f) in pauses {
             match (p, today) {
-                (Val::Unknown, _) | (Val::Set(_), None) => unknown = true,
+                (Val::Unknown, _) | (Val::Set(_), None) => unknown.push(f),
                 (Val::Set(end), Some(t)) if end >= t => paused = true,
                 _ => {}
             }
@@ -411,12 +839,27 @@ impl RawUpdate {
             ));
         }
 
+        // Косвенная блокировка серверов обновлений: hosts и правила брандмауэра. Нечитаемое — неизвестно.
+        // Нечитаемый `hosts` — `check_failed`. Нечитаемые правила брандмауэра — не `check_failed` всего компонента, а
+        // «неполно» (`is_incomplete`): остальные признаки остаются в силе, но компонент не считается проверенным.
+        if self.hosts_blocks_updates == Val::Unknown {
+            unknown.push(UnknownField::HostsBlocksUpdates);
+        }
+        let ind = [self.hosts_blocks_updates, self.firewall_blocks_updates];
+        if ind.contains(&Val::Set(true)) {
+            found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Medium,
+                Some(SUBJECT_UPDATES_SERVERS_BLOCKED),
+            ));
+        }
+
         match (self.last_install_day, today) {
             (Some(last), Some(t)) if t - last >= STALE_UPDATE_DAYS => {
                 found.push((EventKind::UpdateMissing, Severity::Medium, None))
             }
             (Some(_), Some(_)) => {}
-            _ => unknown = true,
+            _ => unknown.push(UnknownField::LastInstallDay),
         }
 
         match self.reboot_pending {
@@ -426,16 +869,19 @@ impl RawUpdate {
                 Some(SUBJECT_REBOOT_PENDING),
             )),
             Some(false) => {}
-            None => unknown = true,
+            None => unknown.push(UnknownField::RebootPending),
         }
 
-        if unknown {
+        if !unknown.is_empty() {
             found.push((EventKind::CheckFailed, Severity::Info, None));
         }
-        found
+        let events = found
             .into_iter()
             .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        unknown.sort();
+        unknown.dedup();
+        Ok((events, unknown))
     }
 }
 
@@ -482,20 +928,61 @@ pub fn events_from_check<E>(
     }
 }
 
+/// Результат чтения → часть отчёта: события, «проверено» и «неполно» в одном месте, чтобы ни один вызывающий не
+/// мог забыть про неполный результат. Правила брандмауэра не прочитались — компонент «неполон», не «проверен».
+pub fn report_part<E>(
+    result: Result<RawUpdate, E>,
+    now: &str,
+    new_id: impl FnMut() -> String,
+) -> Result<crate::part::ReportPart, Error> {
+    report_part_noting(result, now, new_id, |_| {})
+}
+
+/// То же, что [`report_part`]; `note` получает поля, давшие `check_failed` (пусто — их нет). `Err` сборщика
+/// полей не даёт: `check_failed` там от сбоя чтения целиком, а не от одного поля.
+pub fn report_part_noting<E>(
+    result: Result<RawUpdate, E>,
+    now: &str,
+    mut new_id: impl FnMut() -> String,
+    note: impl FnOnce(&[UnknownField]),
+) -> Result<crate::part::ReportPart, Error> {
+    let partial = result.as_ref().is_ok_and(RawUpdate::is_incomplete);
+    let checked = (result.is_ok() && !partial).then_some(Component::WindowsUpdate);
+    let events = match &result {
+        Ok(r) => {
+            let (events, unknown) = r.analyze(now, &mut new_id, MDM_PAUSE_SOURCE_VERIFIED)?;
+            note(&unknown);
+            events
+        }
+        Err(_) => {
+            note(&[]);
+            events_from_check(result, now, new_id)?
+        }
+    };
+    Ok(crate::part::ReportPart {
+        events,
+        checked,
+        incomplete: partial
+            .then_some((Component::WindowsUpdate, IncompleteReason::SourceUnread))
+            .into_iter()
+            .collect(),
+    })
+}
+
 #[cfg(windows)]
 pub use win::collect;
 
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::io;
+    use std::io::{self, Read};
     use std::mem::zeroed;
     use std::ptr::null_mut;
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-        KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
     };
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
@@ -506,6 +993,17 @@ mod win {
     const USOSVC: &str = r"SYSTEM\CurrentControlSet\Services\UsoSvc";
     const WAASMEDICSVC: &str = r"SYSTEM\CurrentControlSet\Services\WaaSMedicSvc";
     const WUAUSERV: &str = r"SYSTEM\CurrentControlSet\Services\wuauserv";
+    const BITS: &str = r"SYSTEM\CurrentControlSet\Services\BITS";
+    const CRYPTSVC: &str = r"SYSTEM\CurrentControlSet\Services\CryptSvc";
+    const TRUSTEDINSTALLER: &str = r"SYSTEM\CurrentControlSet\Services\TrustedInstaller";
+    /// Кандидат на источник паузы через MDM (не подтверждён, см. `MDM_PAUSE_SOURCE_VERIFIED`).
+    const UPDATE_POLICY_SETTINGS: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
+    const TCPIP_PARAMS: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
+    const FIREWALL_RULES: &str =
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+    /// Предел числа правил брандмауэра при обходе и размера одного правила (в `u16`).
+    const MAX_RULES: u32 = 20_000;
+    const RULE_U16: usize = 8192;
     const AUTO_UPDATE: &str =
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update";
     const CBS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing";
@@ -703,6 +1201,110 @@ mod win {
             .map_or(Val::Unset, Val::Set)
     }
 
+    /// Есть ли в `hosts` запись-заглушка для домена Windows Update. Файла нет — `Unset`; не открылся, слишком
+    /// большой или нечитаем — `Unknown`. Сохраняется только признак.
+    fn hosts_blocks() -> Val<bool> {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        // Каталог hosts задаёт `Tcpip\Parameters\DataBasePath` (штатно %SystemRoot%\System32\drivers\etc): читаем
+        // тот файл, который реально использует система. Нечитаемое значение — неизвестно.
+        let mut buf = [0u8; 1024];
+        let dir = match query(TCPIP_PARAMS, "DataBasePath", &mut buf) {
+            Ok(None) => std::path::PathBuf::from(&root).join(r"System32\drivers\etc"),
+            Ok(Some((REG_SZ | REG_EXPAND_SZ, size))) => {
+                let n = (size as usize).min(buf.len()) / 2;
+                let w: Vec<u16> = (0..n)
+                    .map(|i| u16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]))
+                    .collect();
+                let raw = from_wide(&w);
+                let root = root.to_string_lossy();
+                let expanded = match raw.to_ascii_lowercase().find("%systemroot%") {
+                    Some(at) => format!("{}{}{}", &raw[..at], root, &raw[at + 12..]),
+                    None => raw,
+                };
+                // Только локальный путь с буквой диска: UNC, `\\?\`, устройства и относительные пути — неизвестно.
+                let b = expanded.as_bytes();
+                if expanded.contains('%')
+                    || !(b.len() >= 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\")
+                {
+                    return Val::Unknown;
+                }
+                std::path::PathBuf::from(expanded)
+            }
+            _ => return Val::Unknown,
+        };
+        let f = match std::fs::File::open(dir.join("hosts")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Val::Unset,
+            Err(_) => return Val::Unknown,
+        };
+        let mut buf = Vec::new();
+        if f.take(HOSTS_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > HOSTS_MAX_BYTES
+        {
+            return Val::Unknown;
+        }
+        hosts_blocks_updates(&buf)
+    }
+
+    /// Есть ли блокирующее правило брандмауэра для службы обновлений. Раздела нет — `Unset`; любое нечитаемое
+    /// правило, отказ в доступе или превышение предела — `Unknown` (если блокирующее найдено, оно важнее).
+    fn firewall_blocks() -> Val<bool> {
+        let k = match open(FIREWALL_RULES) {
+            Ok(k) => k,
+            Err(ERROR_FILE_NOT_FOUND_RC) => return Val::Unset,
+            Err(_) => return Val::Unknown,
+        };
+        let (mut blocked, mut complete, mut unreadable) = (false, false, false);
+        let mut data = vec![0u16; RULE_U16];
+        for i in 0..MAX_RULES {
+            let mut name = [0u16; 512];
+            let mut nlen = name.len() as u32;
+            let mut dsize = (data.len() * 2) as u32;
+            let mut ty = 0u32;
+            // SAFETY: буферы и их размеры валидны.
+            let rc = unsafe {
+                RegEnumValueW(
+                    k,
+                    i,
+                    name.as_mut_ptr(),
+                    &mut nlen,
+                    null_mut(),
+                    &mut ty,
+                    data.as_mut_ptr().cast(),
+                    &mut dsize,
+                )
+            };
+            if rc == ERROR_NO_MORE_ITEMS {
+                complete = true;
+                break;
+            }
+            if rc != ERROR_SUCCESS || ty != REG_SZ {
+                unreadable = true;
+                continue;
+            }
+            let rule = from_wide(&data[..(dsize as usize / 2).min(data.len())]);
+            match firewall_rule_blocks_updates(&rule) {
+                Val::Set(true) => {
+                    blocked = true;
+                    break;
+                }
+                Val::Unknown => unreadable = true,
+                _ => {}
+            }
+        }
+        // SAFETY: k открыт выше.
+        unsafe { RegCloseKey(k) };
+        if blocked {
+            Val::Set(true)
+        } else if complete && !unreadable {
+            Val::Set(false)
+        } else {
+            Val::Unknown
+        }
+    }
+
     /// Есть ли раздел: `Some(false)` — его нет (штатно), `None` — не удалось определить (например, нет доступа).
     fn key_exists(path: &str) -> Option<bool> {
         match open(path) {
@@ -820,6 +1422,13 @@ mod win {
                 POLICY_WU,
                 "DoNotConnectToWindowsUpdateInternetLocations",
             ),
+            bits_start: read_dword(BITS, "Start"),
+            crypt_start: read_dword(CRYPTSVC, "Start"),
+            installer_start: read_dword(TRUSTEDINSTALLER, "Start"),
+            mdm_pause_quality: read_dword(UPDATE_POLICY_SETTINGS, "PausedQualityStatus"),
+            mdm_pause_feature: read_dword(UPDATE_POLICY_SETTINGS, "PausedFeatureStatus"),
+            hosts_blocks_updates: hosts_blocks(),
+            firewall_blocks_updates: firewall_blocks(),
             last_install_day: last_install_day(),
             reboot_pending: if reboot.contains(&Some(true)) {
                 Some(true)
@@ -864,6 +1473,13 @@ mod tests {
             policy_pause_feature_start: Val::Unset,
             policy_pause_quality_start: Val::Unset,
             do_not_connect_internet: Val::Unset,
+            bits_start: Val::Set(3),
+            crypt_start: Val::Set(2),
+            installer_start: Val::Set(3),
+            mdm_pause_quality: Val::Unset,
+            mdm_pause_feature: Val::Unset,
+            hosts_blocks_updates: Val::Set(false),
+            firewall_blocks_updates: Val::Set(false),
             service_start: Some(3),
             last_install_day: Some(today() - 5),
             reboot_pending: Some(false),
@@ -1078,12 +1694,12 @@ mod tests {
         r.wu_server_set = Val::Unset;
         r.wu_status_server_set = Val::Set(true);
         assert_eq!(subjects(&r), [SUBJECT_UPDATES_REDIRECTED]);
-        // UseWUServer = 0 или пустой/незаданный адрес — не перенаправлено.
+        // UseWUServer = 0 — не перенаправлено; пустой/незаданный адрес при UseWUServer = 1 — «адрес не задан».
         r.use_wu_server = Val::Set(0);
         assert!(events(&r).is_empty());
         r.use_wu_server = Val::Set(1);
         r.wu_status_server_set = Val::Set(false);
-        assert!(events(&r).is_empty());
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVER_MISSING]);
         // Нечитаемый адрес при включённом флаге — неизвестно; нечитаемый флаг — тоже.
         r.wu_server_set = Val::Unknown;
         assert_eq!(subjects(&r), [CHECK_FAILED]);
@@ -1252,6 +1868,403 @@ mod tests {
             r.build = Some(b);
             assert_eq!(at(&r, today()), OsSupport::Supported, "{b}");
         }
+    }
+
+    #[test]
+    fn use_wu_server_without_address_and_odd_values() {
+        // UseWUServer = 1 без адреса: Windows некуда ходить — находка.
+        let mut r = healthy();
+        r.use_wu_server = Val::Set(1);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVER_MISSING]);
+        r.wu_server_set = Val::Set(false);
+        r.wu_status_server_set = Val::Set(false);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVER_MISSING]);
+        // Корпоративный ПК со своим сервером: только «идут со своего сервера», без «адрес не задан».
+        r.wu_server_set = Val::Set(true);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_REDIRECTED]);
+        // Значение больше 1 — неизвестно, не «в порядке».
+        for v in [2, 7, u32::MAX] {
+            let mut r = healthy();
+            r.use_wu_server = Val::Set(v);
+            assert_eq!(subjects(&r), [CHECK_FAILED], "UseWUServer={v}");
+            let mut r = healthy();
+            r.disable_wu_access = Val::Set(v);
+            assert_eq!(
+                subjects(&r),
+                [CHECK_FAILED],
+                "DisableWindowsUpdateAccess={v}"
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_services_disabled_on_demand_is_fine() {
+        type Set = fn(&mut RawUpdate, Val<u32>);
+        let setters: [Set; 3] = [
+            |r, v| r.bits_start = v,
+            |r, v| r.crypt_start = v,
+            |r, v| r.installer_start = v,
+        ];
+        for set in setters {
+            // Отключена — находка (общая с UsoSvc/WaaSMedicSvc), одним событием.
+            let mut r = healthy();
+            set(&mut r, Val::Set(4));
+            assert_eq!(subjects(&r), [SUBJECT_UPDATE_SERVICE_DISABLED]);
+            r.uso_start = Val::Set(4);
+            assert_eq!(subjects(&r), [SUBJECT_UPDATE_SERVICE_DISABLED]);
+            // По требованию (3), автоматически (2), с задержкой, при загрузке (0, 1) — штатно.
+            for ok in [0, 1, 2, 3] {
+                let mut r = healthy();
+                set(&mut r, Val::Set(ok));
+                assert!(events(&r).is_empty(), "Start={ok}");
+            }
+            // Нет службы, нечитаемо или значение вне 0..=4 — неизвестно.
+            for v in [Val::Unset, Val::Unknown, Val::Set(5)] {
+                let mut r = healthy();
+                set(&mut r, v);
+                assert_eq!(subjects(&r), [CHECK_FAILED], "{v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hosts_only_sinkholed_update_domains_count() {
+        let hosts = |t: &str| hosts_blocks_updates(t.as_bytes()) == Val::Set(true);
+        // Посторонние записи, комментарии и пустой файл — не находка.
+        assert!(!hosts(""));
+        assert!(!hosts(
+            "# 127.0.0.1 windowsupdate.com\n127.0.0.1 localhost\n::1 localhost\n"
+        ));
+        assert!(!hosts("0.0.0.0 ads.example.com tracker.example.net\n"));
+        assert!(!hosts("192.168.1.10 nas intranet.corp\n"));
+        // Домен-двойник не совпадает по суффиксу.
+        assert!(!hosts(
+            "0.0.0.0 notwindowsupdate.com update.microsoft.com.evil.example\n"
+        ));
+        // Запись на реальный адрес (прокси/зеркало организации) — не заглушка.
+        assert!(!hosts("10.0.0.5 download.windowsupdate.com\n"));
+        // Заглушки для доменов Windows Update (в том числе поддомены, регистр, комментарий в конце строки).
+        for l in [
+            "0.0.0.0 windowsupdate.microsoft.com",
+            "127.0.0.1\tDownload.WindowsUpdate.com # блок",
+            "::1 fe2.update.microsoft.com",
+            "0.0.0.0 localhost delivery.mp.microsoft.com.",
+            "127.0.0.53 update.microsoft.com",
+        ] {
+            assert!(hosts(l), "{l}");
+        }
+        assert!(hosts(
+            "127.0.0.1 localhost\r\n0.0.0.0 sls.update.microsoft.com\r\n"
+        ));
+        assert!(hosts("::ffff:127.0.0.1 download.windowsupdate.com"));
+        // Адрес, который не разобрался, при домене Windows Update — неизвестно, а не «в порядке».
+        assert_eq!(
+            hosts_blocks_updates(b"zero download.windowsupdate.com"),
+            Val::Unknown
+        );
+        assert_eq!(
+            hosts_blocks_updates(b"zero example.com\n10.0.0.5 update.microsoft.com"),
+            Val::Set(false)
+        );
+        // Находка важнее неизвестного соседа.
+        assert_eq!(
+            hosts_blocks_updates(b"zero update.microsoft.com\n0.0.0.0 update.microsoft.com"),
+            Val::Set(true)
+        );
+    }
+
+    #[test]
+    fn firewall_only_active_outbound_block_for_update_service_counts() {
+        let fw = |r: &str| firewall_rule_blocks_updates(r) == Val::Set(true);
+        let base = "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Name=x|";
+        assert!(fw(base));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Protocol=6|RPort=443|Svc=UsoSvc|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=80,443|Svc=BITS|"
+        ));
+        // Разрешающее, неактивное, входящее правило и правило для чужой службы — не находка.
+        assert!(!fw("v2.31|Action=Allow|Active=TRUE|Dir=Out|Svc=wuauserv|"));
+        assert!(!fw("v2.31|Action=Block|Active=FALSE|Dir=Out|Svc=wuauserv|"));
+        assert!(!fw("v2.31|Action=Block|Active=TRUE|Dir=In|Svc=wuauserv|"));
+        assert!(!fw("v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=Spooler|"));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\\Games\\game.exe|Name=Block game|"
+        ));
+        // Узкий список портов без 80/443 (например, только почта) обновления не закрывает.
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=25|Svc=wuauserv|"
+        ));
+        // Поле портов повторяется: учитываются все; диапазон и непонятный синтаксис — блокирующие.
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=25|RPort=443|Svc=wuauserv|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort2_10=1-1024|Svc=wuauserv|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=any|Svc=wuauserv|"
+        ));
+        // Все службы (`Svc=*` или svchost.exe без службы) закрывают и обновления, если нет ограничения по адресам.
+        assert!(fw("v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=*|"));
+        assert!(fw(
+            r"v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\Windows\System32\svchost.exe|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=*|RA4=203.0.113.7|"
+        ));
+        assert!(!fw(
+            r"v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\Windows\System32\svchost.exe|RA4=10.1.1.1|"
+        ));
+        // Без службы и без программы (всё исходящее) — тоже закрывает обновления; суженное правило — нет.
+        assert!(fw("v2.31|Action=Block|Active=TRUE|Dir=Out|Name=all|"));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Protocol=6|Name=tcp|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Protocol=1|Name=icmp|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|LPort=5000|Name=x|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|AppPkgId=S-1-15-2-1|Name=x|"
+        ));
+        // Служба обновлений, но правило сужено по адресу или протоколу (не TCP) — блокировкой обновлений не считается.
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|RA4=10.0.0.5|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Protocol=17|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=BITS|RA6=fe80::1|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Protocol=6|"
+        ));
+        assert!(!fw(""));
+        assert!(!fw("мусор без разделителей"));
+    }
+
+    #[test]
+    fn firewall_address_scope_narrows_only_for_hosts_and_private_ranges() {
+        let r = |ra: &str| {
+            firewall_rule_blocks_updates(&format!(
+                "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|{ra}|"
+            ))
+        };
+        // Корпоративное правило против одного адреса, частные диапазоны, LocalSubnet — не находка.
+        for ok in [
+            "RA4=203.0.113.7",
+            "RA4=203.0.113.7/255.255.255.255",
+            "RA4=10.0.0.0/255.0.0.0",
+            "RA4=172.16.0.1-172.31.255.255",
+            "RA4=192.168.1.0/24,10.1.1.1",
+            "RA6=fe80::/10",
+            "RA6=fd00::1-fd00::ffff",
+            "RA6=2001:db8::5",
+            "RA4=LocalSubnet",
+            "RA4=Intranet,10.0.0.5",
+        ] {
+            assert_eq!(r(ok), Val::Set(false), "{ok}");
+        }
+        // Широкий диапазон, маска короче /16 вне частных блоков, Internet/DefaultGateway — находка.
+        for bad in [
+            "RA4=1.0.0.0-223.255.255.255",
+            "RA4=0.0.0.0/0",
+            "RA4=192.0.0.0/255.0.0.0",
+            "RA4=192.168.0.0/15",
+            "RA4=172.0.0.0/8",
+            "RA4=10.0.0.1-11.0.0.1",
+            "RA4=Internet",
+            "RA4=DefaultGateway",
+            "RA4=10.0.0.5,Internet",
+            "RA6=::/0",
+            "RA6=2001:db8::/32",
+        ] {
+            assert_eq!(r(bad), Val::Set(true), "{bad}");
+        }
+        // Нечитаемое и неожиданное — «неизвестно»; широкое рядом с мусором остаётся находкой.
+        for odd in [
+            "RA4=",
+            "RA4=мусор",
+            "RA4=10.0.0.5-",
+            "RA4=10.0.0.9-10.0.0.1",
+            "RA4=10.0.0.0/255.0.255.0",
+            "RA4=10.0.0.0/33",
+            "RA4=DNS",
+        ] {
+            assert_eq!(r(odd), Val::Unknown, "{odd}");
+        }
+        assert_eq!(r("RA4=мусор,Internet"), Val::Set(true));
+        // Мусор в правиле, которое и так не блокирует, неизвестностью не становится.
+        assert_eq!(
+            firewall_rule_blocks_updates(
+                "v2.31|Action=Allow|Active=TRUE|Dir=Out|Svc=wuauserv|RA4=мусор|"
+            ),
+            Val::Set(false)
+        );
+    }
+
+    #[test]
+    fn firewall_address_parsing_survives_untrusted_text() {
+        let long = "9".repeat(100_000);
+        let many = vec!["10.0.0.1"; 10_000].join(",");
+        for v in [
+            long.clone(),
+            many,
+            format!("{long}-{long}"),
+            format!("{long}/{long}"),
+            ",".repeat(5000),
+            "-/-,/,-".into(),
+            "\u{0}\u{ffff}///---".into(),
+            "::ffff:1.2.3.4/999999999999".into(),
+        ] {
+            let rule =
+                format!("v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|RA4={v}|RA6={v}|");
+            assert_eq!(firewall_rule_blocks_updates(&rule), Val::Unknown);
+        }
+    }
+
+    #[test]
+    fn indirect_blocking_is_flagged_and_unknown_is_check_failed() {
+        for f in [
+            |r: &mut RawUpdate| r.hosts_blocks_updates = Val::Set(true),
+            |r: &mut RawUpdate| r.firewall_blocks_updates = Val::Set(true),
+        ] {
+            let mut r = healthy();
+            f(&mut r);
+            assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
+            // Оба способа сразу — одно событие.
+            r.hosts_blocks_updates = Val::Set(true);
+            r.firewall_blocks_updates = Val::Set(true);
+            assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
+        }
+        // Файла hosts нет или раздела правил нет — штатно.
+        let mut r = healthy();
+        r.hosts_blocks_updates = Val::Unset;
+        r.firewall_blocks_updates = Val::Unset;
+        assert!(events(&r).is_empty());
+        // Нечитаемое — не «в порядке»; найденная блокировка не скрывается нечитаемым соседом.
+        r.hosts_blocks_updates = Val::Unknown;
+        assert_eq!(subjects(&r), [CHECK_FAILED]);
+        r.firewall_blocks_updates = Val::Set(true);
+        assert_eq!(
+            subjects(&r),
+            [SUBJECT_UPDATES_SERVERS_BLOCKED, CHECK_FAILED]
+        );
+        // Нечитаемые правила брандмауэра: не check_failed, а «неполно»; другие находки не теряются.
+        let mut r = healthy();
+        r.firewall_blocks_updates = Val::Unknown;
+        assert!(events(&r).is_empty() && r.is_incomplete());
+        r.hosts_blocks_updates = Val::Set(true);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
+        assert!(!healthy().is_incomplete());
+    }
+
+    #[test]
+    fn mdm_pause_candidates_are_ignored_until_verified() {
+        let ev = |r: &RawUpdate, verified: bool| {
+            r.to_events_with(
+                NOW,
+                || "00000000-0000-4000-8000-000000000001".into(),
+                verified,
+            )
+            .unwrap()
+            .iter()
+            .map(|e| e.subject().map(|s| s.name().to_owned()))
+            .collect::<Vec<_>>()
+        };
+        let mut r = healthy();
+        r.mdm_pause_quality = Val::Set(1);
+        r.mdm_pause_feature = Val::Unknown;
+        // Источник не подтверждён в ВМ: значения читаются, но вердикта не меняют.
+        assert!(events(&r).is_empty());
+        assert!(ev(&r, false).is_empty());
+        // После подтверждения: 1 — пауза, нечитаемое и странное — неизвестно, 0/нет — ничего.
+        r.mdm_pause_feature = Val::Unset;
+        assert_eq!(ev(&r, true), [Some(SUBJECT_UPDATES_PAUSED.to_owned())]);
+        r.mdm_pause_quality = Val::Set(0);
+        assert!(ev(&r, true).is_empty());
+        for v in [Val::Unknown, Val::Set(2)] {
+            r.mdm_pause_feature = v;
+            assert_eq!(ev(&r, true), [None]);
+        }
+    }
+
+    #[test]
+    fn report_part_never_checks_an_incomplete_component() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let part = |r: &RawUpdate| report_part::<()>(Ok(r.clone()), NOW, id).unwrap();
+        let p = part(&healthy());
+        assert_eq!(p.checked, Some(Component::WindowsUpdate));
+        assert!(p.incomplete.is_empty());
+        let mut r = healthy();
+        r.firewall_blocks_updates = Val::Unknown;
+        let p = part(&r);
+        assert_eq!(p.checked, None);
+        assert_eq!(
+            p.incomplete,
+            [(Component::WindowsUpdate, IncompleteReason::SourceUnread)]
+        );
+        let p = report_part::<()>(Err(()), NOW, id).unwrap();
+        assert_eq!((p.checked, p.incomplete), (None, vec![]));
+        assert_eq!(p.events.len(), 1);
+    }
+
+    #[test]
+    fn unknown_fields_are_reported_by_field_name_only() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let mut fields = None;
+        let mut r = healthy();
+        r.service_start = None;
+        r.bits_start = Val::Set(7);
+        let p = report_part_noting::<()>(Ok(r), NOW, id, |f| fields = Some(f.to_vec())).unwrap();
+        assert!(p.events.iter().any(|e| e.kind() == EventKind::CheckFailed));
+        let f = fields.unwrap();
+        assert_eq!(f, [UnknownField::ServiceStart, UnknownField::BitsStart]);
+        // Строка журнала — фиксированная, без значений (7 из `bits_start` в неё не попадает).
+        for l in f.iter().map(|f| f.log_line()) {
+            assert!(l.starts_with("windows_update: unknown "));
+            assert!(!l.bytes().any(|b| b.is_ascii_digit()));
+        }
+        // Здоровое состояние причин не даёт.
+        let mut none = None;
+        report_part_noting::<()>(Ok(healthy()), NOW, id, |f| none = Some(f.to_vec())).unwrap();
+        assert_eq!(none, Some(vec![]));
+    }
+
+    #[test]
+    fn err_from_collect_is_check_failed_not_checked_not_incomplete() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let mut called = false;
+        let p = report_part_noting::<()>(Err(()), NOW, id, |f| {
+            called = true;
+            assert!(f.is_empty());
+        })
+        .unwrap();
+        assert!(called);
+        assert_eq!((p.checked, p.incomplete), (None, vec![]));
+        assert_eq!(p.events.len(), 1);
+        assert_eq!(p.events[0].kind(), EventKind::CheckFailed);
+    }
+
+    #[test]
+    fn journal_does_not_grow_from_repeats() {
+        let mut last = Vec::new();
+        let set = [UnknownField::ServiceStart, UnknownField::BitsStart];
+        assert_eq!(journal_lines(&mut last, &set).len(), 2);
+        for _ in 0..100 {
+            assert!(journal_lines(&mut last, &set).is_empty());
+        }
+        assert_eq!(
+            journal_lines(&mut last, &[UnknownField::RebootPending]).len(),
+            1
+        );
+        assert!(journal_lines(&mut last, &[]).is_empty());
+        assert_eq!(journal_lines(&mut last, &set).len(), 2);
     }
 
     #[test]

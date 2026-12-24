@@ -39,6 +39,12 @@
   "incomplete_components": [
     "program"
   ],
+  "incomplete_reasons": [
+    {
+      "component": "program",
+      "reason": "source_unread"
+    }
+  ],
   "findings": [
     {
       "rule_id": "PRG-001",

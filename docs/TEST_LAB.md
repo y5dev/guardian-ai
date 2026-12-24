@@ -347,3 +347,25 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только код
 выхода и нужные строки журнала, из которых имена вычищены. Каждое расхождение с ожиданием — отдельный тикет через PM со
 ссылкой на #170; #170 закрывается, когда пройдены все шаги на всех ВМ.
+
+### S4. Пауза обновлений через MDM и косвенная блокировка, ВМ L01 (T-0093)
+
+Цель — выбрать источник паузы через MDM. Кандидаты (предположение, не подтверждено): значения `PausedQualityStatus` и
+`PausedFeatureStatus` в `HKLM\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings`. Пока проверки нет, агент их
+читает, но на вердикт они не влияют (`MDM_PAUSE_SOURCE_VERIFIED = false` в `agent/src/windows_update.rs`).
+
+1. Снимок ВМ. Выписать из `UpdatePolicy\Settings` все значения и их типы (`reg query` без записи) — исходное состояние.
+2. Включить паузу через MDM: политика `Update/PauseQualityUpdates` и `Update/PauseFeatureUpdates` = 1 (провайдер
+   `./Device/Vendor/MSFT/Policy/Config/Update`, например через `MDM Bridge WMI Provider` из SYSTEM или тестовый
+   MDM-сервер). Если MDM в ВМ недоступен — записать это как результат и остановиться: источник не подтверждён.
+3. Выписать, какие значения изменились: `PausedQualityStatus`, `PausedFeatureStatus`, а также `PausedQualityDate`,
+   `PausedFeatureDate`, `PolicyManager\current\device\Update`, `UX\Settings\Pause*`. Тип и числа записать дословно.
+4. Повторить для паузы из «Параметров» (UX) — сравнить: эти ли значения меняются при ней.
+5. Снять паузу, убедиться, что значения вернулись.
+6. Решение: если `PausedQualityStatus`/`PausedFeatureStatus` меняются только при паузе (0 → 1, 1 → 0), задать
+   `MDM_PAUSE_SOURCE_VERIFIED = true` и поправить `mdm_pause` под реальные числа; иначе выбрать другой источник из
+   пункта 3 и описать его здесь.
+7. Заодно (под обычным пользователем и под LocalService): читается ли
+   `HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules` — иначе проверка
+   правил брандмауэра даст `check_failed`; добавить правило `Block / Out / Svc=wuauserv` и запись `0.0.0.0
+   download.windowsupdate.com` в `hosts` — ожидается находка WU-011 и ничего лишнего с посторонними правилами и записями.

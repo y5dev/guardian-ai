@@ -12,6 +12,7 @@
     "autostart"
   ],
   "incomplete_components": [],
+  "incomplete_reasons": [],
   "findings": [],
   "infection_assessment": "not_assessed"
 }

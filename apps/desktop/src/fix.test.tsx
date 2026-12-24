@@ -27,6 +27,7 @@ const report = (rule: string): ScanReport => ({
   ],
   checked_components: ["firewall"],
   incomplete_components: [],
+  incomplete_reasons: [],
   findings: [{ rule_id: rule, severity: "high", component: "firewall", event_id: EV, points: 20 }],
   infection_assessment: "not_assessed",
 });

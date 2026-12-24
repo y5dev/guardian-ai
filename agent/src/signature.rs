@@ -599,13 +599,17 @@ mod tests {
     /// Зависшая проверка подписи (каталоги, WinVerifyTrust) прерывается по таймауту: хеш есть, подпись — «не удалось».
     #[test]
     fn hanging_verifier_is_cut_off() {
+        // Один `max_time` действует и на чтение с хешем, и на проверку подписи. Короткий предел (200 мс) под нагрузкой
+        // параллельных тестов срывал чтение — приходил `TimedOut` по хешу. Предел большой: быстрый путь в него уложится
+        // всегда, а отсечение зависшего проверяющего (он спит час) доказывает сам возврат из `check`.
+        const LIMIT: Duration = Duration::from_secs(3);
         fn hang(_: &File, _: &Path) -> SigOutcome {
             std::thread::sleep(Duration::from_secs(3600));
             outcome(SignatureStatus::Signed, Revocation::Checked)
         }
         let p = tmp("vhang", b"abc");
         let lim = Limits {
-            max_time: Duration::from_millis(200),
+            max_time: LIMIT,
             ..Limits::default()
         };
         let c = &mut TrustCache::default();
@@ -621,7 +625,11 @@ mod tests {
             )
         );
         assert!(t.sha256.is_some());
-        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(600),
+            "{:?}",
+            t0.elapsed()
+        );
         assert!(c.0.is_empty(), "таймаут не кэшируется");
     }
 

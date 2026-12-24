@@ -249,13 +249,52 @@ fn ipc_checks() {
     set_image_path("service");
 }
 
+/// T-0017 (замер, docs/PERF_BASELINE.md): только если CI задал `GUARDIAN_PERF_DIR`. `hold == false` — кладёт маркер
+/// «отчёт готов» (с него сэмплер считает фазу «простой»); `hold == true` — держит службу в простое
+/// `GUARDIAN_PERF_IDLE_SECS` секунд, не пересоздавая её. Без переменных не делает ничего.
+fn perf_phase(hold: bool) {
+    let Some(dir) = std::env::var_os("GUARDIAN_PERF_DIR") else {
+        return;
+    };
+    if !hold {
+        std::fs::write(Path::new(&dir).join("perf.report-ready"), b"").expect("маркер замера");
+        return;
+    }
+    let secs: u64 = std::env::var("GUARDIAN_PERF_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    sleep(Duration::from_secs(secs));
+}
+
+/// `EditionID` из реестра (`reg query`); не прочитан — пустая строка, и проверка идёт как для клиентской Windows
+/// (строже: молча пропускать утверждение нельзя).
+fn edition_id() -> String {
+    let out = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "/v",
+            "EditionID",
+        ])
+        .output()
+        .expect("reg.exe");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("EditionID"))
+        .and_then(|r| r.trim().strip_prefix("REG_SZ"))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
+}
+
 /// Полная проверка на настоящей службе (LocalService, ограниченный токен): rescan → ожидание конца → разбор отчёта.
 /// То, что служба под этим токеном прочитать не может (пути процессов других сеансов, HKCU), не должно попасть в
 /// `checked`; файл отчёта записан и разбирается. Клиент — в dev-режиме (путь и подпись клиента не проверяются).
 fn scan_checks() {
     use guardian_ipc::pipe::{latest_report, rescan, Conn, ReportReply};
     use guardian_ipc::PIPE_NAME;
-    use guardian_shared_types::{Component, ReportState};
+    use guardian_rules_engine::report::Weights;
+    use guardian_shared_types::{Component, EventKind, ReportState};
 
     set_image_path("service --dev-any-client");
     assert!(Command::new("sc.exe")
@@ -320,6 +359,7 @@ fn scan_checks() {
         sleep(Duration::from_millis(500));
     };
     let report = done.report.expect("отчёт");
+    perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(
@@ -336,12 +376,65 @@ fn scan_checks() {
         !checked.contains(&Component::Process) && !checked.contains(&Component::Network),
         "Process и Network не должны быть в checked: {checked:?}"
     );
-    // Автозагрузка и программы неполны, пока HKCU не читается (T-0095), поэтому «работала» = хоть что-то отмечено.
+    // Правила брандмауэра (источник признака «серверы обновлений закрыты», T-0093) читаются под LocalService:
+    // иначе Windows Update был бы «неполон». Выводим виды и метки событий.
+    let wu: Vec<String> = report
+        .events()
+        .iter()
+        .filter(|e| e.component() == Component::WindowsUpdate)
+        .map(|e| format!("{:?}/{}", e.kind(), e.subject().map_or("-", |s| s.name())))
+        .collect();
     assert!(
-        !checked.is_empty() || incomplete.contains(&Component::Autostart),
-        "служба ничего не проверила:\n{}",
-        agent_log()
+        !incomplete.contains(&Component::WindowsUpdate),
+        "правила брандмауэра под LocalService не читаются: события Windows Update: {wu:?}"
     );
+    // На клиентской Windows у Windows Update нет `check_failed`: `Err` из `windows_update::collect()` и «неизвестно»
+    // по любому полю дают его, а `incomplete` при этом пуст — одной проверки выше мало. Причина (имя поля) — в
+    // журнале службы строкой `windows_update: unknown <Поле>`. На Server (`edition_from_id` == `NoTerm`, не `ServerRdsh`; `windows-latest`)
+    // срок поддержки неизвестен по построению (`Edition::NoTerm`), там `check_failed` штатен: утверждение пропущено.
+    use guardian_agent::windows_update::{edition_from_id, Edition};
+    let edition = edition_id();
+    if edition_from_id(Some(&edition)) == Edition::NoTerm {
+        eprintln!(
+            "scan_checks: EditionID={edition}: утверждение «у windows_update нет check_failed» ПРОПУЩЕНО (Server); события: {wu:?}"
+        );
+    } else {
+        assert!(
+            !wu.iter().any(|e| e.starts_with("CheckFailed")),
+            "EditionID={edition}: у windows_update не должно быть check_failed: {wu:?}\n{}",
+            agent_log()
+        );
+        assert!(
+            checked.contains(&Component::WindowsUpdate),
+            "EditionID={edition}: windows_update должен быть проверен: checked={checked:?}"
+        );
+    }
+    // Каждый обязательный компонент отмечен: проверен, неполон или есть `check_failed` — иначе он молча пропал.
+    let failed: Vec<Component> = report
+        .events()
+        .iter()
+        .filter(|e| e.kind() == EventKind::CheckFailed)
+        .map(|e| e.component())
+        .collect();
+    for c in &Weights::builtin().required_components {
+        assert!(
+            checked.contains(c) || incomplete.contains(c) || failed.contains(c),
+            "обязательный компонент {c:?} пропал из отчёта без отметки: checked={checked:?} incomplete={incomplete:?} failed={failed:?}"
+        );
+    }
+    // HKCU не читается: Autostart и Program неполны и не «проверены», пока константы выключены.
+    if !guardian_agent::autostart::USER_SOURCES_COLLECTED {
+        assert!(
+            incomplete.contains(&Component::Autostart) && !checked.contains(&Component::Autostart),
+            "Autostart: в incomplete, не в checked: {incomplete:?} / {checked:?}"
+        );
+    }
+    if !guardian_agent::programs::USER_SOURCE_COLLECTED {
+        assert!(
+            incomplete.contains(&Component::Program) && !checked.contains(&Component::Program),
+            "Program: в incomplete, не в checked: {incomplete:?} / {checked:?}"
+        );
+    }
     // Файл отчёта записан и разбирается тем же парсером.
     let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join(format!("report-{}.json", report.report_id()));
@@ -349,8 +442,14 @@ fn scan_checks() {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("файл отчёта {path:?}: {e}"));
     let saved = guardian_shared_types::parse_scan_report(&text).expect("файл отчёта разбирается");
     assert_eq!(saved.report_id(), report.report_id());
+    assert_eq!(
+        saved.incomplete_components(),
+        incomplete,
+        "incomplete в файле расходится с ответом службы"
+    );
     // Сразу вторая проверка — слишком часто, и это отдельный код.
     assert_eq!(answer(rescan()).state, ReportState::TooOften);
+    perf_phase(true);
     assert!(Command::new("sc.exe")
         .args(["stop", NAME])
         .status()

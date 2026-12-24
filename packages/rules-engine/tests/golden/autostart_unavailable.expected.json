@@ -21,6 +21,7 @@
     "windows_update"
   ],
   "incomplete_components": [],
+  "incomplete_reasons": [],
   "findings": [
     {
       "rule_id": "CHK-003",

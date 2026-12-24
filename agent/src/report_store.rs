@@ -153,6 +153,7 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            vec![],
             InfectionAssessment::NotAssessed,
             None,
         )

@@ -326,11 +326,9 @@ fn collect(now: &str) -> Result<ReportInput, String> {
             .map_err(err)?,
     );
 
-    let u = windows_update::collect();
-    if u.is_ok() {
-        checked.push(Component::WindowsUpdate);
-    }
-    events.extend(windows_update::events_from_check(u, now, uuid_v4).map_err(err)?);
+    windows_update::report_part(windows_update::collect(), now, uuid_v4)
+        .map_err(err)?
+        .merge_into(&mut events, &mut checked, &mut incomplete);
 
     // Первый снимок — базовая линия: «новых» записей нет, есть только «не удалось прочитать источник».
     let snap = autostart::collect();
@@ -518,7 +516,7 @@ mod tests {
     use super::*;
     use guardian_agent::anonymize::{event, Identity, RawSubject};
     use guardian_agent::clock::utc;
-    use guardian_shared_types::EventKind;
+    use guardian_shared_types::{EventKind, IncompleteReason};
 
     fn ev(kind: EventKind, c: Component, s: Severity, name: &str) -> SecurityEvent {
         let subj = RawSubject {
@@ -560,7 +558,10 @@ mod tests {
             generated_at: "2026-12-20T10:05:00Z".into(),
             events: vec![],
             checked: vec![Component::Defender],
-            incomplete: vec![Component::Process, Component::Defender],
+            incomplete: vec![
+                (Component::Process, IncompleteReason::SourceUnread),
+                (Component::Defender, IncompleteReason::SourceUnread),
+            ],
         };
         let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
         assert_eq!(
@@ -581,7 +582,10 @@ mod tests {
             generated_at: "2026-12-20T10:05:00Z".into(),
             events: vec![],
             checked: all(),
-            incomplete: vec![Component::Autostart, Component::Program],
+            incomplete: vec![
+                (Component::Autostart, IncompleteReason::UserProfileUnread),
+                (Component::Program, IncompleteReason::UserProfileUnread),
+            ],
         };
         let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
         let out = render(&r, &Engine::builtin(), "x.json");

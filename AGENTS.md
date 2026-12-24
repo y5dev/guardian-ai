@@ -74,6 +74,8 @@ lock-файлов и GitHub Actions.
    gh api repos/y5dev/guardian-ai/pulls/N/reviews --jq '.[] | select(.author_association | IN("OWNER","MEMBER","COLLABORATOR")) | {who: .user.login, state, body}'
    gh api repos/y5dev/guardian-ai/pulls/N/comments --jq '.[] | select(.author_association | IN("OWNER","MEMBER","COLLABORATOR")) | {who: .user.login, path, body}'
    ```
+9. **Служба (COM/WMI):** любой новый пользователь COM/WMI в службе принимает `&ComSecurity` и не инициализирует COM
+   сам; подробности — `agent/README.md`, «Служба Windows: жизненный цикл».
 
 ## Задачи и статусы (GitHub Issues + Project)
 

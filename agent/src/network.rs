@@ -22,8 +22,8 @@ use crate::anonymize::{self, Identity, RawSubject};
 use crate::part::{self, ReportPart};
 use crate::process::ProcessInfo;
 use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_LISTENS_ALL_INTERFACES,
-    SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
+    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity,
+    SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
@@ -460,7 +460,10 @@ pub fn report_part<E>(
         Ok(a) => Ok(ReportPart {
             events: a.to_events(now, id, new_id)?,
             checked: Some(Component::Network),
-            incomplete: (processes_incomplete || a.unverified).then_some(Component::Network),
+            incomplete: (processes_incomplete || a.unverified)
+                .then_some((Component::Network, IncompleteReason::SourceUnread))
+                .into_iter()
+                .collect(),
         }),
     }
 }
@@ -1174,7 +1177,7 @@ mod tests {
         assert_eq!(p.events.len(), 1);
         assert_eq!(p.events[0].kind(), EventKind::CheckFailed);
         assert_eq!(p.events[0].component(), Component::Network);
-        assert!(p.checked.is_none() && p.incomplete.is_none());
+        assert!(p.checked.is_none() && p.incomplete.is_empty());
     }
 
     #[test]
@@ -1183,17 +1186,23 @@ mod tests {
         let ok = report_part::<()>(Ok(Analysis::default()), false, NOW, &id, ids()).unwrap();
         assert_eq!(
             (ok.checked, ok.incomplete),
-            (Some(Component::Network), None)
+            (Some(Component::Network), vec![])
         );
         // Пути процессов не видны (LocalService) — «неполно».
         let hid = report_part::<()>(Ok(Analysis::default()), true, NOW, &id, ids()).unwrap();
-        assert_eq!(hid.incomplete, Some(Component::Network));
+        assert_eq!(
+            hid.incomplete,
+            [(Component::Network, IncompleteReason::SourceUnread)]
+        );
         let unv = Analysis {
             unusual: vec![],
             unverified: true,
         };
         let p = report_part::<()>(Ok(unv), false, NOW, &id, ids()).unwrap();
-        assert_eq!(p.incomplete, Some(Component::Network));
+        assert_eq!(
+            p.incomplete,
+            [(Component::Network, IncompleteReason::SourceUnread)]
+        );
     }
 
     /// Живой снимок и нагрузка (T-0026): время и прирост рабочего набора процесса. Порог — в README агента.
