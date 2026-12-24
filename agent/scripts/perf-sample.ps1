@@ -21,7 +21,7 @@ param(
   [string]$InstallDir = "$env:ProgramFiles\GuardianAI",
   # Грубые первые пороги; пересматриваются по данным (docs/PERF_BASELINE.md).
   [double]$WarnIdleWsMb = 150, [double]$WarnPeakWsMb = 500,
-  [double]$WarnIdleCpuPct = 5, [double]$WarnScanCpuSec = 120
+  [double]$WarnIdleCpuPct = 5, [double]$WarnScanCpuSec = 5
 )
 function New-Phase { @{ ws = [System.Collections.Generic.List[double]]::new(); cpu = [System.Collections.Generic.List[double]]::new() } }
 function Get-Quantile($a, $q) {
