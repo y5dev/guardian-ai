@@ -111,12 +111,9 @@ fn at(t: SystemTime) -> String {
     clock::utc(t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
 }
 
-/// История по каталогу отчётов. Нет каталога или он небезопасен — пустая.
-pub fn build(store: &ReportStore, now: SystemTime) -> History {
-    // Срок хранения применяется и здесь: даже если проверки давно не сохраняли отчёт.
-    let _ = store.prune(now);
+/// История ровно по этим файлам: тот же список — ключ кэша, поэтому в кэше нет отчёта, которого ключ не знает.
+fn build(mut files: Files, now: SystemTime) -> History {
     let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
-    let mut files = store.reports().unwrap_or_default();
     files.retain(|(_, m, _)| m.checked_add(limit).is_none_or(|t| t >= now));
     files.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     let mut unread = Vec::new();
@@ -202,6 +199,7 @@ impl Reader {
     /// Не успели за `wait` — прежняя история (или пустая) с `truncated`: это не «больше ничего нет».
     fn history_within(&self, wait: Duration) -> History {
         let sh = &self.0;
+        // Срок хранения применяется и здесь: даже если проверки давно не сохраняли отчёт.
         let _ = sh.store.prune(SystemTime::now());
         let mut files = sh.store.reports().unwrap_or_default();
         files.sort();
@@ -213,7 +211,8 @@ impl Reader {
             let spawned = thread::Builder::new()
                 .name("guardian-history".into())
                 .spawn(move || {
-                    let h = catch_unwind(AssertUnwindSafe(|| build(&me.store, SystemTime::now())));
+                    let parse = seen.clone();
+                    let h = catch_unwind(AssertUnwindSafe(|| build(parse, SystemTime::now())));
                     let mut st = me.lock();
                     if let Ok(h) = h {
                         st.cache = Some((seen, h));
@@ -346,6 +345,27 @@ mod tests {
             .unwrap();
         let early = reader.history_within(Duration::ZERO);
         assert!(early.truncated() || early.items().len() == 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Отчёт, сохранённый после снимка списка файлов, в историю этого снимка не попадает — и после удаления не
+    /// всплывёт из кэша, ключ которого о нём не знает.
+    #[test]
+    fn build_reads_only_the_snapshot() {
+        let d = std::env::temp_dir().join(format!("guardian-snapshot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let store = ReportStore::new(&d);
+        store
+            .save(&report(1, "2026-12-01T10:00:00Z", &["FW-001"], &[]))
+            .unwrap();
+        let snapshot = store.reports().unwrap();
+        store
+            .save(&report(2, "2026-12-02T10:00:00Z", &["WU-001"], &[]))
+            .unwrap();
+        let h = build(snapshot, SystemTime::now());
+        let rules: Vec<_> = h.items().iter().map(|i| i.finding().rule_id()).collect();
+        assert_eq!(rules, ["FW-001"]);
         fs::remove_dir_all(d).unwrap();
     }
 }
