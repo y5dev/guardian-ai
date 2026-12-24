@@ -9,8 +9,10 @@ use guardian_shared_types::{
     Component, EventKind, History, HistoryItem, ReportFinding, ScanReport, SecurityEvent, Severity,
 };
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Пределы схемы `History`.
@@ -156,36 +158,84 @@ fn finish(mut entries: Vec<Entry>, mut unread: Vec<String>) -> History {
     History::new(items, unread, truncated).expect("списки обрезаны по пределам схемы")
 }
 
-/// Набор файлов отчётов (путь, время, размер) и построенная по нему история.
-type Cached = (Vec<(PathBuf, SystemTime, u64)>, History);
+/// Набор файлов отчётов (путь, время, размер).
+type Files = Vec<(PathBuf, SystemTime, u64)>;
 
-/// История для службы: пересобирается, только когда меняется набор файлов отчётов.
-pub struct Reader {
-    store: ReportStore,
-    cache: Mutex<Option<Cached>>,
+/// Сколько `history` ждёт пересборку, прежде чем ответить тем, что есть. Поток IPC один и отвечает на все команды:
+/// разбор всего каталога в нём задержал бы остальных и мог выглядеть как захват канала.
+const WAIT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct State {
+    cache: Option<(Files, History)>,
+    building: bool,
 }
+
+struct Shared {
+    store: ReportStore,
+    state: Mutex<State>,
+    built: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// История для службы: пересобирается в отдельном потоке и только когда меняется набор файлов отчётов.
+pub struct Reader(Arc<Shared>);
 
 impl Reader {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
+        Self(Arc::new(Shared {
             store: ReportStore::new(dir),
-            cache: Mutex::new(None),
-        }
+            state: Mutex::default(),
+            built: Condvar::new(),
+        }))
     }
 
     pub fn history(&self) -> History {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = self.store.prune(SystemTime::now());
-        let mut files = self.store.reports().unwrap_or_default();
+        self.history_within(WAIT)
+    }
+
+    /// Не успели за `wait` — прежняя история (или пустая) с `truncated`: это не «больше ничего нет».
+    fn history_within(&self, wait: Duration) -> History {
+        let sh = &self.0;
+        let _ = sh.store.prune(SystemTime::now());
+        let mut files = sh.store.reports().unwrap_or_default();
         files.sort();
-        match &*cache {
-            Some((seen, h)) if *seen == files => h.clone(),
-            _ => {
-                let h = build(&self.store, SystemTime::now());
-                *cache = Some((files, h.clone()));
-                h
-            }
+        let mut st = sh.lock();
+        let fresh = |st: &State| st.cache.as_ref().is_some_and(|(seen, _)| *seen == files);
+        if !fresh(&st) && !st.building {
+            st.building = true;
+            let (me, seen) = (sh.clone(), files.clone());
+            let spawned = thread::Builder::new()
+                .name("guardian-history".into())
+                .spawn(move || {
+                    let h = catch_unwind(AssertUnwindSafe(|| build(&me.store, SystemTime::now())));
+                    let mut st = me.lock();
+                    if let Ok(h) = h {
+                        st.cache = Some((seen, h));
+                    }
+                    st.building = false;
+                    me.built.notify_all();
+                });
+            st.building = spawned.is_ok();
         }
+        if !fresh(&st) {
+            st = sh
+                .built
+                .wait_timeout_while(st, wait, |s| s.building)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let stale = !fresh(&st);
+        let (items, unread, truncated) = match &st.cache {
+            Some((_, h)) => (h.items().to_vec(), h.unread().to_vec(), h.truncated()),
+            None => Default::default(),
+        };
+        History::new(items, unread, truncated || stale).expect("части проверенной истории")
     }
 }
 
@@ -281,6 +331,12 @@ mod tests {
         assert!(!old.exists());
         store.clear().unwrap();
         assert_eq!(reader.history().items().len(), 0);
+        // Пересборка не успела — прежнее (здесь пустое) помечено неполным.
+        store
+            .save(&report(4, "2026-12-02T10:00:00Z", &["FW-001"], &[]))
+            .unwrap();
+        let early = reader.history_within(Duration::ZERO);
+        assert!(early.truncated() || early.items().len() == 1);
         fs::remove_dir_all(d).unwrap();
     }
 }

@@ -109,10 +109,11 @@ impl guardian_ipc::ActionJournal for Reader {
 pub struct Journal(File);
 
 impl Journal {
-    pub fn write(&mut self, r: &ActionRecord) {
-        if let Some(l) = line(r) {
-            let _ = writeln!(self.0, "{l}");
-        }
+    /// Дозаписывает и сбрасывает на диск: ошибка возвращается — необратимое действие без записи не выполняется.
+    pub fn write(&mut self, r: &ActionRecord) -> std::io::Result<()> {
+        let l = line(r).ok_or(std::io::ErrorKind::InvalidInput)?;
+        writeln!(self.0, "{l}")?;
+        self.0.sync_data()
     }
 }
 
@@ -170,7 +171,8 @@ mod tests {
             j.write(&rec(
                 &format!("2026-12-24T10:00:{i:02}Z"),
                 ActionOutcome::Done,
-            ));
+            ))
+            .unwrap();
         }
         drop(j);
         let mut f = fs::OpenOptions::new()
@@ -233,7 +235,8 @@ mod tests {
         assert!(!recent(&dir, now));
         open(&dir)
             .unwrap()
-            .write(&rec("2026-12-24T10:00:00Z", ActionOutcome::Done));
+            .write(&rec("2026-12-24T10:00:00Z", ActionOutcome::Done))
+            .unwrap();
         assert!(recent(&dir, SystemTime::now()));
         assert!(!recent(
             &dir,

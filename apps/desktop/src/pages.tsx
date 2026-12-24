@@ -448,7 +448,10 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
                     <Icon name={icon} size={20} />
                   </span>
                   <span className="row-text">
-                    {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}): {OUTCOME_SHORT[r.outcome]}
+                    {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}):{" "}
+                    {r.action_id === "clear_history" && r.outcome === "failed"
+                      ? "сбой, часть отчётов могла остаться"
+                      : OUTCOME_SHORT[r.outcome]}
                   </span>
                   <time dateTime={safeText(r.at, 40)}>{safeText(r.at, 40)}</time>
                 </li>
@@ -629,9 +632,15 @@ export function HistoryPage({
             </div>
           </section>
           <section aria-label="Находки">
-            {load.history.truncated && <p role="note">Показана не вся история: только самое новое.</p>}
+            {load.history.truncated && all.length > 0 && <p role="note">Показана не вся история.</p>}
             {found.length === 0 ? (
-              <p>{all.length === 0 ? "Находок в сохранённых отчётах нет." : "По этим условиям ничего не найдено."}</p>
+              <p>
+                {all.length > 0
+                  ? "По этим условиям ничего не найдено."
+                  : load.history.truncated
+                    ? "История ещё готовится — откройте раздел чуть позже."
+                    : "Находок в сохранённых отчётах нет."}
+              </p>
             ) : (
               <ol className="rows">
                 {found.map(([head, ...rest]) => {

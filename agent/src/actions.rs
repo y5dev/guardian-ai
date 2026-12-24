@@ -258,7 +258,7 @@ pub fn run(
     );
     let o = Fixer::new(fw, limit).enable_firewall(&at, &mut |p, o| {
         if let Ok(r) = ActionRecord::new(RecordedAction::EnableFirewall, target(p), at.clone(), o) {
-            j.write(&r);
+            let _ = j.write(&r);
         }
     });
     code(o)
@@ -277,19 +277,38 @@ pub fn run_clear(log_dir: Option<&Path>, reports: &Path, now: SystemTime) -> u32
     let Some(mut j) = journal::open(dir) else {
         return code(ActionOutcome::Failed);
     };
-    let o = match ReportStore::new(reports).clear() {
-        Ok((0, 0)) => ActionOutcome::NotApplicable,
-        Ok((_, 0)) => ActionOutcome::Done,
-        _ => ActionOutcome::Failed,
-    };
     let at = crate::clock::utc(
         now.duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     );
-    if let Ok(r) = ActionRecord::new(RecordedAction::ClearHistory, ActionTarget::History, at, o) {
-        j.write(&r);
+    let mut note = |o| {
+        ActionRecord::new(
+            RecordedAction::ClearHistory,
+            ActionTarget::History,
+            at.clone(),
+            o,
+        )
+        .is_ok_and(|r| j.write(&r).is_ok())
+    };
+    let intent = if crate::report_store::has_reports(reports) {
+        ActionOutcome::Done
+    } else {
+        ActionOutcome::NotApplicable
+    };
+    // Запись — до удаления (УГ-05): не записалась — не удаляем. Сбой удаления дописывается следом.
+    if !note(intent) {
+        return code(ActionOutcome::Failed);
     }
-    code(o)
+    if intent == ActionOutcome::NotApplicable {
+        return code(intent);
+    }
+    match ReportStore::new(reports).clear() {
+        Ok((_, 0)) => code(intent),
+        _ => {
+            note(ActionOutcome::Failed);
+            code(ActionOutcome::Failed)
+        }
+    }
 }
 
 #[cfg(windows)]
