@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ActionRecord, ScanReport } from "../../../packages/shared-types/src/generated";
 import { ACTION_NAME, FIX_RESULT, OUTCOME_SHORT, TARGET_TEXT } from "./report";
+import type { NotifySettings } from "./notify";
 
 /** Что показать о службе. `alarm` — тревожное состояние (выделяется и объявляется экранным диктором). */
 export type ServiceView = { text: string; alarm: boolean };
@@ -307,5 +308,45 @@ export async function exchange(
   if (needsRefresh(reply)) {
     const next = await again();
     apply((prev) => step(prev, next, "refresh"));
+  }
+}
+
+/** Итог `forget_device` (T-0044): учётные данные облака удалены, их не было, не удалось; служба недоступна или канал чужой. */
+export type ForgetReply = "forgotten" | "none" | "failed" | "unavailable" | "foreign";
+const FORGET: readonly ForgetReply[] = ["forgotten", "none", "failed", "unavailable", "foreign"];
+
+export function parseForget(raw: unknown): ForgetReply {
+  const s = (raw as { state?: unknown } | null)?.state;
+  return FORGET.find((c) => c === s) ?? "unavailable";
+}
+
+export async function forgetDevice(): Promise<ForgetReply> {
+  try {
+    return parseForget(await invoke<unknown>("forget_device"));
+  } catch {
+    return "unavailable";
+  }
+}
+
+/** Итог `export_data` (T-0044): файл сохранён (сколько отчётов, файлов истории, неразобранных) или код отказа. */
+export type ExportReply =
+  | { state: "saved"; reports: number; files: number; unreadable: number }
+  | { state: "cancelled" | "unavailable" | "foreign" | "failed" };
+const EXPORT_FAIL = ["cancelled", "unavailable", "foreign", "failed"] as const;
+const count = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 5000;
+
+export function parseExport(raw: unknown): ExportReply {
+  const x = raw as { state?: unknown; reports?: unknown; files?: unknown; unreadable?: unknown } | null;
+  if (x?.state === "saved" && count(x.reports) && count(x.files) && count(x.unreadable))
+    return { state: "saved", reports: x.reports, files: x.files, unreadable: x.unreadable };
+  return { state: EXPORT_FAIL.find((c) => c === x?.state) ?? "failed" };
+}
+
+/** Путь файла выбирает пользователь в окне ядра; отсюда уходят только флаги уведомлений. */
+export async function exportData(notifications: NotifySettings): Promise<ExportReply> {
+  try {
+    return parseExport(await invoke<unknown>("export_data", { notifications }));
+  } catch {
+    return { state: "failed" };
   }
 }

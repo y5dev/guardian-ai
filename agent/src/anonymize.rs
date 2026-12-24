@@ -952,6 +952,21 @@ mod tests {
             bad.is_empty(),
             "SecurityEvent создаётся вне anonymize.rs (только anonymize::event): {bad:?}"
         );
+        // Отчёт с диска несёт события с `anonymized: true` из файла: читает их только хранилище истории (T-0044, T-0039).
+        let readers: Vec<_> = files
+            .iter()
+            .filter(|p| **p != src.join("report_store.rs"))
+            .filter(|p| {
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .contains(concat!("parse_", "scan_report"))
+            })
+            .map(|p| p.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        assert!(
+            readers.is_empty(),
+            "отчёт читается с диска вне report_store.rs: {readers:?}"
+        );
     }
 
     #[test]

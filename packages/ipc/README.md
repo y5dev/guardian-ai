@@ -11,10 +11,20 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
-   `latest_report`, `rescan`, `cancel_scan`, `action_log`). Параметров у команд нет.
+   `latest_report`, `rescan`, `cancel_scan`, `action_log`, `export_history`, `forget_device`). Параметров у команд
+   нет, кроме `offset` у `export_history` (целое 0–5000, номер файла истории; у других команд — `bad_request`).
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
-   и `scan_progress`; `action_log` у `action_log`) или фиксированный код
+   и `scan_progress`; `action_log` у `action_log`; `history` + `history_total` и `history_next` у `export_history`;
+   `cloud_device` у `forget_device`) или фиксированный код
    (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
+
+**Приватность (T-0044).** `export_history` — страница истории для выгрузки (`LocalData`, в службе —
+`ReportStore::page`): отчёты от старых к новым, начиная с файла `offset`, не больше `HISTORY_BUDGET` байт файлов;
+ответ ≤ `MAX_REPORT_MESSAGE` (не поместилось — хвост уходит на следующую страницу, один большой отчёт урезается по
+событиям с `truncated`). Неразобранный файл пропускается, но номер страницы идёт по файлам — клиент видит, сколько
+пропущено. `forget_device` — служба удаляет свой файл учётных данных облака: `forgotten`, `none` (не было),
+`failed`. Клиент принимает ответ (`history_reply`, `cloud_device`), только если в нём нет чужих полей, а следующая
+страница дальше текущей.
 
 **Исправления (T-0033).** Служба исправлений не выполняет: команды действия в протоколе нет. `action_log` отдаёт
 последние `MAX_LOG` (20) записей журнала действий (`ActionJournal`, в службе — чтение файла `actions.log`, который

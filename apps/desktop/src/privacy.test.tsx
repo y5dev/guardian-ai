@@ -1,0 +1,115 @@
+// @vitest-environment jsdom
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import userEvent from "@testing-library/user-event";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import inventory from "../../../docs/data-inventory.json";
+import { Privacy } from "./privacy";
+import { exportData, forgetDevice, parseExport, parseForget, type ExportReply, type ForgetReply } from "./service";
+
+let root: Root;
+beforeAll(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+});
+afterEach(() => {
+  act(() => root.unmount());
+  document.body.replaceChildren();
+  clearMocks();
+});
+
+async function open(save = vi.fn(async (): Promise<ExportReply> => ({ state: "cancelled" })), forget = vi.fn(async (): Promise<ForgetReply> => "none")) {
+  const host = document.body.appendChild(document.createElement("div"));
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<Privacy save={save} forget={forget} />);
+  });
+  return { save, forget };
+}
+
+const text = () => document.body.textContent ?? "";
+const button = (name: string) => [...document.querySelectorAll("button")].find((b) => b.textContent === name)!;
+const click = async (name: string) => {
+  await act(async () => {
+    await userEvent.click(button(name));
+  });
+};
+
+describe("экран «Приватность» (T-0044)", () => {
+  it("сейчас ничего не уходит: облачная часть не подключена, переключатель выключен и недоступен", async () => {
+    await open();
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("ничего");
+    const sw = document.querySelector<HTMLInputElement>("#cloud-analytics")!;
+    expect(sw.getAttribute("role")).toBe("switch");
+    expect(sw.checked).toBe(false);
+    expect(sw.disabled).toBe(true);
+    expect(document.getElementById(sw.getAttribute("aria-describedby")!)?.textContent).toContain(
+      "Облачная часть не подключена, данные не покидают устройство",
+    );
+    expect(document.querySelector('label[for="cloud-analytics"]')?.textContent).toContain("Облачная аналитика");
+  });
+
+  it("перечень данных — из каталога: каждая запись в своей группе по leaves_device, плюс «не собирается никогда»", async () => {
+    await open();
+    const groups = [...document.querySelectorAll("#catalog-h ~ div")];
+    expect(groups.map((g) => g.querySelector("h3")?.textContent)).toEqual([
+      "Может уйти только с вашего согласия",
+      "Учётные данные для облака",
+      "Не покидает этот компьютер",
+    ]);
+    const shown = groups.map((g) => [...g.querySelectorAll("li")].map((li) => li.textContent));
+    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "never"].entries())
+      expect(shown[i]).toEqual(inventory.entries.filter((e) => e.leaves_device === leaves).map((e) => e.title));
+    expect(shown.flat()).toHaveLength(inventory.entries.length);
+    for (const t of inventory.not_collected) expect(text()).toContain(t);
+  });
+
+  it("экспорт — только после подтверждения с предупреждением; отмена ничего не делает", async () => {
+    const { save } = await open(vi.fn(async (): Promise<ExportReply> => ({ state: "saved", reports: 12, files: 13, unreadable: 1 })));
+    await click("Выгрузить данные…");
+    const dlg = document.querySelector('[role="group"][aria-label="Подтверждение выгрузки"]')!;
+    expect(dlg.textContent).toContain("карта слабых мест");
+    expect(dlg.textContent).toContain("смогут прочитать ваши программы");
+    await click("Отмена");
+    expect(save).not.toHaveBeenCalled();
+    await click("Выгрузить данные…");
+    await click("Выбрать файл и сохранить");
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(text()).toContain("Отчётов в выгрузке: 12");
+    expect(text()).toContain("Не удалось прочитать файлов истории: 1");
+  });
+
+  it("удаление устройства — только после подтверждения; итог словами по коду", async () => {
+    const { forget } = await open(undefined, vi.fn(async (): Promise<ForgetReply> => "forgotten"));
+    await click("Удалить устройство из облака…");
+    expect(forget).not.toHaveBeenCalled();
+    expect(text()).toContain("История проверок, журнал и настройки останутся");
+    await click("Удалить");
+    expect(forget).toHaveBeenCalledTimes(1);
+    expect(text()).toContain("учётные данные облака удалены с этого компьютера");
+  });
+});
+
+describe("ответы ядра на экспорт и удаление", () => {
+  it("неизвестное и не по форме — не «готово»", () => {
+    expect(parseForget({ state: "forgotten" })).toBe("forgotten");
+    for (const raw of [null, {}, { state: "deleted" }, "forgotten"]) expect(parseForget(raw)).toBe("unavailable");
+    expect(parseExport({ state: "saved", reports: 1, files: 1, unreadable: 0 })).toEqual({ state: "saved", reports: 1, files: 1, unreadable: 0 });
+    for (const raw of [{ state: "saved" }, { state: "saved", reports: -1, files: 1, unreadable: 0 }, { state: "saved", reports: "1", files: 1, unreadable: 0 }, null, { state: "ok" }])
+      expect(parseExport(raw)).toEqual({ state: "failed" });
+    expect(parseExport({ state: "cancelled" })).toEqual({ state: "cancelled" });
+  });
+
+  it("в ядро уходят только флаги уведомлений; сбой вызова — «failed»/«unavailable»", async () => {
+    const calls: [string, unknown][] = [];
+    mockIPC((cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === "forget_device") throw new Error("x");
+      return { state: "cancelled" };
+    });
+    const n = { defender: true, firewall: false, windows_update: true, autostart: true };
+    expect(await exportData(n)).toEqual({ state: "cancelled" });
+    expect(calls).toEqual([["export_data", { notifications: n }]]);
+    expect(await forgetDevice()).toBe("unavailable");
+  });
+});

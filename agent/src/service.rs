@@ -13,7 +13,7 @@ use crate::report_store::ReportStore;
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
-use guardian_ipc::ReportBackend;
+use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, ReportBackend};
 use guardian_shared_types::ReportState;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -70,6 +70,27 @@ fn ipc_policy() -> ClientPolicy {
     ClientPolicy::Installed
 }
 
+/// Данные на устройстве для экрана «Приватность» (T-0044): страницы истории — из хранилища отчётов, учётные данные
+/// облака — файл `cloud_auth`. Только локальные файлы, в облако служба не обращается (сетевого клиента нет).
+struct LocalFiles;
+
+impl LocalData for LocalFiles {
+    fn history(&self, offset: usize, budget: usize) -> Option<HistoryPage> {
+        ReportStore::new(ReportStore::default_dir())
+            .page(offset, budget)
+            .ok()
+    }
+    fn forget_device(&self) -> CloudDeviceState {
+        let store = crate::cloud_auth::store::CredentialStore::default_dir()
+            .map(crate::cloud_auth::store::CredentialStore::new);
+        match store.map(|s| s.delete()) {
+            Some(Ok(true)) => CloudDeviceState::Forgotten,
+            Some(Ok(false)) => CloudDeviceState::None,
+            _ => CloudDeviceState::Failed,
+        }
+    }
+}
+
 /// Сервер IPC до остановки службы. Имя канала занято (канал поднял кто-то другой) — пишем в журнал и пробуем снова.
 fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -104,6 +125,7 @@ fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()>
                             &reports,
                             // Журнал действий пишет помощник исправлений; служба его только читает (T-0033).
                             &crate::journal::Reader(log_dir()),
+                            &LocalFiles,
                             &stop,
                             &|m| log.line(m),
                         )

@@ -11,7 +11,8 @@
 //! читается (отклоняется `parse_scan_report`) и удаляется по сроку как обычный. Миграции нет: релиза не было.
 //! История: файлы старше [`RETENTION_DAYS`] удаляет [`ReportStore::prune`] (срок — решение владельца, DI-011).
 
-use guardian_shared_types::ScanReport;
+use guardian_ipc::HistoryPage;
+use guardian_shared_types::{parse_scan_report, ScanReport, MAX_DOCUMENT_BYTES};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -124,19 +125,13 @@ impl ReportStore {
         let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
         let mut n = 0;
         let mut kept = Vec::new();
-        for e in fs::read_dir(&self.dir)? {
-            let e = e?;
-            if !e.file_name().to_str().is_some_and(is_ours) || !e.file_type()?.is_file() {
-                continue; // чужое и ссылки (symlink/junction) не следуем и не удаляем
-            }
-            let at = e.metadata()?.modified()?;
+        for (at, len, path) in self.files()? {
             if at.checked_add(limit).is_some_and(|t| t < now) {
-                n += usize::from(fs::remove_file(e.path()).is_ok());
+                n += usize::from(fs::remove_file(path).is_ok());
             } else {
-                kept.push((at, e.metadata()?.len(), e.path()));
+                kept.push((at, len, path));
             }
         }
-        kept.sort();
         let extra = kept.len().saturating_sub(max);
         let mut total: u64 = kept.iter().skip(extra).map(|k| k.1).sum();
         for (i, (_, len, path)) in kept.into_iter().enumerate() {
@@ -153,6 +148,58 @@ impl ReportStore {
             }
         }
         Ok(n)
+    }
+
+    /// Страница истории для экспорта (T-0044): отчёты от старых к новым (по времени изменения, как в [`Self::prune`]),
+    /// начиная с файла номер `offset`, пока сумма размеров прочитанных файлов не больше `budget` (хотя бы один файл).
+    /// Файл с диска — недоверенный вход и под ACL: только `parse_scan_report` (serde + `validate()`); файл, который
+    /// не разобрался (старая схема, порча, больше предела документа), пропускается — номер страницы идёт по файлам.
+    /// Единственное место агента, где отчёт читается с диска (тест `security_event_is_created_only_here`).
+    /// ponytail: файлы перечисляются заново на каждой странице; появился или удалён файл между страницами — отчёт
+    /// может повториться или выпасть (клиент убирает повторы по `report_id`). Снимок списка — если это станет заметно.
+    pub fn page(&self, offset: usize, budget: usize) -> io::Result<HistoryPage> {
+        self.check_dir()?;
+        let files: Vec<_> = self
+            .files()?
+            .into_iter()
+            .filter(|f| !f.2.extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        let (mut reports, mut used, mut i) = (Vec::new(), 0u64, offset);
+        while let Some((_, len, path)) = files.get(i) {
+            if i > offset && used + len > budget as u64 {
+                break;
+            }
+            used += len;
+            if *len <= MAX_DOCUMENT_BYTES as u64 {
+                if let Some(r) = fs::read_to_string(path)
+                    .ok()
+                    .and_then(|j| parse_scan_report(&j).ok())
+                {
+                    reports.push((i, r));
+                }
+            }
+            i += 1;
+        }
+        Ok(HistoryPage {
+            reports,
+            total: files.len(),
+            next: (i < files.len()).then_some(i),
+        })
+    }
+
+    /// Наши файлы (без ссылок и чужих имён): время изменения, размер, путь — от старых к новым.
+    fn files(&self) -> io::Result<Vec<(SystemTime, u64, PathBuf)>> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(&self.dir)? {
+            let e = e?;
+            if !e.file_name().to_str().is_some_and(is_ours) || !e.file_type()?.is_file() {
+                continue; // чужое и ссылки (symlink/junction) не следуем и не трогаем
+            }
+            let m = e.metadata()?;
+            out.push((m.modified()?, m.len(), e.path()));
+        }
+        out.sort();
+        Ok(out)
     }
 
     pub fn dir(&self) -> &Path {
@@ -281,6 +328,61 @@ mod tests {
             .unwrap();
         assert_eq!(s.prune(now).unwrap(), 1);
         assert!(!old.exists() && new.exists() && other.exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn page_reads_history_oldest_first_within_budget_and_skips_unreadable() {
+        let d = tmp("page");
+        let s = ReportStore::new(&d);
+        let now = SystemTime::now();
+        let ids = [
+            "44444444-4444-4444-8444-444444444444",
+            "33333333-3333-4333-8333-333333333333",
+            "55555555-5555-4555-8555-555555555555",
+        ];
+        let age = |p: &Path, hours: u64| {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(hours * 3600))
+                .unwrap()
+        };
+        for (i, id) in ids.iter().enumerate() {
+            age(&s.save(&report(id)).unwrap(), 10 - i as u64);
+        }
+        // Испорченный отчёт (второй по времени), остаток записи и чужой файл.
+        let broken = d.join("report-66666666-6666-4666-8666-666666666666.json");
+        fs::write(&broken, r#"{"schema_version":"2.0","anonymized":true}"#).unwrap();
+        age(&broken, 9);
+        fs::write(d.join(format!("report-{ID}.json.tmp")), "x").unwrap();
+        fs::write(d.join("notes.json"), "x").unwrap();
+
+        let all = s.page(0, usize::MAX).unwrap();
+        let got: Vec<_> = all
+            .reports
+            .iter()
+            .map(|(i, r)| (*i, r.report_id().to_owned()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, ids[0].to_owned()),
+                (2, ids[1].to_owned()),
+                (3, ids[2].to_owned())
+            ]
+        );
+        assert_eq!((all.total, all.next), (4, None));
+        // Бюджет меньше одного файла — по файлу на страницу; испорченный файл даёт пустую страницу, а не конец.
+        let (mut offset, mut pages) = (Some(0), vec![]);
+        while let Some(o) = offset {
+            let p = s.page(o, 1).unwrap();
+            pages.push(p.reports.len());
+            offset = p.next;
+        }
+        assert_eq!(pages, vec![1, 0, 1, 1]);
+        assert_eq!(s.page(9, usize::MAX).unwrap().reports.len(), 0);
         fs::remove_dir_all(d).unwrap();
     }
 

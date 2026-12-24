@@ -37,7 +37,7 @@ describe("каркас окна (T-0128)", () => {
     await open("running");
     expect(document.querySelector(".brand")?.textContent).toContain("Guardian AI");
     expect(document.querySelector(".brand svg")).not.toBeNull();
-    expect(items().map((b) => b.textContent)).toEqual(["Dashboard", "Отчёт", "Журнал действий", "Настройки"]);
+    expect(items().map((b) => b.textContent)).toEqual(["Dashboard", "Отчёт", "Журнал действий", "Приватность", "Настройки"]);
     for (const b of items()) expect(b.querySelector("svg")).not.toBeNull();
     expect(current()).toEqual(["Dashboard"]);
   });

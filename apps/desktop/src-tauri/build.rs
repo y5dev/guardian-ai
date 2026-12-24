@@ -9,6 +9,8 @@ fn main() {
             "notify_change",
             "enable_firewall",
             "action_log",
+            "export_data",
+            "forget_device",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }

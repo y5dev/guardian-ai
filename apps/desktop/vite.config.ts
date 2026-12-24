@@ -7,6 +7,7 @@ export default defineConfig({
   plugins: [react()],
   define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   clearScreen: false,
-  server: { port: 1420, strictPort: true },
+  // Экран «Приватность» строится по каталогу данных (docs/data-inventory.json) — только этот файл вне каталога.
+  server: { port: 1420, strictPort: true, fs: { allow: [".", "../../docs/data-inventory.json"] } },
   build: { target: "es2022" },
 });

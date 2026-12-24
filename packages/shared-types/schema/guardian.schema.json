@@ -183,14 +183,19 @@
       }
         },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница истории отчётов для экспорта на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети).",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "export_history", "forget_device"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
       "type": "string",
       "enum": ["bad_request", "bad_token", "stale_snapshot"]
+    },
+    "CloudDevice": {
+      "description": "Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось.",
+      "type": "string",
+      "enum": ["forgotten", "none", "failed"]
     },
     "ActionTarget": {
       "description": "Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего.",
@@ -248,11 +253,12 @@
         "schema_version": { "$ref": "#/$defs/SchemaVersion" },
         "token": { "$ref": "#/$defs/IpcToken" },
         "snapshot_id": { "$ref": "#/$defs/Uuid" },
-        "command": { "$ref": "#/$defs/IpcCommand" }
+        "command": { "$ref": "#/$defs/IpcCommand" },
+        "offset": { "description": "Только с export_history: номер файла истории (от старых к новым), с которого начинается страница; первая страница — 0 или без поля. С другими командами — bad_request. Число, а не имя или путь: служба сама перечисляет свои файлы.", "type": "integer", "minimum": 0, "maximum": 5000 }
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state, action_log, history или cloud_device) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -264,7 +270,11 @@
         "report": { "description": "Полный отчёт, целиком (без передачи по кускам): только вместе с report_state report, scan_running, scan_canceled или scan_failed. Лимит ответа latest_report — MAX_REPORT_MESSAGE крейта ipc; общий лимит сообщения не менялся.", "$ref": "#/$defs/ScanReport" },
         "scan_progress": { "description": "Прогресс идущей проверки, 0–100 (по завершённым этапам). Только при scan_started и scan_running.", "type": "integer", "minimum": 0, "maximum": 100 },
         "error": { "$ref": "#/$defs/IpcError" },
-        "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } }
+        "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } },
+        "history": { "description": "Ответ на export_history: отчёты истории этой страницы, от старых к новым (каждый проверен схемой при чтении с диска; файл, который не разобрался, пропущен). Вместе с history_total, без прочих полей. Лимит ответа — MAX_REPORT_MESSAGE крейта ipc.", "type": "array", "maxItems": 5000, "items": { "$ref": "#/$defs/ScanReport" } },
+        "history_total": { "description": "Ответ на export_history: сколько файлов истории у службы сейчас.", "type": "integer", "minimum": 0, "maximum": 5000 },
+        "history_next": { "description": "Ответ на export_history: offset следующей страницы; нет поля — страница последняя.", "type": "integer", "minimum": 1, "maximum": 5000 },
+        "cloud_device": { "$ref": "#/$defs/CloudDevice" }
       }
     }
   }

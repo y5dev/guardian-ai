@@ -36,3 +36,7 @@ it("в репо нет идентификатора аккаунта и наст
   expect(raw).not.toMatch(/account_id/);
   expect(raw.match(/"database_id": "([^"]+)"/g)!.every((m) => /0{8}-|REPLACE_AFTER/.test(m))).toBe(true);
 });
+
+it.each(envs)("wrangler.jsonc: %s — плановая очистка D1 каждые 15 минут (срок удаления данных устройства, T-0044)", (_n, e) => {
+  expect(e.triggers?.crons).toEqual(["*/15 * * * *"]);
+});

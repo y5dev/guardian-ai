@@ -1,4 +1,5 @@
 mod answer;
+mod export;
 mod nav;
 mod notify;
 
@@ -137,6 +138,97 @@ fn action_log() -> Answer {
     }
 }
 
+/// Удалить учётные данные облака с этого устройства (T-0044), без параметров. Только локально: служба удаляет свой
+/// файл учётных данных; в облако запрос не уходит (сетевого клиента нет). Ответ — `forgotten`, `none`, `failed`,
+/// `unavailable` или `foreign`.
+#[tauri::command(async)]
+fn forget_device() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::forget_answer(guardian_ipc::pipe::forget_device())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+/// Экспорт истории отчётов, журнала действий и настроек в файл (T-0044). Путь выбирает пользователь в окне
+/// сохранения ядра — UI путь не присылает; аргумент — только флаги уведомлений (проверены здесь и в хуке изоляции).
+/// Ответ — `{"state": "saved", "reports", "files", "unreadable"}`, `cancelled`, `unavailable`, `foreign` или
+/// `failed` (недописанный файл удалён).
+#[tauri::command(async)]
+fn export_data(app: tauri::AppHandle, notifications: serde_json::Value) -> Answer {
+    let Some(settings) = export::settings(&notifications) else {
+        return only("failed");
+    };
+    #[cfg(windows)]
+    {
+        export_to_file(&app, &settings)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, settings);
+        only("unavailable")
+    }
+}
+
+#[cfg(windows)]
+fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answer {
+    use guardian_ipc::pipe::{action_log, export_history, ServiceReply};
+    use tauri::Manager;
+    // Журнал — до окна сохранения: службы нет — не спрашиваем путь зря.
+    let log = match action_log() {
+        ServiceReply::Answer(l) => serde_json::to_value(l).unwrap_or_default(),
+        ServiceReply::Unavailable => return only("unavailable"),
+        ServiceReply::Foreign => return only("foreign"),
+    };
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Сохранить данные Guardian AI")
+        .set_file_name("guardian-ai-export.json")
+        .add_filter("JSON", &["json"]);
+    if let Some(w) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&w);
+    }
+    let Some(path) = dialog.save_file() else {
+        return only("cancelled");
+    };
+    let Ok(file) = std::fs::File::create(&path) else {
+        return only("failed");
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let fetch = |o| match export_history(o) {
+        ServiceReply::Answer(p) => export::Fetch::Page(export::Page {
+            reports: p
+                .reports
+                .iter()
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect(),
+            total: p.total,
+            next: p.next,
+        }),
+        ServiceReply::Unavailable => export::Fetch::Unavailable,
+        ServiceReply::Foreign => export::Fetch::Foreign,
+    };
+    let mut out = std::io::BufWriter::new(file);
+    let r = export::write(&mut out, fetch, &log, settings, now).and_then(|s| {
+        let f = out.into_inner().map_err(|_| "failed")?;
+        f.sync_all().map_err(|_| "failed")?;
+        Ok(s)
+    });
+    match r {
+        Ok(s) => {
+            serde_json::json!({ "state": "saved", "reports": s.reports, "files": s.files, "unreadable": s.unreadable })
+        }
+        Err(code) => {
+            let _ = std::fs::remove_file(&path); // файл создан выше этим вызовом: недописанный не оставляем
+            only(code)
+        }
+    }
+}
+
 pub fn run() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
@@ -161,7 +253,9 @@ pub fn run() {
             cancel_scan,
             notify_change,
             enable_firewall,
-            action_log
+            action_log,
+            export_data,
+            forget_device
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

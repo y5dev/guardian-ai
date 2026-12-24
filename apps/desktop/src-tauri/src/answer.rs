@@ -70,6 +70,15 @@ pub fn log_answer(
     })
 }
 
+/// Ответ UI на `forget_device`: `{"state": "forgotten" | "none" | "failed"}` (код `CloudDevice`) либо
+/// `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn forget_answer(
+    reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::CloudDeviceState>,
+) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| v.as_str().map(only))
+}
+
 #[cfg(windows)]
 fn service_answer(
     reply: guardian_ipc::pipe::ServiceReply<serde_json::Result<serde_json::Value>>,

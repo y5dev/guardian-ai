@@ -101,3 +101,27 @@ fn helper_launch_is_rate_limited() {
     ));
     assert!(answer::fix_allowed(&mut last, t + answer::FIX_GAP));
 }
+
+#[test]
+fn forget_device_result_reaches_the_ui_as_a_code() {
+    use guardian_ipc::pipe::ServiceReply;
+    use guardian_ipc::CloudDeviceState;
+    for (s, code) in [
+        (CloudDeviceState::Forgotten, "forgotten"),
+        (CloudDeviceState::None, "none"),
+        (CloudDeviceState::Failed, "failed"),
+    ] {
+        assert_eq!(
+            answer::forget_answer(ServiceReply::Answer(s)),
+            serde_json::json!({ "state": code })
+        );
+    }
+    assert_eq!(
+        answer::forget_answer(ServiceReply::Unavailable)["state"],
+        "unavailable"
+    );
+    assert_eq!(
+        answer::forget_answer(ServiceReply::Foreign)["state"],
+        "foreign"
+    );
+}

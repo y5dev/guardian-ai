@@ -3,6 +3,7 @@ import { Icon, type IconName, Logo } from "./icons";
 import { syncNormal } from "./normal";
 import { loadSettings, notify, observe, retract, type Memory } from "./notify";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
+import { Privacy } from "./privacy";
 import {
   cancelScan,
   exchange,
@@ -20,6 +21,7 @@ const PAGES = {
   dashboard: ["Dashboard", "home"],
   report: ["Отчёт", "report"],
   actions: ["Журнал действий", "journal"],
+  privacy: ["Приватность", "lock"],
   settings: ["Настройки", "settings"],
 } as const satisfies Record<string, readonly [string, IconName]>;
 type PageId = keyof typeof PAGES;
@@ -108,6 +110,7 @@ export function App() {
         )}
         {page === "report" && <Report />}
         {page === "actions" && <ActionLog />}
+        {page === "privacy" && <Privacy />}
         {page === "settings" && <Settings />}
       </main>
       <footer>
