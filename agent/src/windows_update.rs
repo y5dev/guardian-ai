@@ -343,7 +343,7 @@ fn firewall_rule_blocks_updates(rule: &str) -> bool {
             }
             // Правило, суженное по протоколу (кроме TCP), локальному порту, пакету или пользователю, не «всё исходящее».
             "protocol" => narrow |= v != "6",
-            "lport" | "lport2_10" | "appkgid" | "luauth" | "lowner" | "ruauth" => narrow = true,
+            "lport" | "lport2_10" | "apppkgid" | "luauth" | "lowner" | "ruauth" => narrow = true,
             "ra4" | "ra6" => any_addr = true,
             _ if k.starts_with("rport") => {
                 ports_seen = true;
