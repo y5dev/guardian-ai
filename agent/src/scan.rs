@@ -1202,7 +1202,7 @@ mod tests {
         let hung =
             Rechecks::default().run(Recheck::Firewall, Duration::from_millis(20), move || {
                 let _ = gate.lock().unwrap().recv_timeout(LONG);
-                ok(Component::Firewall)
+                ok(Component::Firewall).map(|p| (0, p))
             });
         assert!(matches!(hung, Got::Failed));
         // Метка — момент начала перепроверки (20), а не отказа.
