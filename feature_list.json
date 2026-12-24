@@ -50,7 +50,7 @@
       "depends_on": ["F003"],
       "status": "not_started",
       "evidence": "",
-      "notes": "T-0037 (issue #42): фоновая проверка службы по расписанию и после сна (agent/src/monitor.rs), базовое состояние между перезагрузками (agent/src/baseline.rs): новые записи автозагрузки и программы — события autostart_added/program_installed; тесты agent/tests/monitoring.rs, agent/tests/background_load.rs (release: 1,25 с CPU, 26 МБ). Статус не меняется: показ изменений в UI, пользовательские источники (T-0080) и проверка сна/перезагрузки в лаборатории (#95) впереди."
+      "notes": "T-0037 (issue #42): фоновая проверка службы по расписанию и после сна (agent/src/monitor.rs), базовое состояние между перезагрузками (agent/src/baseline.rs): новые записи автозагрузки и программы — события autostart_added/program_installed; тесты agent/tests/monitoring.rs, agent/tests/background_load.rs (release: 1,25 с CPU, 26 МБ). Статус не меняется: показ изменений в UI, пользовательские источники (T-0080) и проверка сна/перезагрузки в лаборатории (#95) впереди. T-0147: находку «программа без пути» вернуть отдельным правилом, когда начнут собираться пути программ (DI-006, после T-0062)."
     },
     {
       "id": "F005",
@@ -76,7 +76,7 @@
       "depends_on": ["F001"],
       "status": "passing",
       "evidence": "2026-12-20 @06d15a4: bash init.sh — node 127 pass, shared-types 50 pass, check-data-inventory OK (16 записей); тесты гейта ловят групповой импорт, сборщик процессов вне collectors/, чтение системы в десктопе; CI на PR #81 (run 50659056795) — agent-windows pass, check pass. После слияния #91 гейт поймал agent/src/defender.rs без маркера (wmi::) — маркер DI-001 добавлен.",
-      "notes": "Записи каталога — planned до появления сборщиков (F003, F004)."
+      "notes": "Записи каталога — planned до появления сборщиков (F003, F004). T-0147 (issue #282): PRG-001 заменено на PRG-002 «Новая программа» (info, 0 баллов) — новое ПО не снижает оценку, статус и категорию риска; тесты report::tests::new_programs_do_not_change_score_status_or_risk, dashboard.test.tsx."
     },
     {
       "id": "F007",
