@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://guardian-ai.invalid/schema/guardian.schema.json",
   "title": "Guardian shared contracts",
-  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, ScanReport, ModelAdvice; IPC десктоп ↔ служба: IpcHello, IpcRequest, IpcResponse. Любое поле вне схемы — ошибка.",
+  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, EventBatch, ScanReport, ModelAdvice; IPC десктоп ↔ служба: IpcHello, IpcRequest, IpcResponse. Любое поле вне схемы — ошибка.",
   "$defs": {
     "SchemaVersion": {
       "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed.",
@@ -99,6 +99,16 @@
         "severity": { "$ref": "#/$defs/Severity" },
         "subject": { "$ref": "#/$defs/Subject" },
         "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" }
+      }
+    },
+    "EventBatch": {
+      "description": "Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "events"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "events": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "$ref": "#/$defs/SecurityEvent" } }
       }
     },
     "SubjectLabel": {
