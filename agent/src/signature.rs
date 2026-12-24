@@ -248,7 +248,7 @@ pub fn inspect_with(
 /// (`CancelSynchronousIo`); вызов может прийтись между операциями — повторяем, пока поток не завершится.
 // ponytail: если драйвер не отменяет запрос, поток остаётся висеть (по одному на зависший файл); результат его
 // уже никому не нужен. Пул с лимитом зависших потоков — если такое увидим в поле.
-fn run_with_timeout<T: Send + 'static>(
+pub(crate) fn run_with_timeout<T: Send + 'static>(
     timeout: Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, RecvTimeoutError> {

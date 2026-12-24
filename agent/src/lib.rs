@@ -30,6 +30,9 @@ pub mod service;
 pub mod signature;
 #[cfg(windows)]
 mod trust_ffi;
+#[cfg(windows)]
+pub mod update;
+pub mod update_manifest;
 pub mod windows_update;
 
 /// Имя компонента для логов и диагностики.
