@@ -20,8 +20,11 @@ export const CATEGORY_LABEL: Record<Category, string> = {
 };
 
 type Protection = Exclude<Category, "autostart">;
-/** `partial` — только Defender: защиту перехватил сторонний антивирус, подтверждённый лишь частично (DEF-007). */
-type Known = "ok" | "off" | "partial";
+/**
+ * `partial` — только Defender: защиту перехватил сторонний антивирус, подтверждённый лишь частично (DEF-007).
+ * `muted` — все находки «выключено» отмечены «это нормально»: это не «уже сказали», новая неотмеченная уведомит.
+ */
+type Known = "ok" | "off" | "partial" | "muted";
 
 /** Находки, означающие «выключено»; компонент не проверен — состояние неизвестно, а не «в порядке». */
 const OFF_RULES: Record<Protection, { component: "defender" | "firewall" | "windows_update"; rules: string[] }> = {
@@ -40,10 +43,11 @@ export type Memory = {
   src: Record<string, string>;
 };
 
-function known(r: ScanReport, p: Protection): Known | undefined {
+function known(r: ScanReport, p: Protection, marked: (f: ScanReport["findings"][number]) => boolean): Known | undefined {
   const { component, rules } = OFF_RULES[p];
   if (!r.checked_components.includes(component)) return undefined;
-  if (r.findings.some((f) => rules.includes(f.rule_id))) return "off";
+  const off = r.findings.filter((f) => rules.includes(f.rule_id));
+  if (off.length > 0) return off.every(marked) ? "muted" : "off";
   return p === "defender" && r.findings.some((f) => f.rule_id === "DEF-007") ? "partial" : "ok";
 }
 
@@ -68,10 +72,9 @@ export function observe(
   const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [], src: { ...mem?.src } };
   const fire: Notice[] = [];
   for (const p of Object.keys(OFF_RULES) as Protection[]) {
-    const now = known(r, p);
+    const now = known(r, p, marked);
     if (!now) continue;
-    const news = r.findings.some((f) => OFF_RULES[p].rules.includes(f.rule_id) && !marked(f));
-    if (mem && now === "off" && mem.known[p] !== "off" && enabled[p] && news) fire.push(p);
+    if (mem && now === "off" && mem.known[p] !== "off" && enabled[p]) fire.push(p);
     if (mem && now === "partial" && (mem.known[p] ?? "ok") === "ok" && enabled[p]) fire.push("third_party_av");
     if (next.known[p] !== now) next.src[p] = r.report_id; // источник — отчёт, сменивший значение
     next.known[p] = now;

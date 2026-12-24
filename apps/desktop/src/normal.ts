@@ -14,7 +14,9 @@ export const eventOf = (r: ScanReport, f: ReportFinding): SecurityEvent | undefi
 /**
  * Ключ отметки или `null`, если отмечать нельзя: важное (high/critical), непроверенное, угроза, а также то, про что
  * неизвестно, к чему оно относится. Серьёзность в ключе: ставшее серьёзнее появится снова.
- * ponytail: объект — это имя и обезличенный путь; подмену файла по тому же пути отметка не заметит (для этого нужен
+ * Запись автозапуска и программа отмечаются по `event_id`: служба держит его, пока запись новая, а смена команды или
+ * повторное появление дают новый — имя и путь (общий интерпретатор) для этого мало.
+ * ponytail: соединение отмечается по метке и пути; подмену файла по тому же пути отметка не заметит (для этого нужен
  * хеш или подпись в событии).
  */
 export function normalKey(r: ScanReport, f: ReportFinding): string | null {
@@ -25,7 +27,8 @@ export function normalKey(r: ScanReport, f: ReportFinding): string | null {
   const path = e?.subject?.path?.toLowerCase() ?? "";
   // Без пути все такие соединения неразличимы: одна отметка скрыла бы любую программу.
   if (e?.kind === "unusual_connection" && !path) return null;
-  return JSON.stringify([f.rule_id, f.severity, e?.subject?.name ?? "", path]);
+  const once = e?.kind === "autostart_added" || e?.kind === "program_installed" ? e.event_id : "";
+  return JSON.stringify([f.rule_id, f.severity, e?.subject?.name ?? "", path, once]);
 }
 
 export function loadNormal(storage: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): Mark[] {

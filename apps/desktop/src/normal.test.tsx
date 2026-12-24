@@ -106,13 +106,18 @@ describe("«это нормально»", () => {
     expect(one(auto(2, "C:\\a.exe"), finding("AUT-002", "info", 1))).toBeNull();
   });
 
-  it("ключ не зависит от event_id и регистра пути, но другой путь, имя или серьёзность — другой ключ", () => {
-    const k = (path: string, name = "upd", sev: ReportFinding["severity"] = "low", n = 1) =>
-      key(report([auto(n, path, name)], [finding("AUT-001", sev, n)]));
-    expect(k("C:\\A.exe", "upd", "low", 5)).toBe(k("c:\\a.exe"));
+  it("соединение: ключ не зависит от event_id и регистра пути, но другой путь или правило — другой ключ", () => {
+    const k = (path: string, rule = "NET-002", n = 1) => key(report([net(n, path)], [finding(rule, "medium", n)]));
+    expect(k("C:\\A.exe", "NET-002", 5)).toBe(k("c:\\a.exe"));
     expect(k("C:\\b.exe")).not.toBe(k("C:\\a.exe"));
-    expect(k("C:\\a.exe", "evil")).not.toBe(k("C:\\a.exe"));
-    expect(k("C:\\a.exe", "upd", "medium")).not.toBe(k("C:\\a.exe"));
+    expect(k("C:\\a.exe", "NET-001")).not.toBe(k("C:\\a.exe"));
+  });
+
+  it("автозапуск и программа: отметка — только на эту замеченную запись (новая с тем же именем и путём видна)", () => {
+    // Служба держит event_id записи, пока та новая; смена команды или повторное появление дают новый.
+    const k = (n: number) => key(report([auto(n, "C:\\Windows\\System32\\rundll32.exe")], [finding("AUT-002", "info", n)]));
+    expect(k(1)).toBe(k(1));
+    expect(k(2)).not.toBe(k(1));
   });
 
   it("отмеченное уходит из списка и следующего шага, оценка и итог не меняются", () => {
@@ -154,6 +159,19 @@ describe("«это нормально»", () => {
     let saved = "";
     saveNormal(Array.from({ length: 300 }, (_, i) => ({ key: `${i}`, title: "t" })), { setItem: (_, v) => (saved = v) });
     expect(get(saved)).toHaveLength(200);
+  });
+
+  it("отмеченная находка не глушит настоящее выключение, появившееся позже", () => {
+    const on = { defender: true, firewall: true, windows_update: true, autostart: true };
+    const fw = (n: number, severity: "medium" | "high") =>
+      event(n, { kind: "protection_state_changed", component: "firewall", severity });
+    const weak = report([fw(9, "medium")], [finding("FW-002", "medium", 9)]);
+    const off = report([fw(9, "medium"), fw(8, "high")], [finding("FW-002", "medium", 9), finding("FW-001", "high", 8)]);
+    const marked = new Set([normalKey(weak, weak.findings[0])!]);
+    const first = observe(null, report([], []), on).mem;
+    const quiet = observe(first, weak, on, marked);
+    expect(quiet.fire).toEqual([]);
+    expect(observe(quiet.mem, off, on, marked).fire).toEqual(["firewall"]);
   });
 
   it("уведомление об отмеченной записи автозагрузки и ослабленном брандмауэре не приходит", () => {
