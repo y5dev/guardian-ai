@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName, Logo } from "./icons";
 import { syncNormal } from "./normal";
-import { loadSettings, notify, observe, retract, type Memory } from "./notify";
+import { loadSeen, loadSettings, notify, observe, retract, saveSeen, type Memory } from "./notify";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import { Privacy } from "./privacy";
 import {
@@ -49,13 +49,17 @@ export function App() {
   useEffect(() => {
     if (screen.load.kind !== "report") return;
     const normal = new Set(syncNormal(screen.load.report).map((m) => m.key));
-    const r = observe(memory.current, screen.load.report, loadSettings(), normal);
+    const r = observe(memory.current, screen.load.report, loadSettings(), normal, loadSeen());
     memory.current = r.mem;
+    saveSeen(r.mem.seen);
     const report = screen.load.report;
     r.fire.forEach((c) =>
       void notify(c).then((shown) => {
         // Ядро отказало (предел частоты): не считаем сказанным, следующий отчёт попробует снова.
-        if (!shown && memory.current) memory.current = retract(memory.current, c, report);
+        if (!shown && memory.current) {
+          memory.current = retract(memory.current, c, report);
+          saveSeen(memory.current.seen);
+        }
       }),
     );
   }, [screen.load]);

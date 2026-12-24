@@ -149,6 +149,18 @@ describe("итог", () => {
     expect(h).toContain("ничего не изменяет");
   });
 
+  it("T-0144: сбой проверки — первая проблема: следующий шаг советует полную проверку при повторе", () => {
+    const advice = "Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.";
+    const next = (rule_id: string, component: "defender" | "firewall" | "windows_update" | "autostart" | "network" | "program") =>
+      buildView(report({ status: "attention", findings: [{ rule_id, severity: "medium", points: 10, component }] })).next.text;
+    expect(next("CHK-001", "defender")).toContain(advice);
+    expect(next("CHK-002", "firewall")).toContain(advice);
+    expect(next("CHK-003", "autostart")).toContain(advice);
+    expect(next("CHK-004", "windows_update")).toContain(advice);
+    expect(next("NET-003", "network")).not.toContain("Если сбой повторится");
+    expect(next("CHK-101", "program")).not.toContain("Если сбой повторится");
+  });
+
   it("проблем нет, но проверено не всё: следующий шаг — перепроверить, а не «всё хорошо»", () => {
     const v = buildView(report({ checked_components: ["defender"] }));
     expect(v.next.text).toContain("службе недоступна");

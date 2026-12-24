@@ -32,7 +32,10 @@ const OFF_RULES: Record<Protection, { component: "defender" | "firewall" | "wind
 
 const MAX_SEEN = 500;
 
-/** Что помним между отчётами. Только в памяти: после перезапуска первый отчёт — снова точка отсчёта. */
+/**
+ * Что помним между отчётами. Только в памяти: после перезапуска первый отчёт — снова точка отсчёта. Исключение — `seen`:
+ * оно переживает перезапуск ([`loadSeen`]), потому что служба держит запись новой, пока приложению о ней не отдан отчёт.
+ */
 export type Memory = {
   known: Partial<Record<Protection, Known>>;
   seen: string[];
@@ -49,7 +52,8 @@ function known(r: ScanReport, p: Protection): Known | undefined {
 
 /**
  * Учесть новый отчёт. Возвращает новую память и категории, о которых надо сказать.
- * - Первый отчёт (`mem === null`) — только точка отсчёта, без уведомлений.
+ * - Первый отчёт (`mem === null`) — точка отсчёта: о защите не уведомляем. О новых записях автозагрузки — да, если
+ *   передан список уже сказанных `told` (T-0149).
  * - «Выключено» сообщаем при переходе в него из «в порядке» или из «неизвестно»; повтор того же состояния — нет.
  * - Частично подтверждённый сторонний антивирус — при переходе в него из «в порядке» или «неизвестно»; после
  *   «выключено» (уже сказали) — нет.
@@ -63,8 +67,9 @@ export function observe(
   r: ScanReport,
   enabled: Record<Category, boolean>,
   normal: ReadonlySet<string> = new Set(),
+  told?: string[],
 ): { mem: Memory; fire: Notice[] } {
-  const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [], src: { ...mem?.src } };
+  const next: Memory = { known: { ...mem?.known }, seen: [...(mem?.seen ?? told ?? [])], src: { ...mem?.src } };
   const fire: Notice[] = [];
   for (const p of Object.keys(OFF_RULES) as Protection[]) {
     const now = known(r, p);
@@ -82,7 +87,7 @@ export function observe(
     const own = r.findings.filter((f) => f.event_id === e.event_id);
     return own.length === 0 || !own.every((f) => isMarked(r, f, normal));
   });
-  if (mem && unmarked && enabled.autostart) fire.push("autostart");
+  if ((mem || told) && unmarked && enabled.autostart) fire.push("autostart");
   return { mem: next, fire };
 }
 
@@ -126,6 +131,26 @@ export function saveSettings(s: NotifySettings, storage: Pick<Storage, "setItem"
     storage?.setItem(KEY, JSON.stringify(s));
   } catch {
     // Хранилище недоступно: настройка действует до закрытия окна, ничего не ломаем.
+  }
+}
+
+// О каких записях уже сказано: только случайные event_id из отчётов, тоже на этом компьютере.
+const SEEN_KEY = "guardian.notified.v1";
+
+export function loadSeen(storage: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): string[] {
+  try {
+    const raw: unknown = JSON.parse(storage?.getItem(SEEN_KEY) ?? "null");
+    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string").slice(-MAX_SEEN) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveSeen(seen: string[], storage: Pick<Storage, "setItem"> | undefined = globalThis.localStorage) {
+  try {
+    storage?.setItem(SEEN_KEY, JSON.stringify(seen));
+  } catch {
+    // Хранилище недоступно: после перезапуска уведомление может повториться.
   }
 }
 
