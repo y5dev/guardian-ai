@@ -481,6 +481,7 @@ medium; включён, но входящие по умолчанию разре
 - **Запуск:** запись в HKLM после всех проверок, затем `%SystemRoot%\System32\msiexec.exe /i <копия> /passive
   /norestart /l*v <журнал>` со средой, собранной с нуля (без `COR_PROFILER`, `PSModulePath`, профиля), рабочим каталогом
   System32 и `TEMP` в закрытом подкаталоге; наследуются только замок и копия (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
-- **Не сделано (остальное из «Требований к PR 3»):** установщик — `sc privs`, условие `RollbackDisabled`, закрытый
-  каталог `updates`, уборка `staging` и записи HKLM при удалении, номер exe = номер MSI; проверки на ВМ —
-  [TEST_LAB S5](../docs/TEST_LAB.md) (прогон делает владелец).
+- **Установщик** (T-0139, `installer/README.md`): службе — только `SeChangeNotifyPrivilege` (`sc privs` с проверкой, без
+  `SeSystemtimePrivilege`), условие `RollbackDisabled`, каталог `updates` с правами `reports`, уборка `staging` и записи
+  HKLM при полном удалении (не при обновлении), номер exe = номер MSI (`version` в `Cargo.toml`, сверяет `build.ps1`).
+  Проверки на ВМ — [TEST_LAB S3 и S5](../docs/TEST_LAB.md) (прогон делает владелец).

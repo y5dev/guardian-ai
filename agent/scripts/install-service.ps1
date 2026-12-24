@@ -19,10 +19,15 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба
 
 # SID вместо имён — не зависит от локализации Windows: SYSTEM, Администраторы, LocalService, Пользователи.
 # Пути — через API, а не переменные среды (их может подменить запустивший процесс).
+# Имена файлов в updates (agent/src/update_manifest.rs: манифест, подписи `<манифест>.<ключ>.minisig`, пакет) и их
+# временные копии. Тот же шаблон у uninstall-service.ps1 — меняйте вместе.
+$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?$'
 $progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
 $dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GuardianAI'
 $logDir = Join-Path $dataDir 'logs'
 $reportDir = Join-Path $dataDir 'reports'
+# Входящие обновления (ADR 0003): пишет служба, читает подкоманда `update` от администратора. ACL — как у reports.
+$updatesDir = Join-Path $dataDir 'updates'
 
 # Предпроверка (до любых изменений): %ProgramData%\GuardianAI не должен существовать — его мог создать заранее обычный
 # пользователь (подмена/ссылка). Проверять чужое дерево и доверять ему нельзя, поэтому отказ; удалите вручную
@@ -63,6 +68,15 @@ if ($LASTEXITCODE -ne 0) { throw 'sc sidtype' }
 # Проверка результата: ровно RESTRICTED (UNRESTRICTED тоже содержит эту подстроку). Иначе служба получит доступ
 # к ресурсам как LocalService — установку прерываем (откат в catch).
 if (((& sc.exe qsidtype $name) | Out-String) -notmatch '(?m)^\s*SERVICE_SID_TYPE:\s+RESTRICTED\s*$') { throw 'sidtype службы не RESTRICTED' }
+# Явный список прав (ADR 0003, «Часы»): права не из списка Windows убирает из процесса службы при запуске. У LocalService по
+# умолчанию есть SeSystemtimePrivilege — взломанная служба «оживила» бы просроченный манифест обновления. Службе хватает
+# SeChangeNotifyPrivilege (обход проверки на промежуточных каталогах): IPC узнаёт клиента имперсонацией уровня
+# «идентификация», для неё SeImpersonatePrivilege не нужен. Проверка результата — как у sidtype: список не тот → откат.
+$ServicePrivileges = 'SeChangeNotifyPrivilege'
+& sc.exe privs $name $ServicePrivileges | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'sc privs' }
+$privs = [regex]::Matches(((& sc.exe qprivs $name) | Out-String), 'Se[A-Za-z]+Privilege') | ForEach-Object { $_.Value }
+if (($privs -join '/') -cne $ServicePrivileges) { throw "Права службы не те: $($privs -join ', ')" }
 & sc.exe failure $name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failure' }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
@@ -99,20 +113,20 @@ New-ItemProperty -Path $eventKey -Name TypesSupported -Value 7 -PropertyType DWo
 if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue)) {
     # Обновление: каталог данных уже есть. Принимаем, только если его создали мы (владелец — администратор, не ссылка).
     Assert-Trusted $dataDir
-    foreach ($d in $logDir, $reportDir) {
+    foreach ($d in $logDir, $reportDir, $updatesDir) {
         if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, (New-DataSecurity)) | Out-Null }
     }
-    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на три каталога (logs и reports не
-    # ссылки — это проверил Assert-Trusted выше). Внутри logs и reports права сбрасываем только у обычных файлов с нашими
+    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на каталоги (logs, reports и updates
+    # не ссылки — это проверил Assert-Trusted выше). Внутри них права сбрасываем только у обычных файлов с нашими
     # именами на верхнем уровне: не каталог, не reparse point, ровно одна жёсткая ссылка. Без рекурсии (/T заходит в
     # junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой пользователь.
-    foreach ($d in $dataDir, $logDir, $reportDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl((New-DataSecurity)) }
+    foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl((New-DataSecurity)) }
     # Учётные данные облака (T-0030, ADR 0004): права файла не чиним, а удаляем его. Блоб DPAPI машинной области
     # расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами, ссылка или жёсткая ссылка недопустимы;
     # служба просто зарегистрируется заново. Remove-Item удаляет саму ссылку, а не её цель.
     Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cloud-device\.bin(\.tmp)?$' } | Remove-Item -Force
-    $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$' }
-    foreach ($d in $logDir, $reportDir) {
+    $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
+    foreach ($d in $logDir, $reportDir, $updatesDir) {
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
             # Сбой fsutil — «небезопасно» (-1), а не «одна ссылка».
             $links = 0
@@ -135,11 +149,10 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     [IO.Directory]::CreateDirectory($logDir, (New-DataSecurity)) | Out-Null
     # Каталог отчётов (T-0011): тот же защищённый ACL; обычным пользователям доступа нет — отчёт им покажет приложение.
     [IO.Directory]::CreateDirectory($reportDir, (New-DataSecurity)) | Out-Null
+    [IO.Directory]::CreateDirectory($updatesDir, (New-DataSecurity)) | Out-Null
 }
-# Проверка результата: оба каталога — не ссылки и принадлежат SYSTEM/администраторам.
-Assert-Trusted $dataDir
-Assert-Trusted $logDir
-Assert-Trusted $reportDir
+# Проверка результата: каталоги — не ссылки и принадлежат SYSTEM/администраторам.
+foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Assert-Trusted $d }
 
 # Автозапуск включаем последним: до этого служба не стартует сама, даже если установка оборвётся.
 Set-Service -Name $name -StartupType Automatic
@@ -149,7 +162,9 @@ if ($Start) { Start-Service -Name $name }
     # создали мы (при обновлении там история прошлой версии, её не трогаем).
     $err = $_
     $ErrorActionPreference = 'Continue'
-    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:$createdData -KeepFiles:$KeepFiles 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
+    # При обновлении (-KeepData) -PurgeLogs нет никогда, даже если каталог данных создали мы: он убрал бы и staging (там пакет,
+    # который сейчас ставит msiexec), и запись HKLM о принятых манифестах (защита от понижения версии).
+    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:($createdData -and -not $KeepData) -KeepFiles:$KeepFiles 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
     throw $err
 }
 Write-Host "Служба $name установлена."

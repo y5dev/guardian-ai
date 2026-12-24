@@ -49,6 +49,49 @@ fn sid_type(out: &str) -> &str {
         .map_or("", str::trim)
 }
 
+/// Права из вывода `sc qprivs` (`PRIVILEGES : …` и строки продолжения), по порядку.
+fn privileges(out: &str) -> Vec<&str> {
+    out.split(|c: char| c.is_whitespace() || c == ':')
+        .filter(|w| w.starts_with("Se") && w.ends_with("Privilege"))
+        .collect()
+}
+
+/// Запись подкоманды `update` о принятых манифестах (`agent/src/update.rs`, `RECORD_KEY`), 64-битный раздел.
+const UPDATE_KEY: &str = r"HKLM\SOFTWARE\GuardianAI\Update";
+
+fn reg_ok(args: &[&str]) -> bool {
+    Command::new("reg.exe")
+        .args(args)
+        .output()
+        .expect("reg.exe")
+        .status
+        .success()
+}
+
+fn icacls_of(p: &Path) -> String {
+    let o = Command::new("icacls.exe").arg(p).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Каталог staging подкоманды `update` с junction наружу: `staging\abc\jct` → `outside` (в нём `keep.txt`).
+fn staging_with_junction(outside: &Path) -> std::path::PathBuf {
+    let _ = std::fs::remove_dir_all(outside);
+    std::fs::create_dir_all(outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "x").unwrap();
+    let staging = Path::new(r"C:\Program Files\GuardianAI\staging");
+    std::fs::create_dir_all(staging.join("abc").join("tmp")).unwrap();
+    std::fs::write(staging.join("update.lock"), "").unwrap();
+    std::fs::write(staging.join("abc").join("GuardianAI-0.2.0.msi"), "x").unwrap();
+    assert!(Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(staging.join("abc").join("jct"))
+        .arg(outside)
+        .status()
+        .unwrap()
+        .success());
+    staging.to_path_buf()
+}
+
 /// Сколько раз служба записала `msg` в журнал Application (источник GuardianAI не зарегистрирован, поэтому
 /// читаем XML события: текст лежит в `EventData/Data`, без файла сообщений).
 fn app_events(msg: &str) -> usize {
@@ -490,6 +533,26 @@ fn install_start_stop_uninstall() {
         "откат: данные, созданные установкой, удалены"
     );
 
+    // Сорванное обновление (-KeepData), каталога данных не было: откат не трогает запись HKLM о принятых манифестах.
+    assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    assert!(!ps_ok(
+        "install-service.ps1",
+        &[
+            "-Exe",
+            r"C:\Windows\System32\whoami.exe",
+            "-Start",
+            "-KeepData"
+        ]
+    ));
+    assert!(
+        reg_ok(&["query", UPDATE_KEY]),
+        "откат обновления стёр запись HKLM"
+    );
+    assert!(reg_ok(&["delete", UPDATE_KEY, "/f"]));
+    // Каталог данных, созданный сорванным обновлением, остаётся (как при RollbackUpgrade): убираем его полной очисткой.
+    ps("uninstall-service.ps1", &["-PurgeLogs"]);
+    assert!(!Path::new(r"C:\ProgramData\GuardianAI").exists());
+
     // С -KeepFiles (так зовёт MSI) откат не трогает файлы каталога установки: exe уже лежит там, служба снята, файл цел.
     let prog = Path::new(r"C:\Program Files\GuardianAI");
     std::fs::create_dir_all(prog).unwrap();
@@ -529,6 +592,33 @@ fn install_start_stop_uninstall() {
     // Токен службы write-restricted: откат на UNRESTRICTED/NONE должен ронять тест, а не проходить молча.
     let sid = sc(&["qsidtype", NAME]);
     assert_eq!(sid_type(&sid), "RESTRICTED", "{sid}");
+    // Явный список прав (ADR 0003): без SeSystemtimePrivilege. Дальше служба с ним же запускается, проверяет и отвечает
+    // по IPC (start_stop, ipc_checks, scan_checks).
+    let privs = sc(&["qprivs", NAME]);
+    assert_eq!(privileges(&privs), ["SeChangeNotifyPrivilege"], "{privs}");
+    // updates: те же права, что у reports (после имени каталога), обычным пользователям доступа нет.
+    let data_acl = |d: &str| {
+        let p = format!(r"C:\ProgramData\GuardianAI\{d}");
+        // Строки продолжения icacls выровнены по длине пути: сравниваем слова.
+        icacls_of(Path::new(&p))
+            .replacen(&p, "", 1)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(data_acl("updates"), data_acl("reports"));
+    for who in [
+        "BUILTIN\\Users",
+        "Everyone",
+        "Authenticated Users",
+        "INTERACTIVE",
+    ] {
+        assert!(
+            !data_acl("updates").contains(who),
+            "{who}: {}",
+            data_acl("updates")
+        );
+    }
     assert!(
         event_source_registered(),
         "установщик не зарегистрировал источник GuardianAI"
@@ -570,10 +660,28 @@ fn install_start_stop_uninstall() {
         "нет событий GuardianAI в журнале Application: до {before:?}, после {after:?}"
     );
 
+    // Как при обновлении MSI (без -PurgeLogs, с -KeepFiles): staging и запись HKLM остаются.
+    let staging_out = std::env::temp_dir().join("guardian-it-staging-outside");
+    let staging = staging_with_junction(&staging_out);
+    assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    assert!(staging.join("abc").exists(), "обновление: staging остаётся");
+    assert!(
+        reg_ok(&["query", UPDATE_KEY]),
+        "обновление: запись HKLM остаётся"
+    );
     ps("uninstall-service.ps1", &[]);
     assert!(
         sc(&["query", NAME]).contains("1060"),
         "служба должна быть удалена"
+    );
+    assert!(
+        staging_out.join("keep.txt").exists(),
+        "уборка staging прошла по junction наружу"
+    );
+    assert!(
+        reg_ok(&["query", UPDATE_KEY]),
+        "без -PurgeLogs запись HKLM остаётся"
     );
     assert!(
         !event_source_registered(),
@@ -670,6 +778,27 @@ fn install_start_stop_uninstall() {
     let pw = format!("Gt-{}-Aa1!", std::process::id());
     cmd(&["net", "user", "guardianit", &pw, "/add"]);
     cmd(&["icacls", owned.to_str().unwrap(), "/setowner", "guardianit"]);
+    // updates — ссылка (каталог есть, но это junction): обновление отказывает и не оставляет службу.
+    let updates = data.join("updates");
+    std::fs::remove_dir(&updates).expect("пустой updates");
+    cmd(&[
+        "mklink",
+        "/J",
+        updates.to_str().unwrap(),
+        tmp.join("target").to_str().unwrap(),
+    ]);
+    assert!(
+        !ps_ok(
+            "install-service.ps1",
+            &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"]
+        ),
+        "updates-ссылка должна отвергаться"
+    );
+    assert!(
+        sc(&["query", NAME]).contains("1060"),
+        "отказ не оставляет службу"
+    );
+    std::fs::remove_dir(&updates).expect("убрать junction updates");
     assert!(
         !ps_ok(
             "install-service.ps1",
@@ -686,6 +815,10 @@ fn install_start_stop_uninstall() {
         &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"],
     );
     assert!(marker.exists(), "история должна пережить обновление");
+    assert!(
+        updates.is_dir() && !updates.is_symlink(),
+        "обновление создаёт updates заново"
+    );
     let icacls = |p: &Path| {
         let o = Command::new("icacls.exe").arg(p).output().unwrap();
         String::from_utf8_lossy(&o.stdout).into_owned()
@@ -724,9 +857,26 @@ fn install_start_stop_uninstall() {
     // Посторонний файл в каталоге данных: удаление завершается успешно, файл цел, каталог остаётся.
     let foreign = data.join("foreign.txt");
     std::fs::write(&foreign, "x").expect("посторонний файл");
-    ps("uninstall-service.ps1", &["-PurgeLogs"]);
+    // Полное удаление так, как его зовёт MSI (-PurgeLogs -KeepFiles): staging без перехода по junction, updates с файлами
+    // и запись HKLM убираются.
+    let staging = staging_with_junction(&staging_out);
+    std::fs::write(updates.join("release-v1.json"), "{}").unwrap();
+    std::fs::write(updates.join("GuardianAI-0.2.0.msi"), "x").unwrap();
+    assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    ps("uninstall-service.ps1", &["-PurgeLogs", "-KeepFiles"]);
     assert!(foreign.exists(), "чужой файл не удаляется");
     assert!(!marker.exists(), "-PurgeLogs удаляет и отчёты");
+    assert!(!updates.exists(), "-PurgeLogs удаляет updates");
+    assert!(!staging.exists(), "полное удаление убирает staging");
+    assert!(
+        staging_out.join("keep.txt").exists(),
+        "уборка staging прошла по junction наружу"
+    );
+    assert!(
+        !reg_ok(&["query", UPDATE_KEY]),
+        "полное удаление убирает запись HKLM"
+    );
+    let _ = std::fs::remove_dir_all(&staging_out);
     std::fs::remove_file(&foreign).unwrap();
     ps("uninstall-service.ps1", &["-PurgeLogs"]);
     assert!(

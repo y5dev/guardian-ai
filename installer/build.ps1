@@ -2,9 +2,11 @@
 # -WithDesktop: эта сборка проверяет только упаковку; с приложением она не работает (десктоп и служба не подписаны, а релизная
 # служба пускает по IPC лишь клиента с той же подписью). Ключей и режима «разрешить неподписанное» в релизе нет и не будет.
 #   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]
+# Номер версии один — `version` в agent/Cargo.toml: MSI получает номер, который печатает собранный guardian-agent.exe (с ним
+# `update` сравнивает манифест). -Version — только сверка: не совпала с exe — сборка падает.
 # Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
-    [string]$Version = '0.1.0',
+    [string]$Version,
     [switch]$WithDesktop
 )
 $ErrorActionPreference = 'Stop'
@@ -32,6 +34,13 @@ try {
             }
         }
     }
+    # Exe без параметров печатает «guardian-agent <версия>». MSI принимает только x.y.z (ProductVersion).
+    $exeVersion = ((& (Join-Path $root 'target\release\guardian-agent.exe')) -split ' ')[-1]
+    if ($LASTEXITCODE -ne 0 -or $exeVersion -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { throw "Версия guardian-agent.exe не x.y.z: '$exeVersion'" }
+    if ($Version -and $Version -ne $exeVersion) {
+        throw "Версия MSI ($Version) не равна версии guardian-agent.exe ($exeVersion). Номер задаётся в agent/Cargo.toml (version), затем cargo update -w."
+    }
+    $Version = $exeVersion
     $defs = @("-dVersion=$Version", "-dAgentExe=$root\target\release\guardian-agent.exe", "-dFixExe=$root\target\release\guardian-fix.exe", "-dScriptsDir=$root\agent\scripts")
     if ($WithDesktop) {
         Push-Location (Join-Path $root 'apps\desktop')
@@ -49,5 +58,14 @@ try {
     }
     $msi = Join-Path $out "GuardianAI-$Version-unsigned.msi"
     Invoke-Native (Join-Path $tools 'wix.exe') (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
+    # Сверка готового MSI (не только параметра): ProductVersion внутри равен версии exe.
+    $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 0)
+    $view = $db.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
+    $view.Execute()
+    $msiVersion = $view.Fetch().StringData(1)
+    $view.Close()
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
     Write-Host "Готово: $msi"
 } finally { Pop-Location }
