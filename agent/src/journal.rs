@@ -83,10 +83,28 @@ pub fn recent(dir: &Path, now: SystemTime) -> bool {
         .is_some_and(|d| d < MIN_GAP)
 }
 
+/// Каталог, а не ссылка на него: на Windows — без reparse point (junction, symlink), как `Assert-Trusted` в
+/// `install-service.ps1`.
+fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // 0x400 — FILE_ATTRIBUTE_REPARSE_POINT.
+            if m.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        m.is_dir()
+    })
+}
+
 /// Открывает журнал на дозапись (с ротацией). `None` — каталога нет или файл небезопасен: помощник тогда ничего
-/// не меняет (действие без записи в журнал не выполняется).
+/// не меняет (действие без записи в журнал не выполняется). `dir` — `…\GuardianAI\logs`: у службы есть Modify на
+/// каталог данных, поэтому ни `logs`, ни `GuardianAI` не должны быть ссылками.
 pub fn open(dir: &Path) -> Option<Journal> {
-    if !dir.is_dir() {
+    // ponytail: проверка по пути, не атомарна с открытием; закрыть окно — открывать по дескрипторам каталогов.
+    if !is_real_dir(dir) || !dir.parent().is_some_and(is_real_dir) {
         return None;
     }
     let p = path(dir);
@@ -117,7 +135,7 @@ impl Journal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use guardian_shared_types::{ActionId, ActionOutcome, ActionTarget};
 
@@ -209,6 +227,54 @@ mod tests {
             std::env::temp_dir().join(format!("guardian-journal-missing-{}", std::process::id()));
         assert!(open(&dir).is_none());
         assert!(!dir.exists());
+    }
+
+    /// Ссылка на каталог: на Windows — junction (без прав администратора), на Unix — symlink.
+    pub(crate) fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn linked_logs_or_data_dir_is_refused() {
+        for linked in ["GuardianAI", "logs"] {
+            let base = tmp(&format!("link-{linked}"));
+            let (data, victim) = (base.join("GuardianAI"), base.join("victim"));
+            let logs = data.join("logs");
+            if linked == "logs" {
+                fs::create_dir_all(&data).unwrap();
+                fs::create_dir_all(&victim).unwrap();
+                link_dir(&victim, &logs);
+            } else {
+                fs::create_dir_all(victim.join("logs")).unwrap();
+                link_dir(&victim, &data);
+            }
+            assert!(logs.is_dir(), "{linked}: ссылка ведёт в каталог");
+            assert!(open(&logs).is_none(), "{linked}");
+            assert!(!path(&logs).exists(), "{linked}: в чужой каталог не пишем");
+            // Ссылку убираем первой, чтобы удаление не заходило в цель.
+            let link = if linked == "logs" { &logs } else { &data };
+            let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn plain_data_and_logs_dirs_open() {
+        let base = tmp("plain");
+        let logs = base.join("GuardianAI").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        assert!(open(&logs).is_some());
+        assert!(path(&logs).is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
