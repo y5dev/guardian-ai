@@ -141,3 +141,31 @@ fn settings_accept_only_the_four_notification_flags() {
         assert_eq!(export::settings(&bad), None, "{bad}");
     }
 }
+
+#[test]
+fn save_replaces_the_chosen_file_only_after_a_complete_write() {
+    let dir = std::env::temp_dir().join(format!("guardian-export-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("guardian-ai-export.json");
+    std::fs::write(&path, "прежний").unwrap();
+    let left = || std::fs::read_dir(&dir).unwrap().count();
+
+    // Сбой посреди записи: прежний файл цел, временного не осталось.
+    let r: Result<(), _> = export::save(&path, |out| {
+        out.write_all(b"half").unwrap();
+        Err("failed")
+    });
+    assert_eq!(r, Err("failed"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "прежний");
+    assert_eq!(left(), 1);
+
+    // Успех: файл заменён целиком, временного не осталось.
+    let r = export::save(&path, |out| {
+        out.write_all(b"new").map(|_| 7).map_err(|_| "failed")
+    });
+    assert_eq!(r, Ok(7));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    assert_eq!(left(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -193,9 +193,6 @@ fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answe
     let Some(path) = dialog.save_file() else {
         return only("cancelled");
     };
-    let Ok(file) = std::fs::File::create(&path) else {
-        return only("failed");
-    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -212,20 +209,13 @@ fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answe
         ServiceReply::Unavailable => export::Fetch::Unavailable,
         ServiceReply::Foreign => export::Fetch::Foreign,
     };
-    let mut out = std::io::BufWriter::new(file);
-    let r = export::write(&mut out, fetch, &log, settings, now).and_then(|s| {
-        let f = out.into_inner().map_err(|_| "failed")?;
-        f.sync_all().map_err(|_| "failed")?;
-        Ok(s)
-    });
-    match r {
+    match export::save(&path, |mut out| {
+        export::write(&mut out, fetch, &log, settings, now)
+    }) {
         Ok(s) => {
             serde_json::json!({ "state": "saved", "reports": s.reports, "files": s.files, "unreadable": s.unreadable })
         }
-        Err(code) => {
-            let _ = std::fs::remove_file(&path); // файл создан выше этим вызовом: недописанный не оставляем
-            only(code)
-        }
+        Err(code) => only(code),
     }
 }
 

@@ -30,7 +30,7 @@ pub struct Summary {
 }
 
 /// Пишет документ экспорта. Ошибка — код для UI: `unavailable`, `foreign` (историю не получить) или `failed`
-/// (запись); файл тогда удаляет вызывающий. Повтор `report_id` (файлы менялись между страницами) пишется один раз.
+/// (запись); в файл пользователя пишет через [`save`]. Повтор `report_id` (файлы менялись между страницами) пишется один раз.
 pub fn write(
     out: &mut impl Write,
     mut fetch: impl FnMut(u32) -> Fetch,
@@ -90,4 +90,29 @@ pub fn settings(notifications: &Value) -> Option<Value> {
             .iter()
             .all(|c| o.get(*c).is_some_and(Value::is_boolean));
     ok.then(|| serde_json::json!({ "notifications": notifications, "cloud_analytics": false }))
+}
+
+/// Пишет выгрузку во временный файл рядом с выбранным и только после полной записи и `sync_all` переименовывает
+/// его на место выбранного. При сбое удаляется лишь временный файл: прежний файл пользователя остаётся цел.
+pub fn save<T>(
+    path: &std::path::Path,
+    body: impl FnOnce(&mut dyn Write) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let r = (|| {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|_| "failed")?);
+        let v = body(&mut out)?;
+        out.into_inner()
+            .map_err(|_| "failed")?
+            .sync_all()
+            .map_err(|_| "failed")?;
+        std::fs::rename(&tmp, path).map_err(|_| "failed")?; // Windows: MoveFileEx с заменой существующего
+        Ok(v)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
