@@ -2,9 +2,7 @@ mod answer;
 mod nav;
 mod notify;
 
-#[cfg(not(windows))]
-use answer::only;
-use answer::Answer;
+use answer::{only, Answer};
 
 use tauri::webview::NewWindowResponse;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -99,6 +97,45 @@ fn notify_change(app: tauri::AppHandle, category: String) -> bool {
         .is_ok()
 }
 
+static FIX_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Исправление «включить брандмауэр»: запуск помощника `guardian-fix.exe` через окно UAC Windows (T-0033), без
+/// параметров от UI. Код действия вшит здесь (закрытый перечень), объект помощник определяет сам свежим чтением
+/// системы; служба в исправлении не участвует. Не чаще раза в минуту: сверх — `too_often` без запуска.
+#[tauri::command(async)]
+fn enable_firewall() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut FIX_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
+    #[cfg(windows)]
+    {
+        answer::action_answer(guardian_ipc::fix::launch(
+            guardian_ipc::ActionId::EnableFirewall,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        only("not_started")
+    }
+}
+
+/// Журнал действий (пишет помощник, отдаёт служба), без параметров.
+#[tauri::command(async)]
+fn action_log() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::log_answer(guardian_ipc::pipe::action_log())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
 pub fn run() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
@@ -121,7 +158,9 @@ pub fn run() {
             latest_report,
             rescan,
             cancel_scan,
-            notify_change
+            notify_change,
+            enable_firewall,
+            action_log
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

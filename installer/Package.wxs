@@ -29,6 +29,11 @@
       <Component Directory="installfolder" Guid="*">
         <File Id="AgentExe" Source="$(AgentExe)" Name="guardian-agent.exe" KeyPath="yes" />
       </Component>
+      <!-- Помощник исправлений (T-0033): манифест requireAdministrator, запускается десктопом через окно UAC.
+           Лежит рядом со службой в Program Files (запись — только администраторам). -->
+      <Component Directory="installfolder" Guid="*">
+        <File Id="FixExe" Source="$(FixExe)" Name="guardian-fix.exe" KeyPath="yes" />
+      </Component>
       <?ifdef DesktopExe?>
       <Component Directory="installfolder" Guid="*">
         <File Id="DesktopExe" Source="$(DesktopExe)" Name="guardian-desktop.exe" KeyPath="yes" />

@@ -20,16 +20,19 @@ Push-Location $root
 try {
     Invoke-Native cargo @('build', '--release', '--locked', '-p', 'guardian-agent')
     # Служба не должна требовать VC++ Redistributable: CRT линкуется статически (.cargo/config.toml, agent/tests/static_crt.rs).
-    # Имена импортируемых DLL лежат в exe обычными ASCII-строками. Проверяется только guardian-agent.exe: десктоп собирается
+    # Имена импортируемых DLL лежат в exe обычными ASCII-строками. Проверяются guardian-agent.exe и guardian-fix.exe: десктоп собирается
     # из apps/desktop/src-tauri и подхватывает тот же корневой .cargo/config.toml, но его импорты (WebView2 и пр.) не проверяются.
-    $agentExe = Join-Path $root 'target\release\guardian-agent.exe'
-    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($agentExe))
-    foreach ($dll in 'vcruntime', 'msvcp', 'api-ms-win-crt', 'ucrtbase') {
-        if ($text.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            throw "guardian-agent.exe импортирует $dll*.dll: потребуется VC++ Redistributable. Проверьте .cargo/config.toml (+crt-static)."
+    # guardian-fix.exe (помощник исправлений, T-0033) собирается тем же пакетом и проверяется так же.
+    foreach ($name in 'guardian-agent.exe', 'guardian-fix.exe') {
+        $exe = Join-Path $root "target\release\$name"
+        $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+        foreach ($dll in 'vcruntime', 'msvcp', 'api-ms-win-crt', 'ucrtbase') {
+            if ($text.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "$name импортирует $dll*.dll: потребуется VC++ Redistributable. Проверьте .cargo/config.toml (+crt-static)."
+            }
         }
     }
-    $defs = @("-dVersion=$Version", "-dAgentExe=$root\target\release\guardian-agent.exe", "-dScriptsDir=$root\agent\scripts")
+    $defs = @("-dVersion=$Version", "-dAgentExe=$root\target\release\guardian-agent.exe", "-dFixExe=$root\target\release\guardian-fix.exe", "-dScriptsDir=$root\agent\scripts")
     if ($WithDesktop) {
         Push-Location (Join-Path $root 'apps\desktop')
         try {

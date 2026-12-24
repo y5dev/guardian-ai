@@ -164,6 +164,12 @@ impl Engine {
         Ok(Self { rules })
     }
 
+    /// Действие из перечня, которое рекомендует правило этого движка (`None` — правила нет или действия у него нет).
+    /// По нему исполнитель службы решает, применимо ли действие к её отчёту.
+    pub fn action(&self, rule_id: &str) -> Option<ActionId> {
+        self.rules.iter().find(|r| r.id == rule_id)?.action
+    }
+
     /// Совет «что сделать» (`todo` из `explanations/ru.json`) для правила этого движка; для чужого кода
     /// (служебные `CHK-*` и т. п.) — `None`: общий ответ остаётся за вызывающим.
     pub fn todo(&self, rule_id: &str) -> Option<String> {
@@ -231,6 +237,14 @@ mod tests {
             r#"{{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{comp}","severity":"{sev}",{subject}"anonymized":true}}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn action_of_rule_comes_from_rules() {
+        let e = Engine::builtin();
+        assert_eq!(e.action("FW-001"), Some(ActionId::EnableFirewall));
+        assert_eq!(e.action("FW-002"), None);
+        assert_eq!(e.action("NO-SUCH"), None);
     }
 
     fn ids(e: &[SecurityEvent]) -> Vec<String> {

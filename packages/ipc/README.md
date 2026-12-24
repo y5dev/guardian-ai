@@ -11,9 +11,17 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
-   `latest_report`, `rescan`, `cancel_scan`). Параметров у команд нет.
+   `latest_report`, `rescan`, `cancel_scan`, `action_log`). Параметров у команд нет.
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
-   и `scan_progress`) или фиксированный код (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
+   и `scan_progress`; `action_log` у `action_log`) или фиксированный код
+   (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
+
+**Исправления (T-0033).** Служба исправлений не выполняет: команды действия в протоколе нет. `action_log` отдаёт
+последние `MAX_LOG` (20) записей журнала действий (`ActionJournal`, в службе — чтение файла `actions.log`, который
+пишет помощник); ответ укладывается в `MAX_MESSAGE` (тест на худший размер записи), клиент принимает его, только если
+в нём нет других полей. Сами исправления — модуль `fix`: коды выхода помощника `guardian-fix.exe`, разбор его
+единственного аргумента (код `ActionId`) и запуск из десктопа через `ShellExecuteExW` `runas` (окно UAC — подтверждение
+вне WebView, отказ — `Launch::Cancelled`, итог — код выхода).
 
 Состояния отчёта (`ReportState`, без параметров): `no_report` — отчёта нет, проверка не идёт (не «в порядке»);
 `report` — проверка завершена, отчёт приложен; `scan_started` — `rescan` принят; `scan_running` — проверка уже идёт

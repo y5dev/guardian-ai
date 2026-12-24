@@ -963,7 +963,7 @@ pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState.
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -974,6 +974,8 @@ pub enum IpcCommand {
     Rescan,
     #[serde(rename = "cancel_scan")]
     CancelScan,
+    #[serde(rename = "action_log")]
+    ActionLog,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -985,6 +987,117 @@ pub enum IpcError {
     BadToken,
     #[serde(rename = "stale_snapshot")]
     StaleSnapshot,
+}
+
+/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionTarget {
+    #[serde(rename = "firewall_domain")]
+    FirewallDomain,
+    #[serde(rename = "firewall_private")]
+    FirewallPrivate,
+    #[serde(rename = "firewall_public")]
+    FirewallPublic,
+}
+
+/// Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionOutcome {
+    #[serde(rename = "done")]
+    Done,
+    #[serde(rename = "already_done")]
+    AlreadyDone,
+    #[serde(rename = "not_applicable")]
+    NotApplicable,
+    #[serde(rename = "managed_by_policy")]
+    ManagedByPolicy,
+    #[serde(rename = "not_effective")]
+    NotEffective,
+    #[serde(rename = "rolled_back")]
+    RolledBack,
+    #[serde(rename = "no_permission")]
+    NoPermission,
+    #[serde(rename = "too_often")]
+    TooOften,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+/// Запись журнала действий (DI-012): какое действие из перечня, над каким объектом, когда и чем кончилось. Пишет помощник исправлений в каталог журналов службы (у пользователя нет записи), служба только читает. Без путей, имён и текста модели.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ActionRecordRaw")]
+pub struct ActionRecord {
+    action_id: ActionId,
+    target: ActionTarget,
+    at: String,
+    outcome: ActionOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionRecordRaw {
+    action_id: ActionId,
+    target: ActionTarget,
+    at: String,
+    outcome: ActionOutcome,
+}
+
+impl TryFrom<ActionRecordRaw> for ActionRecord {
+    type Error = Error;
+
+    fn try_from(r: ActionRecordRaw) -> Result<Self, Error> {
+        let v = Self {
+            action_id: r.action_id,
+            target: r.target,
+            at: r.at,
+            outcome: r.outcome,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ActionRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(action_id: ActionId, target: ActionTarget, at: String, outcome: ActionOutcome) -> Result<Self, Error> {
+        let v = Self { action_id, target, at, outcome };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.at;
+if v.chars().count() > 40 { return Err(err("at", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("at", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn action_id(&self) -> ActionId {
+        self.action_id
+    }
+
+    pub fn target(&self) -> ActionTarget {
+        self.target
+    }
+
+    pub fn at(&self) -> &str {
+        &self.at
+    }
+
+    pub fn outcome(&self) -> ActionOutcome {
+        self.outcome
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_action_record(s: &str) -> Result<ActionRecord, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1167,7 +1280,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state или report_state) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -1183,6 +1296,8 @@ pub struct IpcResponse {
     scan_progress: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<IpcError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_log: Option<Vec<ActionRecord>>,
 }
 
 #[derive(Deserialize)]
@@ -1200,6 +1315,8 @@ struct IpcResponseRaw {
     scan_progress: Option<u32>,
     #[serde(default)]
     error: Option<IpcError>,
+    #[serde(default)]
+    action_log: Option<Vec<ActionRecord>>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -1214,6 +1331,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             report: r.report,
             scan_progress: r.scan_progress,
             error: r.error,
+            action_log: r.action_log,
         };
         v.validate()?;
         Ok(v)
@@ -1222,8 +1340,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, action_log: Option<Vec<ActionRecord>>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, action_log };
         v.validate()?;
         Ok(v)
     }
@@ -1236,6 +1354,9 @@ if !check_uuid(v) { return Err(err("snapshot_id", "не соответствуе
         }
         if let Some(v) = &self.scan_progress {
 if *v > 100 { return Err(err("scan_progress", "больше 100")); }
+        }
+        if let Some(v) = &self.action_log {
+if v.len() > 20 { return Err(err("action_log", "больше 20 элементов")); }
         }
         Ok(())
     }
@@ -1266,6 +1387,10 @@ if *v > 100 { return Err(err("scan_progress", "больше 100")); }
 
     pub fn error(&self) -> Option<IpcError> {
         self.error
+    }
+
+    pub fn action_log(&self) -> Option<&[ActionRecord]> {
+        self.action_log.as_deref()
     }
 }
 
