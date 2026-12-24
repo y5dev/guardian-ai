@@ -613,6 +613,7 @@ impl ReportBackend for Scanner {
             if report.incomplete_reasons().iter().any(reset) {
                 b.reset_delivered();
             }
+            b.events_delivered(report.events(), clock::now_secs());
         }
     }
 
