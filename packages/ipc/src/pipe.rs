@@ -692,6 +692,9 @@ fn serve_one(
         MAX_MESSAGE
     };
     send_within(h, &out, max, left()).map_err(|_| "ipc: client rejected: io")?;
+    if let Some(report) = resp.report() {
+        reports.delivered(report);
+    }
     // Дождаться, пока клиент прочитает ответ и закроет канал (DisconnectNamedPipe выбросил бы непрочитанное).
     let mut b = [0u8; 1];
     let _ = overlapped(h, left(), |ov| unsafe {
@@ -1110,6 +1113,7 @@ fn link(name: &str, service_pid: impl Fn() -> Option<u32>, console: bool, hold: 
 mod tests {
     use super::*;
     use guardian_shared_types::IpcError;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use std::thread;
 
@@ -1560,8 +1564,12 @@ mod tests {
     /// разбор; остальные ответы остаются малыми.
     #[test]
     fn large_report_travels_whole_over_the_pipe() {
-        struct Big(guardian_shared_types::ScanReport);
+        struct Big(guardian_shared_types::ScanReport, Arc<AtomicUsize>);
         impl ReportBackend for Big {
+            fn delivered(&self, report: &guardian_shared_types::ScanReport) {
+                assert_eq!(report, &self.0);
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
             fn latest_report(&self) -> crate::ReportAnswer {
                 crate::ReportAnswer {
                     state: guardian_shared_types::ReportState::Report,
@@ -1606,11 +1614,12 @@ mod tests {
         let report = guardian_shared_types::parse_scan_report(&doc.to_string()).unwrap();
         assert!(serde_json::to_vec(&report).unwrap().len() > MAX_MESSAGE * 10);
         let n = name();
+        let delivered = Arc::new(AtomicUsize::new(0));
         let srv = spawn_with(
             &n,
             me_peer,
             ClientPolicy::DevAnyPath,
-            Arc::new(Big(report.clone())),
+            Arc::new(Big(report.clone(), delivered.clone())),
         );
         let r = request(&n, IpcCommand::LatestReport, me).unwrap();
         assert_eq!(r.report(), Some(&report));
@@ -1623,5 +1632,7 @@ mod tests {
         );
         assert!(r.report().is_none());
         stop(srv);
+        // Передачей считается только ответ с отчётом.
+        assert_eq!(delivered.load(Ordering::Relaxed), 1);
     }
 }

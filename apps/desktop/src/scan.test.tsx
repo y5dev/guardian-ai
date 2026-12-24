@@ -364,6 +364,29 @@ describe("прежний отчёт не выглядит текущим", () =>
     expect(t).toContain("Посмотрите состояние вручную");
   });
 
+  it("сброс базы мониторинга: сказано, что список начат заново и прежние изменения неизвестны", () => {
+    const text = (reasons: ("baseline_reset" | "user_profile_unread" | "source_unread")[]) =>
+      buildView(
+        report({
+          findings: [{ rule_id: "CHK-101", severity: "info", points: 0, component: "program" }],
+          incomplete_components: ["program"],
+          incomplete_reasons: reasons.map((reason) => ({ component: "program" as const, reason })),
+          checked_components: ["defender"],
+        }),
+      ).next.text;
+    const RESET = "Список изменений начат заново: прежние изменения неизвестны.";
+    const alone = text(["baseline_reset"]);
+    expect(alone).toContain(RESET);
+    expect(alone).not.toContain("ограничение версии");
+    expect(alone).not.toContain("Посмотрите состояние вручную");
+    // Вместе с другими причинами их тексты остаются.
+    expect(text(["user_profile_unread", "baseline_reset"])).toContain("ограничение версии");
+    expect(text(["user_profile_unread", "baseline_reset"])).toContain(RESET);
+    expect(text(["user_profile_unread", "baseline_reset"])).not.toContain("Посмотрите состояние вручную");
+    expect(text(["source_unread", "baseline_reset"])).toContain("Посмотрите состояние вручную");
+    expect(text(["source_unread", "baseline_reset"])).toContain(RESET);
+  });
+
   it("пока новая проверка идёт, у прежнего отчёта совет «Дождитесь конца проверки»", () => {
     const s = run(idleWithOld, "scan_started", "rescan", { progress: 5 });
     const h = view(s);

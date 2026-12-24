@@ -199,21 +199,32 @@ const PROFILE_GAP: Text = {
   todo: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
 };
 
+/** База мониторинга пропала и начата заново (T-0148). Это не ограничение версии: текст о профиле сюда не годится. */
+const RESET_GAP = "Список изменений начат заново: прежние изменения неизвестны.";
+const RESET_TODO = "Посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах»: нет ли незнакомого.";
+
 const THIRD_PARTY_FW = ["third_party_firewall_active", "third_party_firewall_unverified"];
 const thirdPartyFirewall = (r: ScanReport) =>
   r.events.some((e) => e.component === "firewall" && THIRD_PARTY_FW.includes(e.subject?.name ?? ""));
 
 function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
   const base = TEXTS[f.rule_id] ?? FALLBACK;
-  const reasons = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const all = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const reset = all.includes("baseline_reset");
+  const reasons = all.filter((x) => x !== "baseline_reset");
   const profile = reasons.includes("user_profile_unread");
   // Есть и другая причина (раздел не прочитан, упёрлись в предел): общий текст остаётся, профиль — лишь добавка к нему.
   const other = reasons.some((x) => x !== "user_profile_unread");
-  const t = !profile
+  const gap = !profile
     ? base
     : other
       ? { what: base.what, why: `${PROFILE_GAP.why} ${base.why}`, todo: `${PROFILE_GAP.why} ${base.todo}` }
       : { ...PROFILE_GAP, what: base.what };
+  const t = !reset
+    ? gap
+    : reasons.length
+      ? { what: gap.what, why: `${RESET_GAP} ${gap.why}`, todo: `${RESET_GAP} ${gap.todo}` }
+      : { what: gap.what, why: RESET_GAP, todo: `${RESET_GAP} ${RESET_TODO}` };
   let title = t.what;
   if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
   if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;
