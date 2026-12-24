@@ -325,6 +325,7 @@ fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
 fn firewall_rule_blocks_updates(rule: &str) -> bool {
     let (mut block, mut active, mut out) = (false, false, false);
     let (mut svc, mut app_svchost, mut any_addr) = (None::<String>, false, false);
+    let (mut app_seen, mut narrow) = (false, false);
     let (mut ports_seen, mut ports_hit) = (false, false);
     for f in rule.split('|') {
         let Some((k, v)) = f.split_once('=') else {
@@ -336,7 +337,13 @@ fn firewall_rule_blocks_updates(rule: &str) -> bool {
             "active" => active = v.eq_ignore_ascii_case("true"),
             "dir" => out = v.eq_ignore_ascii_case("out"),
             "svc" => svc = Some(v.to_ascii_lowercase()),
-            "app" => app_svchost = v.to_ascii_lowercase().ends_with("\\svchost.exe"),
+            "app" => {
+                app_seen = true;
+                app_svchost = v.to_ascii_lowercase().ends_with("\\svchost.exe");
+            }
+            // Правило, суженное по протоколу (кроме TCP), локальному порту, пакету или пользователю, не «всё исходящее».
+            "protocol" => narrow |= v != "6",
+            "lport" | "lport2_10" | "appkgid" | "luauth" | "lowner" | "ruauth" => narrow = true,
             "ra4" | "ra6" => any_addr = true,
             _ if k.starts_with("rport") => {
                 ports_seen = true;
@@ -350,8 +357,9 @@ fn firewall_rule_blocks_updates(rule: &str) -> bool {
     }
     let scope = match svc.as_deref() {
         Some(s) if UPDATE_SERVICES.contains(&s) => true,
-        Some("*") => !any_addr,
-        None => app_svchost && !any_addr,
+        Some("*") => !any_addr && !narrow,
+        // Без службы: правило для всех программ или для svchost.exe (в нём работают службы обновлений).
+        None => (!app_seen || app_svchost) && !any_addr && !narrow,
         Some(_) => false,
     };
     block && active && out && scope && (!ports_seen || ports_hit)
@@ -913,7 +921,11 @@ mod win {
                     Some(at) => format!("{}{}{}", &raw[..at], root, &raw[at + 12..]),
                     None => raw,
                 };
-                if expanded.contains('%') || expanded.is_empty() {
+                // Только локальный путь с буквой диска: UNC, `\\?\`, устройства и относительные пути — неизвестно.
+                let b = expanded.as_bytes();
+                if expanded.contains('%')
+                    || !(b.len() >= 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\")
+                {
                     return Val::Unknown;
                 }
                 std::path::PathBuf::from(expanded)
@@ -1700,6 +1712,20 @@ mod tests {
         ));
         assert!(!fw(
             r"v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\Windows\System32\svchost.exe|RA4=10.1.1.1|"
+        ));
+        // Без службы и без программы (всё исходящее) — тоже закрывает обновления; суженное правило — нет.
+        assert!(fw("v2.31|Action=Block|Active=TRUE|Dir=Out|Name=all|"));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Protocol=6|Name=tcp|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Protocol=1|Name=icmp|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|LPort=5000|Name=x|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|AppPkgId=S-1-15-2-1|Name=x|"
         ));
         assert!(!fw(""));
         assert!(!fw("мусор без разделителей"));
