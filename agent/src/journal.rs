@@ -122,7 +122,8 @@ fn child_of(child: &File, parent: &File) -> bool {
 
 /// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал. Служебный файл (исчезает при закрытии, никому не
 /// открыть и не удалить) делает `logs` непустым — на месте его уже не превратить в junction. Только после этой
-/// проверки помощник переименовывает и создаёт файлы журнала.
+/// проверки помощник переименовывает и создаёт файлы журнала. На удаление файл помечается тоже только после неё:
+/// до проверки имя может вести в чужой каталог или на чужой файл.
 #[cfg(windows)]
 fn hold(dir: &Path) -> Option<[File; 3]> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -131,11 +132,33 @@ fn hold(dir: &Path) -> Option<[File; 3]> {
         .write(true)
         .create(true)
         .truncate(false)
+        .access_mode(0x4000_0000 | 0x0001_0000) // GENERIC_WRITE | DELETE
         .share_mode(0)
-        .custom_flags(0x0400_0000 | 0x0020_0000) // DELETE_ON_CLOSE | OPEN_REPARSE_POINT
+        .custom_flags(0x0020_0000) // OPEN_REPARSE_POINT
         .open(dir.join(GUARD))
         .ok()?;
-    (child_of(&logs, &data) && child_of(&guard, &logs)).then_some([data, logs, guard])
+    (child_of(&logs, &data) && child_of(&guard, &logs) && delete_on_close(&guard))
+        .then_some([data, logs, guard])
+}
+
+/// Пометить открытый файл на удаление: в каталоге он остаётся, пока не закрыт дескриптор.
+#[cfg(windows)]
+fn delete_on_close(f: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let i = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = std::mem::size_of_val(&i) as u32;
+    // SAFETY: дескриптор открыт, структура и её размер соответствуют классу FileDispositionInfo.
+    unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle() as _,
+            FileDispositionInfo,
+            std::ptr::from_ref(&i).cast(),
+            size,
+        ) != 0
+    }
 }
 
 #[cfg(unix)]
@@ -334,11 +357,16 @@ pub(crate) mod tests {
         let logs = base.join("logs");
         fs::create_dir_all(&logs).unwrap();
         let j = open(&logs).unwrap();
-        assert!(logs.join(GUARD).exists());
+        let listed = || {
+            fs::read_dir(&logs)
+                .unwrap()
+                .any(|e| e.unwrap().file_name() == GUARD)
+        };
+        assert!(listed(), "каталог непуст");
         assert!(fs::remove_file(logs.join(GUARD)).is_err());
         assert!(open(&logs).is_none(), "второй писатель не открывает");
         drop(j);
-        assert!(!logs.join(GUARD).exists());
+        assert!(!listed());
         let _ = fs::remove_dir_all(&base);
     }
 
