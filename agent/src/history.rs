@@ -231,9 +231,16 @@ impl Reader {
                 .0;
         }
         let stale = !fresh(&st);
+        // Прежнее годится, только пока все его файлы на месте: удалённое (по запросу или по сроку) не показываем.
+        let kept = |seen: &Files| {
+            seen.iter()
+                .all(|s| files.binary_search_by(|f| f.0.cmp(&s.0)).is_ok())
+        };
         let (items, unread, truncated) = match &st.cache {
-            Some((_, h)) => (h.items().to_vec(), h.unread().to_vec(), h.truncated()),
-            None => Default::default(),
+            Some((seen, h)) if kept(seen) => {
+                (h.items().to_vec(), h.unread().to_vec(), h.truncated())
+            }
+            _ => Default::default(),
         };
         History::new(items, unread, truncated || stale).expect("части проверенной истории")
     }
@@ -330,6 +337,8 @@ mod tests {
         assert_eq!((h.items().len(), h.unread().len()), (1, 1));
         assert!(!old.exists());
         store.clear().unwrap();
+        // Даже без пересборки удалённое не отдаётся из кэша.
+        assert_eq!(reader.history_within(Duration::ZERO).items().len(), 0);
         assert_eq!(reader.history().items().len(), 0);
         // Пересборка не успела — прежнее (здесь пустое) помечено неполным.
         store
