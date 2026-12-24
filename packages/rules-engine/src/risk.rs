@@ -381,6 +381,11 @@ pub fn assess(
     if required_unchecked {
         overall = overall.max(Category::Medium);
     }
+    // T-0094: сообщение Defender об угрозе — пол Medium по признаку `threat_reported`, а не по серьёзности находки или
+    // события (иначе правило с серьёзностью info/low его обойдёт). Более высокая категория не понижается.
+    if threat_reported {
+        overall = overall.max(Category::Medium);
+    }
     Assessment {
         incidents,
         overall,
