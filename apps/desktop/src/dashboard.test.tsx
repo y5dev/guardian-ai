@@ -178,12 +178,12 @@ describe("отчёт", () => {
         },
       ],
       findings: [
-        { rule_id: "PRG-001", severity: "low", points: 1, event_id: "00000000-0000-4000-8000-000000000001" },
+        { rule_id: "PRG-002", severity: "info", points: 0, event_id: "00000000-0000-4000-8000-000000000001" },
         { rule_id: "DEF-001", severity: "high", points: 1, subject_label: "defender_passive" },
       ],
     });
     const v = buildView(r);
-    const obj = v.problems.find((p) => p.ruleId === "PRG-001")!.object!;
+    const obj = v.problems.find((p) => p.ruleId === "PRG-002")!.object!;
     expect(obj.length).toBeLessThanOrEqual(61);
     expect(obj).not.toContain("\u202e");
     expect(obj).not.toContain("\u0000");
@@ -191,6 +191,24 @@ describe("отчёт", () => {
     const h = html({ kind: "report", report: r });
     expect(h).not.toContain("<img");
     expect(h).toContain("&lt;img");
+  });
+
+  it("новая программа не вытесняет из «Следующего шага» более важную находку", () => {
+    const programs = Array.from({ length: 10 }, () => ({ rule_id: "PRG-002", severity: "info" as const, points: 0 }));
+    for (const severity of ["low", "medium"] as const) {
+      const v = buildView(report({ findings: [...programs, finding(3, { severity })] }));
+      expect(v.problems[0].ruleId).toBe("DEF-003");
+      expect(v.next.from).toBe(v.problems[0].title);
+    }
+    const alone = buildView(report({ findings: programs.slice(0, 1) }));
+    expect(alone.verdict).toBe("ok");
+    expect(alone.problems[0].title).toContain("программа");
+  });
+
+  it("отчёт из истории с удалённым правилом PRG-001 открывается", () => {
+    const r = report({ findings: [{ rule_id: "PRG-001", severity: "low", points: 3 }] });
+    expect(buildView(r).problems[0].ruleId).toBe("PRG-001");
+    expect(html({ kind: "report", report: r })).toContain("из 100");
   });
 
   it("safeText: не строка → пусто; управляющие заменяются; лимит", () => {

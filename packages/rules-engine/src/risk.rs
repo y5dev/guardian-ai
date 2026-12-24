@@ -482,7 +482,7 @@ mod tests {
         // 25 + 10 + 5 повторов (cap) = 40; info-повторы не добавляют.
         assert_eq!((i.risk, i.category), (40, Category::High));
         let low_only: Vec<_> = (0..300_000)
-            .map(|_| sig(Component::Program, "PRG-001", Severity::Low))
+            .map(|_| sig(Component::Autostart, "AUT-001", Severity::Low))
             .collect();
         let i = run(&low_only).remove(0);
         assert_eq!((i.risk, i.category), (3 + 5, Category::Low));
@@ -499,7 +499,7 @@ mod tests {
             sig(Component::Firewall, "FW-003", Severity::Info),
             sig(Component::Firewall, "FW-004", Severity::Low),
             sig(Component::Firewall, "FW-004", Severity::Info),
-            sig(Component::Program, "PRG-001", Severity::Low),
+            sig(Component::Autostart, "AUT-001", Severity::Low),
         ] {
             let mut v = base.clone();
             v.push(extra);
@@ -515,11 +515,11 @@ mod tests {
     fn unknown_context_does_not_lower_and_poor_raises() {
         let w = Weights::builtin();
         let c = RiskConfig::builtin();
-        let s = [sig(Component::Program, "PRG-001", Severity::Low)];
+        let s = [sig(Component::Autostart, "AUT-001", Severity::Low)];
         let none = assess_signals(&s, &[], &w, &c)[0].risk;
         let unknown = assess_signals(
             &s,
-            &[(Some(Component::Program), Context::default())],
+            &[(Some(Component::Autostart), Context::default())],
             &w,
             &c,
         )[0]
@@ -528,7 +528,7 @@ mod tests {
             reputation: Reputation::Poor,
             data: DataCriticality::Unknown,
         };
-        let raised = assess_signals(&s, &[(Some(Component::Program), poor)], &w, &c)[0].risk;
+        let raised = assess_signals(&s, &[(Some(Component::Autostart), poor)], &w, &c)[0].risk;
         assert_eq!(none, unknown);
         assert!(raised > none);
         // Контекст чужого компонента не действует; дубль записи не удваивает.
@@ -537,8 +537,8 @@ mod tests {
         let twice = assess_signals(
             &s,
             &[
-                (Some(Component::Program), poor),
-                (Some(Component::Program), poor),
+                (Some(Component::Autostart), poor),
+                (Some(Component::Autostart), poor),
             ],
             &w,
             &c,
