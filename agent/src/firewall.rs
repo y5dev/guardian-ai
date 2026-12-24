@@ -230,7 +230,7 @@ pub use win::collect;
 mod win {
     use super::*;
     use serde::Deserialize;
-    use wmi::{ContextValueType, WMIConnection, WMIError};
+    use wmi::{AuthLevel, ContextValueType, WMIConnection, WMIError};
 
     /// E_ACCESSDENIED и WBEM_E_ACCESS_DENIED.
     const ACCESS_DENIED: [i32; 2] = [0x8007_0005u32 as i32, 0x8004_1003u32 as i32];
@@ -254,7 +254,7 @@ mod win {
 
     /// Профили действующих подключений; `None` — запрос не удался или категория хоть одного подключения неизвестна.
     fn active_profiles() -> Option<Vec<Profile>> {
-        let conns: Vec<Conn> = WMIConnection::with_namespace_path("ROOT\\StandardCimv2")
+        let conns: Vec<Conn> = connect()
             .and_then(|con| con.raw_query("SELECT NetworkCategory FROM MSFT_NetConnectionProfile"))
             .ok()?;
         conns.iter().map(|c| category(c.network_category)).collect()
@@ -267,6 +267,13 @@ mod win {
         name: Option<String>,
         enabled: Option<u32>,
         default_inbound_action: Option<u32>,
+    }
+
+    /// Подключение к `ROOT\StandardCimv2` с явным `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` на прокси (как у процесса, см. com.rs).
+    fn connect() -> Result<WMIConnection, WMIError> {
+        let con = WMIConnection::with_namespace_path("ROOT\\StandardCimv2")?;
+        con.set_proxy_blanket(AuthLevel::PktPrivacy)?;
+        Ok(con)
     }
 
     fn reason(e: &WMIError) -> Unavailable {
@@ -282,7 +289,7 @@ mod win {
     /// `ComSecurity` — безопасность COM процесса уже задана (`com::init`).
     pub fn collect(_com: &crate::com::ComSecurity) -> FirewallStatus {
         let rows: Result<Vec<Row>, WMIError> =
-            WMIConnection::with_namespace_path("ROOT\\StandardCimv2").and_then(|mut con| {
+            connect().and_then(|mut con| {
                 // Без контекста класс отдаёт PersistentStore (без групповой политики). Если контекст задать не
                 // удалось — это сбой, а не повод молча читать не то хранилище.
                 con.ctx().set_value(

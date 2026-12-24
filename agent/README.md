@@ -122,6 +122,12 @@
   и `agent/scripts/uninstall-service.ps1 [-PurgeLogs]`. Тип запуска — автоматический.
 - **Журнал:** `%ProgramData%\GuardianAI\logs\agent.log` (+ один `agent.log.old`, ротация при 1 МБ). Пишутся только
   фиксированные сообщения жизненного цикла: без путей, имён пользователей, содержимого файлов и данных о системе.
+- **COM/WMI:** безопасность COM процесса задаёт только `com::init` (один раз, после `service_control_handler::register`,
+  чтобы сбой можно было сообщить SCM: `SERVICE_STOPPED` с `ServiceSpecific(HRESULT)`, без ожидания таймаута 1053).
+  **Правило:** любой новый пользователь COM/WMI в службе (в т. ч. Windows Update Agent API) принимает `&ComSecurity`
+  и сам COM не инициализирует. Каждое подключение WMI сразу вызывает
+  `set_proxy_blanket(AuthLevel::PktPrivacy)`: по умолчанию крейт `wmi` оставляет `CALL`, а процесс требует
+  `PKT_PRIVACY` (так в `defender` и `firewall`).
 - **Тест:** `agent/tests/service_lifecycle.rs` ставит настоящую службу, проходит install → start → stop → uninstall и
   проверяет конфигурацию (в т. ч. `sc qsidtype` = `RESTRICTED`) и запасной журнал: удаляет собственный каталог
   журналов и ждёт событий в журнале Application. Идёт только при `GUARDIAN_SERVICE_IT=1` **и** на одноразовом GitHub-hosted раннере (`CI=true`, `RUNNER_ENVIRONMENT=github-hosted`);

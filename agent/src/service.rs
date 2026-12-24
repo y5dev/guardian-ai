@@ -40,12 +40,6 @@ pub(crate) fn log_dir() -> PathBuf {
 
 fn service_main(_args: Vec<OsString>) {
     let log = Log::new(&log_dir());
-    // Безопасность COM — до любого WMI-запроса любого модуля (см. com.rs). Не вышло — служба не стартует:
-    // иначе `wmi` задаст процессу параметры по умолчанию, пускающие входящие вызовы от кого угодно.
-    if let Err(hr) = crate::com::init() {
-        log.line_code("fatal: com security init failed", hr);
-        return;
-    }
     if let Err(e) = serve(&log) {
         log_fatal(&log, &e);
     }
@@ -129,6 +123,82 @@ fn power_event_name(p: &PowerEventParam) -> &'static str {
     }
 }
 
+/// Исход перепроверки брандмауэра (без данных): сделано, не удалось (завис/упал) или место занято.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecheckKind {
+    Done,
+    Failed,
+    Busy,
+}
+
+impl RecheckKind {
+    fn of<T>(got: &scan::Got<T>) -> Self {
+        match got {
+            scan::Got::Done(_) => Self::Done,
+            scan::Got::Failed => Self::Failed,
+            scan::Got::Busy => Self::Busy,
+        }
+    }
+}
+
+/// Что стало с вкладом в отчёт: заменил оценку; запомнен/отброшен как не новее; схема его отклонила.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Published {
+    Updated,
+    Kept,
+    Rejected,
+}
+
+const RECHECK_DONE_UPDATED: &str = "netwatch: firewall rechecked, report updated";
+const RECHECK_DONE_KEPT: &str = "netwatch: firewall rechecked, kept for the next report";
+const RECHECK_FAILED_UPDATED: &str = "netwatch: firewall recheck failed, firewall marked unknown";
+const RECHECK_FAILED_KEPT: &str = "netwatch: firewall recheck failed, kept for the next report";
+const RECHECK_BUSY_UPDATED: &str =
+    "netwatch: previous recheck still running, firewall marked unknown";
+const RECHECK_BUSY_KEPT: &str =
+    "netwatch: previous recheck still running, kept for the next report";
+const RECHECK_REJECTED: &str = "netwatch: firewall recheck rejected";
+
+/// Строка журнала перепроверки: только фиксированный текст, без данных (DI-015).
+fn recheck_log_line(kind: RecheckKind, published: Published) -> &'static str {
+    match (kind, published) {
+        (_, Published::Rejected) => RECHECK_REJECTED,
+        (RecheckKind::Done, Published::Updated) => RECHECK_DONE_UPDATED,
+        (RecheckKind::Done, Published::Kept) => RECHECK_DONE_KEPT,
+        (RecheckKind::Failed, Published::Updated) => RECHECK_FAILED_UPDATED,
+        (RecheckKind::Failed, Published::Kept) => RECHECK_FAILED_KEPT,
+        (RecheckKind::Busy, Published::Updated) => RECHECK_BUSY_UPDATED,
+        (RecheckKind::Busy, Published::Kept) => RECHECK_BUSY_KEPT,
+    }
+}
+
+fn status(
+    state: ServiceState,
+    accept: ServiceControlAccept,
+    wait: Duration,
+    exit_code: ServiceExitCode,
+) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code,
+        checkpoint: 0,
+        wait_hint: wait,
+        process_id: None,
+    }
+}
+
+/// Итоговый статус при сбое `com::init`: `SERVICE_STOPPED` и `ServiceSpecific(HRESULT)` (в SCM — ошибка 1066).
+fn com_failure_status(hr: i32) -> ServiceStatus {
+    status(
+        ServiceState::Stopped,
+        ServiceControlAccept::empty(),
+        Duration::default(),
+        ServiceExitCode::ServiceSpecific(hr as u32),
+    )
+}
+
 fn serve(log: &Log) -> windows_service::Result<()> {
     let (tx, rx) = mpsc::channel::<()>();
     let handler_log = Log::new(&log_dir());
@@ -146,31 +216,33 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     };
     let status_handle = service_control_handler::register(SERVICE_NAME, handler)?;
     let set = |state, accept, wait| {
-        status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: state,
-            controls_accepted: accept,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: wait,
-            process_id: None,
-        })
+        status_handle.set_service_status(status(
+            state,
+            accept,
+            wait,
+            ServiceExitCode::Win32(0),
+        ))
+    };
+
+    // Безопасность COM — до любого WMI-запроса любого модуля (см. com.rs), но после `register`, чтобы сбой можно
+    // было сообщить SCM. Не вышло — служба не стартует (иначе `wmi` задал бы процессу параметры по умолчанию,
+    // пускающие входящие вызовы от кого угодно): `SERVICE_STOPPED` с кодом, а не ожидание таймаута 1053.
+    let com = match crate::com::init() {
+        Ok(com) => com,
+        Err(hr) => {
+            log.line_code("fatal: com security init failed", hr);
+            return status_handle.set_service_status(com_failure_status(hr));
+        }
     };
 
     // Состояние отчёта — один владелец (`LiveReport`): его меняют проверка по запросу и перепроверка брандмауэра.
-    // Без COM (не должно случиться: `service_main` уже вышла бы) проверка не запускается — `rescan` ответит
-    // `scan_failed`, а не «чисто».
     let live = Arc::new(LiveReport::new());
-    let com = crate::com::init().ok();
     let scan_live = live.clone();
     let saved_log = Log::new(&log_dir());
     let last_save: Mutex<Option<Instant>> = Mutex::new(None);
     let scanner = Scanner::new(
         live.clone(),
-        Box::new(move |run| match com {
-            Some(com) => scan::full_scan(com, &scan_live, run),
-            None => scan::Outcome::Failed,
-        }),
+        Box::new(move |run| scan::full_scan(com, &scan_live, run)),
         // Журнал отчётов (DI-011): сбой записи не ломает проверку; в журнал службы — только фиксированная строка.
         Box::new(move |report| {
             // Не чаще раза в `MIN_SAVE_GAP`: частыми запросами проверки историю не вытеснить и диск не заполнить.
@@ -196,7 +268,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     // фиксированная строка.
     let watch_log = Log::new(&log_dir());
     let recheck_live = live.clone();
-    let watch = com.map(|com| {
+    let watch = {
         let w = crate::network_watch::start(
             com,
             Duration::from_secs(5),
@@ -224,25 +296,23 @@ fn serve(log: &Log) -> windows_service::Result<()> {
             },
             move |started, got| {
                 // Не удалось (завис) или место занято (прежняя перепроверка висит) — прежний результат не свежий:
-                // `check_failed`, а не «здорово»; метка — начало попытки. Различаются только строкой журнала.
-                let busy = matches!(got, scan::Got::Busy);
+                // `check_failed`, а не «здорово»; метка — начало попытки. Исход различается строкой журнала.
+                let kind = RecheckKind::of(&got);
                 let published = scan::recheck_part(got, started, &clock::now(), scan::new_id)
                     .and_then(|(at, p)| live.publish_firewall(at, p, scan::new_id));
-                watch_log.line(match (published, busy) {
-                    (Ok(Some(_)), true) => {
-                        "netwatch: previous recheck still running, firewall marked unknown"
-                    }
-                    (Ok(Some(_)), false) => "netwatch: firewall rechecked, report updated",
-                    (Ok(None), _) => "netwatch: firewall rechecked, kept for the next report",
-                    (Err(_), _) => "netwatch: firewall recheck rejected",
-                });
+                let published = match published {
+                    Ok(Some(_)) => Published::Updated,
+                    Ok(None) => Published::Kept,
+                    Err(_) => Published::Rejected,
+                };
+                watch_log.line(recheck_log_line(kind, published));
             },
         );
         if let Some(hr) = w.nlm_error {
             log.line_code("netwatch: nlm unavailable, timer only", hr);
         }
         w
-    });
+    };
     log.line("service: started");
     set(
         ServiceState::Running,
@@ -298,6 +368,39 @@ mod tests {
                 "fatal: service start failed (code 5)"
             ]
         );
+    }
+
+    #[test]
+    fn com_init_failure_reports_stopped_with_service_specific_code() {
+        let st = com_failure_status(0x8001_0119u32 as i32);
+        assert_eq!(st.current_state, ServiceState::Stopped);
+        assert_eq!(st.controls_accepted, ServiceControlAccept::empty());
+        assert_eq!(st.exit_code, ServiceExitCode::ServiceSpecific(0x8001_0119));
+        assert_eq!(st.wait_hint, Duration::default());
+    }
+
+    #[test]
+    fn recheck_log_lines_differ_per_outcome() {
+        use std::collections::HashSet;
+        let kinds = [RecheckKind::Done, RecheckKind::Failed, RecheckKind::Busy];
+        let pubs = [Published::Updated, Published::Kept];
+        let lines: HashSet<_> = kinds
+            .iter()
+            .flat_map(|k| pubs.iter().map(|p| recheck_log_line(*k, *p)))
+            .collect();
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(
+            recheck_log_line(RecheckKind::Done, Published::Updated),
+            "netwatch: firewall rechecked, report updated"
+        );
+        // Failed не выдаёт себя за успех.
+        assert!(!recheck_log_line(RecheckKind::Failed, Published::Updated).contains("rechecked"));
+        for k in kinds {
+            assert_eq!(recheck_log_line(k, Published::Rejected), RECHECK_REJECTED);
+        }
+        assert_eq!(RecheckKind::of(&scan::Got::<u8>::Busy), RecheckKind::Busy);
+        assert_eq!(RecheckKind::of(&scan::Got::<u8>::Failed), RecheckKind::Failed);
+        assert_eq!(RecheckKind::of(&scan::Got::Done(1u8)), RecheckKind::Done);
     }
 
     #[test]
