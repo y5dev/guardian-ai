@@ -172,13 +172,14 @@ fn build(raw: Vec<RawProgram>, hklm64_ok: bool, hklm32_ok: bool) -> std::io::Res
 /// Новое ПО относительно базы (T-0037): события `program_installed` о программах, появившихся за последние
 /// [`crate::baseline::RECENT_SECS`]. Ключ — издатель и имя: обновление версии новой программой не считается.
 /// Скрытые (служебные) записи и удаление событий не дают. Пути программ не собираются (DI-006).
+/// Второе значение — новых больше [`crate::autostart::MAX_ADDED_EVENTS`] и лишние не выпущены: вклад «неполный».
 pub fn changes(
     baseline: &Baseline,
     inv: &Inventory,
     now: u64,
     ident: &Identity,
     mut new_id: impl FnMut() -> String,
-) -> Result<Vec<SecurityEvent>, Error> {
+) -> Result<(Vec<SecurityEvent>, bool), Error> {
     let mut shown: Vec<(String, &InstalledProgram)> = inv
         .programs
         .iter()
@@ -198,11 +199,11 @@ pub fn changes(
         now,
         &mut new_id,
     );
-    shown
+    let over = added.iter().flatten().count() > crate::autostart::MAX_ADDED_EVENTS;
+    let events = shown
         .iter()
         .zip(added)
         .filter_map(|((_, p), a)| a.map(|a| (p, a)))
-        // ponytail: тот же предел, что у автозагрузки; лишние не выпускаются.
         .take(crate::autostart::MAX_ADDED_EVENTS)
         .map(|(p, a)| {
             let event = |name: &str, publisher: Option<&str>| {
@@ -223,7 +224,8 @@ pub fn changes(
             // Метки вместо имён могут удлинить строку сверх схемы — программа не теряется и проверку не роняет.
             event(p.name(), p.publisher()).or_else(|_| event("<invalid>", None))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((events, over))
 }
 
 /// Результат сбора → вклад в отчёт. `Err` — `check_failed`, компонент не «проверен»; неполный перечень

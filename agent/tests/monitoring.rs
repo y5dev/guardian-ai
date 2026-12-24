@@ -57,7 +57,9 @@ fn autostart_at(b: &Baseline, s: &Snapshot, at: u64) -> Vec<SecurityEvent> {
 }
 
 fn programs_at(b: &Baseline, i: &Inventory, at: u64) -> Vec<SecurityEvent> {
-    programs::changes(b, i, at, &Identity::default(), ids()).unwrap()
+    programs::changes(b, i, at, &Identity::default(), ids())
+        .unwrap()
+        .0
 }
 
 fn names(ev: &[SecurityEvent]) -> Vec<&str> {
@@ -286,6 +288,31 @@ fn name_that_breaks_the_schema_after_redaction_is_still_reported() {
     let b = Baseline::in_memory();
     programs_at(&b, &inv(&["p"], vec![]), DAY0);
     let long = "bob ".repeat(64);
-    let ev = programs::changes(&b, &inv(&["p", &long], vec![]), DAY0 + 1, &ident, ids()).unwrap();
+    let (ev, _) =
+        programs::changes(&b, &inv(&["p", &long], vec![]), DAY0 + 1, &ident, ids()).unwrap();
     assert_eq!(names(&ev), ["<invalid>"]);
+}
+
+/// Новых программ больше предела: событий не больше предела, и это видно как «неполно», а не молчаливая обрезка.
+#[test]
+fn too_many_new_programs_are_reported_as_incomplete() {
+    let b = Baseline::in_memory();
+    programs_at(&b, &inv(&[], vec![]), DAY0);
+    let max = autostart::MAX_ADDED_EVENTS;
+    let many: Vec<String> = (0..=max).map(|i| format!("p{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let run = |n: usize| {
+        programs::changes(
+            &b,
+            &inv(&many[..n], vec![]),
+            DAY0 + 1,
+            &Identity::default(),
+            ids(),
+        )
+        .unwrap()
+    };
+    let (ev, over) = run(max);
+    assert_eq!((ev.len(), over), (max, false));
+    let (ev, over) = run(max + 1);
+    assert_eq!((ev.len(), over), (max, true));
 }

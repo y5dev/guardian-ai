@@ -660,6 +660,7 @@ mod win {
     use crate::com::ComSecurity;
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
+    use guardian_shared_types::IncompleteReason;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
     /// изменился с прошлой проверки (журнал не растёт от повторов).
@@ -776,8 +777,12 @@ mod win {
                 ident.clone(),
             )?;
             if let (Some(inv), Some(part)) = (lock(&seen).take(), inventory.first_mut()) {
-                part.events
-                    .extend(programs::changes(baseline, &inv, secs, &ident, new_id)?);
+                let (events, over) = programs::changes(baseline, &inv, secs, &ident, new_id)?;
+                part.events.extend(events);
+                if over {
+                    part.incomplete
+                        .push((Component::Program, IncompleteReason::LimitReached));
+                }
             }
             parts.other.extend(inventory);
             Ok(parts)
