@@ -248,6 +248,24 @@ fn ipc_checks() {
     set_image_path("service");
 }
 
+/// T-0017 (замер, docs/PERF_BASELINE.md): только если CI задал `GUARDIAN_PERF_DIR`. `hold == false` — кладёт маркер
+/// «отчёт готов» (с него сэмплер считает фазу «простой»); `hold == true` — держит службу в простое
+/// `GUARDIAN_PERF_IDLE_SECS` секунд, не пересоздавая её. Без переменных не делает ничего.
+fn perf_phase(hold: bool) {
+    let Some(dir) = std::env::var_os("GUARDIAN_PERF_DIR") else {
+        return;
+    };
+    if !hold {
+        std::fs::write(Path::new(&dir).join("perf.report-ready"), b"").expect("маркер замера");
+        return;
+    }
+    let secs: u64 = std::env::var("GUARDIAN_PERF_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    sleep(Duration::from_secs(secs));
+}
+
 /// `EditionID` из реестра (`reg query`); не прочитан — пустая строка, и проверка идёт как для клиентской Windows
 /// (строже: молча пропускать утверждение нельзя).
 fn edition_id() -> String {
@@ -325,6 +343,7 @@ fn scan_checks() {
         sleep(Duration::from_millis(500));
     };
     let report = done.report.expect("отчёт");
+    perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(
@@ -414,6 +433,7 @@ fn scan_checks() {
     );
     // Сразу вторая проверка — слишком часто, и это отдельный код.
     assert_eq!(answer(rescan()).state, ReportState::TooOften);
+    perf_phase(true);
     assert!(Command::new("sc.exe")
         .args(["stop", NAME])
         .status()
