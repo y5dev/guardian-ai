@@ -39,7 +39,7 @@ if ($PurgeLogs) {
     foreach ($dir in $l, $r, $d) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-        if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old') -Force -ErrorAction SilentlyContinue }
+        if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old'), (Join-Path $l 'actions.log'), (Join-Path $l 'actions.log.old') -Force -ErrorAction SilentlyContinue }
         if ($dir -eq $r) { Get-ChildItem -LiteralPath $r -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^report-[0-9a-f-]{36}\.json(\.tmp)?$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         # Непустой каталог (посторонний файл) остаётся: Directory.Delete без рекурсии, ошибку глотаем — это не сбой удаления.
         try { [IO.Directory]::Delete($dir, $false) } catch { Write-Warning "$dir не удалён: $($_.Exception.Message)" }

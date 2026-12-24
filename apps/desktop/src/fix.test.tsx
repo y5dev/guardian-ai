@@ -43,28 +43,46 @@ describe("исправление из закрытого перечня — то
     expect(dash(report("FW-001"))).not.toContain("Готово");
   });
 
-  it("экран подтверждения говорит, что изменится и как вернуть, и даёт отказаться", () => {
+  it("при стороннем брандмауэре (подтверждённом или частично) кнопки нет", () => {
+    for (const name of ["third_party_firewall_active", "third_party_firewall_unverified"]) {
+      const r = report("FW-001");
+      r.events.push({ ...r.events[0], event_id: "11111111-1111-4111-8111-000000000002", severity: "info", subject: { name } });
+      expect(buildView(r).problems[0].fix, name).toBeUndefined();
+      expect(dash(r)).not.toContain("Исправить:");
+    }
+  });
+
+  it("экран подтверждения говорит, что изменится, про окно Windows и отказ, как вернуть, и даёт отказаться", () => {
     const h = renderToStaticMarkup(<Fix fix="enable_firewall" initial="confirm" />);
     expect(h).toContain("Что изменится:");
+    expect(h).toContain("Окно Windows:");
+    expect(h).toContain("администратор");
+    expect(h).toContain("ничего не изменится");
     expect(h).toContain("Как вернуть:");
-    expect(h).toContain("Подтверждаю: включить");
+    expect(h).toContain("Windows спросит разрешение");
     expect(h).toContain("Не менять");
     expect(h).not.toContain("Готово");
   });
 
   it("итог: неизвестный результат — не «готово», отказы честно говорят, что ничего не изменено", () => {
     expect(renderToStaticMarkup(<Fix fix="enable_firewall" initial="done" />)).toContain("Готово");
-    expect(FIX_RESULT.unavailable).toContain("неизвестно");
-    expect(FIX_RESULT.unavailable).not.toContain("Готово");
-    for (const k of ["no_permission", "failed", "not_applicable", "not_supported"] as const)
+    expect(FIX_RESULT.unknown).toContain("Неизвестно");
+    expect(FIX_RESULT.unknown).not.toContain("Готово");
+    expect(FIX_RESULT.failed).not.toContain("Ничего не изменено");
+    for (const k of ["no_permission", "not_applicable", "too_often", "not_started"] as const)
       expect(FIX_RESULT[k]).toContain("Ничего не изменено");
+    expect(FIX_RESULT.cancelled).toContain("ничего не изменено");
+    // «Не подействовало» и «откатили после сбоя» — разные тексты, оба говорят, что вернули как было.
+    expect(FIX_RESULT.not_effective).not.toBe(FIX_RESULT.rolled_back);
+    for (const k of ["not_effective", "rolled_back"] as const) expect(FIX_RESULT[k]).toContain("прежнее значение возвращено");
   });
 
   it("ответ ядра: только известный код без лишних полей, иначе «неизвестно»", () => {
     expect(parseFix({ state: "done" })).toBe("done");
-    expect(parseFix({ state: "foreign" })).toBe("foreign");
-    for (const c of [null, undefined, "done", { state: "DONE" }, { state: "done", extra: 1 }, { state: "__proto__" }, {}])
-      expect(parseFix(c)).toBe("unavailable");
+    expect(parseFix({ state: "cancelled" })).toBe("cancelled");
+    expect(parseFix({ state: "not_effective" })).toBe("not_effective");
+    for (const c of [null, undefined, "done", { state: "DONE" }, { state: "done", extra: 1 }, { state: "__proto__" }, {}, { state: "unverified" }])
+      expect(parseFix(c)).toBe("unknown");
   });
 });
 
@@ -89,6 +107,11 @@ describe("журнал действий", () => {
     const h = renderToStaticMarkup(<ActionLog load={{ kind: "log", log: [rec] as never }} />);
     expect(h).toContain("включить брандмауэр (публичный профиль): выполнено, результат проверен");
     expect(renderToStaticMarkup(<ActionLog load={{ kind: "log", log: [] }} />)).toContain("Изменений не было");
+    const two = renderToStaticMarkup(
+      <ActionLog load={{ kind: "log", log: [{ ...rec, outcome: "not_effective" }, { ...rec, outcome: "rolled_back" }] as never }} />,
+    );
+    expect(two).toContain("не подействовало, возвращено как было");
+    expect(two).toContain("сбой при изменении, возвращено как было");
     expect(renderToStaticMarkup(<ActionLog load={{ kind: "unavailable" }} />)).toContain("не удалось");
   });
 });

@@ -107,7 +107,7 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     # именами на верхнем уровне: не каталог, не reparse point, ровно одна жёсткая ссылка. Без рекурсии (/T заходит в
     # junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой пользователь.
     foreach ($d in $dataDir, $logDir, $reportDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl((New-DataSecurity)) }
-    $ours = @{ $logDir = '^agent\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$' }
+    $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^report-[0-9a-f-]{36}\.json(\.tmp)?$' }
     foreach ($d in $logDir, $reportDir) {
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
             # Сбой fsutil — «небезопасно» (-1), а не «одна ссылка».

@@ -1,6 +1,7 @@
 //! Локальное ядро Guardian AI (Windows-служба): сборщики состояния защиты, состояние отчёта (`report_state`),
-//! полная проверка по запросу с отменой и ограничением частоты (`scan`), исполнитель безопасных исправлений из
-//! закрытого перечня (`actions`), жизненный цикл службы и IPC для десктопа.
+//! полная проверка по запросу с отменой и ограничением частоты (`scan`), помощник безопасных исправлений из
+//! закрытого перечня (`actions`, отдельный exe `guardian-fix` с окном UAC; служба только читает его журнал `journal`),
+//! жизненный цикл службы и IPC для десктопа.
 
 pub mod actions;
 pub mod anonymize;
@@ -12,6 +13,7 @@ pub mod defender;
 pub mod firewall;
 #[cfg(windows)]
 pub mod identity;
+pub mod journal;
 pub mod log;
 pub mod network;
 pub mod network_watch;

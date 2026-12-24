@@ -98,19 +98,19 @@ export interface ModelAdvice {
   action_id?: ActionId;
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. apply_action просит исполнитель службы выполнить действие action_id из закрытого перечня ActionId; цель действия служба берёт из своего последнего отчёта, а не из запроса. action_log — последние записи журнала действий. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "apply_action" | "action_log";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
 
-/** Объект действия — то, что служба сама наблюдала (профиль брандмауэра из своего отчёта), а не строка от клиента. */
+/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего. */
 export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public";
 
-/** Итог apply_action. done — изменено, результат проверен. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — в последнем отчёте службы нет находки для этого действия (или отчёта нет). not_supported — действия нет у исполнителя этой сборки. managed_by_policy — настройкой управляет групповая политика, служба её не меняет. no_permission — у службы нет прав, ничего не изменено. failed — не удалось, изменений нет. rolled_back — изменение не подтвердилось, прежнее значение возвращено. unverified — изменение сделано, проверить результат не удалось (откат не делается: действие только усиливает защиту). */
-export type ActionOutcome = "done" | "already_done" | "not_applicable" | "not_supported" | "managed_by_policy" | "no_permission" | "failed" | "rolled_back" | "unverified";
+/** Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен. */
+export type ActionOutcome = "done" | "already_done" | "not_applicable" | "managed_by_policy" | "not_effective" | "rolled_back" | "no_permission" | "too_often" | "failed";
 
-/** Запись журнала действий службы (DI-012): какое действие из перечня, над каким наблюдённым объектом, когда и чем кончилось. Без путей, имён и текста модели. */
+/** Запись журнала действий (DI-012): какое действие из перечня, над каким объектом, когда и чем кончилось. Пишет помощник исправлений в каталог журналов службы (у пользователя нет записи), служба только читает. Без путей, имён и текста модели. */
 export interface ActionRecord {
   action_id: ActionId;
   target: ActionTarget;
@@ -136,10 +136,9 @@ export interface IpcRequest {
   token: string;
   snapshot_id: string;
   command: IpcCommand;
-  action_id?: ActionId;
 }
 
-/** Ответ службы: результат команды (service_state, report_state, action_outcome или action_log) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -148,6 +147,5 @@ export interface IpcResponse {
   report?: ScanReport;
   scan_progress?: number;
   error?: IpcError;
-  action_outcome?: ActionOutcome;
   action_log?: ActionRecord[];
 }

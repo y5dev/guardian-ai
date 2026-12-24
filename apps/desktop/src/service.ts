@@ -230,23 +230,23 @@ export const rescan = () => ask("rescan");
 /** Отмена идущей проверки. */
 export const cancelScan = () => ask("cancel_scan");
 
-/** Итог исправления от службы (код `ActionOutcome`) или `unavailable`/`foreign` от ядра. */
+/** Итог исправления: код `ActionOutcome` помощника или `cancelled`/`not_started`/`unknown` от ядра. */
 export type FixReply = keyof typeof FIX_RESULT;
 
-/** Ответ ядра на `enable_firewall`; незнакомое или не по форме — `unavailable` (результат неизвестен, не «готово»). */
+/** Ответ ядра на `enable_firewall`; незнакомое или не по форме — `unknown` (результат неизвестен, не «готово»). */
 export function parseFix(raw: unknown): FixReply {
   const state = (raw as { state?: unknown } | null)?.state;
   return typeof state === "string" && Object.hasOwn(FIX_RESULT, state) && Object.keys(raw as object).length === 1
     ? (state as FixReply)
-    : "unavailable";
+    : "unknown";
 }
 
-/** Исправление «включить брандмауэр»: только после подтверждения пользователя в UI. Параметров нет. */
+/** Исправление «включить брандмауэр»: только после подтверждения в UI; дальше — окно UAC Windows. Параметров нет. */
 export async function enableFirewall(): Promise<FixReply> {
   try {
     return parseFix(await invoke<unknown>("enable_firewall"));
   } catch {
-    return "unavailable";
+    return "unknown";
   }
 }
 

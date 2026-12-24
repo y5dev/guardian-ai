@@ -234,7 +234,6 @@ fn ask(s: &Scanner, command: IpcCommand) -> guardian_shared_types::IpcResponse {
         hello.token().into(),
         hello.snapshot_id().into(),
         command,
-        None,
     )
     .unwrap();
     let resp = session.answer(&serde_json::to_vec(&req).unwrap(), &snap, s);

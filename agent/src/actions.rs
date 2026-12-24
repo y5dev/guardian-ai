@@ -1,194 +1,103 @@
-//! Исполнитель безопасных исправлений (T-0033, F005) — единственное место службы, которое меняет систему.
+//! Помощник безопасных исправлений `guardian-fix.exe` (T-0033, F005) — единственный код Guardian, который меняет
+//! систему. Служба только читает (у неё нет прав администратора).
 //!
-//! Закрытый перечень вшит в сборку: вход — только [`ActionId`] (перечисление схемы), выполнимые действия — ветки
-//! `match` в [`Executor::apply`]; новый `ActionId` не скомпилируется, пока здесь не решат, выполнять ли его. v1
-//! выполняет одно действие — `enable_firewall`, и оно только усиливает защиту: включает выключенный профиль
-//! брандмауэра Windows. Ослабляющих действий, удаления файлов, остановки процессов и правки чужих программ нет.
+//! Запуск: десктоп — `ShellExecuteExW` с `runas`, манифест помощника — `requireAdministrator` (build.rs), без
+//! автоповышения и COM-элевации; окно UAC Windows — подтверждение пользователя вне WebView (УГ-03). Отказ в окне —
+//! помощник не запускается. Аргумент один — код [`ActionId`]; выполняется только `enable_firewall`, остальное —
+//! «неизвестное действие». Объект помощник определяет сам свежим чтением системы: профили брандмауэра, для которых
+//! правила движка по этому чтению рекомендуют `enable_firewall`. Ни путей, ни имён, ни строк от вызывающего; ни
+//! конфигов, ни переменных окружения, ни текущего каталога; DLL — только из System32. Без сети и без запуска
+//! процессов: одно действие и выход. Итог — код выхода ([`guardian_ipc::fix`]).
 //!
-//! Вызывающий по IPC — возможно вредонос под тем же пользователем (УГ-01, УГ-03). Поэтому параметров нет: объект
-//! действия исполнитель берёт из **своего** последнего отчёта (находки, для правил которых движок рекомендует это
-//! действие, и наша метка профиля в их событиях), а не из запроса, UI или ответа модели. Подделанное согласие
-//! ведёт самое большее к включению профиля, который служба сама видела выключенным. Отката «по кнопке» нет: он
-//! ослабил бы защиту, а такое подтверждается вне WebView (УГ-03) — механизма для этого пока нет.
+//! Шаги профиля, каждый в своём потоке с пределом [`STEP_LIMIT`]: состояние до (локальная настройка) → включение →
+//! проверка тем же чтением, что у проверки (`firewall::collect`) → откат к прежнему значению, если изменение не
+//! подействовало (`not_effective`) или шаг сбился либо не уложился во время (`rolled_back`). Зависший системный
+//! вызов остаётся в своём потоке и умирает с процессом.
 //!
-//! Шаги каждого действия: состояние до (свежее, а не из отчёта) → выполнение (права проверяет сама система: отказ
-//! в доступе — `no_permission`, ничего не изменено) → проверка результата тем же чтением, что у проверки → откат к
-//! запомненному прежнему значению, если изменение не подтвердилось. Без сети, без процессов и командных строк:
-//! только COM-интерфейс брандмауэра `INetFwPolicy2` и WMI-чтение `firewall::collect`.
-//!
-//! Журнал действий (DI-012) — в памяти службы, с её запуска, не больше [`MAX_JOURNAL`] записей: действие из
-//! перечня, наш объект (профиль), время, итог. Путей, имён и текста модели в нём нет (только перечисления схемы).
-//! ponytail: журнал не переживает перезапуск службы; постоянное хранилище — отдельным каталогом с ACL службы в
-//! установщике (install-service.ps1, Package.wxs), когда появится откат из записи.
+//! Журнал (DI-012) — `journal`: запись на каждый затронутый профиль; без журнала действие не выполняется; не чаще
+//! одного действия в минуту (`journal::MIN_GAP`).
 
 // data-inventory: DI-012 (docs/DATA_INVENTORY.md)
 
-use crate::firewall::Profile;
-use guardian_ipc::ActionBackend;
+use crate::firewall::{FirewallStatus, Profile, Unavailable};
+use crate::journal;
+use guardian_ipc::fix::{self, UNKNOWN_ACTION};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{
-    ActionId, ActionOutcome, ActionRecord, ActionTarget, Component, ScanReport,
-};
-use std::sync::{Arc, Mutex, PoisonError};
+use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, ActionTarget};
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
-/// Сколько записей журнала держит служба (старые вытесняются).
-pub const MAX_JOURNAL: usize = 100;
+/// Предел каждого шага (чтение, изменение, проверка, откат).
+pub const STEP_LIMIT: Duration = Duration::from_secs(10);
 
-/// Сбой системного вызова — без текста ошибки ОС (он недоверенный и может содержать лишнее).
+/// Сбой системного вызова — без текста ошибки ОС.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysError {
     AccessDenied,
     Failed,
 }
 
-/// Системные вызовы брандмауэра, нужные исполнителю. В службе — [`WinFirewall`], в тестах — подмена.
-pub trait Firewall: Sync {
-    /// Действующее состояние профиля (с групповой политикой) — то же чтение, что у проверки. `Ok(None)` — неизвестно.
-    fn effective(&self, p: Profile) -> Result<Option<bool>, SysError>;
-    /// Локальная настройка профиля — то, что меняет исполнитель.
+/// Системные вызовы помощника. В exe — [`WinFirewall`], в тестах — подмена (реальных изменений в тестах нет).
+pub trait Firewall: Send + Sync {
+    /// Действующее состояние профилей (с групповой политикой) — то же чтение, что у проверки.
+    fn status(&self) -> FirewallStatus;
+    /// В Центре безопасности зарегистрирован включённый сторонний брандмауэр. `None` — прочитать не удалось.
+    fn third_party_on(&self) -> Option<bool>;
+    /// Локальная настройка профиля — то, что меняет помощник.
     fn local(&self, p: Profile) -> Result<bool, SysError>;
     fn set_local(&self, p: Profile, on: bool) -> Result<(), SysError>;
 }
 
-type Latest = dyn Fn() -> Option<Arc<ScanReport>> + Send + Sync;
-type Note = dyn Fn(&'static str) + Send + Sync;
-
-pub struct Executor<F> {
-    fw: F,
-    engine: Engine,
-    latest: Box<Latest>,
-    now: fn() -> String,
-    note: Box<Note>,
-    journal: Mutex<Vec<ActionRecord>>,
+/// Шаг в отдельном потоке с пределом времени. `None` — не уложился, упал или поток не запустился.
+fn step<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("guardian-fix-step".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(limit).ok()
 }
 
-impl<F: Firewall> Executor<F> {
-    /// `latest` — последний отчёт службы (`LiveReport::latest`); `note` — фиксированная строка в журнал службы на
-    /// каждый итог (без данных).
-    pub fn new(fw: F, latest: Box<Latest>, now: fn() -> String, note: Box<Note>) -> Self {
-        Self {
-            fw,
-            engine: Engine::builtin(),
-            latest,
-            now,
-            note,
-            journal: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn enable_firewall(&self) -> ActionOutcome {
-        let Some(report) = (self.latest)() else {
-            return ActionOutcome::NotApplicable;
-        };
-        let mut worst: Option<ActionOutcome> = None;
-        for p in firewall_targets(&report, &self.engine) {
-            let o = self.enable_profile(p);
-            // В журнал — то, что могло изменить систему; отказы без изменений видны в ответе и в журнале службы.
-            if matches!(
-                o,
-                ActionOutcome::Done | ActionOutcome::RolledBack | ActionOutcome::Unverified
-            ) {
-                self.record(ActionId::EnableFirewall, target(p), o);
-            }
-            worst = Some(worst.map_or(o, |w| if rank(o) > rank(w) { o } else { w }));
-        }
-        worst.unwrap_or(ActionOutcome::NotApplicable)
-    }
-
-    fn enable_profile(&self, p: Profile) -> ActionOutcome {
-        use ActionOutcome::*;
-        let fail = |e| match e {
-            SysError::AccessDenied => NoPermission,
-            SysError::Failed => Failed,
-        };
-        // Состояние до — свежее: отчёт мог устареть.
-        match self.fw.effective(p) {
-            Ok(Some(true)) => return AlreadyDone,
-            Ok(Some(false)) => {}
-            Ok(None) => return Failed,
-            Err(e) => return fail(e),
-        }
-        let before = match self.fw.local(p) {
-            Ok(b) => b,
-            Err(e) => return fail(e),
-        };
-        // Локально включён, а действует «выключен» — значение задаёт групповая политика: с ней не спорим.
-        if before {
-            return ManagedByPolicy;
-        }
-        if let Err(e) = self.fw.set_local(p, true) {
-            return fail(e);
-        }
-        match self.fw.effective(p) {
-            Ok(Some(true)) => Done,
-            // Изменение не подействовало (политика, сторонняя программа): возвращаем прежнее значение.
-            Ok(Some(false)) => match self.fw.set_local(p, before) {
-                Ok(()) => RolledBack,
-                Err(_) => Failed,
-            },
-            // Проверить не удалось — не откатываем: действие только усиливает защиту, откат ослабил бы её вслепую.
-            Ok(None) | Err(_) => Unverified,
-        }
-    }
-
-    fn record(&self, action: ActionId, target: ActionTarget, outcome: ActionOutcome) {
-        let Ok(rec) = ActionRecord::new(action, target, (self.now)(), outcome) else {
-            (self.note)("action: journal record rejected");
-            return;
-        };
-        let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-        j.push(rec);
-        let extra = j.len().saturating_sub(MAX_JOURNAL);
-        j.drain(..extra);
-    }
-}
-
-impl<F: Firewall> ActionBackend for Executor<F> {
-    fn apply(&self, action: ActionId) -> ActionOutcome {
-        let o = match action {
-            ActionId::EnableFirewall => self.enable_firewall(),
-            // Рекомендовать можно, выполнять в этой сборке — нет.
-            ActionId::EnableDefenderRealtime | ActionId::UpdateDefenderSignatures => {
-                ActionOutcome::NotSupported
-            }
-        };
-        (self.note)(note(o));
-        o
-    }
-
-    fn log(&self) -> Vec<ActionRecord> {
-        self.journal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
-
-/// Профили, которые служба сама видела выключенными: события находок, для правил которых движок рекомендует
-/// `enable_firewall`. Объект — наша метка профиля в событии брандмауэра, а не строка от клиента.
-pub fn firewall_targets(r: &ScanReport, engine: &Engine) -> Vec<Profile> {
+/// Профили, для которых правила по этому чтению рекомендуют `enable_firewall` (сейчас — FW-001, публичный профиль
+/// выключен на действующем подключении). Тот же путь, что у отчёта: сборщик → события → движок.
+pub fn targets(status: &FirewallStatus, engine: &Engine, now: &str) -> Vec<Profile> {
+    let mut n = 0u32;
+    let Ok(events) = status.to_events(now, || {
+        n += 1;
+        format!("00000000-0000-4000-8000-{n:012}")
+    }) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for f in r.findings() {
-        if engine.action(f.rule_id()) != Some(ActionId::EnableFirewall) {
+    for f in engine.evaluate_events(&events) {
+        if f.action_id != Some(ActionId::EnableFirewall) {
             continue;
         }
-        let event = f
-            .event_id()
-            .and_then(|id| r.events().iter().find(|e| e.event_id() == id))
-            .filter(|e| e.component() == Component::Firewall);
-        if let Some(p) = event
+        let p = events
+            .iter()
+            .find(|e| e.event_id() == f.event_id)
             .and_then(|e| e.subject())
-            .and_then(|s| Profile::parse(s.name()))
-        {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+            .and_then(|s| Profile::parse(s.name()));
+        if let Some(p) = p.filter(|p| !out.contains(p)) {
+            out.push(p);
         }
     }
     out
 }
 
-fn target(p: Profile) -> ActionTarget {
+fn enabled(status: &FirewallStatus, p: Profile) -> Option<bool> {
+    match status {
+        FirewallStatus::Checked(s) => s.iter().find(|s| s.profile == p)?.enabled,
+        FirewallStatus::Unavailable(_) => None,
+    }
+}
+
+pub fn target(p: Profile) -> ActionTarget {
     match p {
         Profile::Domain => ActionTarget::FirewallDomain,
         Profile::Private => ActionTarget::FirewallPrivate,
@@ -199,55 +108,187 @@ fn target(p: Profile) -> ActionTarget {
 /// Итог нескольких профилей — самый тревожный.
 fn rank(o: ActionOutcome) -> u8 {
     match o {
-        ActionOutcome::NotApplicable | ActionOutcome::NotSupported => 0,
-        ActionOutcome::AlreadyDone => 1,
-        ActionOutcome::Done => 2,
-        ActionOutcome::Unverified => 3,
+        ActionOutcome::NotApplicable | ActionOutcome::AlreadyDone => 0,
+        ActionOutcome::Done => 1,
+        ActionOutcome::ManagedByPolicy => 2,
+        ActionOutcome::NotEffective => 3,
         ActionOutcome::RolledBack => 4,
-        ActionOutcome::ManagedByPolicy => 5,
-        ActionOutcome::NoPermission => 6,
-        ActionOutcome::Failed => 7,
+        ActionOutcome::TooOften | ActionOutcome::NoPermission => 5,
+        ActionOutcome::Failed => 6,
     }
 }
 
-fn note(o: ActionOutcome) -> &'static str {
-    match o {
-        ActionOutcome::Done => "action: done",
-        ActionOutcome::AlreadyDone => "action: already done",
-        ActionOutcome::NotApplicable => "action: not applicable",
-        ActionOutcome::NotSupported => "action: not supported",
-        ActionOutcome::ManagedByPolicy => "action: managed by policy",
-        ActionOutcome::NoPermission => "action: no permission",
-        ActionOutcome::Failed => "action: failed",
-        ActionOutcome::RolledBack => "action: rolled back",
-        ActionOutcome::Unverified => "action: unverified",
+pub struct Fixer {
+    fw: Arc<dyn Firewall>,
+    limit: Duration,
+    engine: Engine,
+}
+
+impl Fixer {
+    pub fn new(fw: Arc<dyn Firewall>, limit: Duration) -> Self {
+        Self {
+            fw,
+            limit,
+            engine: Engine::builtin(),
+        }
     }
+
+    fn status(&self) -> Option<FirewallStatus> {
+        let fw = self.fw.clone();
+        step(self.limit, move || fw.status())
+    }
+
+    fn local(&self, p: Profile) -> Option<Result<bool, SysError>> {
+        let fw = self.fw.clone();
+        step(self.limit, move || fw.local(p))
+    }
+
+    fn set(&self, p: Profile, on: bool) -> Option<Result<(), SysError>> {
+        let fw = self.fw.clone();
+        step(self.limit, move || fw.set_local(p, on))
+    }
+
+    /// Включить выключенные профили. `record` — запись журнала на каждый профиль, который пытались включить.
+    pub fn enable_firewall(
+        &self,
+        now: &str,
+        record: &mut dyn FnMut(Profile, ActionOutcome),
+    ) -> ActionOutcome {
+        // Работает сторонний брандмауэр — Windows-брандмауэр не включаем: не спорим с выбором пользователя.
+        let fw = self.fw.clone();
+        if step(self.limit, move || fw.third_party_on()) == Some(Some(true)) {
+            return ActionOutcome::NotApplicable;
+        }
+        let status = match self.status() {
+            Some(FirewallStatus::Unavailable(Unavailable::AccessDenied)) => {
+                return ActionOutcome::NoPermission
+            }
+            Some(FirewallStatus::Unavailable(Unavailable::Failed)) | None => {
+                return ActionOutcome::Failed
+            }
+            Some(s) => s,
+        };
+        let todo = targets(&status, &self.engine, now);
+        if todo.is_empty() {
+            let any_off = matches!(&status, FirewallStatus::Checked(s) if s.iter().any(|s| s.enabled == Some(false)));
+            return if any_off {
+                ActionOutcome::NotApplicable
+            } else {
+                ActionOutcome::AlreadyDone
+            };
+        }
+        let mut worst = ActionOutcome::NotApplicable;
+        for p in todo {
+            let o = self.enable_profile(p);
+            record(p, o);
+            if rank(o) > rank(worst) {
+                worst = o;
+            }
+        }
+        worst
+    }
+
+    fn enable_profile(&self, p: Profile) -> ActionOutcome {
+        use ActionOutcome::*;
+        let before = match self.local(p) {
+            Some(Ok(b)) => b,
+            Some(Err(SysError::AccessDenied)) => return NoPermission,
+            _ => return Failed,
+        };
+        // Локально включён, а действует «выключен» — значение задаёт групповая политика: с ней не спорим.
+        if before {
+            return ManagedByPolicy;
+        }
+        match self.set(p, true) {
+            Some(Ok(())) => {}
+            Some(Err(SysError::AccessDenied)) => return NoPermission,
+            // Сбой или не уложились: что успело измениться — неизвестно, возвращаем прежнее значение.
+            _ => return self.roll_back(p, before, RolledBack),
+        }
+        match self.status().and_then(|s| enabled(&s, p)) {
+            Some(true) => Done,
+            Some(false) => self.roll_back(p, before, NotEffective),
+            None => self.roll_back(p, before, RolledBack),
+        }
+    }
+
+    fn roll_back(&self, p: Profile, before: bool, ok: ActionOutcome) -> ActionOutcome {
+        match self.set(p, before) {
+            Some(Ok(())) => ok,
+            _ => ActionOutcome::Failed,
+        }
+    }
+}
+
+/// Помощник целиком, без привязки к ОС: аргументы → журнал и предел частоты → действие → код выхода. `log_dir` —
+/// каталог журналов службы (`None` — не найден); `fw` — системные вызовы (`None` — COM не поднялся).
+pub fn run(
+    args: &[OsString],
+    log_dir: Option<&Path>,
+    now: SystemTime,
+    fw: impl FnOnce() -> Option<Arc<dyn Firewall>>,
+    limit: Duration,
+) -> u32 {
+    let id = match args {
+        [a] => a.to_str().and_then(fix::parse_arg),
+        _ => None,
+    };
+    // Действия вне перечня помощника — «неизвестные»: ничего не читаем и не меняем.
+    if id != Some(ActionId::EnableFirewall) {
+        return UNKNOWN_ACTION;
+    }
+    let code = fix::exit_code;
+    // Каталога журнала нет (служба не установлена) — до системы дело не доходит.
+    let Some(dir) = log_dir.filter(|d| d.is_dir()) else {
+        return code(ActionOutcome::Failed);
+    };
+    if journal::recent(dir, now) {
+        return code(ActionOutcome::TooOften);
+    }
+    let Some(fw) = fw() else {
+        return code(ActionOutcome::Failed);
+    };
+    let Some(mut j) = journal::open(dir) else {
+        return code(ActionOutcome::Failed);
+    };
+    let at = crate::clock::utc(
+        now.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    let o = Fixer::new(fw, limit).enable_firewall(&at, &mut |p, o| {
+        if let Ok(r) = ActionRecord::new(ActionId::EnableFirewall, target(p), at.clone(), o) {
+            j.write(&r);
+        }
+    });
+    code(o)
 }
 
 #[cfg(windows)]
-pub use win::WinFirewall;
+pub use win::{main, WinFirewall};
 
 #[cfg(windows)]
 mod win {
     use super::*;
     use crate::com::ComSecurity;
-    use crate::firewall::{self, FirewallStatus, Unavailable};
+    use crate::firewall;
+    use serde::Deserialize;
+    use std::path::PathBuf;
     use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
     use windows::Win32::NetworkManagement::WindowsFirewall::{
         INetFwPolicy2, NetFwPolicy2, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE,
         NET_FW_PROFILE2_PUBLIC, NET_FW_PROFILE_TYPE2,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use wmi::{AuthLevel, WMIConnection};
 
     /// E_ACCESSDENIED.
     const ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
 
-    /// Брандмауэр Windows: изменение — `INetFwPolicy2` (локальная политика), чтение действующего состояния —
-    /// `firewall::collect` (то же, что у проверки). Фиксированные вызовы, без командных строк.
+    /// Брандмауэр Windows: изменение — `INetFwPolicy2` (локальная политика, in-proc), чтение действующего
+    /// состояния — `firewall::collect`. Фиксированные вызовы, без командных строк.
     pub struct WinFirewall(&'static ComSecurity);
 
     impl WinFirewall {
-        /// `&ComSecurity` — безопасность COM процесса уже задана (`com::init`).
         pub fn new(com: &'static ComSecurity) -> Self {
             Self(com)
         }
@@ -275,18 +316,28 @@ mod win {
         unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.map_err(sys)
     }
 
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Product {
+        product_state: Option<u32>,
+    }
+
     impl Firewall for WinFirewall {
-        fn effective(&self, p: Profile) -> Result<Option<bool>, SysError> {
-            match firewall::collect(self.0) {
-                FirewallStatus::Checked(states) => Ok(states
-                    .iter()
-                    .find(|s| s.profile == p)
-                    .and_then(|s| s.enabled)),
-                FirewallStatus::Unavailable(Unavailable::AccessDenied) => {
-                    Err(SysError::AccessDenied)
-                }
-                FirewallStatus::Unavailable(Unavailable::Failed) => Err(SysError::Failed),
-            }
+        fn status(&self) -> FirewallStatus {
+            firewall::collect(self.0)
+        }
+
+        fn third_party_on(&self) -> Option<bool> {
+            // Тот же признак «включён», что у Центра безопасности в проверке (биты 12–15 productState = 1).
+            let con = WMIConnection::with_namespace_path("ROOT\\SecurityCenter2").ok()?;
+            con.set_proxy_blanket(AuthLevel::PktPrivacy).ok()?;
+            let rows: Vec<Product> = con
+                .raw_query("SELECT productState FROM FirewallProduct")
+                .ok()?;
+            Some(
+                rows.iter()
+                    .any(|r| r.product_state.is_some_and(|s| (s >> 12) & 0xF == 1)),
+            )
         }
 
         fn local(&self, p: Profile) -> Result<bool, SysError> {
@@ -302,6 +353,50 @@ mod win {
         }
     }
 
+    /// `%ProgramData%\GuardianAI\logs` по известной папке Windows, а не по переменной окружения (её задаёт
+    /// вызывающий).
+    fn log_dir() -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+        let mut p = std::ptr::null_mut();
+        // SAFETY: p — выход; строку освобождаем CoTaskMemFree и в любом исходе.
+        let hr =
+            unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut p) };
+        let path = (hr >= 0 && !p.is_null()).then(|| {
+            // SAFETY: успешный вызов вернул строку с завершающим нулём.
+            let n = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+                std::slice::from_raw_parts(p, n)
+            }))
+        });
+        unsafe { CoTaskMemFree(p.cast()) };
+        Some(path?.join("GuardianAI").join("logs"))
+    }
+
+    /// Точка входа `guardian-fix.exe`. Первым делом — поиск DLL только в System32 (до любой отложенной загрузки).
+    pub fn main() -> u32 {
+        use windows_sys::Win32::System::LibraryLoader::{
+            SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+        // SAFETY: вызов без указателей.
+        if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+            return fix::exit_code(ActionOutcome::Failed);
+        }
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        run(
+            &args,
+            log_dir().as_deref(),
+            SystemTime::now(),
+            || {
+                crate::com::init()
+                    .ok()
+                    .map(|c| Arc::new(WinFirewall::new(c)) as Arc<dyn Firewall>)
+            },
+            STEP_LIMIT,
+        )
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -313,9 +408,11 @@ mod win {
             let fw = WinFirewall::new(crate::com::init().expect("COM"));
             for p in [Profile::Domain, Profile::Private, Profile::Public] {
                 let before = fw.local(p).expect("локальная настройка читается");
-                let _ = fw.effective(p);
+                let _ = fw.status();
+                let _ = fw.third_party_on();
                 assert_eq!(fw.local(p), Ok(before));
             }
+            assert!(log_dir().is_some_and(|d| d.ends_with("GuardianAI\\logs")));
         }
     }
 }
@@ -324,23 +421,10 @@ mod win {
 mod tests {
     use super::*;
     use crate::firewall::{classify, RawProfile};
-    use guardian_rules_engine::report::{build_report, ReportInput, Weights};
-    use std::cell::Cell;
+    use std::sync::Mutex;
 
     const NOW: &str = "2026-12-24T10:00:00Z";
-
-    /// Подмена системы: локальная настройка, «политика сверху» (действующее = политика, если она есть) и счётчик
-    /// изменений. Реальных изменений системы в тестах нет.
-    #[derive(Default)]
-    struct Fake {
-        local: Mutex<[bool; 3]>,
-        forced_off: [bool; 3],
-        deny_set: bool,
-        deny_read: bool,
-        verify_unknown: bool,
-        reads: Mutex<u32>,
-        sets: Mutex<Vec<(Profile, bool)>>,
-    }
+    const FAST: Duration = Duration::from_secs(2);
 
     fn i(p: Profile) -> usize {
         match p {
@@ -350,19 +434,46 @@ mod tests {
         }
     }
 
+    /// Подмена системы: локальная настройка, «политика сверху» (действующее = выкл., если политика держит профиль
+    /// выключенным), сбои и зависания. Реальных изменений системы нет.
+    #[derive(Default)]
+    struct Fake {
+        local: Mutex<[bool; 3]>,
+        forced_off: [bool; 3],
+        third_party: Option<bool>,
+        deny_set: bool,
+        fail_set: bool,
+        /// Зависает чтение состояния начиная с N-го вызова (1 — первое).
+        hang_status_from: Option<u32>,
+        hang_set: bool,
+        statuses: Mutex<u32>,
+        sets: Mutex<Vec<(Profile, bool)>>,
+    }
+
+    fn hang() {
+        thread::sleep(Duration::from_secs(3600));
+    }
+
     impl Firewall for Fake {
-        fn effective(&self, p: Profile) -> Result<Option<bool>, SysError> {
-            if self.deny_read {
-                return Err(SysError::AccessDenied);
+        fn status(&self) -> FirewallStatus {
+            let n = {
+                let mut n = self.statuses.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            if self.hang_status_from.is_some_and(|k| n >= k) {
+                hang();
             }
-            let mut n = self.reads.lock().unwrap();
-            *n += 1;
-            if self.verify_unknown && *n > 1 {
-                return Ok(None);
-            }
-            Ok(Some(
-                !self.forced_off[i(p)] && self.local.lock().unwrap()[i(p)],
-            ))
+            let l = *self.local.lock().unwrap();
+            let row = |name: &str, k: usize| RawProfile {
+                name: name.into(),
+                enabled: Some(u32::from(l[k] && !self.forced_off[k])),
+                default_inbound: Some(4),
+            };
+            classify(&[row("Domain", 0), row("Private", 1), row("Public", 2)])
+        }
+        fn third_party_on(&self) -> Option<bool> {
+            self.third_party
         }
         fn local(&self, p: Profile) -> Result<bool, SysError> {
             Ok(self.local.lock().unwrap()[i(p)])
@@ -372,215 +483,260 @@ mod tests {
                 return Err(SysError::AccessDenied);
             }
             self.sets.lock().unwrap().push((p, on));
+            if self.hang_set && on {
+                hang();
+            }
+            if self.fail_set && on {
+                return Err(SysError::Failed);
+            }
             self.local.lock().unwrap()[i(p)] = on;
             Ok(())
         }
     }
 
-    /// Отчёт настоящей сборки (сборщик брандмауэра → движок правил) по сырым профилям: 0 — выключен, 1 — включён.
-    fn report(domain: u32, private: u32, public: u32) -> Arc<ScanReport> {
-        let row = |name: &str, enabled| RawProfile {
-            name: name.into(),
-            enabled: Some(enabled),
-            default_inbound: Some(4),
-        };
-        let n = Cell::new(0u32);
-        let events = classify(&[
-            row("Domain", domain),
-            row("Private", private),
-            row("Public", public),
-        ])
-        .to_events(NOW, || {
-            n.set(n.get() + 1);
-            format!("11111111-1111-4111-8111-{:012}", n.get())
-        })
-        .unwrap();
-        Arc::new(
-            build_report(
-                &Engine::builtin(),
-                &Weights::builtin(),
-                ReportInput {
-                    report_id: "22222222-2222-4222-8222-222222222222".into(),
-                    generated_at: NOW.into(),
-                    events,
-                    checked: vec![Component::Firewall],
-                    incomplete: vec![],
-                },
-            )
-            .unwrap(),
-        )
-    }
-
-    fn exec(fw: Fake, r: Option<Arc<ScanReport>>) -> Executor<Fake> {
-        Executor::new(
-            fw,
-            Box::new(move || r.clone()),
-            || NOW.into(),
-            Box::new(|_| {}),
-        )
-    }
-
-    /// Система, где все профили выключены локально.
-    fn all_off() -> Fake {
+    /// Все профили выключены локально.
+    fn off() -> Fake {
         Fake::default()
     }
 
-    #[test]
-    fn actions_outside_executor_list_are_not_supported_and_touch_nothing() {
-        let e = exec(all_off(), Some(report(0, 0, 0)));
-        for a in [
-            ActionId::EnableDefenderRealtime,
-            ActionId::UpdateDefenderSignatures,
-        ] {
-            assert_eq!(e.apply(a), ActionOutcome::NotSupported);
-        }
-        assert!(e.fw.sets.lock().unwrap().is_empty());
-        assert_eq!(*e.fw.reads.lock().unwrap(), 0);
-        assert!(e.log().is_empty());
+    fn fix(fw: Fake) -> (Arc<Fake>, ActionOutcome, Vec<(Profile, ActionOutcome)>) {
+        let fw = Arc::new(fw);
+        let mut rec = Vec::new();
+        let o = Fixer::new(fw.clone(), FAST).enable_firewall(NOW, &mut |p, o| rec.push((p, o)));
+        (fw, o, rec)
     }
 
     #[test]
-    fn without_report_or_matching_finding_nothing_is_changed() {
-        let e = exec(all_off(), None);
-        assert_eq!(
-            e.apply(ActionId::EnableFirewall),
-            ActionOutcome::NotApplicable
-        );
-        // Публичный включён: FW-001 нет; частный выключен — FW-002 без рекомендуемого действия.
-        let e2 = exec(all_off(), Some(report(1, 0, 1)));
-        assert_eq!(
-            e2.apply(ActionId::EnableFirewall),
-            ActionOutcome::NotApplicable
-        );
-        assert!(e.fw.sets.lock().unwrap().is_empty() && e2.fw.sets.lock().unwrap().is_empty());
+    fn target_comes_from_a_fresh_read_and_the_rules() {
+        // Выключены все три профиля, но правила рекомендуют действие только для публичного (FW-001).
+        let (fw, o, rec) = fix(off());
+        assert_eq!(o, ActionOutcome::Done);
+        assert_eq!(*fw.sets.lock().unwrap(), vec![(Profile::Public, true)]);
+        assert_eq!(*fw.local.lock().unwrap(), [false, false, true]);
+        assert_eq!(rec, vec![(Profile::Public, ActionOutcome::Done)]);
     }
 
     #[test]
-    fn target_comes_from_the_report_not_from_the_caller() {
-        // В системе выключены все три профиля, но отчёт рекомендует действие только для публичного (FW-001):
-        // исполнитель трогает только его, что бы ни просили.
-        let e = exec(all_off(), Some(report(0, 0, 0)));
-        assert_eq!(
-            firewall_targets(&report(0, 0, 0), &e.engine),
-            vec![Profile::Public]
-        );
-        assert_eq!(e.apply(ActionId::EnableFirewall), ActionOutcome::Done);
-        assert_eq!(*e.fw.sets.lock().unwrap(), vec![(Profile::Public, true)]);
-        assert_eq!(*e.fw.local.lock().unwrap(), [false, false, true]);
-        let log = e.log();
-        assert_eq!(log.len(), 1);
-        assert_eq!(
-            (
-                log[0].action_id(),
-                log[0].target(),
-                log[0].outcome(),
-                log[0].at()
-            ),
-            (
-                ActionId::EnableFirewall,
-                ActionTarget::FirewallPublic,
-                ActionOutcome::Done,
-                NOW
-            )
-        );
-        // Повтор (тот же устаревший отчёт): уже включён — без изменений и без новой записи.
-        assert_eq!(
-            e.apply(ActionId::EnableFirewall),
-            ActionOutcome::AlreadyDone
-        );
-        assert_eq!(e.fw.sets.lock().unwrap().len(), 1);
-        assert_eq!(e.log().len(), 1);
-    }
-
-    #[test]
-    fn no_permission_changes_nothing_and_is_not_journaled() {
-        let fw = Fake {
-            deny_set: true,
+    fn nothing_to_do_changes_nothing() {
+        let all_on = Fake {
+            local: Mutex::new([true; 3]),
             ..Fake::default()
         };
-        let e = exec(fw, Some(report(1, 1, 0)));
-        assert_eq!(
-            e.apply(ActionId::EnableFirewall),
-            ActionOutcome::NoPermission
-        );
-        assert_eq!(*e.fw.local.lock().unwrap(), [false; 3]);
-        assert!(e.log().is_empty());
-        let e = exec(
-            Fake {
-                deny_read: true,
-                ..Fake::default()
-            },
-            Some(report(1, 1, 0)),
-        );
-        assert_eq!(
-            e.apply(ActionId::EnableFirewall),
-            ActionOutcome::NoPermission
-        );
-        assert!(e.fw.sets.lock().unwrap().is_empty());
+        let (fw, o, rec) = fix(all_on);
+        assert_eq!(o, ActionOutcome::AlreadyDone);
+        assert!(fw.sets.lock().unwrap().is_empty() && rec.is_empty());
+        // Выключен только частный (FW-002 без рекомендуемого действия) — действие не нужно.
+        let private_off = Fake {
+            local: Mutex::new([true, false, true]),
+            ..Fake::default()
+        };
+        let (fw, o, _) = fix(private_off);
+        assert_eq!(o, ActionOutcome::NotApplicable);
+        assert!(fw.sets.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn change_that_does_not_take_effect_is_rolled_back_to_previous_value() {
-        // Политика держит публичный профиль выключенным: локальное включение не действует → прежнее значение.
-        let fw = Fake {
+    fn third_party_firewall_is_left_alone() {
+        let (fw, o, rec) = fix(Fake {
+            third_party: Some(true),
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::NotApplicable);
+        assert!(fw.sets.lock().unwrap().is_empty() && rec.is_empty());
+        assert_eq!(*fw.statuses.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn change_that_does_not_take_effect_is_rolled_back_as_not_effective() {
+        let (fw, o, rec) = fix(Fake {
             forced_off: [false, false, true],
-            ..Fake::default()
-        };
-        let e = exec(fw, Some(report(1, 1, 0)));
-        assert_eq!(e.apply(ActionId::EnableFirewall), ActionOutcome::RolledBack);
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::NotEffective);
         assert_eq!(
-            *e.fw.sets.lock().unwrap(),
+            *fw.sets.lock().unwrap(),
             vec![(Profile::Public, true), (Profile::Public, false)]
         );
-        assert_eq!(*e.fw.local.lock().unwrap(), [false; 3]);
-        assert_eq!(e.log()[0].outcome(), ActionOutcome::RolledBack);
+        assert_eq!(*fw.local.lock().unwrap(), [false; 3]);
+        assert_eq!(rec, vec![(Profile::Public, ActionOutcome::NotEffective)]);
     }
 
     #[test]
-    fn policy_controlled_profile_is_left_alone() {
-        // Локально включён, действует «выключен»: значение задаёт политика — ничего не меняем.
-        let fw = Fake {
+    fn failed_or_hung_change_is_rolled_back_and_marked_differently() {
+        // Сбой изменения → откат, «откатили после сбоя», а не «не подействовало».
+        let (fw, o, rec) = fix(Fake {
+            fail_set: true,
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::RolledBack);
+        assert_eq!(
+            fw.sets.lock().unwrap().last(),
+            Some(&(Profile::Public, false))
+        );
+        assert_eq!(rec, vec![(Profile::Public, ActionOutcome::RolledBack)]);
+        // Зависшее изменение — предел шага, тоже откат.
+        let t = std::time::Instant::now();
+        let (_, o, _) = fix(Fake {
+            hang_set: true,
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::RolledBack);
+        assert!(t.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn hung_verification_is_bounded_and_rolled_back() {
+        // Первое чтение (состояние до) отвечает, проверка после изменения зависает.
+        let t = std::time::Instant::now();
+        let (fw, o, _) = fix(Fake {
+            hang_status_from: Some(2),
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::RolledBack);
+        assert_eq!(*fw.local.lock().unwrap(), [false; 3]);
+        assert!(t.elapsed() < Duration::from_secs(20));
+        // Зависло уже первое чтение — ничего не меняли.
+        let (fw, o, rec) = fix(Fake {
+            hang_status_from: Some(1),
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::Failed);
+        assert!(fw.sets.lock().unwrap().is_empty() && rec.is_empty());
+    }
+
+    #[test]
+    fn no_permission_and_policy_change_nothing() {
+        let (fw, o, _) = fix(Fake {
+            deny_set: true,
+            ..off()
+        });
+        assert_eq!(o, ActionOutcome::NoPermission);
+        assert_eq!(*fw.local.lock().unwrap(), [false; 3]);
+        let (fw, o, _) = fix(Fake {
             local: Mutex::new([false, false, true]),
             forced_off: [false, false, true],
             ..Fake::default()
-        };
-        let e = exec(fw, Some(report(1, 1, 0)));
+        });
+        assert_eq!(o, ActionOutcome::ManagedByPolicy);
+        assert!(fw.sets.lock().unwrap().is_empty());
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("guardian-fix-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn args(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn helper_accepts_one_listed_id_and_nothing_else() {
+        let dir = tmp("args");
+        let touched = std::cell::Cell::new(false);
+        for a in [
+            &[][..],
+            &["enable_firewall", "Public"][..],
+            &["disable_firewall"][..],
+            &["Enable_Firewall"][..],
+            &["enable_firewall;netsh advfirewall set allprofiles state off"][..],
+            &["C:\\Windows\\System32\\cmd.exe"][..],
+            // Есть в перечне схемы, но не у помощника.
+            &["enable_defender_realtime"][..],
+            &["update_defender_signatures"][..],
+        ] {
+            let code = run(
+                &args(a),
+                Some(&dir),
+                SystemTime::now(),
+                || {
+                    touched.set(true);
+                    None
+                },
+                FAST,
+            );
+            assert_eq!(code, UNKNOWN_ACTION, "{a:?}");
+        }
+        assert!(!touched.get(), "до системы дело не дошло");
+        assert!(!journal::path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_journals_and_limits_rate_and_fails_closed() {
+        let dir = tmp("run");
+        let a = args(&["enable_firewall"]);
+        let fake = || Some(Arc::new(off()) as Arc<dyn Firewall>);
+        // Без каталога журнала — ничего не меняем.
+        let missing = dir.join("нет");
         assert_eq!(
-            e.apply(ActionId::EnableFirewall),
-            ActionOutcome::ManagedByPolicy
+            run(
+                &a,
+                Some(&missing),
+                SystemTime::now(),
+                || panic!("система не трогается"),
+                FAST
+            ),
+            fix::exit_code(ActionOutcome::Failed)
         );
-        assert!(e.fw.sets.lock().unwrap().is_empty());
-        assert!(e.log().is_empty());
-    }
-
-    #[test]
-    fn unverifiable_result_is_not_rolled_back() {
-        let fw = Fake {
-            verify_unknown: true,
-            ..Fake::default()
-        };
-        let e = exec(fw, Some(report(1, 1, 0)));
-        assert_eq!(e.apply(ActionId::EnableFirewall), ActionOutcome::Unverified);
-        assert_eq!(*e.fw.sets.lock().unwrap(), vec![(Profile::Public, true)]);
-        assert_eq!(e.log()[0].outcome(), ActionOutcome::Unverified);
-    }
-
-    #[test]
-    fn journal_keeps_only_latest_records() {
-        let e = exec(all_off(), None);
-        for _ in 0..MAX_JOURNAL + 7 {
-            e.record(
+        assert_eq!(
+            run(
+                &a,
+                None,
+                SystemTime::now(),
+                || panic!("система не трогается"),
+                FAST
+            ),
+            fix::exit_code(ActionOutcome::Failed)
+        );
+        // COM не поднялся — сбой, но журнал не врёт.
+        assert_eq!(
+            run(&a, Some(&dir), SystemTime::now(), || None, FAST),
+            fix::exit_code(ActionOutcome::Failed)
+        );
+        assert!(journal::read(&dir).is_empty());
+        // Действие → запись в журнале.
+        assert_eq!(run(&a, Some(&dir), SystemTime::now(), fake, FAST), 0);
+        let log = journal::read(&dir);
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            (log[0].action_id(), log[0].target(), log[0].outcome()),
+            (
                 ActionId::EnableFirewall,
                 ActionTarget::FirewallPublic,
-                ActionOutcome::Done,
-            );
-        }
-        assert_eq!(e.log().len(), MAX_JOURNAL);
+                ActionOutcome::Done
+            )
+        );
+        // Сразу ещё раз — не чаще раза в минуту, систему не трогаем.
+        assert_eq!(
+            run(
+                &a,
+                Some(&dir),
+                SystemTime::now(),
+                || panic!("система не трогается"),
+                FAST
+            ),
+            fix::exit_code(ActionOutcome::TooOften)
+        );
+        assert_eq!(
+            run(
+                &a,
+                Some(&dir),
+                SystemTime::now() + journal::MIN_GAP + Duration::from_secs(1),
+                fake,
+                FAST
+            ),
+            0
+        );
+        assert_eq!(journal::read(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rank_prefers_the_alarming_outcome() {
         assert!(rank(ActionOutcome::Failed) > rank(ActionOutcome::Done));
-        assert!(rank(ActionOutcome::RolledBack) > rank(ActionOutcome::AlreadyDone));
+        assert!(rank(ActionOutcome::RolledBack) > rank(ActionOutcome::NotEffective));
     }
 }

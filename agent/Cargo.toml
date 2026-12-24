@@ -4,16 +4,23 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+# Помощник исправлений (T-0033): манифест requireAdministrator и DLL только из System32 задаёт build.rs. Тестовую
+# сборку бинарника не делаем: у него нет своих тестов, а запуск exe с таким манифестом просил бы права администратора.
+[[bin]]
+name = "guardian-fix"
+path = "src/bin/guardian-fix.rs"
+test = false
+
 [dependencies]
 guardian-ipc = { path = "../packages/ipc" }
 guardian-rules-engine = { path = "../packages/rules-engine" }
 guardian-shared-types = { path = "../packages/shared-types/rust" }
 sha2 = "0.11.3"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.8.1"
 wmi = { version = "0.18", default-features = false }
-serde = { version = "1", features = ["derive"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_EventLog", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_Services", "Wdk_System_SystemServices", "Win32_System_Threading", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_EventLog", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_Services", "Wdk_System_SystemServices", "Win32_System_Threading", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_UI_Shell"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_NetworkListManager", "Win32_System_Com"] }

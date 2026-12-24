@@ -2,9 +2,7 @@ mod answer;
 mod nav;
 mod notify;
 
-#[cfg(not(windows))]
-use answer::only;
-use answer::Answer;
+use answer::{only, Answer};
 
 use tauri::webview::NewWindowResponse;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -99,24 +97,33 @@ fn notify_change(app: tauri::AppHandle, category: String) -> bool {
         .is_ok()
 }
 
-/// Исправление «включить брандмауэр»: просьба службе, без параметров. Идентификатор действия вшит здесь (из
-/// закрытого перечня), объект — какой профиль включить — служба берёт из своего последнего отчёта. Вызывать после
-/// подтверждения пользователя в UI; служба сама проверяет применимость и права (T-0033).
+static FIX_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Исправление «включить брандмауэр»: запуск помощника `guardian-fix.exe` через окно UAC Windows (T-0033), без
+/// параметров от UI. Код действия вшит здесь (закрытый перечень), объект помощник определяет сам свежим чтением
+/// системы; служба в исправлении не участвует. Не чаще раза в минуту: сверх — `too_often` без запуска.
 #[tauri::command(async)]
 fn enable_firewall() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut FIX_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
     #[cfg(windows)]
     {
-        answer::action_answer(guardian_ipc::pipe::apply_action(
+        answer::action_answer(guardian_ipc::fix::launch(
             guardian_ipc::ActionId::EnableFirewall,
         ))
     }
     #[cfg(not(windows))]
     {
-        only("unavailable")
+        only("not_started")
     }
 }
 
-/// Журнал действий службы, без параметров.
+/// Журнал действий (пишет помощник, отдаёт служба), без параметров.
 #[tauri::command(async)]
 fn action_log() -> Answer {
     #[cfg(windows)]

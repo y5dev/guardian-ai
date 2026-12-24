@@ -48,9 +48,8 @@ const MESSAGES: Record<"none" | "unavailable" | "foreign" | "error", string> = {
 export type FixStep = "idle" | "confirm" | "running" | FixReply;
 
 /**
- * Исправление с явным подтверждением. Подтверждение здесь — для человека, а не защита: команду службе может
- * послать и вредонос под тем же пользователем, поэтому в перечне только усиливающие действия, а объект служба
- * берёт из своего отчёта (THREAT_MODEL, УГ-01/УГ-03).
+ * Исправление с подтверждением. Экран здесь — объяснение для человека; само подтверждение — окно UAC Windows вне
+ * WebView (THREAT_MODEL, УГ-03): помощник с правами администратора запускает только Windows после «Да».
  */
 export function Fix({
   fix,
@@ -78,6 +77,9 @@ export function Fix({
           <strong>Что изменится:</strong> {t.change}
         </p>
         <p>
+          <strong>Окно Windows:</strong> {t.rights}
+        </p>
+        <p>
           <strong>Как вернуть:</strong> {t.undo}
         </p>
         <p>
@@ -98,7 +100,7 @@ export function Fix({
     );
   return (
     <p role="status" aria-live="polite">
-      {step === "running" ? "Выполняем исправление…" : FIX_RESULT[step]}
+      {step === "running" ? "Ждём ответа в окне Windows и результата исправления…" : FIX_RESULT[step]}
     </p>
   );
 }
@@ -307,8 +309,9 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
     <section aria-labelledby="log-h">
       <h1 id="log-h">Журнал действий</h1>
       <p>
-        Здесь — изменения, которые Guardian сделал по вашему подтверждению, с момента запуска службы. Записи пишет
-        только служба; удалить их из программы нельзя.
+        Здесь — изменения, которые помощник Guardian пытался сделать по вашему подтверждению в окне Windows, и чем
+        это кончилось. Журнал хранится там, куда без прав администратора записать нельзя; удалить записи из программы
+        нельзя.
       </p>
       {load.kind !== "log" ? (
         <p role="status">{LOG_MESSAGES[load.kind]}</p>

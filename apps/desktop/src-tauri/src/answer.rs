@@ -30,16 +30,32 @@ pub fn report_answer(reply: guardian_ipc::pipe::ReportReply) -> Answer {
     }
 }
 
-/// Ответ UI на `enable_firewall`: `{"state": итог}` — код `ActionOutcome` службы (`done`, `no_permission`, …), а
-/// также `unavailable` (результат неизвестен — это не «готово») и `foreign`.
-#[cfg(windows)]
-pub fn action_answer(
-    reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::ActionOutcome>,
-) -> Answer {
-    service_answer(reply.map(serde_json::to_value), |v| match v {
-        serde_json::Value::String(s) => Some(only(&s)),
-        _ => None,
-    })
+/// Ответ UI на `enable_firewall`: `{"state": код}` — итог помощника исправлений (`done`, `not_effective`,
+/// `rolled_back`, …, коды `ActionOutcome`), `cancelled` (отказ в окне UAC, ничего не изменено), `not_started`
+/// (помощник не запустился), `unknown` (итог неизвестен — это не «готово»).
+pub fn action_answer(launch: guardian_ipc::fix::Launch) -> Answer {
+    use guardian_ipc::fix::Launch;
+    match launch {
+        Launch::Finished(o) => match serde_json::to_value(o) {
+            Ok(serde_json::Value::String(s)) => only(&s),
+            _ => only("unknown"),
+        },
+        Launch::Cancelled => only("cancelled"),
+        Launch::NotStarted => only("not_started"),
+        Launch::Unknown => only("unknown"),
+    }
+}
+
+/// Не чаще одного запуска помощника за это время (и помощник сам не делает действий чаще раза в минуту).
+pub const FIX_GAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Предел частоты запуска помощника: `true` — запускать (момент запоминается). Время передаётся снаружи.
+pub fn fix_allowed(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < FIX_GAP) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// Ответ UI на `action_log`: `{"state": "log", "log": [ActionRecord…]}` (записи уже прошли схему в клиенте IPC)

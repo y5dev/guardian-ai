@@ -63,7 +63,7 @@
       "depends_on": ["F003"],
       "status": "in_progress",
       "evidence": "",
-      "notes": "Model: Opus (изменения системы). T-0033: исполнитель безопасных исправлений (agent/src/actions.rs) с одним действием enable_firewall, подтверждение в десктопе, журнал действий; тесты actions::tests, packages/ipc, apps/desktop/src/fix.test.tsx. Не сделано: остальные действия, подтверждение вне WebView, постоянный журнал."
+      "notes": "Model: Opus (изменения системы). T-0033: помощник исправлений guardian-fix.exe с окном UAC (agent/src/actions.rs, manifest requireAdministrator) с одним действием enable_firewall; служба только читает; подтверждение — экран в десктопе и окно Windows; журнал действий actions.log; тесты actions::tests, journal::tests, tests/fix_helper.rs, packages/ipc fix::tests, apps/desktop/src/fix.test.tsx. Не сделано: остальные действия, откат по просьбе пользователя, подпись сборок."
     },
     {
       "id": "F006",

@@ -2,7 +2,6 @@
 //! (`guardian_ipc::pipe`) и подключение сборки отчёта: [`Scanner`] (проверка по запросу, отмена, ограничение
 //! частоты) и перепроверка брандмауэра при смене сети — оба меняют отчёт только через `LiveReport` (T-0022).
 
-use crate::actions::{Executor, WinFirewall};
 use crate::anonymize::Identity;
 use crate::clock;
 use crate::log::Log;
@@ -11,7 +10,6 @@ use crate::report_store::{ReportStore, MIN_SAVE_GAP};
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
-use guardian_ipc::ActionBackend;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,11 +66,7 @@ fn ipc_policy() -> ClientPolicy {
 }
 
 /// Сервер IPC до остановки службы. Имя канала занято (канал поднял кто-то другой) — пишем в журнал и пробуем снова.
-fn ipc_thread(
-    stop: Arc<AtomicBool>,
-    reports: Scanner,
-    actions: Box<dyn ActionBackend + Send>,
-) -> thread::JoinHandle<()> {
+fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let log = Log::new(&log_dir());
         // ponytail: снимок — UUID на время работы службы; меняться будет, когда к IPC подключат сборщики.
@@ -103,7 +97,8 @@ fn ipc_thread(
                             policy,
                             &snap,
                             &reports,
-                            &*actions,
+                            // Журнал действий пишет помощник исправлений; служба его только читает (T-0033).
+                            &crate::journal::Reader(log_dir()),
                             &stop,
                             &|m| log.line(m),
                         )
@@ -268,19 +263,8 @@ fn serve(log: &Log) -> windows_service::Result<()> {
             let _ = store.prune(SystemTime::now());
         }),
     );
-    // Исполнитель исправлений (T-0033): объект действия — из последнего отчёта службы, итог — строкой в журнал
-    // службы. Без COM действий нет (`not_supported`), а не «готово».
-    let actions: Box<dyn ActionBackend + Send> = {
-        let (fix_live, fix_log) = (live.clone(), Log::new(&log_dir()));
-        Box::new(Executor::new(
-            WinFirewall::new(com),
-            Box::new(move || fix_live.latest()),
-            clock::now,
-            Box::new(move |m| fix_log.line(m)),
-        ))
-    };
     let ipc_stop = Arc::new(AtomicBool::new(false));
-    let ipc = ipc_thread(ipc_stop.clone(), scanner, actions);
+    let ipc = ipc_thread(ipc_stop.clone(), scanner);
     // Смена сети → перепроверка брандмауэра (T-0026): результат заменяет устаревшую оценку в отчёте (более свежая
     // метка побеждает). Сбой запуска опроса NLM службу не останавливает (строка в журнале); в журнал идёт только
     // фиксированная строка.

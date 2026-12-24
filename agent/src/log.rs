@@ -19,7 +19,7 @@ pub struct Log {
 }
 
 /// Открывает файл, не следуя ссылкам; `Some` — только если это обычный файл с одной жёсткой ссылкой.
-fn open_checked(path: &Path, create: bool) -> Option<File> {
+pub(crate) fn open_checked(path: &Path, create: bool) -> Option<File> {
     let mut o = OpenOptions::new();
     if create {
         o.append(true).create(true);
@@ -58,7 +58,7 @@ fn is_plain_file(f: &File) -> bool {
 }
 
 /// Путь безопасен, если его нет вовсе или это обычный файл с одной ссылкой.
-fn is_safe(path: &Path) -> bool {
+pub(crate) fn is_safe(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Err(_) => true,
         Ok(_) => open_checked(path, false).is_some(),
