@@ -8,6 +8,8 @@ import type { ScanReport } from "../../../packages/shared-types/src/generated";
 
 export const CATEGORIES = ["defender", "firewall", "windows_update", "autostart"] as const;
 export type Category = (typeof CATEGORIES)[number];
+/** Коды уведомлений. `third_party_av` (T-0110) своей настройки не имеет: это про Defender, выключается вместе с ним. */
+export type Notice = Category | "third_party_av";
 
 export const CATEGORY_LABEL: Record<Category, string> = {
   defender: "Защита Defender выключена",
@@ -17,7 +19,8 @@ export const CATEGORY_LABEL: Record<Category, string> = {
 };
 
 type Protection = Exclude<Category, "autostart">;
-type Known = "ok" | "off";
+/** `partial` — только Defender: защиту перехватил сторонний антивирус, подтверждённый лишь частично (DEF-007). */
+type Known = "ok" | "off" | "partial";
 
 /** Находки, означающие «выключено»; компонент не проверен — состояние неизвестно, а не «в порядке». */
 const OFF_RULES: Record<Protection, { component: "defender" | "firewall" | "windows_update"; rules: string[] }> = {
@@ -39,24 +42,28 @@ export type Memory = {
 function known(r: ScanReport, p: Protection): Known | undefined {
   const { component, rules } = OFF_RULES[p];
   if (!r.checked_components.includes(component)) return undefined;
-  return r.findings.some((f) => rules.includes(f.rule_id)) ? "off" : "ok";
+  if (r.findings.some((f) => rules.includes(f.rule_id))) return "off";
+  return p === "defender" && r.findings.some((f) => f.rule_id === "DEF-007") ? "partial" : "ok";
 }
 
 /**
  * Учесть новый отчёт. Возвращает новую память и категории, о которых надо сказать.
  * - Первый отчёт (`mem === null`) — только точка отсчёта, без уведомлений.
  * - «Выключено» сообщаем при переходе в него из «в порядке» или из «неизвестно»; повтор того же состояния — нет.
+ * - Частично подтверждённый сторонний антивирус — при переходе в него из «в порядке» или «неизвестно»; после
+ *   «выключено» (уже сказали) — нет.
  * - «Неизвестно» не меняет запомненное: «выключено → не удалось проверить → выключено» не повторяется,
  *   а «не удалось проверить» никогда не читается как «снова включено».
  * - Память обновляется и для отключённых пользователем категорий: включив категорию позже, он не получит старое.
  */
-export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Category, boolean>): { mem: Memory; fire: Category[] } {
+export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Category, boolean>): { mem: Memory; fire: Notice[] } {
   const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [], src: { ...mem?.src } };
-  const fire: Category[] = [];
+  const fire: Notice[] = [];
   for (const p of Object.keys(OFF_RULES) as Protection[]) {
     const now = known(r, p);
     if (!now) continue;
     if (mem && now === "off" && mem.known[p] !== "off" && enabled[p]) fire.push(p);
+    if (mem && now === "partial" && (mem.known[p] ?? "ok") === "ok" && enabled[p]) fire.push("third_party_av");
     if (next.known[p] !== now) next.src[p] = r.report_id; // источник — отчёт, сменивший значение
     next.known[p] = now;
   }
@@ -73,17 +80,18 @@ export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Categ
  * внесённые именно отчётом `r` (по `report_id`), а не по совпадению значений: если позже другой отчёт записал своё
  * (в том числе показанное уведомление), отказ по старому отчёту его не стирает.
  */
-export function retract(mem: Memory, c: Category, r: ScanReport): Memory {
+export function retract(mem: Memory, c: Notice, r: ScanReport): Memory {
   const src = { ...mem.src };
   if (c === "autostart") {
     const ids = new Set(r.events.filter((e) => e.kind === "autostart_added" && src[e.event_id] === r.report_id).map((e) => e.event_id));
     ids.forEach((id) => delete src[id]);
     return { known: mem.known, seen: mem.seen.filter((id) => !ids.has(id)), src };
   }
-  if (src[c] !== r.report_id) return mem;
+  const p = c === "third_party_av" ? "defender" : c;
+  if (src[p] !== r.report_id) return mem;
   const known = { ...mem.known };
-  delete known[c];
-  delete src[c];
+  delete known[p];
+  delete src[p];
   return { known, seen: mem.seen, src };
 }
 
@@ -111,7 +119,7 @@ export function saveSettings(s: NotifySettings, storage: Pick<Storage, "setItem"
 }
 
 /** Просьба ядру показать уведомление категории. Вне Tauri или при запрете системы — тихо ничего. */
-export async function notify(c: Category): Promise<boolean> {
+export async function notify(c: Notice): Promise<boolean> {
   try {
     return await invoke<boolean>("notify_change", { category: c });
   } catch {

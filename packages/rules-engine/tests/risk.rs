@@ -313,11 +313,10 @@ fn check_failed_of_optional_component_is_not_complete() {
     let a = run(&evs, &REQUIRED, &[]);
     assert!(!a.complete);
     assert!(a.overall <= Category::Low, "{}", show(&a));
-    assert!(
-        a.text_ru().contains("Не всё удалось проверить"),
-        "{}",
-        a.text_ru()
-    );
+    // T-0105: сбой проверки — та же неполнота, что `CHK-101`, а не «признаки».
+    let t = a.text_ru();
+    assert!(t.contains("Проверено не всё"), "{t}");
+    assert!(!t.contains("незначительные"), "{t}");
 }
 
 /// Урезанный отчёт: complete = false; угроза, выпавшая вместе с событием, всё равно даёт Critical и считается один раз.
@@ -476,6 +475,35 @@ fn medium_from_incompleteness_and_other_signs_keeps_signs_text() {
     let t = a.text_ru();
     assert!(t.contains("обратить внимание"), "{t}");
     assert!(!t.contains("Проверено не всё"), "{t}");
+}
+
+/// T-0105: Medium только из-за сбоев проверки (`CHK-001`, `NET-003` по событиям `check_failed`) — та же неполнота.
+#[test]
+fn medium_only_from_check_failed_says_not_everything_checked() {
+    let evs = [
+        serde_json::json!({"k":"check_failed","c":"defender","s":"info"}),
+        serde_json::json!({"k":"check_failed","c":"network","s":"info"}),
+    ];
+    let a = run(&evs, &REQUIRED, &[]);
+    assert_eq!(a.overall, Category::Medium, "{}", show(&a));
+    let t = a.text_ru();
+    assert!(t.contains("Проверено не всё"), "{t}");
+    assert!(!t.contains("обратить внимание"), "{t}");
+}
+
+/// T-0105: сбой проверки плюс другой признак — текст про признаки остаётся, в том числе внутри одного компонента.
+#[test]
+fn medium_from_check_failed_and_other_signs_keeps_signs_text() {
+    for other in ["windows_update", "defender"] {
+        let evs = [
+            serde_json::json!({"k":"check_failed","c":"defender","s":"info"}),
+            serde_json::json!({"k":"update_missing","c":other,"s":"medium"}),
+        ];
+        let a = run(&evs, &REQUIRED, &[]);
+        let t = a.text_ru();
+        assert!(t.contains("обратить внимание"), "{other}: {t} {}", show(&a));
+        assert!(!t.contains("Проверено не всё"), "{other}: {t}");
+    }
 }
 
 /// T-0098: не проверен обязательный компонент (CHK-100) — оценка неполная, «проблемы нет» и «не заражён» не говорим.

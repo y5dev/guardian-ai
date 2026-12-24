@@ -181,6 +181,36 @@ describe("откат касается только своего отчёта (T-
   });
 });
 
+describe("защиту перехватил частично подтверждённый антивирус (T-0110)", () => {
+  const partial = report({ findings: [off("DEF-007")] });
+  const confirmed = report({ findings: [off("DEF-006")] });
+
+  it("в порядке → частично подтверждён: ровно одно уведомление, повтор того же состояния — нет", () => {
+    expect(run([report(), partial, partial, report({ findings: [off("DEF-007")] })])).toEqual([[], ["third_party_av"], [], []]);
+  });
+
+  it("полностью подтверждённый сторонний продукт — без уведомления", () => {
+    expect(run([report(), confirmed, confirmed])).toEqual([[], [], []]);
+  });
+
+  it("первый отчёт — точка отсчёта; из «выключено» (уже сказали) — без второго уведомления", () => {
+    expect(run([partial, partial])).toEqual([[], []]);
+    expect(run([report(), report({ findings: [off("DEF-001")] }), partial])).toEqual([[], ["defender"], []]);
+  });
+
+  it("«не удалось проверить» не сбрасывает состояние; отключённая категория defender молчит", () => {
+    const unknown = report({ checked_components: ["firewall"], incomplete_components: ["defender"] });
+    expect(run([report(), partial, unknown, partial])).toEqual([[], ["third_party_av"], [], []]);
+    expect(run([report(), partial], { ...ON, defender: false })).toEqual([[], []]);
+  });
+
+  it("отказ ядра: уведомление повторяется на следующем отчёте", () => {
+    const m0 = observe(null, report(), ON).mem;
+    const refused = retract(observe(m0, partial, ON).mem, "third_party_av", partial);
+    expect(observe(refused, partial, ON).fire).toEqual(["third_party_av"]);
+  });
+});
+
 describe("сторонний антивирус и брандмауэр: ложных уведомлений нет (T-0107)", () => {
   // Сценарии общие с Rust-тестом правил (packages/rules-engine/tests/third_party.rs): событие агента → находки.
   // Здесь — следующий шаг: находки → решение уведомлять. Было «в порядке», стало состояние сценария.
@@ -188,7 +218,7 @@ describe("сторонний антивирус и брандмауэр: лож�
     it(`${s.name}: ${s.note}`, () => {
       const now = report({ findings: s.rules.map((id) => ({ rule_id: id, severity: s.severity as "high", points: 0 })) });
       const fire = run([report(), now])[1];
-      expect(fire).toEqual(s.notify ? [s.component] : []);
+      expect(fire).toEqual(typeof s.notify === "string" ? [s.notify] : s.notify ? [s.component] : []);
     });
   }
 

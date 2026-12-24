@@ -656,9 +656,11 @@ pub use win::full_scan;
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::baseline::Baseline;
     use crate::com::ComSecurity;
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
+    use guardian_shared_types::IncompleteReason;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
     /// изменился с прошлой проверки (журнал не растёт от повторов).
@@ -679,8 +681,14 @@ mod win {
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
     /// `&ComSecurity` — доказательство, что безопасность COM процесса уже задана (`com::init`); потоки этапов входят
     /// в MTA процесса неявно (счётчик MTA держит `com::init`).
-    pub fn full_scan(com: &'static ComSecurity, live: &LiveReport, run: &Run) -> Outcome {
+    pub fn full_scan(
+        com: &'static ComSecurity,
+        live: &LiveReport,
+        baseline: &Arc<Baseline>,
+        run: &Run,
+    ) -> Outcome {
         let now = clock::now();
+        let secs = clock::now_secs();
         let ident = Arc::new(Identity::from_system());
         run_stages(run, STAGES, |st| {
             let mut parts = Parts::default();
@@ -743,26 +751,40 @@ mod win {
                 },
             )?);
 
-            // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
-            // не сообщается, только сбой источника. Сравнение со снимком — когда появится хранилище снимков (F004).
-            let (t, id) = (now.clone(), ident.clone());
+            let (id, base) = (ident.clone(), baseline.clone());
             parts.other.push(st.part(
                 Stage::Autostart,
                 Component::Autostart,
                 STAGE_TIMEOUT,
                 &now,
-                move || autostart::diff_events(None, &autostart::collect(), &t, &id, new_id),
+                move || autostart::report_part(&base, &autostart::collect(), secs, &id, new_id),
             )?);
 
+            // Перечень нужен и после этапа — для событий о новом ПО. Этап не уложился в предел — событий нет.
+            let seen = Arc::new(Mutex::new(None));
+            let keep = seen.clone();
             let id = ident.clone();
-            parts.other.extend(inventory_parts(
+            let mut inventory = inventory_parts(
                 st,
-                programs::collect,
+                move || {
+                    let r = programs::collect();
+                    *lock(&keep) = r.as_ref().ok().cloned();
+                    r
+                },
                 move || process::collect(&id),
                 network::scan,
                 &now,
                 ident.clone(),
-            )?);
+            )?;
+            if let (Some(inv), Some(part)) = (lock(&seen).take(), inventory.first_mut()) {
+                let (events, over) = programs::changes(baseline, &inv, secs, &ident, new_id)?;
+                part.events.extend(events);
+                if over {
+                    part.incomplete
+                        .push((Component::Program, IncompleteReason::LimitReached));
+                }
+            }
+            parts.other.extend(inventory);
             Ok(parts)
         })
     }

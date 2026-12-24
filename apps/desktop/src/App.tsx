@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Icon, type IconName, Logo } from "./icons";
 import { loadSettings, notify, observe, retract, type Memory } from "./notify";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import {
@@ -14,8 +15,16 @@ import {
   type ServiceView,
 } from "./service";
 
-const PAGES = { dashboard: "Dashboard", report: "Отчёт", actions: "Журнал действий", settings: "Настройки" } as const;
+const PAGES = {
+  dashboard: ["Dashboard", "home"],
+  report: ["Отчёт", "report"],
+  actions: ["Журнал действий", "journal"],
+  settings: ["Настройки", "settings"],
+} as const satisfies Record<string, readonly [string, IconName]>;
 type PageId = keyof typeof PAGES;
+
+/** Версия из package.json — константа сборки (vite.config.ts). */
+declare const __APP_VERSION__: string;
 
 /** Пока идёт проверка, спрашиваем у службы её состояние раз в секунду. */
 const POLL_MS = 1000;
@@ -66,15 +75,26 @@ export function App() {
   }, [screen, run]);
 
   return (
-    <>
-      <nav aria-label="Разделы">
-        {(Object.keys(PAGES) as PageId[]).map((id) => (
-          <button key={id} aria-current={id === page ? "page" : undefined} onClick={() => setPage(id)}>
-            {PAGES[id]}
-          </button>
-        ))}
-      </nav>
-      <main>
+    <div className="shell">
+      <div className="sidebar">
+        <div className="brand">
+          <Logo size={40} />
+          <div>
+            <strong>Guardian AI</strong>
+            <span>Помощник по безопасности Windows</span>
+          </div>
+        </div>
+        <nav aria-label="Разделы">
+          {(Object.keys(PAGES) as PageId[]).map((id) => (
+            <button type="button" key={id} aria-current={id === page ? "page" : undefined} onClick={() => setPage(id)}>
+              <Icon name={PAGES[id][1]} />
+              {PAGES[id][0]}
+            </button>
+          ))}
+        </nav>
+      </div>
+      {/* key: новый раздел открывается сверху, а не с прокруткой прежнего. */}
+      <main key={page}>
         {page === "dashboard" && (
           <Dashboard
             service={status}
@@ -88,6 +108,13 @@ export function App() {
         {page === "actions" && <ActionLog />}
         {page === "settings" && <Settings />}
       </main>
-    </>
+      <footer>
+        <p role={status.alarm ? "alert" : undefined} className={status.alarm ? "alarm" : undefined}>
+          <Icon name={status.alarm ? "warning" : "shield"} size={20} />
+          <span>Служба: {status.text}</span>
+        </p>
+        <p>Версия: {__APP_VERSION__}</p>
+      </footer>
+    </div>
   );
 }

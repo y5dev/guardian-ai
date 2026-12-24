@@ -480,6 +480,69 @@ pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "EventBatchRaw")]
+pub struct EventBatch {
+    schema_version: SchemaVersion,
+    events: Vec<SecurityEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventBatchRaw {
+    schema_version: SchemaVersion,
+    events: Vec<SecurityEvent>,
+}
+
+impl TryFrom<EventBatchRaw> for EventBatch {
+    type Error = Error;
+
+    fn try_from(r: EventBatchRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            events: r.events,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl EventBatch {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, events: Vec<SecurityEvent>) -> Result<Self, Error> {
+        let v = Self { schema_version, events };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.events;
+if v.is_empty() { return Err(err("events", "меньше 1 элементов")); }
+if v.len() > 100 { return Err(err("events", "больше 100 элементов")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn events(&self) -> &[SecurityEvent] {
+        &self.events
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_event_batch(s: &str) -> Result<EventBatch, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 /// Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubjectLabel {

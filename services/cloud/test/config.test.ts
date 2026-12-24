@@ -12,9 +12,24 @@ describe.each(envs)("wrangler.jsonc: %s", (_n, e) => {
     expect(Number(e.vars.MAX_BODY_BYTES)).toBeGreaterThan(0);
   });
   it("хранение журналов платформы не включено (решение владельца)", () => expect(e.observability.enabled).toBe(false));
-  it("нет R2 и прочих привязок сверх D1", () => {
+  it("лимиты частоты регистрации и токена заданы (ADR 0004)", () => {
+    const rl = Object.fromEntries(e.ratelimits.map((r: { name: string; simple: { limit: number; period: number } }) => [r.name, r.simple]));
+    expect(Object.keys(rl).sort()).toEqual(["REG_LIMITER", "TOKEN_LIMITER"]);
+    for (const s of Object.values(rl) as { limit: number; period: number }[]) expect(s.limit).toBeGreaterThan(0);
+    expect(rl.REG_LIMITER.limit).toBeLessThanOrEqual(10);
+  });
+  it("секрет хеширования токенов не в конфиге; минимальная версия агента задана", () => {
+    expect(Object.keys(e.vars).sort()).toEqual(["MAX_BODY_BYTES", "MIN_AGENT_VERSION"]);
+    expect(e.vars.MIN_AGENT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+  });
+  it("нет R2 и прочих привязок сверх D1 и лимитов частоты", () => {
     for (const k of ["r2_buckets", "kv_namespaces", "durable_objects", "queues", "analytics_engine_datasets", "logpush"]) expect(e[k]).toBeUndefined();
   });
+});
+
+it("staging и production не делят счётчики лимитов", () => {
+  const ids = (e: { ratelimits: { namespace_id: string }[] }) => e.ratelimits.map((r) => r.namespace_id);
+  expect(ids(cfg.env.staging).some((id: string) => ids(cfg.env.production).includes(id))).toBe(false);
 });
 
 it("в репо нет идентификатора аккаунта и настоящих баз", () => {

@@ -225,8 +225,11 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 исключение прерывает весь блок, а не одну строку.
 
 **Подготовка (хост).**
-1. Соберите два MSI из одного коммита: `pwsh installer\build.ps1 -Version 0.1.0` и `-Version 0.2.0` (файлы
-   `installer\out\GuardianAI-<версия>-unsigned.msi`). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
+1. Соберите два MSI из одного коммита (0.2.0 — с временной правкой номера). Номер версии один — `version` в `agent/Cargo.toml` (README, «Сборка»), сейчас
+   0.1.0: `pwsh installer\build.ps1 -Version 0.1.0`. Для 0.2.0 поменяйте там `version` на `0.2.0`, выполните
+   `cargo update -w --offline`, затем `pwsh installer\build.ps1 -Version 0.2.0` и верните файлы:
+   `git checkout -- agent/Cargo.toml Cargo.lock` (файлы `installer\out\GuardianAI-<версия>-unsigned.msi`; `-Version`
+   здесь — сверка: не совпал с exe — сборка падает). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
    `GuardianAI-0.2.0-fail.msi`).
 2. Запишите SHA-256 каждого (`Get-FileHash <файл> -Algorithm SHA256`) и `git rev-parse HEAD`.
 3. Положите три MSI в пустой каталог и соберите ISO вручную (`tools\make-lab-iso.ps1` кладёт в ISO только службу):
@@ -246,7 +249,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Get-FileHash C:\lab-msi\*.msi -Algorithm SHA256 | Select-Object Hash, @{n='File';e={Split-Path $_.Path -Leaf}}
    }
    ```
-**Перед каждым откатом** (после шагов 1, 3, 4 и 6) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
+**Перед каждым откатом** (после шагов 1, 3, 4, 6 и 7) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
 
 1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока — сохранение журналов и вывода (см. «Перед каждым откатом»), затем откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
    ```powershell
@@ -271,9 +274,12 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       "msiexec: $($p.ExitCode)"
       sc.exe qc GuardianAI
       sc.exe qsidtype GuardianAI
+      sc.exe qprivs GuardianAI
       (Get-Service GuardianAI).Status
       reg query HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI
       icacls C:\ProgramData\GuardianAI
+      icacls C:\ProgramData\GuardianAI\reports C:\ProgramData\GuardianAI\updates
+      Start-Sleep 120; "через 2 мин: $((Get-Service GuardianAI).Status)"
       Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
       Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
       Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
@@ -314,35 +320,67 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    }
    ```
 5. **Обязательный откат на `s3-installed` перед обновлением** (иначе остался бы junction из 5в). Обновление (README, шаг 5): настоящий 0.2.0 поверх 0.1.0. Ожидание: `msiexec` 0, служба `Running`, отчёт на месте.
+   Перед обновлением блок кладёт следы подкоманды `update` (запись HKLM и каталог в `staging`) — после обновления они на месте.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
       $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      reg add HKLM\SOFTWARE\GuardianAI\Update /v lab /d 1 /f | Out-Null
+      New-Item -ItemType Directory 'C:\Program Files\GuardianAI\staging\lab' -Force | Out-Null
       $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\upgrade.log' -Wait -PassThru
       "msiexec: $($p.ExitCode)"
       (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
+      "HKLM Update: $(Test-Path HKLM:\SOFTWARE\GuardianAI\Update); staging: $(Test-Path 'C:\Program Files\GuardianAI\staging\lab')"
    }
    ```
-6. **Удаление** (после шага 5, без отката). Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` и `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет. Затем сохранение журналов и вывода и откат на `golden`.
+6. **Удаление** (после шага 5, без отката). Перед удалением блок кладёт в `staging` junction на каталог с файлом и файлы в `updates`. Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` (вместе со `staging`) и `%ProgramData%\GuardianAI` (вместе с `updates`), `HKLM\SOFTWARE\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет; файл `C:\guardian-outside\keep.txt` цел (уборка не прошла по ссылке). Затем сохранение журналов и вывода и откат на `golden`.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
       $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      New-Item -ItemType Directory C:\guardian-outside -Force | Out-Null
+      Set-Content C:\guardian-outside\keep.txt x
+      cmd /c mklink /J 'C:\Program Files\GuardianAI\staging\lab\jct' C:\guardian-outside
+      if ($LASTEXITCODE -ne 0) { throw 'mklink не удался' }
+      Set-Content C:\ProgramData\GuardianAI\updates\release-v1.json '{}'
       $p = Start-Process msiexec -ArgumentList '/x','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\remove.log' -Wait -PassThru
       "msiexec: $($p.ExitCode)"
       Get-Service GuardianAI -ErrorAction SilentlyContinue
       Test-Path 'C:\Program Files\GuardianAI'
       Test-Path C:\ProgramData\GuardianAI
       Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+      Test-Path HKLM:\SOFTWARE\GuardianAI
+      Test-Path C:\guardian-outside\keep.txt
       (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'GuardianAI'
    }
    ```
 
+7. **Откат выключен** (README, шаг 4б; T-0139). Две части, каждая — со своего снимка; после каждой — сохранение журналов и
+   вывода и откат на тот же снимок. Политика `DisableRollback` задаётся только на ВМ и уходит вместе со снимком.
+   а) С `golden-msi`: чистая установка 0.1.0. Ожидание: `msiexec` 1603, в журнале — строка с сообщением «В Windows выключен
+   откат установки… (политика DisableRollback)…», службы и `%ProgramFiles%\GuardianAI` нет.
+   б) С `s3-installed`: обновление до 0.2.0. Ожидание: `msiexec` 1603, то же сообщение, установлена 0.1.0, служба `Running`.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer /v DisableRollback /t REG_DWORD /d 1 /f | Out-Null
+      $msi = if (Get-Service GuardianAI -ErrorAction SilentlyContinue) { 'GuardianAI-0.2.0-unsigned.msi' } else { 'GuardianAI-0.1.0-unsigned.msi' }
+      $p = Start-Process msiexec -ArgumentList '/i',"C:\lab-msi\$msi",'/qn','/l*v','C:\lab-logs\norollback.log' -Wait -PassThru
+      "$msi -> msiexec: $($p.ExitCode)"
+      Select-String -Path C:\lab-logs\norollback.log -Pattern 'DisableRollback' -SimpleMatch | Select-Object -First 3 | ForEach-Object { $_.Line }
+      (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
+      Test-Path 'C:\Program Files\GuardianAI'
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+   }
+   ```
+
 **Что записать** (в комментарий к #170; имя машины и пользователей не писать): ID ВМ и строку матрицы, сборку Windows гостя
-(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б и 5в — «пройдено/не пройдено», код выхода
+(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б, 5в и шага 7 (а, б) — «пройдено/не пройдено», код выхода
 `msiexec` и вывод блоков без имён машины и пользователей. Журналы `C:\lab-logs\*.log` (`/l*v`) содержат имя машины, имя
 пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только код
 выхода и нужные строки журнала, из которых имена вычищены. Каждое расхождение с ожиданием — отдельный тикет через PM со
@@ -369,3 +407,62 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    `HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules` — иначе проверка
    правил брандмауэра даст `check_failed`; добавить правило `Block / Out / Svc=wuauserv` и запись `0.0.0.0
    download.windowsupdate.com` в `hosts` — ожидается находка WU-011 и ничего лишнего с посторонними правилами и записями.
+
+### S5. Подкоманда `update`: враждебные HKCU, корень пользователя, подложенные DLL, ВМ L01 (T-0115, #228)
+
+Проверка «Требований к PR 3» из [ADR 0003](adr/0003-signed-updates.md), которую нельзя сделать в CI: там нет ключей
+владельца, сертификата и чистой Windows. Прогон делает **только владелец**. Что проверяет код и чего ждать — в
+[agent/README.md](../agent/README.md), раздел «Обновление: подкоманда `update`».
+
+**Лабораторная сборка (хост, компьютер для подписи без AI-агентов; в репозиторий ничего не коммитится).**
+1. Лабораторные ключ выпуска и сертификаты — **не** настоящие ключи владельца: `minisign -G -p lab.pub -s lab.key`;
+   корень `Guardian Lab Root` и выданный им сертификат подписи кода `Guardian AI Lab` (`New-SelfSignedCertificate
+   -Type CodeSigningCert -Signer <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем
+   `Guardian AI Lab`; ещё один сертификат `Guardian AI Lab` от `Guardian Lab Root`, но с прошедшим сроком (`-NotAfter`
+   в прошлом).
+2. В локальной копии (не коммитить): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
+   `lab.pub`; `PUBLISHER` в `agent/src/update.rs` — `name: "Guardian AI Lab"` и отпечаток корня:
+   `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7).
+3. `installer\build.ps1 -Version 0.1.0` (ставится как прошлая версия) и `-Version 0.2.0` (обновление). Подписать
+   0.2.0 **четыре раза** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
+   оговорённого: `good` (`Guardian AI Lab` от `Guardian Lab Root`), `evil` (от `Guardian Lab Evil`), `expired`
+   (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине).
+4. Манифест `release-v1.json` на 0.2.0 (`sequence` — сегодняшний день и `01`, срок 30 дней, `size` и `sha256` — у
+   `good`) и подпись `minisign -S -s lab.key -m release-v1.json -x release-v1.json.lab.minisig`. Для `evil`, `expired`
+   и `tampered` — свои манифесты с их хешем и `sequence` `02`, `03`, `04`.
+5. MSI, манифесты, подписи, `Guardian Lab Root.cer` и `Guardian Lab Evil.cer` — в ISO (как в S3, метка `GUARDIAN_LAB`).
+
+**Порядок (ВМ L01, снимок `golden`; PowerShell от администратора).** Каждый блок для гостя начинается с тех же трёх
+строк проверки «это ВМ», что в S3. Между пунктами — откат на снимок `lab-update` (после шага 1).
+1. `Guardian Lab Root.cer` → `Cert:\LocalMachine\Root`; поставить 0.1.0 (`msiexec /i … /qn`); создать
+   `C:\ProgramData\GuardianAI\updates`. Снимок `lab-update`.
+2. **Положительный случай.** В `updates` — `GuardianAI-0.2.0.msi` (`good`), манифест и подпись. Запуск
+   `& "$env:ProgramFiles\GuardianAI\guardian-agent.exe" update; $LASTEXITCODE` — **0**, Windows Installer ставит 0.2.0;
+   в `…\GuardianAI\staging\<имя>\` есть `update.log` и `msiexec.log`; `reg query HKLM\SOFTWARE\GuardianAI\Update`
+   показывает запись с `sequence`. Повторный запуск с тем же манифестом пока тоже даёт **0**: версия exe — 0.0.0, а
+   равенство номеров exe и MSI (ADR, «Установщик») ещё не сделано; после него ожидается **1** (`Version`).
+3. **Враждебный `State`.** От имени того же пользователя:
+   `Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\WinTrust\Trust Providers\Software Publishing' State 0x23FA0`
+   (к значению по умолчанию 0x23C00 добавлены WTPF_TRUSTTEST, WTPF_TESTCANBEVALID, WTPF_IGNOREEXPIRATION и
+   WTPF_IGNOREREVOKATION). Положить
+   `expired` с его манифестом, запустить `update` — **1**, в `update.log` `NoTimestamp` или `Chain`/`Policy`, установки
+   нет. `Get-AuthenticodeSignature` на тот же файл в этом окне может показать `Valid` — это и есть влияние `State`, наша
+   проверка его не читает. Затем `good` с `State` — **0** (константы не ослабляют и не ужесточают проверку от `State`).
+4. **Корень пользователя.** `certutil -user -addstore Root "Guardian Lab Evil.cer"` (подтвердить окно), положить
+   `evil` — **1** (`Chain` или `Issuer`), хотя `Get-AuthenticodeSignature` под этим пользователем — `Valid`. Тот же
+   результат, если `Guardian Lab Evil` создан с именем `Guardian Lab Root` (то же имя центра, другой ключ).
+5. **Изменённый пакет.** `tampered` с его манифестом — **1** (`Signature`). `good` с манифестом от `tampered` — **1**
+   (`Package`: хеш копии не совпал).
+6. **Подложенные DLL и `.local`.** Скопировать `guardian-agent.exe` в `C:\Users\<пользователь>\Downloads\t\`, рядом —
+   `version.dll`, `userenv.dll`, `msi.dll`, `cryptsp.dll` (любые чужие DLL, переименованные), каталог
+   `guardian-agent.exe.local\` с теми же DLL и внешний `guardian-agent.exe.manifest`. Запустить копию с `update` от
+   администратора под Process Monitor (фильтр: имя процесса `guardian-agent.exe`, операция `Load Image`) — код **1**
+   (`Place`), ни одна загрузка не из `…\Downloads\t`.
+7. **Враждебные переменные среды.** `HKCU\Environment`: `COR_ENABLE_PROFILING=1`, `COR_PROFILER={…}`,
+   `COR_PROFILER_PATH=C:\Users\Public\evil.dll`, `PSModulePath=C:\Users\Public\mods`; выйти и войти. Повторить шаг 2 под
+   Process Monitor (все процессы, `Load Image` и `CreateFile` по `C:\Users\Public`) — ни одного обращения. Иначе — по
+   ADR: PowerShell из MSI убирается до выпуска.
+
+**Ожидается:** коды и причины как выше; в шагах 3–7 ничего не установлено и служба 0.1.0 работает. Результат — в журнал
+прогона (#228): ID ВМ, сборка Windows, коммит, коды выхода и строки `update.log` по шагам. Лабораторные ключи и
+сертификаты после прогона удалить; в тикет — только их назначение, не файлы.

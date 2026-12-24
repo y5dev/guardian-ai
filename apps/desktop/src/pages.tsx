@@ -85,6 +85,7 @@ export function Fix({
         <p>
           <button
             type="button"
+            className="primary"
             onClick={() => {
               setStep("running");
               void apply().then(setStep);
@@ -117,7 +118,7 @@ function ReportView({ v, apply }: { v: DashboardView; apply?: () => Promise<FixR
         <h2 id="score-h">Состояние защиты</h2>
         <p className={`verdict verdict-${v.verdict}`}>{v.verdictText}</p>
         <p>
-          Оценка: <strong>{v.score}</strong> из 100 (начальная версия оценки
+          Оценка: <strong className="score">{v.score}</strong> из 100 (начальная версия оценки
           {v.partial ? ", только по проверенному" : ""}).
         </p>
         <p>{v.infectionText}</p>
@@ -256,6 +257,7 @@ export function Dashboard({
       <p>
         <button
           type="button"
+          className="primary"
           onClick={onRescan}
           disabled={scan.running || load.kind === "loading" || load.kind === "foreign"}
         >

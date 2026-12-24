@@ -1,4 +1,12 @@
 fn main() {
+    // Первая строка: DLL по имени — только из System32 (ADR 0003, «Требования к PR 3»; и для службы тоже).
+    #[cfg(windows)]
+    guardian_agent::update::restrict_dll_search();
+    // `guardian-agent update` — проверка и запуск установки обновления (окно UAC; параметров больше нет).
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("update")) {
+        std::process::exit(guardian_agent::update::main());
+    }
     // `guardian-agent service` — запуск диспетчером служб Windows (так прописан в ImagePath); иначе — версия.
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("service") {

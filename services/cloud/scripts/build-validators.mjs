@@ -10,7 +10,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const schema = JSON.parse(readFileSync(join(root, "../../packages/shared-types/schema/guardian.schema.json"), "utf8"));
 const ajv = new Ajv({ strict: true, allErrors: false, code: { source: true, esm: true } });
 ajv.addSchema(schema);
-const code = standaloneCode(ajv, { validateSecurityEvent: `${schema.$id}#/$defs/SecurityEvent` });
+const code = standaloneCode(ajv, {
+  validateSecurityEvent: `${schema.$id}#/$defs/SecurityEvent`,
+  validateEventBatch: `${schema.$id}#/$defs/EventBatch`,
+});
 const out = join(root, "src/generated/validators.js");
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(out, `// ГЕНЕРИРУЕТСЯ scripts/build-validators.mjs из общей схемы. Не править, не коммитить.\n// @ts-nocheck\n${code}`);
