@@ -505,6 +505,10 @@ pub enum SubjectLabel {
     UpdatesPaused,
     #[serde(rename = "updates_internet_blocked")]
     UpdatesInternetBlocked,
+    #[serde(rename = "updates_server_missing")]
+    UpdatesServerMissing,
+    #[serde(rename = "updates_servers_blocked")]
+    UpdatesServersBlocked,
     #[serde(rename = "third_party_av_active")]
     ThirdPartyAvActive,
     #[serde(rename = "third_party_firewall_active")]
