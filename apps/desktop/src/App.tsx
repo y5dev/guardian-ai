@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { loadSettings, notify, observe, type Memory } from "./notify";
+import { loadSettings, notify, observe, retract, type Memory } from "./notify";
 import { Dashboard, Report, Settings } from "./pages";
 import {
   cancelScan,
@@ -38,7 +38,13 @@ export function App() {
     if (screen.load.kind !== "report") return;
     const r = observe(memory.current, screen.load.report, loadSettings());
     memory.current = r.mem;
-    r.fire.forEach((c) => void notify(c));
+    const report = screen.load.report;
+    r.fire.forEach((c) =>
+      void notify(c).then((shown) => {
+        // Ядро отказало (предел частоты): не считаем сказанным, следующий отчёт попробует снова.
+        if (!shown && memory.current) memory.current = retract(memory.current, c, report);
+      }),
+    );
   }, [screen.load]);
 
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {

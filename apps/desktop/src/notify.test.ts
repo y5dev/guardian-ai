@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
-import { CATEGORIES, loadSettings, observe, saveSettings, type Category, type Memory } from "./notify";
+import { CATEGORIES, loadSettings, observe, retract, saveSettings, type Category, type Memory } from "./notify";
 
 const ALL = ["defender", "firewall", "windows_update", "autostart"] as const;
 const ON = { defender: true, firewall: true, windows_update: true, autostart: true };
@@ -117,5 +117,35 @@ describe("настройки уведомлений", () => {
     expect(loadSettings(undefined)).toEqual(ON);
     expect(() => saveSettings(ON, { setItem: () => { throw new Error("quota"); } })).not.toThrow();
     expect(CATEGORIES).toHaveLength(4);
+  });
+});
+
+describe("отказ ядра (предел частоты) не считается «сказано»", () => {
+  /** Как App: ядро решает, показать ли; при отказе окно откатывает запомненное. */
+  function app(shownFor: (i: number) => boolean, reports: ScanReport[]) {
+    let mem: Memory | null = null;
+    let calls = 0;
+    return reports.map((r) => {
+      const o = observe(mem, r, ON);
+      mem = o.mem;
+      return o.fire.map((c) => {
+        const shown = shownFor(calls++);
+        if (!shown) mem = retract(mem!, c, r);
+        return shown;
+      });
+    });
+  }
+
+  it("показ → включено → выключено в пределах окна (отказ) → после окна уведомление всё же приходит", () => {
+    const bad = report({ findings: [off("DEF-001")] });
+    // 1-й вызов ядро показывает, 2-й (в пределах 10 минут) отказывает, 3-й (после окна) показывает.
+    const shown = [true, false, true];
+    expect(app((i) => shown[i], [report(), bad, report(), bad, bad, bad])).toEqual([[], [true], [], [false], [true], []]);
+  });
+
+  it("автозагрузка: при отказе новые event_id не считаются увиденными", () => {
+    const a = report({ events: [added("a")] });
+    const shown = [false, true];
+    expect(app((i) => shown[i], [report(), a, a, a])).toEqual([[], [false], [true], []]);
   });
 });

@@ -60,6 +60,20 @@ export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Categ
   return { mem: next, fire };
 }
 
+/**
+ * Ядро не показало уведомление (предел частоты, запрет системы): «сказано» не считается. Забываем состояние
+ * категории по этому отчёту — следующий отчёт с тем же «выключено» попробует снова (ядро пропустит после окна).
+ */
+export function retract(mem: Memory, c: Category, r: ScanReport): Memory {
+  if (c === "autostart") {
+    const ids = new Set(r.events.filter((e) => e.kind === "autostart_added").map((e) => e.event_id));
+    return { known: mem.known, seen: mem.seen.filter((id) => !ids.has(id)) };
+  }
+  const known = { ...mem.known };
+  delete known[c];
+  return { known, seen: mem.seen };
+}
+
 // Настройки: только на этом компьютере (localStorage окна приложения), без облака и без службы.
 const KEY = "guardian.notify.v1";
 export type NotifySettings = Record<Category, boolean>;
