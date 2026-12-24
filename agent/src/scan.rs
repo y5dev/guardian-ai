@@ -608,11 +608,13 @@ mod win {
                 &now,
                 move || {
                     let u = windows_update::collect();
-                    let checked = u.is_ok().then_some(Component::WindowsUpdate);
+                    // Правила брандмауэра не прочитались — «неполно», а не «проверено» (T-0093).
+                    let partial = u.as_ref().is_ok_and(|r| r.is_incomplete());
+                    let checked = (u.is_ok() && !partial).then_some(Component::WindowsUpdate);
                     Ok(ReportPart {
                         events: windows_update::events_from_check(u, &t, new_id)?,
                         checked,
-                        incomplete: None,
+                        incomplete: partial.then_some(Component::WindowsUpdate),
                     })
                 },
             )?);

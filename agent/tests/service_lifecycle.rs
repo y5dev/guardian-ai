@@ -332,8 +332,9 @@ fn scan_checks() {
     assert!(
         checked.contains(&Component::WindowsUpdate)
             && !wu.iter().any(|e| e.starts_with("CheckFailed")),
-        "Windows Update под LocalService: checked={:?}, события: {wu:?}",
-        checked.contains(&Component::WindowsUpdate)
+        "Windows Update под LocalService: checked={:?}, incomplete={:?}, события: {wu:?}",
+        checked.contains(&Component::WindowsUpdate),
+        incomplete.contains(&Component::WindowsUpdate)
     );
     // Каждый обязательный компонент отмечен: проверен, неполон или есть `check_failed` — иначе он молча пропал.
     let failed: Vec<Component> = report

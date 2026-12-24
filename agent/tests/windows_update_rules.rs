@@ -148,10 +148,13 @@ fn indirect_update_blocking_fixtures_give_expected_findings() {
         |r: &mut RawUpdate| r.crypt_start = Val::Unknown,
         |r: &mut RawUpdate| r.installer_start = Val::Unset,
         |r: &mut RawUpdate| r.hosts_blocks_updates = Val::Unknown,
-        |r: &mut RawUpdate| r.firewall_blocks_updates = Val::Unknown,
     ] {
         let mut r = healthy();
         f(&mut r);
         assert_eq!(ids(&r), ["CHK-004"]);
     }
+    // Правила брандмауэра не прочитались: не CHK-004 на весь компонент, а «неполно».
+    let mut r = healthy();
+    r.firewall_blocks_updates = Val::Unknown;
+    assert!(ids(&r).is_empty() && r.is_incomplete());
 }

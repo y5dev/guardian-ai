@@ -433,6 +433,12 @@ fn policy_pause_end(flag: Val<u32>, start: Val<i64>, today: Option<i64>) -> Val<
 }
 
 impl RawUpdate {
+    /// Результат неполон: правила брандмауэра не прочитались, признак «серверы закрыты брандмауэром» не проверен.
+    /// Это не «здорово»: компонент не отмечается проверенным, а находки по остальным признакам сохраняются.
+    pub fn is_incomplete(&self) -> bool {
+        self.firewall_blocks_updates == Val::Unknown
+    }
+
     /// Находки в формате схемы. Исправное состояние — пустой список. `now` — метка `…Z`; `new_id` даёт UUID
     /// события (оба — от вызывающего: модуль сам не ходит за временем и случайностью).
     pub fn to_events(
@@ -588,8 +594,10 @@ impl RawUpdate {
         }
 
         // Косвенная блокировка серверов обновлений: hosts и правила брандмауэра. Нечитаемое — неизвестно.
+        // Нечитаемый `hosts` — `check_failed`. Нечитаемые правила брандмауэра — не `check_failed` всего компонента, а
+        // «неполно» (`is_incomplete`): остальные признаки остаются в силе, но компонент не считается проверенным.
+        unknown |= self.hosts_blocks_updates == Val::Unknown;
         let ind = [self.hosts_blocks_updates, self.firewall_blocks_updates];
-        unknown |= ind.contains(&Val::Unknown);
         if ind.contains(&Val::Set(true)) {
             found.push((
                 EventKind::ProtectionStateChanged,
@@ -1771,6 +1779,13 @@ mod tests {
             subjects(&r),
             [SUBJECT_UPDATES_SERVERS_BLOCKED, CHECK_FAILED]
         );
+        // Нечитаемые правила брандмауэра: не check_failed, а «неполно»; другие находки не теряются.
+        let mut r = healthy();
+        r.firewall_blocks_updates = Val::Unknown;
+        assert!(events(&r).is_empty() && r.is_incomplete());
+        r.hosts_blocks_updates = Val::Set(true);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
+        assert!(!healthy().is_incomplete());
     }
 
     #[test]
