@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { checkFeatures, checkRepo } from './check-harness.mjs';
+import { checkFeatures, checkRepo, checkRunners } from './check-harness.mjs';
 
 const f = (o) => ({ id: 'F1', title: 't', behavior: 'b', status: 'not_started', verification: ['x'], ...o });
 
@@ -18,4 +18,9 @@ test('repo: doc/ must be ignored and untracked, secrets untracked', () => {
   assert.deepStrictEqual(checkRepo('doc/\r\n', ['README.md', '.env.example', 'docs/x.md']), []);
   assert.strictEqual(checkRepo('node_modules/\n', []).length, 1);
   assert.strictEqual(checkRepo('doc/\n', ['doc/plan.md', '.env', 'app/.env.local', 'certs/sign.pfx', 'secrets/k', 'api/.dev.vars', 'Doc/x', 'KEY.PEM']).length, 8);
+});
+
+test('workflows: runs-on только self-hosted', () => {
+  assert.deepStrictEqual(checkRunners([['ci.yml', 'jobs:\n  a:\n    runs-on: [self-hosted, linux, x64, guardian]\n    # runs-on: ubuntu-latest\n']]), []);
+  assert.strictEqual(checkRunners([['ci.yml', '  a:\n    runs-on: ubuntu-latest\n  b:\n    runs-on: [windows-2022]\n  c:\n    runs-on: ${{ matrix.os }}\n']]).length, 3);
 });
