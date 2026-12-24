@@ -735,6 +735,28 @@ mod tests {
     }
 
     #[test]
+    fn helper_fails_when_log_dir_is_a_link() {
+        let base = tmp("run-link");
+        let (victim, logs) = (base.join("victim"), base.join("logs"));
+        std::fs::create_dir_all(&victim).unwrap();
+        journal::tests::link_dir(&victim, &logs);
+        let fake = || Some(Arc::new(off()) as Arc<dyn Firewall>);
+        assert_eq!(
+            run(
+                &args(&["enable_firewall"]),
+                Some(&logs),
+                SystemTime::now(),
+                fake,
+                FAST
+            ),
+            fix::exit_code(ActionOutcome::Failed)
+        );
+        assert!(!journal::path(&victim).exists());
+        let _ = std::fs::remove_dir(&logs).or_else(|_| std::fs::remove_file(&logs));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn rank_prefers_the_alarming_outcome() {
         assert!(rank(ActionOutcome::Failed) > rank(ActionOutcome::Done));
         assert!(rank(ActionOutcome::RolledBack) > rank(ActionOutcome::NotEffective));
