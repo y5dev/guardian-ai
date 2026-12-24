@@ -19,6 +19,8 @@ use std::time::{Duration, SystemTime};
 pub const FILE: &str = "actions.log";
 /// Предел файла; больше — уходит в `.old` (один предыдущий файл).
 const MAX_BYTES: u64 = 256 * 1024;
+#[cfg(windows)]
+const GUARD: &str = "actions.lock";
 /// Сколько байт с конца читает служба: с запасом больше `MAX_LOG` самых длинных строк.
 const TAIL: u64 = 8 * 1024;
 /// Не чаще одного действия за это время (по времени последней записи журнала).
@@ -109,33 +111,49 @@ fn pin(p: &Path) -> Option<File> {
         .then(|| File::open(p).ok())?
 }
 
-/// Открытый журнал лежит именно в удерживаемом `logs`: пустой каталог можно сделать junction прямо на месте, уже
-/// после проверки, — тогда конечный путь файла по дескриптору окажется чужим.
+/// `child` лежит прямо в `parent` — по конечным путям открытых дескрипторов.
 #[cfg(windows)]
-fn inside(file: &File, dir: &File) -> bool {
+fn child_of(child: &File, parent: &File) -> bool {
     use crate::update::{final_path, same_path};
-    final_path(file)
-        .zip(final_path(dir))
-        .is_some_and(|(f, d)| f.parent().is_some_and(|p| same_path(p, &d)))
+    final_path(child)
+        .zip(final_path(parent))
+        .is_some_and(|(c, d)| c.parent().is_some_and(|p| same_path(p, &d)))
+}
+
+/// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал. Служебный файл (исчезает при закрытии, никому не
+/// открыть и не удалить) делает `logs` непустым — на месте его уже не превратить в junction. Только после этой
+/// проверки помощник переименовывает и создаёт файлы журнала.
+#[cfg(windows)]
+fn hold(dir: &Path) -> Option<[File; 3]> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (data, logs) = (pin(dir.parent()?)?, pin(dir)?);
+    let guard = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(0x0400_0000 | 0x0020_0000) // DELETE_ON_CLOSE | OPEN_REPARSE_POINT
+        .open(dir.join(GUARD))
+        .ok()?;
+    (child_of(&logs, &data) && child_of(&guard, &logs)).then_some([data, logs, guard])
 }
 
 #[cfg(unix)]
-fn inside(_file: &File, _dir: &File) -> bool {
-    true
+fn hold(dir: &Path) -> Option<[File; 2]> {
+    Some([pin(dir.parent()?)?, pin(dir)?])
 }
 
 /// Открывает журнал на дозапись (с ротацией). `None` — каталога нет или файл небезопасен: помощник тогда ничего
 /// не меняет (действие без записи в журнал не выполняется). `dir` — `…\GuardianAI\logs`: у службы есть Modify на
 /// каталог данных, поэтому ни `logs`, ни `GuardianAI` не должны быть ссылками.
 pub fn open(dir: &Path) -> Option<Journal> {
-    let pins = [pin(dir.parent()?)?, pin(dir)?];
+    let held = hold(dir)?;
     let p = path(dir);
     let old = p.with_extension("log.old");
     if fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) && is_safe(&p) && is_safe(&old) {
         let _ = fs::rename(&p, &old);
     }
-    let file = open_checked(&p, true)?;
-    inside(&file, &pins[1]).then_some(Journal { file, _pins: pins })
+    open_checked(&p, true).map(|file| Journal { file, _held: held })
 }
 
 /// Чтение журнала для команды `action_log` службы (без WMI и системных вызовов кроме чтения файла).
@@ -149,7 +167,10 @@ impl guardian_ipc::ActionJournal for Reader {
 
 pub struct Journal {
     file: File,
-    _pins: [File; 2],
+    #[cfg(windows)]
+    _held: [File; 3],
+    #[cfg(unix)]
+    _held: [File; 2],
 }
 
 impl Journal {
@@ -303,6 +324,21 @@ pub(crate) mod tests {
         assert!(fs::rename(&logs, &moved).is_err());
         assert!(fs::remove_dir(&logs).is_err());
         drop(held);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn logs_stays_non_empty_while_journal_is_open() {
+        let base = tmp("guard");
+        let logs = base.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let j = open(&logs).unwrap();
+        assert!(logs.join(GUARD).exists());
+        assert!(fs::remove_file(logs.join(GUARD)).is_err());
+        assert!(open(&logs).is_none(), "второй писатель не открывает");
+        drop(j);
+        assert!(!logs.join(GUARD).exists());
         let _ = fs::remove_dir_all(&base);
     }
 
