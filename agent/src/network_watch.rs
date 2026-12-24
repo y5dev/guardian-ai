@@ -13,6 +13,11 @@
 //! Реакция вынесена в чистые функции [`poll_loop`] и [`run_loop`]: тесты проверяют их без реальной сети (изменение
 //! отпечатка → событие; серия событий сворачивается в одну перепроверку; без событий перепроверка идёт раз в
 //! `max_age`). Живую смену сети проверит лаборатория (#95). Сбор — существующий `firewall::collect(&ComSecurity)`.
+//!
+//! Запрос WMI в перепроверке ограничен по времени ([`crate::scan::RECHECK_TIMEOUT`]) тем же механизмом, что этапы
+//! полной проверки, но с отдельным местом ([`crate::scan::Rechecks`]): зависший запрос не занимает этапы проверки
+//! службы. Зависший поток не убивается; пока он жив, новый не запускается — живых потоков перепроверки не больше
+//! одного. Перепроверка не удалась — в `publish` приходит `None`: прежний результат больше не свежий.
 // data-inventory: DI-020 (docs/DATA_INVENTORY.md)
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -80,8 +85,10 @@ pub use win::{start, Watcher};
 mod win {
     use super::*;
     use crate::com::ComSecurity;
-    use crate::firewall::{self, FirewallStatus};
+    use crate::scan::{Recheck, Rechecks, RECHECK_TIMEOUT};
+    use guardian_shared_types::Error;
     use std::sync::mpsc::{self, Sender};
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
     use windows::Win32::Networking::NetworkListManager::{
         INetwork, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
@@ -135,8 +142,8 @@ mod win {
         }
     }
 
-    /// Сколько остановка службы ждёт потоки: поток перепроверки читает Центр безопасности (WMI без таймаута) и
-    /// проверяет подписи, и зависший вызов не должен срывать остановку и удаление через MSI. Не дождавшийся поток
+    /// Сколько остановка службы ждёт потоки: поток перепроверки ждёт запрос WMI до `RECHECK_TIMEOUT` (дольше
+    /// остановки), и зависший вызов не должен срывать остановку и удаление через MSI. Не дождавшийся поток
     /// отпускается (процесс службы всё равно завершается).
     const STOP_WAIT: Duration = Duration::from_secs(8);
 
@@ -152,16 +159,18 @@ mod win {
         }
     }
 
-    /// Запускает опрос NLM каждые `interval`; при смене сети (а также раз в `max_age`) вызывает
-    /// `firewall::collect(com)`, передавая результат в `publish`. Если NLM не создался, перепроверка по таймеру
-    /// всё равно работает, причина — в `Watcher::nlm_error`. `&ComSecurity`
-    /// гарантирует, что безопасность COM процесса уже задана (`com::init`), до первого COM-вызова отсюда.
-    pub fn start(
-        com: &'static ComSecurity,
+    /// Запускает опрос NLM каждые `interval`; при смене сети (а также раз в `max_age`) вызывает `recheck` (сбор
+    /// брандмауэра) в потоке с пределом [`RECHECK_TIMEOUT`] и передаёт результат в `publish`; `None` — сбор завис,
+    /// упал или поток прежнего сбора ещё жив. Если NLM не создался, перепроверка по таймеру всё равно работает,
+    /// причина — в `Watcher::nlm_error`. `&ComSecurity` гарантирует, что безопасность COM процесса уже задана
+    /// (`com::init`), до первого COM-вызова отсюда.
+    pub fn start<T: Send + 'static>(
+        _com: &'static ComSecurity,
         interval: Duration,
         debounce: Duration,
         max_age: Duration,
-        publish: impl FnMut(FirewallStatus) + Send + 'static,
+        recheck: impl Fn() -> Result<T, Error> + Send + Sync + 'static,
+        publish: impl FnMut(Option<T>) + Send + 'static,
     ) -> Watcher {
         let (tx, rx) = mpsc::channel::<()>();
         let keep = tx.clone();
@@ -192,7 +201,12 @@ mod win {
             Err(_) => Some(-1),
         };
         let worker = thread::spawn(move || {
-            run_loop(&rx, debounce, max_age, || firewall::collect(com), publish)
+            let (recheck, places) = (Arc::new(recheck), Rechecks::default());
+            let bounded = || {
+                let recheck = recheck.clone();
+                places.run(Recheck::Firewall, RECHECK_TIMEOUT, move || recheck())
+            };
+            run_loop(&rx, debounce, max_age, bounded, publish)
         });
         Watcher {
             stop: Some(stop_tx),
@@ -234,6 +248,7 @@ mod win {
                 Duration::from_millis(20),
                 Duration::from_millis(10),
                 Duration::from_secs(3600),
+                || Ok(()),
                 |_| {},
             );
             assert_eq!(w.nlm_error, None, "NLM создан");

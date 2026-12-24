@@ -18,10 +18,15 @@
 //!
 //! Отмена — флаг: он проверяется перед этапом и пока проверка ждёт этап (в том числе запрос WMI). Зависший поток
 //! не убивается (прерывать сборщик посреди системного вызова небезопасно) — его бросают, он доработает сам.
-//! Брошенные потоки не копятся без предела: у каждого этапа одно место на службу (этап узнаётся по номеру в
-//! проверке — порядок этапов у всех проверок один). Если поток этапа от прошлой проверки ещё жив, этап сразу даёт
-//! `check_failed` своему компоненту и второй поток не запускает; остальные этапы это не задевает. Живых потоков
-//! этапов не больше, чем этапов в проверке (в службе — 8). Отменённая проверка отчёта не заменяет.
+//! Брошенные потоки не копятся без предела: у каждого этапа одно место на службу, и этап узнаётся по ключу
+//! ([`Stage`]), а не по номеру в проверке — условный этап не сдвинет чужие места. Если поток этапа от прошлой
+//! проверки ещё жив, этап сразу даёт `check_failed` своему компоненту и второй поток не запускает; остальные этапы
+//! это не задевает. Живых потоков этапов не больше, чем ключей [`Stage`] (8). Отменённая проверка отчёта не заменяет.
+//!
+//! Перепроверка брандмауэра при смене сети (T-0100, `network_watch`) делает то же тем же механизмом, но со своими
+//! местами ([`Recheck`], [`Rechecks`]): они не делятся с этапами проверки. Живых потоков перепроверки не больше
+//! числа ключей [`Recheck`] (1): пока прежний поток висит, новая перепроверка его не дублирует, а прежний результат
+//! брандмауэра перестаёт считаться свежим — вместо него `check_failed` ([`recheck_part`]).
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::Identity;
@@ -36,6 +41,7 @@ use crate::security_center::ThirdParty;
 use guardian_ipc::{ReportAnswer, ReportBackend};
 use guardian_shared_types::{Component, Error, ReportState, ScanReport};
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -49,13 +55,34 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Предел этапа с запросами WMI (Центр безопасности, Defender, брандмауэр); обычно они идут секунды.
 pub const WMI_TIMEOUT: Duration = Duration::from_secs(30);
+/// Предел перепроверки брандмауэра при смене сети: два запроса WMI (брандмауэр и Центр безопасности).
+pub const RECHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Предел остальных этапов (реестр, файлы задач, процессы, проверка подписей у соединений).
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Как часто ожидание этапа смотрит на флаг отмены.
 const POLL: Duration = Duration::from_millis(20);
 
-/// Номера этапов, чей поток ещё жив (в том числе брошенный зависшим), — общие для всех проверок одного [`Control`].
-type Busy = Arc<Mutex<HashSet<usize>>>;
+/// Этапы полной проверки: ключ места потока этапа. Порядок вызовов в проверке на места не влияет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stage {
+    SecurityCenter,
+    Defender,
+    Firewall,
+    WindowsUpdate,
+    Autostart,
+    Programs,
+    Processes,
+    Network,
+}
+
+/// Ключи мест перепроверки при смене сети — отдельный набор, не пересекающийся с [`Stage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Recheck {
+    Firewall,
+}
+
+/// Ключи, чей поток ещё жив (в том числе брошенный зависшим). Этапы — общие для всех проверок одного [`Control`].
+type Busy<K = Stage> = Arc<Mutex<HashSet<K>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // Под этими замками ничего не паникует; отравленный — данные целы, берём как есть.
@@ -233,11 +260,96 @@ impl From<Error> for Stop {
 }
 
 /// Место этапа: освобождается, когда его поток кончился (как угодно, в том числе паникой).
-struct Slot(Busy, usize);
+struct Slot<K: Hash + Eq + Copy>(Busy<K>, K);
 
-impl Drop for Slot {
+impl<K: Hash + Eq + Copy> Drop for Slot<K> {
     fn drop(&mut self) {
         lock(&self.0).remove(&self.1);
+    }
+}
+
+/// Работа в своём потоке с пределом времени и одним местом на ключ: место занято (поток прежнего вызова жив) или
+/// поток не запустился — `Ok(None)`, `work` не запускается. Ошибка, паника или превышение `limit` — тоже `Ok(None)`;
+/// `Err(Canceled)` — отмена. Зависший поток не ждут и не убивают: он доработает сам и освободит место.
+fn bounded<K: Hash + Eq + Copy + Send + 'static, T: Send + 'static>(
+    busy: &Busy<K>,
+    key: K,
+    limit: Duration,
+    cancel: &AtomicBool,
+    work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<Option<T>, Stop> {
+    if !lock(busy).insert(key) {
+        return Ok(None);
+    }
+    let slot = Slot(busy.clone(), key);
+    let (tx, rx) = mpsc::sync_channel(1);
+    // Не запустился — замыкание со `slot` уничтожено, место освобождено.
+    let spawned = thread::Builder::new()
+        .name("guardian-stage".into())
+        .spawn(move || {
+            let _slot = slot;
+            // Паника — сбой этапа; её текст не сохраняется. Проверка могла уйти — тогда отправка не нужна.
+            let _ = tx.send(
+                catch_unwind(AssertUnwindSafe(work))
+                    .ok()
+                    .and_then(Result::ok),
+            );
+        });
+    if spawned.is_err() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + limit;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Stop::Canceled);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        match rx.recv_timeout(left.min(POLL)) {
+            Ok(v) => return Ok(v),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
+
+/// Места потоков перепроверки брандмауэра: свои, не делятся с этапами проверки. Предел — один живой поток на ключ
+/// [`Recheck`]; зависший не убивается (прерывать системный вызов небезопасно), новый не запускается, пока он жив.
+#[derive(Clone, Default)]
+pub struct Rechecks(Busy<Recheck>);
+
+impl Rechecks {
+    /// `None` — перепроверка не удалась: не уложилась в `limit`, упала, или поток прежней ещё жив.
+    pub fn run<T: Send + 'static>(
+        &self,
+        key: Recheck,
+        limit: Duration,
+        work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Option<T> {
+        // Отмены у перепроверки нет: остановку службы ограничивает `network_watch` (STOP_WAIT).
+        bounded(&self.0, key, limit, &AtomicBool::new(false), work)
+            .ok()
+            .flatten()
+    }
+
+    /// Сколько потоков перепроверки сейчас живо (включая брошенные зависшими).
+    pub fn threads(&self) -> usize {
+        lock(&self.0).len()
+    }
+}
+
+/// Вклад брандмауэра после перепроверки. Перепроверка не удалась (`None`) — прежний результат больше не свежий:
+/// вместо него `check_failed` («неизвестно», а не «здорово»), и сборка отчёта снимает отметку «проверен».
+pub fn recheck_part(
+    got: Option<ReportPart>,
+    now: &str,
+    new_id: impl FnOnce() -> String,
+) -> Result<ReportPart, Error> {
+    match got {
+        Some(p) => Ok(p),
+        None => part::failed(Component::Firewall, now, new_id()),
     }
 }
 
@@ -254,6 +366,7 @@ impl Steps<'_> {
     /// время этапа. Зависший поток не ждут: он доработает сам и освободит место своего этапа.
     pub fn run<T: Send + 'static>(
         &mut self,
+        stage: Stage,
         limit: Duration,
         work: impl FnOnce() -> Result<T, Error> + Send + 'static,
     ) -> Result<Option<T>, Stop> {
@@ -265,54 +378,20 @@ impl Steps<'_> {
             u8::try_from(self.done * 100 / self.total.max(1)).unwrap_or(100),
             Ordering::Relaxed,
         );
-        let stage = self.done;
         self.done += 1;
-        if !lock(&run.busy).insert(stage) {
-            return Ok(None);
-        }
-        let slot = Slot(run.busy.clone(), stage);
-        let (tx, rx) = mpsc::sync_channel(1);
-        // Не запустился — замыкание со `slot` уничтожено, место освобождено.
-        let spawned = thread::Builder::new()
-            .name("guardian-stage".into())
-            .spawn(move || {
-                let _slot = slot;
-                // Паника — сбой этапа; её текст не сохраняется. Проверка могла уйти — тогда отправка не нужна.
-                let _ = tx.send(
-                    catch_unwind(AssertUnwindSafe(work))
-                        .ok()
-                        .and_then(Result::ok),
-                );
-            });
-        if spawned.is_err() {
-            return Ok(None);
-        }
-        let deadline = Instant::now() + limit;
-        loop {
-            if run.cancel.load(Ordering::Relaxed) {
-                return Err(Stop::Canceled);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(None);
-            }
-            match rx.recv_timeout(left.min(POLL)) {
-                Ok(v) => return Ok(v),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
-            }
-        }
+        bounded(&run.busy, stage, limit, &run.cancel, work)
     }
 
     /// Этап одного компонента: не удался — `check_failed` этого компонента, а не «проверен» и не «чисто».
     pub fn part(
         &mut self,
+        stage: Stage,
         c: Component,
         limit: Duration,
         now: &str,
         work: impl FnOnce() -> Result<ReportPart, Error> + Send + 'static,
     ) -> Result<ReportPart, Stop> {
-        match self.run(limit, work)? {
+        match self.run(stage, limit, work)? {
             Some(p) => Ok(p),
             None => Ok(part::failed(c, now, new_id())?),
         }
@@ -373,11 +452,15 @@ pub fn inventory_parts(
     id: Arc<Identity>,
 ) -> Result<Vec<ReportPart>, Stop> {
     let t = now.to_owned();
-    let programs = steps.part(Component::Program, STAGE_TIMEOUT, now, move || {
-        programs::report_part(collect_programs(), &t, new_id)
-    })?;
+    let programs = steps.part(
+        Stage::Programs,
+        Component::Program,
+        STAGE_TIMEOUT,
+        now,
+        move || programs::report_part(collect_programs(), &t, new_id),
+    )?;
     let t = now.to_owned();
-    let procs = steps.run(STAGE_TIMEOUT, move || {
+    let procs = steps.run(Stage::Processes, STAGE_TIMEOUT, move || {
         let r = collect_procs();
         let list = r.as_ref().ok().cloned();
         Ok((process::report_part(r, &t, new_id)?, list))
@@ -387,15 +470,21 @@ pub fn inventory_parts(
         None => (part::failed(Component::Process, now, new_id())?, None),
     };
     let t = now.to_owned();
-    let network = steps.part(Component::Network, STAGE_TIMEOUT, now, move || {
-        let net = match &list {
-            Some(l) => scan(l, &mut HashSet::new()),
-            None => Err(io::Error::other("нет списка процессов")),
-        };
-        // Пути процессов видны не у большинства (LocalService) — «чисто» по соединениям утверждать нельзя.
-        let hidden = list.as_deref().is_some_and(process::is_incomplete);
-        network::report_part(net, hidden, &t, &id, new_id)
-    })?;
+    let network = steps.part(
+        Stage::Network,
+        Component::Network,
+        STAGE_TIMEOUT,
+        now,
+        move || {
+            let net = match &list {
+                Some(l) => scan(l, &mut HashSet::new()),
+                None => Err(io::Error::other("нет списка процессов")),
+            };
+            // Пути процессов видны не у большинства (LocalService) — «чисто» по соединениям утверждать нельзя.
+            let hidden = list.as_deref().is_some_and(process::is_incomplete);
+            network::report_part(net, hidden, &t, &id, new_id)
+        },
+    )?;
     Ok(vec![programs, network, process])
 }
 
@@ -555,8 +644,8 @@ mod win {
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
 
-    /// Этапы: Центр безопасности; Defender; брандмауэр; Windows Update; автозагрузка; программы; процессы;
-    /// соединения.
+    /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
+    /// порядка не зависят — они у каждого этапа по его ключу.
     const STAGES: usize = 8;
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
@@ -571,7 +660,9 @@ mod win {
             // У Центра безопасности нет своего компонента: не прочитан — сторонние продукты «неизвестно» (строже).
             let id = ident.clone();
             let wsc = st
-                .run(WMI_TIMEOUT, move || Ok(security_center::collect(com, &id)))?
+                .run(Stage::SecurityCenter, WMI_TIMEOUT, move || {
+                    Ok(security_center::collect(com, &id))
+                })?
                 .unwrap_or(SecurityCenter::Unavailable);
             let (av, fw) = (
                 wsc.third_party(Kind::Antivirus),
@@ -579,9 +670,12 @@ mod win {
             );
 
             let t = now.clone();
-            parts
-                .other
-                .push(st.part(Component::Defender, WMI_TIMEOUT, &now, move || {
+            parts.other.push(st.part(
+                Stage::Defender,
+                Component::Defender,
+                WMI_TIMEOUT,
+                &now,
+                move || {
                     let d = defender::collect(com);
                     let checked = d.is_ok().then_some(Component::Defender);
                     let events = match d {
@@ -593,16 +687,22 @@ mod win {
                         checked,
                         incomplete: None,
                     })
-                })?);
+                },
+            )?);
 
             let t = now.clone();
-            let f = st.part(Component::Firewall, WMI_TIMEOUT, &now, move || {
-                firewall_part(&firewall::collect(com), fw, &t, new_id)
-            })?;
+            let f = st.part(
+                Stage::Firewall,
+                Component::Firewall,
+                WMI_TIMEOUT,
+                &now,
+                move || firewall_part(&firewall::collect(com), fw, &t, new_id),
+            )?;
             parts.firewall = Some((live.stamp(), f));
 
             let t = now.clone();
             parts.other.push(st.part(
+                Stage::WindowsUpdate,
                 Component::WindowsUpdate,
                 STAGE_TIMEOUT,
                 &now,
@@ -620,11 +720,13 @@ mod win {
             // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
             // не сообщается, только сбой источника. Сравнение со снимком — когда появится хранилище снимков (F004).
             let (t, id) = (now.clone(), ident.clone());
-            parts
-                .other
-                .push(st.part(Component::Autostart, STAGE_TIMEOUT, &now, move || {
-                    autostart::diff_events(None, &autostart::collect(), &t, &id, new_id)
-                })?);
+            parts.other.push(st.part(
+                Stage::Autostart,
+                Component::Autostart,
+                STAGE_TIMEOUT,
+                &now,
+                move || autostart::diff_events(None, &autostart::collect(), &t, &id, new_id),
+            )?);
 
             let id = ident.clone();
             parts.other.extend(inventory_parts(
@@ -743,6 +845,12 @@ mod tests {
 
     const NOW: &str = "2026-12-20T10:00:00Z";
     const LONG: Duration = Duration::from_secs(10);
+    const ORDER: [Stage; 4] = [
+        Stage::Defender,
+        Stage::Firewall,
+        Stage::Autostart,
+        Stage::Programs,
+    ];
 
     #[test]
     fn stages_run_in_order_and_cancel_stops_the_rest() {
@@ -751,7 +859,7 @@ mod tests {
         let out = run_stages(&run, 4, |st| {
             for i in 0..4 {
                 let (seen, cancel) = (seen.clone(), run.cancel.clone());
-                st.run(LONG, move || {
+                st.run(ORDER[i], LONG, move || {
                     seen.lock().unwrap().push(i);
                     if i == 1 {
                         cancel.store(true, Ordering::Relaxed); // отмена, пока идёт этап 1
@@ -770,8 +878,8 @@ mod tests {
     fn finished_scan_reports_full_progress() {
         let run = Run::default();
         let out = run_stages(&run, 2, |st| {
-            st.run(LONG, || Ok(()))?;
-            st.run(LONG, || Ok(()))?;
+            st.run(Stage::Defender, LONG, || Ok(()))?;
+            st.run(Stage::Firewall, LONG, || Ok(()))?;
             Ok(Parts::default())
         });
         assert!(matches!(out, Outcome::Done(_)));
@@ -784,14 +892,23 @@ mod tests {
         let run = Run::default();
         let Outcome::Done(parts) = run_stages(&run, 3, |st| {
             let mut p = Parts::default();
-            p.other
-                .push(st.part(Component::Defender, LONG, NOW, || Err(schema_error()))?);
-            p.other
-                .push(st.part(Component::WindowsUpdate, LONG, NOW, || {
-                    panic!("сборщик упал")
-                })?);
-            p.other
-                .push(st.part(Component::Autostart, LONG, NOW, || ok(Component::Autostart))?);
+            p.other.push(
+                st.part(Stage::Defender, Component::Defender, LONG, NOW, || {
+                    Err(schema_error())
+                })?,
+            );
+            p.other.push(st.part(
+                Stage::WindowsUpdate,
+                Component::WindowsUpdate,
+                LONG,
+                NOW,
+                || panic!("сборщик упал"),
+            )?);
+            p.other.push(
+                st.part(Stage::Autostart, Component::Autostart, LONG, NOW, || {
+                    ok(Component::Autostart)
+                })?,
+            );
             Ok(p)
         }) else {
             panic!("проверка не завершилась")
@@ -827,10 +944,18 @@ mod tests {
         let t = Instant::now();
         let Outcome::Done(parts) = run_stages(&run, 2, |st| {
             let mut p = Parts::default();
-            p.other
-                .push(st.part(Component::Firewall, Duration::from_millis(50), NOW, hang())?);
-            p.other
-                .push(st.part(Component::Autostart, LONG, NOW, || ok(Component::Autostart))?);
+            p.other.push(st.part(
+                Stage::Firewall,
+                Component::Firewall,
+                Duration::from_millis(50),
+                NOW,
+                hang(),
+            )?);
+            p.other.push(
+                st.part(Stage::Autostart, Component::Autostart, LONG, NOW, || {
+                    ok(Component::Autostart)
+                })?,
+            );
             Ok(p)
         }) else {
             panic!("проверка не завершилась")
@@ -849,7 +974,7 @@ mod tests {
         });
         let t = Instant::now();
         let out = run_stages(&run, 1, |st| {
-            st.part(Component::Firewall, LONG, NOW, hang())?;
+            st.part(Stage::Firewall, Component::Firewall, LONG, NOW, hang())?;
             Ok(Parts::default())
         });
         assert!(matches!(out, Outcome::Canceled));
@@ -897,14 +1022,21 @@ mod tests {
                 let mut p = Parts::default();
                 // Центр безопасности: своё место, сбой — сторонние продукты «неизвестно».
                 let wsc = wmi();
-                let read = st.run(limit, move || wsc().map(|_| ()))?.is_some();
+                let read = st
+                    .run(Stage::SecurityCenter, limit, move || wsc().map(|_| ()))?
+                    .is_some();
                 assert_eq!(read, !hang.load(Ordering::SeqCst));
                 p.other
-                    .push(st.part(Component::Defender, limit, NOW, wmi())?);
+                    .push(st.part(Stage::Defender, Component::Defender, limit, NOW, wmi())?);
+                p.other.push(
+                    st.part(Stage::Autostart, Component::Autostart, LONG, NOW, || {
+                        ok(Component::Autostart)
+                    })?,
+                );
                 p.other
-                    .push(st.part(Component::Autostart, LONG, NOW, || ok(Component::Autostart))?);
-                p.other
-                    .push(st.part(Component::Program, LONG, NOW, || ok(Component::Program))?);
+                    .push(st.part(Stage::Programs, Component::Program, LONG, NOW, || {
+                        ok(Component::Program)
+                    })?);
                 Ok(p)
             });
             c.end(t0(), Last::Done);
@@ -966,5 +1098,84 @@ mod tests {
             panic!("не запустилась")
         };
         assert!(Arc::ptr_eq(&a.busy, &b.busy));
+    }
+
+    /// Зависший запрос перепроверки: она не ждёт дольше предела и даёт `None`, второй поток не запускается, пока
+    /// жив первый (предел — один), места этапов проверки не заняты; когда зависший кончился — перепроверка снова
+    /// работает.
+    #[test]
+    fn hung_recheck_times_out_keeps_one_thread_and_leaves_stage_slots_free() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let started = Arc::new(AtomicUsize::new(0));
+        let c = Control::new(Duration::ZERO);
+        let Begin::Started(run) = c.begin(t0()) else {
+            panic!("не запустилась")
+        };
+        let places = Rechecks::default();
+        let hang = || {
+            let (gate, started) = (gate.clone(), started.clone());
+            move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                let _ = gate.lock().unwrap().recv_timeout(LONG);
+                Ok(1)
+            }
+        };
+        let limit = Duration::from_millis(20);
+        for _ in 0..3 {
+            assert_eq!(places.run(Recheck::Firewall, limit, hang()), None);
+            assert_eq!(
+                places.threads(),
+                1,
+                "живых потоков перепроверки не больше одного"
+            );
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "второй поток не запускался"
+        );
+        assert_eq!(run.stage_threads(), 0, "места этапов проверки не заняты");
+        assert_eq!(c.stage_threads(), 0);
+        release.send(()).unwrap();
+        let end = Instant::now() + LONG;
+        while places.threads() > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(places.threads(), 0, "зависший поток не кончился");
+        assert_eq!(places.run(Recheck::Firewall, LONG, || Ok(7)), Some(7));
+    }
+
+    /// Неизвестно ≠ здорово: перепроверка зависла — прежний «проверенный» брандмауэр в отчёте устаревает
+    /// (`check_failed`, отметка «проверен» снята), а не остаётся свежим.
+    #[test]
+    fn hung_recheck_makes_previous_firewall_result_stale() {
+        let live = LiveReport::new();
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let checked = |r: &guardian_shared_types::ScanReport| {
+            r.checked_components().contains(&Component::Firewall)
+        };
+        let healthy = Parts {
+            firewall: Some((10, ok(Component::Firewall).unwrap())),
+            other: vec![ok(Component::Defender).unwrap()],
+        };
+        assert!(checked(&live.complete(healthy, NOW, id).unwrap()));
+
+        let (_release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let hung =
+            Rechecks::default().run(Recheck::Firewall, Duration::from_millis(20), move || {
+                let _ = gate.lock().unwrap().recv_timeout(LONG);
+                ok(Component::Firewall)
+            });
+        assert!(hung.is_none());
+        let stale = recheck_part(hung, NOW, id).unwrap();
+        assert_eq!(stale.checked, None);
+        let report = live.publish_firewall(20, stale, id).unwrap().unwrap();
+        assert!(
+            !checked(&report),
+            "прежний результат не должен оставаться свежим"
+        );
+        assert!(!checked(&live.latest().unwrap()));
     }
 }

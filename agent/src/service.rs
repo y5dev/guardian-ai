@@ -201,14 +201,23 @@ fn serve(log: &Log) -> windows_service::Result<()> {
             Duration::from_secs(5),
             Duration::from_secs(2),
             Duration::from_secs(15 * 60),
-            move |fw| {
-                let at = live.stamp();
+            // Сбор — в потоке с пределом времени (`network_watch`): и брандмауэр, и Центр безопасности.
+            move || {
+                let fw = crate::firewall::collect(com);
                 // Сторонний брандмауэр подтверждается так же, как при полной проверке.
                 let wsc = security_center::collect(com, &Identity::from_system());
-                let now = clock::now();
-                let published =
-                    scan::firewall_part(&fw, wsc.third_party(Kind::Firewall), &now, scan::new_id)
-                        .and_then(|p| live.publish_firewall(at, p, scan::new_id));
+                scan::firewall_part(
+                    &fw,
+                    wsc.third_party(Kind::Firewall),
+                    &clock::now(),
+                    scan::new_id,
+                )
+            },
+            move |got| {
+                // Не удалось (завис) — прежний результат не свежий: `check_failed`, а не «здорово».
+                let at = live.stamp();
+                let published = scan::recheck_part(got, &clock::now(), scan::new_id)
+                    .and_then(|p| live.publish_firewall(at, p, scan::new_id));
                 watch_log.line(match published {
                     Ok(Some(_)) => "netwatch: firewall rechecked, report updated",
                     Ok(None) => "netwatch: firewall rechecked, kept for the next report",
