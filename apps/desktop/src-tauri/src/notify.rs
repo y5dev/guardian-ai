@@ -17,3 +17,41 @@ pub fn text(category: &str) -> Option<(&'static str, &'static str)> {
     };
     Some(("Guardian: есть что посмотреть", body))
 }
+
+use std::time::{Duration, Instant};
+
+/// Не чаще одного уведомления на категорию за это время: ошибка или скомпрометированное окно не завалят пользователя.
+pub const MIN_GAP: Duration = Duration::from_secs(600);
+
+const CATEGORIES: [&str; 4] = ["defender", "firewall", "windows_update", "autostart"];
+
+/// Предел частоты по категориям. Время передаётся снаружи, чтобы тест не зависел от часов.
+pub struct Limiter {
+    last: [Option<Instant>; 4],
+}
+
+impl Limiter {
+    pub const fn new() -> Self {
+        Self { last: [None; 4] }
+    }
+
+    /// `true` — показывать (и запомнить момент); `false` — рано или неизвестная категория.
+    pub fn allow(&mut self, category: &str, now: Instant) -> bool {
+        let Some(i) = CATEGORIES.iter().position(|c| *c == category) else {
+            return false;
+        };
+        if let Some(t) = self.last[i] {
+            if now.saturating_duration_since(t) < MIN_GAP {
+                return false;
+            }
+        }
+        self.last[i] = Some(now);
+        true
+    }
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}

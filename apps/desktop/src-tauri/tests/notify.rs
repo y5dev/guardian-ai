@@ -22,3 +22,21 @@ fn unknown_category_has_no_text() {
         assert!(notify::text(c).is_none(), "{c}");
     }
 }
+
+#[test]
+fn at_most_one_notification_per_category_per_gap() {
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut l = notify::Limiter::new();
+    assert!(l.allow("defender", t0));
+    assert!(!l.allow("defender", t0));
+    assert!(!l.allow("defender", t0 + notify::MIN_GAP - Duration::from_secs(1)));
+    // Другая категория считается отдельно.
+    assert!(l.allow("firewall", t0 + Duration::from_secs(1)));
+    // Отказ не продлевает окно: через MIN_GAP от показа можно снова.
+    assert!(l.allow("defender", t0 + notify::MIN_GAP));
+    assert!(!l.allow("defender", t0 + notify::MIN_GAP + Duration::from_secs(1)));
+    // Неизвестная категория и «время назад» не проходят.
+    assert!(!l.allow("program", t0 + notify::MIN_GAP * 9));
+    assert!(!l.allow("firewall", t0));
+}
