@@ -1,36 +1,35 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { report as base } from "./fixtures";
 import { ActionLog, Dashboard, Fix } from "./pages";
 import { buildView, FIX_RESULT } from "./report";
 import { parseFix, parseLog } from "./service";
 
 const svc = { text: "работает", alarm: false };
 const EV = "11111111-1111-4111-8111-000000000001";
-const report = (rule: string): ScanReport => ({
-  schema_version: "2.0",
-  report_id: "22222222-2222-4222-8222-222222222222",
-  generated_at: "2026-12-24T10:00:00Z",
-  score: 80,
-  status: "risk",
-  events: [
-    {
-      schema_version: "2.0",
-      event_id: EV,
-      occurred_at: "2026-12-24T10:00:00Z",
-      kind: "protection_state_changed",
-      component: "firewall",
-      severity: "high",
-      subject: { name: "Public" },
-      anonymized: true,
-    },
-  ],
-  checked_components: ["firewall"],
-  incomplete_components: [],
-  incomplete_reasons: [],
-  findings: [{ rule_id: rule, severity: "high", component: "firewall", event_id: EV, points: 20 }],
-  infection_assessment: "not_assessed",
-});
+const report = (rule: string) =>
+  base({
+    generated_at: "2026-12-24T10:00:00Z",
+    score: 80,
+    status: "risk",
+    events: [
+      {
+        schema_version: "2.0",
+        event_id: EV,
+        occurred_at: "2026-12-24T10:00:00Z",
+        kind: "protection_state_changed",
+        component: "firewall",
+        severity: "high",
+        subject: { name: "Public" },
+        anonymized: true,
+      },
+    ],
+    checked_components: ["firewall"],
+    incomplete_components: [],
+    incomplete_reasons: [],
+    findings: [{ rule_id: rule, severity: "high", component: "firewall", event_id: EV, points: 20 }],
+  });
 const dash = (r: ScanReport) => renderToStaticMarkup(<Dashboard service={svc} load={{ kind: "report", report: r }} />);
 
 describe("исправление из закрытого перечня — только с подтверждением", () => {
