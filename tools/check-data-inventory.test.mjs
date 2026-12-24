@@ -7,7 +7,7 @@ const e = (o) => ({ id: 'DI-001', leaves_device: 'never', ...Object.fromEntries(
 const inv = (entries, not_collected = ['пароли']) => ({ entries, not_collected });
 
 test('valid inventory passes', () => {
-  assert.deepStrictEqual(checkInventory(inv([e(), e({ id: 'DI-002', leaves_device: 'on_consent' }), e({ id: 'DI-003', leaves_device: 'credential_to_cloud' })])), []);
+  assert.deepStrictEqual(checkInventory(inv([e(), e({ id: 'DI-002', leaves_device: 'on_consent' }), e({ id: 'DI-003', leaves_device: 'credential_to_cloud' }), e({ id: 'DI-004', leaves_device: 'revocation_on_consent' })])), []);
 });
 
 test('rejects missing field, bad id, duplicate, unknown leaves_device, empty not_collected', () => {
