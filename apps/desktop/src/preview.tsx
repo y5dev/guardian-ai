@@ -41,6 +41,7 @@ export const STATES = {
     title: "Неполная проверка",
     load: show({ checked_components: ["defender"], incomplete_components: ["firewall", "process"] }),
   },
+  unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },

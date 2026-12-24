@@ -19,6 +19,8 @@ use std::time::{Duration, SystemTime};
 pub const FILE: &str = "actions.log";
 /// Предел файла; больше — уходит в `.old` (один предыдущий файл).
 const MAX_BYTES: u64 = 256 * 1024;
+#[cfg(windows)]
+const GUARD: &str = "actions.lock";
 /// Сколько байт с конца читает служба: с запасом больше `MAX_LOG` самых длинных строк.
 const TAIL: u64 = 8 * 1024;
 /// Не чаще одного действия за это время (по времени последней записи журнала).
@@ -83,18 +85,98 @@ pub fn recent(dir: &Path, now: SystemTime) -> bool {
         .is_some_and(|d| d < MIN_GAP)
 }
 
-/// Открывает журнал на дозапись (с ротацией). `None` — каталога нет или файл небезопасен: помощник тогда ничего
-/// не меняет (действие без записи в журнал не выполняется).
-pub fn open(dir: &Path) -> Option<Journal> {
-    if !dir.is_dir() {
-        return None;
+/// Удерживает каталог на месте, пока открыт журнал. `None` — это не каталог, а ссылка (на Windows — любой reparse
+/// point, как `Assert-Trusted` в `install-service.ps1`). Без `FILE_SHARE_DELETE` каталог нельзя переименовать или
+/// удалить, а значит и подменить.
+#[cfg(windows)]
+fn pin(p: &Path) -> Option<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        .open(p)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    // 0x400 — FILE_ATTRIBUTE_REPARSE_POINT.
+    (m.file_attributes() & 0x400 == 0 && m.is_dir()).then_some(f)
+}
+
+// ponytail: на Unix (только тесты, продукт — Windows) каталог не удерживается.
+#[cfg(unix)]
+fn pin(p: &Path) -> Option<File> {
+    fs::symlink_metadata(p)
+        .ok()?
+        .is_dir()
+        .then(|| File::open(p).ok())?
+}
+
+/// `child` лежит прямо в `parent` — по конечным путям открытых дескрипторов.
+#[cfg(windows)]
+fn child_of(child: &File, parent: &File) -> bool {
+    use crate::update::{final_path, same_path};
+    final_path(child)
+        .zip(final_path(parent))
+        .is_some_and(|(c, d)| c.parent().is_some_and(|p| same_path(p, &d)))
+}
+
+/// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал. Служебный файл (исчезает при закрытии, никому не
+/// открыть и не удалить) делает `logs` непустым — на месте его уже не превратить в junction. Только после этой
+/// проверки помощник переименовывает и создаёт файлы журнала. На удаление файл помечается тоже только после неё:
+/// до проверки имя может вести в чужой каталог или на чужой файл.
+#[cfg(windows)]
+fn hold(dir: &Path) -> Option<[File; 3]> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (data, logs) = (pin(dir.parent()?)?, pin(dir)?);
+    let guard = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .access_mode(0x4000_0000 | 0x0001_0000) // GENERIC_WRITE | DELETE
+        .share_mode(0)
+        .custom_flags(0x0020_0000) // OPEN_REPARSE_POINT
+        .open(dir.join(GUARD))
+        .ok()?;
+    (child_of(&logs, &data) && child_of(&guard, &logs) && delete_on_close(&guard))
+        .then_some([data, logs, guard])
+}
+
+/// Пометить открытый файл на удаление: в каталоге он остаётся, пока не закрыт дескриптор.
+#[cfg(windows)]
+fn delete_on_close(f: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let i = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = std::mem::size_of_val(&i) as u32;
+    // SAFETY: дескриптор открыт, структура и её размер соответствуют классу FileDispositionInfo.
+    unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle() as _,
+            FileDispositionInfo,
+            std::ptr::from_ref(&i).cast(),
+            size,
+        ) != 0
     }
+}
+
+#[cfg(unix)]
+fn hold(dir: &Path) -> Option<[File; 2]> {
+    Some([pin(dir.parent()?)?, pin(dir)?])
+}
+
+/// Открывает журнал на дозапись (с ротацией). `None` — каталога нет или файл небезопасен: помощник тогда ничего
+/// не меняет (действие без записи в журнал не выполняется). `dir` — `…\GuardianAI\logs`: у службы есть Modify на
+/// каталог данных, поэтому ни `logs`, ни `GuardianAI` не должны быть ссылками.
+pub fn open(dir: &Path) -> Option<Journal> {
+    let held = hold(dir)?;
     let p = path(dir);
     let old = p.with_extension("log.old");
     if fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) && is_safe(&p) && is_safe(&old) {
         let _ = fs::rename(&p, &old);
     }
-    open_checked(&p, true).map(Journal)
+    open_checked(&p, true).map(|file| Journal { file, _held: held })
 }
 
 /// Чтение журнала для команды `action_log` службы (без WMI и системных вызовов кроме чтения файла).
@@ -106,19 +188,25 @@ impl guardian_ipc::ActionJournal for Reader {
     }
 }
 
-pub struct Journal(File);
+pub struct Journal {
+    file: File,
+    #[cfg(windows)]
+    _held: [File; 3],
+    #[cfg(unix)]
+    _held: [File; 2],
+}
 
 impl Journal {
     /// Дозаписывает и сбрасывает на диск: ошибка возвращается — необратимое действие без записи не выполняется.
     pub fn write(&mut self, r: &ActionRecord) -> std::io::Result<()> {
         let l = line(r).ok_or(std::io::ErrorKind::InvalidInput)?;
-        writeln!(self.0, "{l}")?;
-        self.0.sync_data()
+        writeln!(self.file, "{l}")?;
+        self.file.sync_data()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use guardian_shared_types::{ActionOutcome, ActionTarget, RecordedAction};
 
@@ -211,6 +299,87 @@ mod tests {
             std::env::temp_dir().join(format!("guardian-journal-missing-{}", std::process::id()));
         assert!(open(&dir).is_none());
         assert!(!dir.exists());
+    }
+
+    /// Ссылка на каталог: на Windows — junction (без прав администратора), на Unix — symlink.
+    pub(crate) fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn linked_logs_or_data_dir_is_refused() {
+        for linked in ["GuardianAI", "logs"] {
+            let base = tmp(&format!("link-{linked}"));
+            let (data, victim) = (base.join("GuardianAI"), base.join("victim"));
+            let logs = data.join("logs");
+            if linked == "logs" {
+                fs::create_dir_all(&data).unwrap();
+                fs::create_dir_all(&victim).unwrap();
+                link_dir(&victim, &logs);
+            } else {
+                fs::create_dir_all(victim.join("logs")).unwrap();
+                link_dir(&victim, &data);
+            }
+            assert!(logs.is_dir(), "{linked}: ссылка ведёт в каталог");
+            assert!(open(&logs).is_none(), "{linked}");
+            assert!(!path(&logs).exists(), "{linked}: в чужой каталог не пишем");
+            // Ссылку убираем первой, чтобы удаление не заходило в цель.
+            let link = if linked == "logs" { &logs } else { &data };
+            let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_dir_cannot_be_swapped() {
+        let base = tmp("pin");
+        let (logs, moved) = (base.join("logs"), base.join("moved"));
+        fs::create_dir_all(&logs).unwrap();
+        let held = pin(&logs).unwrap();
+        assert!(fs::rename(&logs, &moved).is_err());
+        assert!(fs::remove_dir(&logs).is_err());
+        drop(held);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn logs_stays_non_empty_while_journal_is_open() {
+        let base = tmp("guard");
+        let logs = base.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let j = open(&logs).unwrap();
+        let listed = || {
+            fs::read_dir(&logs)
+                .unwrap()
+                .any(|e| e.unwrap().file_name() == GUARD)
+        };
+        assert!(listed(), "каталог непуст");
+        assert!(fs::remove_file(logs.join(GUARD)).is_err());
+        assert!(open(&logs).is_none(), "второй писатель не открывает");
+        drop(j);
+        assert!(!listed());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plain_data_and_logs_dirs_open() {
+        let base = tmp("plain");
+        let logs = base.join("GuardianAI").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        assert!(open(&logs).is_some());
+        assert!(path(&logs).is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
