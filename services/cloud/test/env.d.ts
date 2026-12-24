@@ -5,6 +5,7 @@ declare namespace Cloudflare {
     MAX_BODY_BYTES: string;
     MIN_AGENT_VERSION: string;
     TOKEN_HASH_KEY: string;
+    STATUS_SIGNING_KEY: string;
     REG_LIMITER: RateLimit;
     TOKEN_LIMITER: RateLimit;
     TEST_MIGRATIONS: import("@cloudflare/vitest-plugin").D1Migration[];

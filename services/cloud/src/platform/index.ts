@@ -10,6 +10,8 @@ export interface Env {
   MIN_AGENT_VERSION: string;
   /** Секрет Workers (wrangler secret put), в репо и конфиге его нет. */
   TOKEN_HASH_KEY: string;
+  /** Секрет Workers: seed Ed25519 подписи статуса доступа, 64 hex (T-0043). */
+  STATUS_SIGNING_KEY: string;
   REG_LIMITER: RateLimit;
   TOKEN_LIMITER: RateLimit;
 }
@@ -23,8 +25,9 @@ export default {
     if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) return new Response("config", { status: 500 });
     if (typeof env.TOKEN_HASH_KEY !== "string" || env.TOKEN_HASH_KEY.length < 32) return new Response("config", { status: 500 });
     if (!parseVersion(env.MIN_AGENT_VERSION)) return new Response("config", { status: 500 });
+    if (!/^[0-9a-f]{64}$/.test(env.STATUS_SIGNING_KEY ?? "")) return new Response("config", { status: 500 });
     return createApp({
-      config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION },
+      config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION, statusKey: env.STATUS_SIGNING_KEY },
       log: sink,
       store: d1Store(env.DB),
       limit: { register: limiter(env.REG_LIMITER), token: limiter(env.TOKEN_LIMITER) },

@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkSecurityEvent } from "./validate.js";
+import { signStatus } from "./access.js";
 import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
@@ -63,6 +64,12 @@ export function createApp(deps: Deps) {
   app.post("/v1/devices/revoke", limited, noQuery, version, device, async (c) => {
     await store.remove(c.get("tokenHash"));
     return c.body(null, 204);
+  });
+
+  // Статус доступа (T-0043): решает сервер, подпись Ed25519, привязка к keyId запроса. Ничего не сохраняется.
+  app.post("/v1/access", limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(await signStatus(config.statusKey, c.req.header("x-guardian-key-id")!, now()));
   });
 
   // Проверка события по общей схеме. Событие живёт только в памяти этого запроса: не сохраняется и не логируется.

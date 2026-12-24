@@ -1,0 +1,7 @@
+{
+  "_comment": "Тестовый ключ RFC 8032 (тест 1), не ключ облака",
+  "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "status": "{\"purpose\":\"guardian-access-status\",\"v\":1,\"keyId\":\"0123456789abcdef0123456789abcdef\",\"access\":\"basic\",\"issuedAt\":1798070400,\"expiresAt\":1799280000}",
+  "signature": "e286a27409d6c3d8d50e4560e68b6ce2150eaf161f04b318e0a56957fcdeb4219d6e7fa368b2f568b639877e6d800b96bfed5ee067cc7aa8a3de69afefc69205"
+}

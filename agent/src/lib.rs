@@ -3,6 +3,7 @@
 //! закрытого перечня (`actions`, отдельный exe `guardian-fix` с окном UAC; служба только читает его журнал `journal`),
 //! жизненный цикл службы и IPC для десктопа.
 
+pub mod access;
 pub mod actions;
 pub mod anonymize;
 pub mod autostart;
