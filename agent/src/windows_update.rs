@@ -320,13 +320,17 @@ fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
 /// подключения службы обновлений: `Svc` — служба обновлений; либо `Svc=*`, либо службы нет и программа — `svchost.exe`
 /// (все службы), но только без ограничения по удалённым адресам. Порты (`RPort*`, поле может повторяться): правило с
 /// портами блокирует, если среди них 80, 443 или диапазон/маска; непонятный синтаксис считается блокирующим. Правила,
-/// суженные по адресам (`RA4`/`RA6`), протоколу (кроме TCP) и т. п., блокировкой не считаются (см. DI-004).
+/// суженные по протоколу (кроме TCP) и т. п., блокировкой не считаются. Адреса (`RA4`/`RA6`): сужением считаются
+/// только одиночные хосты, частные диапазоны и `LocalSubnet`/`Intranet` ([`ra_scope`]); широкий диапазон, `Internet`,
+/// `DefaultGateway` — блокировка; нечитаемое или неожиданное значение — `Unknown` (если остальное правило блокирует).
+/// Адреса из правила наружу не выходят (DI-004).
 #[cfg(any(windows, test))]
-fn firewall_rule_blocks_updates(rule: &str) -> bool {
+fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
     let (mut block, mut active, mut out) = (false, false, false);
-    let (mut svc, mut app_svchost, mut any_addr) = (None::<String>, false, false);
+    let (mut svc, mut app_svchost) = (None::<String>, false);
     let (mut app_seen, mut narrow) = (false, false);
     let (mut ports_seen, mut ports_hit) = (false, false);
+    let mut addr = RaScope::Absent;
     for f in rule.split('|') {
         let Some((k, v)) = f.split_once('=') else {
             continue;
@@ -344,7 +348,7 @@ fn firewall_rule_blocks_updates(rule: &str) -> bool {
             // Правило, суженное по протоколу (кроме TCP), локальному порту, пакету или пользователю, не «всё исходящее».
             "protocol" => narrow |= v != "6",
             "lport" | "lport2_10" | "apppkgid" | "luauth" | "lowner" | "ruauth" => narrow = true,
-            "ra4" | "ra6" => any_addr = true,
+            "ra4" | "ra6" => addr = addr.merge(ra_scope(v)),
             _ if k.starts_with("rport") => {
                 ports_seen = true;
                 ports_hit |= v.split(',').any(|p| {
@@ -355,14 +359,164 @@ fn firewall_rule_blocks_updates(rule: &str) -> bool {
             _ => {}
         }
     }
-    let scope = match svc.as_deref() {
-        Some(s) if UPDATE_SERVICES.contains(&s) => !any_addr && !narrow,
-        Some("*") => !any_addr && !narrow,
-        // Без службы: правило для всех программ или для svchost.exe (в нём работают службы обновлений).
-        None => (!app_seen || app_svchost) && !any_addr && !narrow,
-        Some(_) => false,
-    };
-    block && active && out && scope && (!ports_seen || ports_hit)
+    let scope = !narrow
+        && match svc.as_deref() {
+            Some(s) => s == "*" || UPDATE_SERVICES.contains(&s),
+            // Без службы: правило для всех программ или для svchost.exe (в нём работают службы обновлений).
+            None => !app_seen || app_svchost,
+        };
+    if !(block && active && out && scope && (!ports_seen || ports_hit)) {
+        return Val::Set(false);
+    }
+    match addr {
+        RaScope::Absent | RaScope::Wide => Val::Set(true),
+        RaScope::Narrow => Val::Set(false),
+        RaScope::Unknown => Val::Unknown,
+    }
+}
+
+/// Итог разбора удалённых адресов правила. `Wide` сильнее `Unknown`, `Unknown` сильнее `Narrow`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RaScope {
+    Absent,
+    Narrow,
+    Unknown,
+    Wide,
+}
+
+#[cfg(any(windows, test))]
+impl RaScope {
+    fn merge(self, o: Self) -> Self {
+        use RaScope::*;
+        match (self, o) {
+            (Absent, x) | (x, Absent) => x,
+            (Wide, _) | (_, Wide) => Wide,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            _ => Narrow,
+        }
+    }
+}
+
+/// Пределы разбора недоверенного текста правила: больше — «неизвестно», без обхода всей строки.
+#[cfg(any(windows, test))]
+const RA_MAX_LEN: usize = 4096;
+#[cfg(any(windows, test))]
+const RA_MAX_ITEMS: usize = 64;
+
+/// Значение `RA4`/`RA6` (список через запятую) → сужает ли оно правило. Сужение — только одиночные хосты, диапазоны
+/// и подсети внутри частных блоков (10/8, 172.16/12, 192.168/16, fc00::/7, fe80::/10), `LocalSubnet`, `Intranet`.
+#[cfg(any(windows, test))]
+fn ra_scope(v: &str) -> RaScope {
+    if v.len() > RA_MAX_LEN {
+        return RaScope::Unknown;
+    }
+    let mut n = 0;
+    let mut res = RaScope::Narrow;
+    for item in v.split(',') {
+        n += 1;
+        if n > RA_MAX_ITEMS {
+            return RaScope::Unknown;
+        }
+        res = res.merge(ra_item(item.trim()));
+    }
+    res
+}
+
+#[cfg(any(windows, test))]
+fn ra_item(t: &str) -> RaScope {
+    use std::net::IpAddr;
+    let kw = t.to_ascii_lowercase();
+    match kw.as_str() {
+        "localsubnet" | "intranet" => return RaScope::Narrow,
+        "internet" | "defaultgateway" => return RaScope::Wide,
+        _ => {}
+    }
+    let ip = |s: &str| s.trim().parse::<IpAddr>().ok();
+    if let Some((a, b)) = t.split_once('-') {
+        ip(a)
+            .zip(ip(b))
+            .map_or(RaScope::Unknown, |(a, b)| range_scope(a, b))
+    } else if let Some((a, m)) = t.split_once('/') {
+        ip(a)
+            .and_then(|a| prefix_len(a, m.trim()).map(|p| net_scope(a, p)))
+            .unwrap_or(RaScope::Unknown)
+    } else {
+        ip(t).map_or(RaScope::Unknown, |_| RaScope::Narrow)
+    }
+}
+
+/// Длина префикса: число (`/24`, `/64`) или непрерывная маска IPv4 (`/255.255.255.0`).
+#[cfg(any(windows, test))]
+fn prefix_len(a: std::net::IpAddr, m: &str) -> Option<u32> {
+    let max = if a.is_ipv4() { 32 } else { 128 };
+    if let Ok(n) = m.parse::<u32>() {
+        return (n <= max).then_some(n);
+    }
+    let mask = u32::from(m.parse::<std::net::Ipv4Addr>().ok()?);
+    (a.is_ipv4() && mask.leading_ones() + mask.trailing_zeros() == 32).then(|| mask.leading_ones())
+}
+
+/// Частные блоки: (адрес как число, длина префикса). IPv4 — в нижних 32 битах.
+#[cfg(any(windows, test))]
+fn private_block(ip: std::net::IpAddr) -> Option<(u128, u32)> {
+    use std::net::IpAddr::*;
+    match ip {
+        V4(a) => {
+            let o = a.octets();
+            let blk = match o {
+                [10, ..] => (10u32 << 24, 8),
+                [172, 16..=31, ..] => (0xAC10_0000, 12),
+                [192, 168, ..] => (0xC0A8_0000, 16),
+                _ => return None,
+            };
+            Some((blk.0 as u128, blk.1))
+        }
+        V6(a) => {
+            let x = u128::from(a);
+            match () {
+                _ if x >> 121 == 0x7E => Some((0xFC << 120, 7)),
+                _ if x >> 118 == 0x3FA => Some((0xFE80 << 112, 10)),
+                _ => None,
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn num(ip: std::net::IpAddr) -> u128 {
+    match ip {
+        std::net::IpAddr::V4(a) => u32::from(a) as u128,
+        std::net::IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+/// Подсеть `a/p`: хост (полный префикс) — сужение; иначе вся подсеть должна лежать в одном частном блоке.
+#[cfg(any(windows, test))]
+fn net_scope(a: std::net::IpAddr, p: u32) -> RaScope {
+    let bits = if a.is_ipv4() { 32 } else { 128 };
+    if p == bits {
+        return RaScope::Narrow;
+    }
+    match private_block(a) {
+        Some((_, bp)) if p >= bp => RaScope::Narrow,
+        _ => RaScope::Wide,
+    }
+}
+
+/// Диапазон `a-b`: одиночный хост или оба конца в одном частном блоке, иначе широкий; перевёрнутый — неизвестен.
+#[cfg(any(windows, test))]
+fn range_scope(a: std::net::IpAddr, b: std::net::IpAddr) -> RaScope {
+    if a.is_ipv4() != b.is_ipv4() || num(a) > num(b) {
+        return RaScope::Unknown;
+    }
+    if a == b {
+        return RaScope::Narrow;
+    }
+    match (private_block(a), private_block(b)) {
+        (Some(x), Some(y)) if x == y => RaScope::Narrow,
+        _ => RaScope::Wide,
+    }
 }
 
 /// Пауза через MDM по кандидатам-значениям (предположение: 0 — нет паузы, 1 — пауза; иное — неизвестно).
@@ -1131,9 +1285,13 @@ mod win {
                 continue;
             }
             let rule = from_wide(&data[..(dsize as usize / 2).min(data.len())]);
-            if firewall_rule_blocks_updates(&rule) {
-                blocked = true;
-                break;
+            match firewall_rule_blocks_updates(&rule) {
+                Val::Set(true) => {
+                    blocked = true;
+                    break;
+                }
+                Val::Unknown => unreadable = true,
+                _ => {}
             }
         }
         // SAFETY: k открыт выше.
@@ -1817,7 +1975,7 @@ mod tests {
 
     #[test]
     fn firewall_only_active_outbound_block_for_update_service_counts() {
-        let fw = firewall_rule_blocks_updates;
+        let fw = |r: &str| firewall_rule_blocks_updates(r) == Val::Set(true);
         let base = "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Name=x|";
         assert!(fw(base));
         assert!(fw(
@@ -1888,6 +2046,86 @@ mod tests {
         ));
         assert!(!fw(""));
         assert!(!fw("мусор без разделителей"));
+    }
+
+    #[test]
+    fn firewall_address_scope_narrows_only_for_hosts_and_private_ranges() {
+        let r = |ra: &str| {
+            firewall_rule_blocks_updates(&format!(
+                "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|{ra}|"
+            ))
+        };
+        // Корпоративное правило против одного адреса, частные диапазоны, LocalSubnet — не находка.
+        for ok in [
+            "RA4=203.0.113.7",
+            "RA4=203.0.113.7/255.255.255.255",
+            "RA4=10.0.0.0/255.0.0.0",
+            "RA4=172.16.0.1-172.31.255.255",
+            "RA4=192.168.1.0/24,10.1.1.1",
+            "RA6=fe80::/10",
+            "RA6=fd00::1-fd00::ffff",
+            "RA6=2001:db8::5",
+            "RA4=LocalSubnet",
+            "RA4=Intranet,10.0.0.5",
+        ] {
+            assert_eq!(r(ok), Val::Set(false), "{ok}");
+        }
+        // Широкий диапазон, маска короче /16 вне частных блоков, Internet/DefaultGateway — находка.
+        for bad in [
+            "RA4=1.0.0.0-223.255.255.255",
+            "RA4=0.0.0.0/0",
+            "RA4=192.0.0.0/255.0.0.0",
+            "RA4=192.168.0.0/15",
+            "RA4=172.0.0.0/8",
+            "RA4=10.0.0.1-11.0.0.1",
+            "RA4=Internet",
+            "RA4=DefaultGateway",
+            "RA4=10.0.0.5,Internet",
+            "RA6=::/0",
+            "RA6=2001:db8::/32",
+        ] {
+            assert_eq!(r(bad), Val::Set(true), "{bad}");
+        }
+        // Нечитаемое и неожиданное — «неизвестно»; широкое рядом с мусором остаётся находкой.
+        for odd in [
+            "RA4=",
+            "RA4=мусор",
+            "RA4=10.0.0.5-",
+            "RA4=10.0.0.9-10.0.0.1",
+            "RA4=10.0.0.0/255.0.255.0",
+            "RA4=10.0.0.0/33",
+            "RA4=DNS",
+        ] {
+            assert_eq!(r(odd), Val::Unknown, "{odd}");
+        }
+        assert_eq!(r("RA4=мусор,Internet"), Val::Set(true));
+        // Мусор в правиле, которое и так не блокирует, неизвестностью не становится.
+        assert_eq!(
+            firewall_rule_blocks_updates(
+                "v2.31|Action=Allow|Active=TRUE|Dir=Out|Svc=wuauserv|RA4=мусор|"
+            ),
+            Val::Set(false)
+        );
+    }
+
+    #[test]
+    fn firewall_address_parsing_survives_untrusted_text() {
+        let long = "9".repeat(100_000);
+        let many = vec!["10.0.0.1"; 10_000].join(",");
+        for v in [
+            long.clone(),
+            many,
+            format!("{long}-{long}"),
+            format!("{long}/{long}"),
+            ",".repeat(5000),
+            "-/-,/,-".into(),
+            "\u{0}\u{ffff}///---".into(),
+            "::ffff:1.2.3.4/999999999999".into(),
+        ] {
+            let rule =
+                format!("v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|RA4={v}|RA6={v}|");
+            assert_eq!(firewall_rule_blocks_updates(&rule), Val::Unknown);
+        }
     }
 
     #[test]

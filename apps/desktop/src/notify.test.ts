@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import scenarios from "../../../packages/rules-engine/tests/third_party/scenarios.json";
 import { CATEGORIES, loadSettings, observe, retract, saveSettings, type Category, type Memory } from "./notify";
 
 const ALL = ["defender", "firewall", "windows_update", "autostart"] as const;
@@ -147,5 +148,24 @@ describe("отказ ядра (предел частоты) не считает�
     const a = report({ events: [added("a")] });
     const shown = [false, true];
     expect(app((i) => shown[i], [report(), a, a, a])).toEqual([[], [false], [true], []]);
+  });
+});
+
+describe("сторонний антивирус и брандмауэр: ложных уведомлений нет (T-0107)", () => {
+  // Сценарии общие с Rust-тестом правил (packages/rules-engine/tests/third_party.rs): событие агента → находки.
+  // Здесь — следующий шаг: находки → решение уведомлять. Было «в порядке», стало состояние сценария.
+  for (const s of scenarios) {
+    it(`${s.name}: ${s.note}`, () => {
+      const now = report({ findings: s.rules.map((id) => ({ rule_id: id, severity: s.severity as "high", points: 0 })) });
+      const fire = run([report(), now])[1];
+      expect(fire).toEqual(s.notify ? [s.component] : []);
+    });
+  }
+
+  it("активный сторонний продукт не даёт уведомления и при повторных отчётах", () => {
+    for (const s of scenarios.filter((x) => !x.notify)) {
+      const r = report({ findings: s.rules.map((id) => ({ rule_id: id, severity: s.severity as "info", points: 0 })) });
+      expect(run([report(), r, r, report(), r])).toEqual([[], [], [], [], []]);
+    }
   });
 });
