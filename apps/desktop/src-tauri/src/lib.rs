@@ -74,7 +74,8 @@ fn cancel_scan() -> Answer {
 
 static LIMITER: std::sync::Mutex<notify::Limiter> = std::sync::Mutex::new(notify::Limiter::new());
 
-/// Показать уведомление категории (`defender`, `firewall`, `windows_update`, `autostart`). Текст задаётся здесь
+/// Показать уведомление категории (`defender`, `firewall`, `windows_update`, `autostart`,
+/// `third_party_av`). Текст задаётся здесь
 /// по коду, UI текст не присылает; неизвестный код — `false`. Не чаще одного уведомления на категорию за 10 минут, сверх — `false` без показа. Плагин вызывается из ядра: у окна прав на плагин нет.
 #[tauri::command(async)]
 fn notify_change(app: tauri::AppHandle, category: String) -> bool {
