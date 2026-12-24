@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
 import { SLOW_TICKS, type Notice, type ReportLoad, type Screen, type ServiceView } from "./service";
 import { buildView, type DashboardView } from "./report";
 
@@ -203,10 +205,29 @@ export function Report() {
 }
 
 export function Settings() {
+  const [prefs, setPrefs] = useState(() => loadSettings());
+  const toggle = (c: Category) => {
+    const next = { ...prefs, [c]: !prefs[c] };
+    setPrefs(next);
+    saveSettings(next);
+  };
   return (
     <section>
       <h1>Настройки</h1>
-      <p>Настройки появятся здесь. Заглушка.</p>
+      <h2>Уведомления</h2>
+      <p>
+        Guardian может напомнить, когда между двумя проверками что-то изменилось. В уведомлении — только тип изменения, без имён
+        файлов и программ. Настройка хранится на этом компьютере.
+      </p>
+      <ul>
+        {CATEGORIES.map((c) => (
+          <li key={c}>
+            <label>
+              <input type="checkbox" checked={prefs[c]} onChange={() => toggle(c)} /> {CATEGORY_LABEL[c]}
+            </label>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

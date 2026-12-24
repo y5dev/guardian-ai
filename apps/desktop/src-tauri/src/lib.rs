@@ -1,5 +1,6 @@
 mod answer;
 mod nav;
+mod notify;
 
 #[cfg(not(windows))]
 use answer::only;
@@ -73,9 +74,35 @@ fn cancel_scan() -> Answer {
     }
 }
 
+static LIMITER: std::sync::Mutex<notify::Limiter> = std::sync::Mutex::new(notify::Limiter::new());
+
+/// Показать уведомление категории (`defender`, `firewall`, `windows_update`, `autostart`). Текст задаётся здесь
+/// по коду, UI текст не присылает; неизвестный код — `false`. Не чаще одного уведомления на категорию за 10 минут, сверх — `false` без показа. Плагин вызывается из ядра: у окна прав на плагин нет.
+#[tauri::command(async)]
+fn notify_change(app: tauri::AppHandle, category: String) -> bool {
+    use tauri_plugin_notification::NotificationExt;
+    let Some((title, body)) = notify::text(&category) else {
+        return false;
+    };
+    let allowed = LIMITER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow(&category, std::time::Instant::now());
+    if !allowed {
+        return false;
+    }
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .is_ok()
+}
+
 pub fn run() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // Окно создаётся в коде, чтобы заблокировать внешнюю навигацию и window.open в ядре.
             // WebviewUrl::default() — frontendDist; devUrl берётся без фичи tauri/custom-protocol (её включает сборка релиза, см. installer/build.ps1).
@@ -93,7 +120,8 @@ pub fn run() {
             service_status,
             latest_report,
             rescan,
-            cancel_scan
+            cancel_scan,
+            notify_change
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");
