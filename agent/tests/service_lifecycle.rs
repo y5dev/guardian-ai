@@ -326,6 +326,20 @@ fn scan_checks() {
         "служба ничего не проверила:\n{}",
         agent_log()
     );
+    // Windows Update под LocalService читается целиком (T-0093): компонент проверен и без «не удалось проверить».
+    // При сбое выводим только виды и метки событий компонента, без данных.
+    let wu: Vec<String> = report
+        .events()
+        .iter()
+        .filter(|e| e.component() == Component::WindowsUpdate)
+        .map(|e| format!("{:?}/{}", e.kind(), e.subject().map_or("-", |s| s.name())))
+        .collect();
+    assert!(
+        checked.contains(&Component::WindowsUpdate)
+            && !wu.iter().any(|e| e.starts_with("CheckFailed")),
+        "Windows Update под LocalService: checked={:?}, события: {wu:?}",
+        checked.contains(&Component::WindowsUpdate)
+    );
     // Файл отчёта записан и разбирается тем же парсером.
     let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join(format!("report-{}.json", report.report_id()));

@@ -319,8 +319,8 @@ fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
 /// Правило брандмауэра (`v2.x|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|…`) → блокирует ли оно исходящие
 /// подключения службы обновлений: `Svc` — служба обновлений; либо `Svc=*`, либо службы нет и программа — `svchost.exe`
 /// (все службы), но только без ограничения по удалённым адресам. Порты (`RPort*`, поле может повторяться): правило с
-/// портами блокирует, если среди них 80, 443 или диапазон/маска; непонятный синтаксис считается блокирующим. Правила по
-/// адресам (`RA4`/`RA6`) отнести к Windows Update нельзя — такой способ не определяется (см. DI-004).
+/// портами блокирует, если среди них 80, 443 или диапазон/маска; непонятный синтаксис считается блокирующим. Правила,
+/// суженные по адресам (`RA4`/`RA6`), протоколу (кроме TCP) и т. п., блокировкой не считаются (см. DI-004).
 #[cfg(any(windows, test))]
 fn firewall_rule_blocks_updates(rule: &str) -> bool {
     let (mut block, mut active, mut out) = (false, false, false);
@@ -356,7 +356,7 @@ fn firewall_rule_blocks_updates(rule: &str) -> bool {
         }
     }
     let scope = match svc.as_deref() {
-        Some(s) if UPDATE_SERVICES.contains(&s) => true,
+        Some(s) if UPDATE_SERVICES.contains(&s) => !any_addr && !narrow,
         Some("*") => !any_addr && !narrow,
         // Без службы: правило для всех программ или для svchost.exe (в нём работают службы обновлений).
         None => (!app_seen || app_svchost) && !any_addr && !narrow,
@@ -1726,6 +1726,19 @@ mod tests {
         ));
         assert!(!fw(
             "v2.31|Action=Block|Active=TRUE|Dir=Out|AppPkgId=S-1-15-2-1|Name=x|"
+        ));
+        // Служба обновлений, но правило сужено по адресу или протоколу (не TCP) — блокировкой обновлений не считается.
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|RA4=10.0.0.5|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Protocol=17|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=BITS|RA6=fe80::1|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Protocol=6|"
         ));
         assert!(!fw(""));
         assert!(!fw("мусор без разделителей"));
