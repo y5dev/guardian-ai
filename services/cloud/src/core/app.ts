@@ -2,9 +2,9 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkSecurityEvent } from "./validate.js";
-import type { Config, LogSink, Store } from "./types.js";
+import type { Config, LogSink } from "./types.js";
 
-export interface Deps { store: Store; config: Config; log: LogSink }
+export interface Deps { config: Config; log: LogSink }
 
 export function createApp({ config, log }: Deps) {
   const app = new Hono();

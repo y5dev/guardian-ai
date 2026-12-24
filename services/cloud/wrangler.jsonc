@@ -2,7 +2,6 @@
   "name": "guardian-cloud",
   "main": "src/platform/index.ts",
   "compatibility_date": "2026-12-01",
-  "compatibility_flags": ["nodejs_compat"],
   "limits": { "cpu_ms": 50 },
   "observability": { "enabled": false },
   "vars": { "MAX_BODY_BYTES": "65536" },

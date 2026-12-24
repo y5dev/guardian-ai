@@ -5,8 +5,7 @@ import type { LogLine } from "../src/core/types";
 
 // Общие примеры схемы — без копий: читаем прямо из packages/shared-types.
 const examples = import.meta.glob("../../../packages/shared-types/examples/{valid,invalid}/{event-*,sem-event-*}.json", { eager: true, query: "?raw", import: "default" }) as Record<string, string>;
-const noStore = { consumeNonce: async () => true };
-const app = (maxBodyBytes = 65536, log: (l: LogLine) => void = () => {}) => createApp({ store: noStore, config: { maxBodyBytes }, log });
+const app = (maxBodyBytes = 65536, log: (l: LogLine) => void = () => {}) => createApp({ config: { maxBodyBytes }, log });
 const post = (a: ReturnType<typeof app>, body: BodyInit, headers: Record<string, string> = {}) =>
   a.request("/v1/events/check", { method: "POST", body, headers: { "content-type": "application/json", ...headers } });
 
@@ -68,7 +67,7 @@ describe("журналы без чувствительного", () => {
 
   it("ошибка 500 не раскрывает причину", async () => {
     const lines: LogLine[] = [];
-    const b = createApp({ store: noStore, config: { maxBodyBytes: 1 }, log: (l) => lines.push(l) });
+    const b = createApp({ config: { maxBodyBytes: 1 }, log: (l) => lines.push(l) });
     b.get("/boom", () => { throw new Error(SECRET); });
     const res = await b.request("/boom");
     expect(res.status).toBe(500);

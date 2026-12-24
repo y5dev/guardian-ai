@@ -10,6 +10,6 @@ export default defineConfig(async () => {
         miniflare: { bindings: { TEST_MIGRATIONS: migrations } },
       }),
     ],
-    server: { fs: { strict: false } },
+    server: { fs: { allow: [".", "../../packages/shared-types"] } },
   };
 });
