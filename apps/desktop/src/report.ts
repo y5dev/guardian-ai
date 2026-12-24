@@ -113,16 +113,24 @@ function compName(c?: Component): string {
   return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
 }
 
-/** Профиль пользователя служба пока не читает (T-0080): повторная проверка этого не изменит, и совет «запустите ещё раз» был бы пустым. */
+/** Причина «профиль пользователя не читается» (T-0080). Текст знает только о ней: про другие причины неполноты он молчит. */
 const PROFILE_GAP: Text = {
   what: "",
-  why: "Автозагрузка и программы вашего профиля пока не проверяются; это ограничение версии, а не проблема компьютера.",
-  todo: "Автозагрузка и программы вашего профиля пока не проверяются; это ограничение версии, а не проблема компьютера. Повторять проверку не нужно: это ничего не изменит. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
+  why: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии.",
+  todo: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
 };
 
 function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
-  const profile = f.rule_id === CHK_INCOMPLETE && (f.component === "autostart" || f.component === "program");
-  const t = profile ? { ...PROFILE_GAP, what: TEXTS[f.rule_id]?.what ?? FALLBACK.what } : (TEXTS[f.rule_id] ?? FALLBACK);
+  const base = TEXTS[f.rule_id] ?? FALLBACK;
+  const reasons = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const profile = reasons.includes("user_profile_unread");
+  // Есть и другая причина (раздел не прочитан, упёрлись в предел): общий текст остаётся, профиль — лишь добавка к нему.
+  const other = reasons.some((x) => x !== "user_profile_unread");
+  const t = !profile
+    ? base
+    : other
+      ? { what: base.what, why: `${PROFILE_GAP.why} ${base.why}`, todo: `${PROFILE_GAP.why} ${base.todo}` }
+      : { ...PROFILE_GAP, what: base.what };
   let title = t.what;
   if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
   if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;

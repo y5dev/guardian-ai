@@ -16,7 +16,7 @@
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
-    Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
+    Component, Error, EventKind, IncompleteGap, IncompleteReason, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
     SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
     SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE,
     SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_UNSUPPORTED,
@@ -130,13 +130,14 @@ fn cut_to_schema(events: &mut Vec<SecurityEvent>, findings: &mut Vec<ReportFindi
 }
 
 /// Что собрал вызывающий. `checked` — компоненты, чей сборщик отработал до конца; `incomplete` — те, чей сборщик
-/// вернул неполный результат (для программ: `!Inventory::is_complete()`).
+/// вернул неполный результат (для программ: `!Inventory::is_complete()`), с причиной. У компонента причин может быть
+/// несколько — тогда пар несколько; в `incomplete_components` отчёта он один раз.
 pub struct ReportInput {
     pub report_id: String,
     pub generated_at: String,
     pub events: Vec<SecurityEvent>,
     pub checked: Vec<Component>,
-    pub incomplete: Vec<Component>,
+    pub incomplete: Vec<(Component, IncompleteReason)>,
 }
 
 /// Метка — только у события «состояние защиты изменилось» не от программ: у программ и автозапуска имя объекта —
@@ -215,7 +216,17 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         checked,
         incomplete,
     } = input;
-    let incomplete = dedup(&incomplete);
+    let mut reasons: Vec<(Component, IncompleteReason)> = Vec::new();
+    for g in incomplete {
+        if !reasons.contains(&g) {
+            reasons.push(g);
+        }
+    }
+    let incomplete = dedup(&reasons.iter().map(|(c, _)| *c).collect::<Vec<_>>());
+    let reasons = reasons
+        .into_iter()
+        .map(|(c, r)| IncompleteGap::new(c, r))
+        .collect::<Result<Vec<_>, _>>()?;
     let failed: Vec<(Component, &str)> = events
         .iter()
         .filter(|e| is_check_failed(e))
@@ -327,6 +338,7 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         events,
         checked,
         incomplete,
+        reasons,
         findings,
         infection,
         truncated.then_some(true),

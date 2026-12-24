@@ -37,7 +37,11 @@ fn base() -> Vec<ReportPart> {
     .map(|c| ReportPart {
         checked: Some(c),
         // Как этап 3 службы: пользовательская автозагрузка не читается (T-0095).
-        incomplete: autostart::incomplete().filter(|a| *a == c),
+        incomplete: autostart::incomplete()
+            .filter(|_| c == Component::Autostart)
+            .map(|r| (c, r))
+            .into_iter()
+            .collect(),
         ..ReportPart::default()
     })
     .collect()

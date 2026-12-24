@@ -637,6 +637,75 @@ pub fn parse_report_finding(s: &str) -> Result<ReportFinding, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IncompleteReason {
+    #[serde(rename = "user_profile_unread")]
+    UserProfileUnread,
+    #[serde(rename = "source_unread")]
+    SourceUnread,
+    #[serde(rename = "limit_reached")]
+    LimitReached,
+}
+
+/// Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "IncompleteGapRaw")]
+pub struct IncompleteGap {
+    component: Component,
+    reason: IncompleteReason,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncompleteGapRaw {
+    component: Component,
+    reason: IncompleteReason,
+}
+
+impl TryFrom<IncompleteGapRaw> for IncompleteGap {
+    type Error = Error;
+
+    fn try_from(r: IncompleteGapRaw) -> Result<Self, Error> {
+        let v = Self {
+            component: r.component,
+            reason: r.reason,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl IncompleteGap {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(component: Component, reason: IncompleteReason) -> Result<Self, Error> {
+        let v = Self { component, reason };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    pub fn component(&self) -> Component {
+        self.component
+    }
+
+    pub fn reason(&self) -> IncompleteReason {
+        self.reason
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_incomplete_gap(s: &str) -> Result<IncompleteGap, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 /// Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ScanReportRaw")]
@@ -649,6 +718,7 @@ pub struct ScanReport {
     events: Vec<SecurityEvent>,
     checked_components: Vec<Component>,
     incomplete_components: Vec<Component>,
+    incomplete_reasons: Vec<IncompleteGap>,
     findings: Vec<ReportFinding>,
     infection_assessment: InfectionAssessment,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -666,6 +736,7 @@ struct ScanReportRaw {
     events: Vec<SecurityEvent>,
     checked_components: Vec<Component>,
     incomplete_components: Vec<Component>,
+    incomplete_reasons: Vec<IncompleteGap>,
     findings: Vec<ReportFinding>,
     infection_assessment: InfectionAssessment,
     #[serde(default)]
@@ -685,6 +756,7 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             events: r.events,
             checked_components: r.checked_components,
             incomplete_components: r.incomplete_components,
+            incomplete_reasons: r.incomplete_reasons,
             findings: r.findings,
             infection_assessment: r.infection_assessment,
             truncated: r.truncated,
@@ -696,8 +768,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, truncated: Option<bool>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, findings, infection_assessment, truncated };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, truncated: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, truncated };
         v.validate()?;
         Ok(v)
     }
@@ -728,6 +800,10 @@ if v.len() > 8 { return Err(err("checked_components", "больше 8 элеме
         {
             let v = &self.incomplete_components;
 if v.len() > 8 { return Err(err("incomplete_components", "больше 8 элементов")); }
+        }
+        {
+            let v = &self.incomplete_reasons;
+if v.len() > 24 { return Err(err("incomplete_reasons", "больше 24 элементов")); }
         }
         {
             let v = &self.findings;
@@ -766,6 +842,10 @@ if v.len() > 1000 { return Err(err("findings", "больше 1000 элемент
 
     pub fn incomplete_components(&self) -> &[Component] {
         &self.incomplete_components
+    }
+
+    pub fn incomplete_reasons(&self) -> &[IncompleteGap] {
+        &self.incomplete_reasons
     }
 
     pub fn findings(&self) -> &[ReportFinding] {

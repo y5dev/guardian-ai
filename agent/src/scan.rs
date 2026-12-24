@@ -352,7 +352,7 @@ pub fn firewall_part(
     Ok(ReportPart {
         events: status.to_events_with(third_party, now, new_id)?,
         checked: Some(Component::Firewall),
-        incomplete: None,
+        incomplete: vec![],
     })
 }
 
@@ -591,7 +591,7 @@ mod win {
                     Ok(ReportPart {
                         events,
                         checked,
-                        incomplete: None,
+                        incomplete: vec![],
                     })
                 })?);
 
@@ -612,7 +612,7 @@ mod win {
                     Ok(ReportPart {
                         events: windows_update::events_from_check(u, &t, new_id)?,
                         checked,
-                        incomplete: None,
+                        incomplete: vec![],
                     })
                 },
             )?);
