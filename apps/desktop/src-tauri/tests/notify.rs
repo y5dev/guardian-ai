@@ -40,3 +40,18 @@ fn at_most_one_notification_per_category_per_gap() {
     assert!(!l.allow("program", t0 + notify::MIN_GAP * 9));
     assert!(!l.allow("firewall", t0));
 }
+
+#[test]
+fn third_party_av_has_the_approved_text_and_own_limit() {
+    let (title, body) = notify::text("third_party_av").expect("third_party_av");
+    assert!(!title.is_empty());
+    assert_eq!(
+        body,
+        "Защиту теперь обеспечивает другой антивирус. Если вы его не устанавливали, откройте Guardian."
+    );
+    let t0 = std::time::Instant::now();
+    let mut l = notify::Limiter::new();
+    assert!(l.allow("defender", t0));
+    assert!(l.allow("third_party_av", t0));
+    assert!(!l.allow("third_party_av", t0));
+}
