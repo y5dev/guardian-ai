@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { loadSettings, notify, observe, type Memory } from "./notify";
 import { Dashboard, Report, Settings } from "./pages";
 import {
   cancelScan,
@@ -30,6 +31,15 @@ export function App() {
       alive.current = false;
     };
   }, []);
+
+  // Уведомления: по смене состояния между отчётами (см. notify.ts). Настройки читаем в момент отчёта — они всегда свежие.
+  const memory = useRef<Memory | null>(null);
+  useEffect(() => {
+    if (screen.load.kind !== "report") return;
+    const r = observe(memory.current, screen.load.report, loadSettings());
+    memory.current = r.mem;
+    r.fire.forEach((c) => void notify(c));
+  }, [screen.load]);
 
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
     await exchange(ask, action, (f) => alive.current && setScreen(f));

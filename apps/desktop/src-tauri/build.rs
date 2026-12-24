@@ -6,6 +6,7 @@ fn main() {
             "latest_report",
             "rescan",
             "cancel_scan",
+            "notify_change",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }
