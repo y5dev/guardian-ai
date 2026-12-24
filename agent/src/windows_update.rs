@@ -36,6 +36,7 @@ const MDM_PAUSE_SOURCE_VERIFIED: bool = false;
 
 /// Домены Windows Update: запись в `hosts` на адрес-заглушку для них (или их поддомена) закрывает обновления.
 /// Список — основные адреса из документации Microsoft «Windows Update endpoints»; полным не является.
+#[cfg(any(windows, test))]
 const UPDATE_DOMAINS: &[&str] = &[
     "windowsupdate.com",
     "windowsupdate.microsoft.com",
@@ -44,9 +45,11 @@ const UPDATE_DOMAINS: &[&str] = &[
 ];
 
 /// Службы обновлений, для которых блокирующее правило брандмауэра считается остановкой обновлений.
+#[cfg(any(windows, test))]
 const UPDATE_SERVICES: &[&str] = &["wuauserv", "usosvc", "bits", "waasmedicsvc"];
 
 /// Верхняя граница размера читаемого `hosts` (файлы со списками блокировки бывают в несколько МБ).
+#[cfg(windows)]
 const HOSTS_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Дни с 1970-01-01 для даты григорианского календаря (алгоритм days_from_civil, H. Hinnant).
@@ -265,6 +268,7 @@ pub struct RawUpdate {
 }
 
 /// Адрес-заглушка: пустой или loopback, в том числе IPv4 внутри IPv6 (`::ffff:127.0.0.1`).
+#[cfg(any(windows, test))]
 fn is_sinkhole(ip: std::net::IpAddr) -> bool {
     let ip = match ip {
         std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
@@ -276,6 +280,7 @@ fn is_sinkhole(ip: std::net::IpAddr) -> bool {
 /// Содержимое `hosts` → блокирует ли он домены Windows Update. Заглушка (`0.0.0.0`, `::`, `127.*`, `::1`) для
 /// такого домена — `Set(true)`; запись на реальный адрес (прокси, зеркало организации) и посторонние домены —
 /// `Set(false)`; адрес, который не разобрался, при домене Windows Update — `Unknown` (находка важнее неизвестного).
+#[cfg(any(windows, test))]
 fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
     let mut unknown = false;
     for line in String::from_utf8_lossy(bytes).lines() {
@@ -316,6 +321,7 @@ fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
 /// (все службы), но только без ограничения по удалённым адресам. Порты (`RPort*`, поле может повторяться): правило с
 /// портами блокирует, если среди них 80, 443 или диапазон/маска; непонятный синтаксис считается блокирующим. Правила по
 /// адресам (`RA4`/`RA6`) отнести к Windows Update нельзя — такой способ не определяется (см. DI-004).
+#[cfg(any(windows, test))]
 fn firewall_rule_blocks_updates(rule: &str) -> bool {
     let (mut block, mut active, mut out) = (false, false, false);
     let (mut svc, mut app_svchost, mut any_addr) = (None::<String>, false, false);
