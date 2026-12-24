@@ -2,15 +2,17 @@
 //! правило «Err ≠ проверен» жило в одном месте (T-0087).
 
 use crate::anonymize::{self, Identity};
-use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity};
+use guardian_shared_types::{
+    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct ReportPart {
     pub events: Vec<SecurityEvent>,
     /// Компонент, чей сборщик отработал до конца. При `Err` пусто.
     pub checked: Option<Component>,
-    /// Сборщик вернул неполный результат.
-    pub incomplete: Option<Component>,
+    /// Сборщик вернул неполный результат; причин у компонента может быть несколько (каждая — своя пара).
+    pub incomplete: Vec<(Component, IncompleteReason)>,
 }
 
 /// `Err` сборщика → одно событие `check_failed` (текст ошибки в событие не попадает) и без отметки «проверен».
@@ -36,7 +38,7 @@ impl ReportPart {
         self,
         events: &mut Vec<SecurityEvent>,
         checked: &mut Vec<Component>,
-        incomplete: &mut Vec<Component>,
+        incomplete: &mut Vec<(Component, IncompleteReason)>,
     ) {
         events.extend(self.events);
         checked.extend(self.checked);

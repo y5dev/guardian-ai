@@ -16,6 +16,7 @@ const report = (o: Partial<ScanReport> = {}): ScanReport => ({
   events: [],
   checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process"],
   incomplete_components: [],
+  incomplete_reasons: [],
   findings: [],
   infection_assessment: "not_assessed",
   ...o,
@@ -310,7 +311,7 @@ describe("прежний отчёт не выглядит текущим", () =>
   it("«Срочных действий нет» — только для текущего неурезанного отчёта", () => {
     const all = ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const;
     const text = (o: Partial<ScanReport>, stale = false) => buildView(report({ checked_components: [...all], ...o }), stale).next.text;
-    expect(text({})).toContain("В проверенном срочных действий не найдено")
+    expect(text({})).toContain("В проверенном срочных действий не найдено");
     expect(text({})).toContain("программы, процессы и автозагрузка из профиля пользователя");
     expect(text({}, true)).toContain("прежний отчёт");
     expect(text({ truncated: true })).toContain("Показано не всё");
@@ -327,15 +328,40 @@ describe("прежний отчёт не выглядит текущим", () =>
       expect(readFileSync(new URL(`./${f}`, import.meta.url), "utf8")).not.toContain("Срочных действий нет");
   });
 
-  it("неполнота профиля пользователя: честный текст без совета повторить проверку", () => {
+  it("неполнота по причине «профиль не читается»: честный текст без совета повторить проверку", () => {
     const f = (component: "autostart" | "program" | "defender") => ({ rule_id: "CHK-101", severity: "info" as const, points: 0, component });
+    const gap = (component: "autostart" | "program", reason: "user_profile_unread" | "source_unread" | "limit_reached") => ({ component, reason });
     for (const c of ["autostart", "program"] as const) {
-      const v = buildView(report({ findings: [f(c)], incomplete_components: [c], checked_components: ["defender"] }));
-      expect(v.next.text).toContain("пока не проверяются; это ограничение версии, а не проблема компьютера");
+      const v = buildView(report({ findings: [f(c)], incomplete_components: [c], incomplete_reasons: [gap(c, "user_profile_unread")], checked_components: ["defender"] }));
+      expect(v.next.text).toContain("пока не проверяются: это ограничение версии");
       expect(v.next.text).not.toMatch(/запустите проверку|ещё раз|снова/i);
+      // Текст не знает, что причина единственная для компьютера в целом: этих утверждений в нём нет.
+      expect(v.next.text).not.toContain("а не проблема компьютера");
+      expect(v.next.text).not.toContain("Повторять проверку не нужно");
     }
-    // Другие компоненты — по спецификации, текст из ru.json.
-    expect(buildView(report({ findings: [f("defender")], incomplete_components: ["defender"] })).next.text).not.toContain("ограничение версии");
+  });
+
+  it("неполнота по другой причине: текста о профиле нет, даже у autostart/program", () => {
+    const f = (component: "autostart" | "program" | "defender") => ({ rule_id: "CHK-101", severity: "info" as const, points: 0, component });
+    for (const reason of ["source_unread", "limit_reached"] as const) {
+      const r = report({ findings: [f("program")], incomplete_components: ["program"], incomplete_reasons: [{ component: "program", reason }], checked_components: ["defender"] });
+      expect(buildView(r).next.text).not.toContain("ограничение версии");
+    }
+    // Без указанной причины (и у другого компонента) — тоже общий текст.
+    expect(buildView(report({ findings: [f("autostart")], incomplete_components: ["autostart"], checked_components: ["defender"] })).next.text).not.toContain("ограничение версии");
+    expect(buildView(report({ findings: [f("defender")], incomplete_components: ["defender"], checked_components: ["defender"] })).next.text).not.toContain("ограничение версии");
+  });
+
+  it("у компонента две причины (профиль и раздел): текст о профиле не скрывает вторую", () => {
+    const r = report({
+      findings: [{ rule_id: "CHK-101", severity: "info", points: 0, component: "program" }],
+      incomplete_components: ["program"],
+      incomplete_reasons: [{ component: "program", reason: "user_profile_unread" }, { component: "program", reason: "source_unread" }],
+      checked_components: ["defender"],
+    });
+    const t = buildView(r).next.text;
+    expect(t).toContain("пока не проверяются");
+    expect(t).toContain("Посмотрите состояние вручную");
   });
 
   it("пока новая проверка идёт, у прежнего отчёта совет «Дождитесь конца проверки»", () => {

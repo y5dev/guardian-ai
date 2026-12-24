@@ -72,7 +72,8 @@ function looksLikeReport(v: unknown): v is ScanReport {
     Array.isArray(v.events) &&
     Array.isArray(v.findings) &&
     Array.isArray(v.checked_components) &&
-    Array.isArray(v.incomplete_components)
+    Array.isArray(v.incomplete_components) &&
+    Array.isArray(v.incomplete_reasons)
   );
 }
 

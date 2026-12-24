@@ -516,7 +516,7 @@ mod tests {
     use super::*;
     use guardian_agent::anonymize::{event, Identity, RawSubject};
     use guardian_agent::clock::utc;
-    use guardian_shared_types::EventKind;
+    use guardian_shared_types::{EventKind, IncompleteReason};
 
     fn ev(kind: EventKind, c: Component, s: Severity, name: &str) -> SecurityEvent {
         let subj = RawSubject {
@@ -558,7 +558,10 @@ mod tests {
             generated_at: "2026-12-20T10:05:00Z".into(),
             events: vec![],
             checked: vec![Component::Defender],
-            incomplete: vec![Component::Process, Component::Defender],
+            incomplete: vec![
+                (Component::Process, IncompleteReason::SourceUnread),
+                (Component::Defender, IncompleteReason::SourceUnread),
+            ],
         };
         let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
         assert_eq!(
@@ -579,7 +582,10 @@ mod tests {
             generated_at: "2026-12-20T10:05:00Z".into(),
             events: vec![],
             checked: all(),
-            incomplete: vec![Component::Autostart, Component::Program],
+            incomplete: vec![
+                (Component::Autostart, IncompleteReason::UserProfileUnread),
+                (Component::Program, IncompleteReason::UserProfileUnread),
+            ],
         };
         let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
         let out = render(&r, &Engine::builtin(), "x.json");

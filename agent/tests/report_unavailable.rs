@@ -7,7 +7,9 @@ use guardian_agent::process::{self, ProcessInfo, RawProcess};
 use guardian_agent::programs::{self, Inventory, MissingSource};
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{Component, EventKind, ReportStatus, ScanReport, SecurityEvent};
+use guardian_shared_types::{
+    Component, EventKind, IncompleteReason, ReportStatus, ScanReport, SecurityEvent,
+};
 
 const NOW: &str = "2026-12-20T10:00:00Z";
 
@@ -22,7 +24,7 @@ fn ids() -> impl FnMut() -> String {
 fn report(
     events: Vec<SecurityEvent>,
     checked: &[Component],
-    incomplete: &[Component],
+    incomplete: &[(Component, IncompleteReason)],
 ) -> ScanReport {
     build_report(
         &Engine::builtin(),
@@ -123,10 +125,10 @@ fn incomplete_inventory_is_reported_as_incomplete() {
         programs: vec![],
         missing: vec![MissingSource::Hklm32],
     };
-    let incomplete: Vec<Component> = if inv.is_complete() {
+    let incomplete = if inv.is_complete() {
         vec![]
     } else {
-        vec![Component::Program]
+        vec![(Component::Program, IncompleteReason::SourceUnread)]
     };
     let r = report(
         vec![],
@@ -196,10 +198,11 @@ fn program_is_incomplete_while_user_source_unread() {
         missing: vec![],
     };
     let p = programs::report_part::<()>(Ok(inv), NOW, ids()).unwrap();
-    assert_eq!(
-        p.incomplete,
-        (!programs::USER_SOURCE_COLLECTED).then_some(Component::Program)
-    );
+    let expected: Vec<_> = (!programs::USER_SOURCE_COLLECTED)
+        .then_some((Component::Program, IncompleteReason::UserProfileUnread))
+        .into_iter()
+        .collect();
+    assert_eq!(p.incomplete, expected);
     let r = with_parts(vec![p]);
     assert_eq!(
         r.incomplete_components().contains(&Component::Program),
@@ -212,11 +215,14 @@ fn program_is_incomplete_while_user_source_unread() {
 fn autostart_is_incomplete_while_user_sources_unread() {
     assert_eq!(
         autostart::incomplete(),
-        (!autostart::USER_SOURCES_COLLECTED).then_some(Component::Autostart)
+        (!autostart::USER_SOURCES_COLLECTED).then_some(IncompleteReason::UserProfileUnread)
     );
     let part = ReportPart {
         checked: Some(Component::Autostart),
-        incomplete: autostart::incomplete(),
+        incomplete: autostart::incomplete()
+            .map(|r| (Component::Autostart, r))
+            .into_iter()
+            .collect(),
         ..ReportPart::default()
     };
     let others: Vec<ReportPart> = [
@@ -248,7 +254,10 @@ fn autostart_is_incomplete_while_user_sources_unread() {
 #[test]
 fn hidden_processes_under_service_are_incomplete_not_clean() {
     let p = process::report_part::<()>(Ok(proc_list(10, 1)), NOW, ids()).unwrap();
-    assert_eq!(p.incomplete, Some(Component::Process));
+    assert_eq!(
+        p.incomplete,
+        [(Component::Process, IncompleteReason::SourceUnread)]
+    );
     let r = with_parts(vec![p]);
     assert_eq!(r.incomplete_components(), [Component::Process]);
     assert!(!r.checked_components().contains(&Component::Process));
@@ -262,7 +271,23 @@ fn incomplete_programs_make_part_incomplete() {
         missing: vec![MissingSource::Hklm32],
     };
     let p = programs::report_part::<()>(Ok(inv), NOW, ids()).unwrap();
-    assert_eq!(p.incomplete, Some(Component::Program));
+    assert_eq!(
+        p.incomplete[0],
+        (Component::Program, IncompleteReason::SourceUnread)
+    );
+    // Вторая причина (профиль) не затирает первую: в отчёте видны обе, а компонент в списке один раз.
+    let r = with_parts(vec![p]);
+    assert_eq!(r.incomplete_components(), [Component::Program]);
+    let reasons: Vec<_> = r
+        .incomplete_reasons()
+        .iter()
+        .map(|g| (g.component(), g.reason()))
+        .collect();
+    assert!(reasons.contains(&(Component::Program, IncompleteReason::SourceUnread)));
+    assert_eq!(
+        reasons.contains(&(Component::Program, IncompleteReason::UserProfileUnread)),
+        !programs::USER_SOURCE_COLLECTED
+    );
 }
 
 #[test]
@@ -270,7 +295,10 @@ fn empty_process_list_is_not_checked_whole() {
     {
         let list = proc_list(0, 0);
         let p = process::report_part::<()>(Ok(list), NOW, ids()).unwrap();
-        assert_eq!(p.incomplete, Some(Component::Process));
+        assert_eq!(
+            p.incomplete,
+            [(Component::Process, IncompleteReason::SourceUnread)]
+        );
     }
     // Только PID 0 и 4 — тоже не снимок.
     let id = guardian_agent::anonymize::Identity::default();

@@ -7,7 +7,7 @@
 
 use crate::anonymize::{normalize_path, redact, Identity};
 use crate::part::{self, ReportPart};
-use guardian_shared_types::{Component, Subject};
+use guardian_shared_types::{Component, IncompleteReason, Subject};
 
 /// Метка вместо имени, не прошедшего проверку схемы (управляющие/невидимые символы и т. п.).
 const BAD_NAME: &str = "<invalid>";
@@ -99,7 +99,10 @@ pub fn report_part<E>(
         Err(_) => part::failed(Component::Process, now, new_id()),
         Ok(list) => Ok(ReportPart {
             checked: Some(Component::Process),
-            incomplete: is_incomplete(&list).then_some(Component::Process),
+            incomplete: is_incomplete(&list)
+                .then_some((Component::Process, IncompleteReason::SourceUnread))
+                .into_iter()
+                .collect(),
             ..ReportPart::default()
         }),
     }
