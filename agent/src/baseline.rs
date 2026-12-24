@@ -1,21 +1,29 @@
 //! Базовое состояние фонового мониторинга (T-0037): что уже было на компьютере (автозагрузка, программы), чтобы
 //! заметить новое — в том числе появившееся, пока служба не работала (перезагрузка, выключение).
 //!
-//! На диске (`baseline.json` в каталоге отчётов, тот же защищённый ACL) — только SHA-256 ключей записей, время первого
-//! появления и id события: ни имён, ни путей, ни команд. Сеть не используется.
+//! На диске (`baseline.json` в каталоге отчётов, тот же защищённый ACL) — SHA-256 ключей записей, время первого
+//! появления, id события и отметка о сбросе: ни имён, ни путей, ни команд открытым текстом. Хеши без соли обратимы
+//! подбором по словарю, поэтому файл не покидает устройство. Сеть не используется.
+//!
+//! Сброс — база была и пропала (удалена, повреждена, не читается). Удалённую от первого запуска отличают прежние
+//! отчёты в том же каталоге. Отметка о сбросе делает `autostart` и `program` неполными ([`Baseline::reset_part`]),
+//! пока отчёт с ней не отдан приложению ([`Baseline::reset_delivered`]).
 //!
 //! Новая запись остаётся «новой» [`RECENT_SECS`] с тем же id события и временем: каждая проверка за этот срок
 //! повторяет то же событие, поэтому оно не теряется между проверками и записями журнала отчётов, а десктоп не
 //! уведомляет о нём повторно.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
+use crate::part::ReportPart;
+use crate::report_store;
+use guardian_shared_types::{Component, IncompleteReason};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Сколько новая запись остаётся изменением (событием в отчётах). История старше — T-0039.
 pub const RECENT_SECS: u64 = 24 * 60 * 60;
@@ -34,6 +42,16 @@ struct Item {
 /// Источник → хеш ключа → запись. Источника нет — его базы ещё нет.
 type Groups = BTreeMap<String, BTreeMap<String, Item>>;
 
+/// Содержимое `baseline.json`. `flatten` — файл прежней версии (одни источники) читается без сброса.
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    /// База начата заново, а приложение об этом ещё не знает.
+    #[serde(default)]
+    reset: bool,
+    #[serde(flatten)]
+    groups: Groups,
+}
+
 /// Недавнее изменение: когда замечено и каким событием.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Added {
@@ -43,7 +61,7 @@ pub struct Added {
 
 pub struct Baseline {
     path: Option<PathBuf>,
-    groups: Mutex<Groups>,
+    state: Mutex<State>,
     /// Только фиксированный текст (DI-015).
     log: fn(&'static str),
 }
@@ -60,7 +78,7 @@ impl Baseline {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            groups: Mutex::default(),
+            state: Mutex::default(),
             log: |_| {},
         }
     }
@@ -69,25 +87,77 @@ impl Baseline {
         Self::load_logged(path, |_| {})
     }
 
-    /// Файла нет — базы ещё нет. Файл не читается или повреждён — строка в журнал и новая база: что изменилось до
-    /// этого, неизвестно, но следить дальше нужно.
+    /// Файла нет и прежних отчётов нет — первый запуск. Иначе пропавший, повреждённый или нечитаемый файл — сброс:
+    /// строка в журнал, новая база и отметка для отчёта: что изменилось до этого, неизвестно, но следить дальше нужно.
     pub fn load_logged(path: impl Into<PathBuf>, log: fn(&'static str)) -> Self {
         let path = path.into();
-        let groups = match fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
-                log("baseline: damaged, starting over");
-                Groups::default()
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Groups::default(),
-            Err(_) => {
-                log("baseline: unreadable, starting over");
-                Groups::default()
+        let (mut state, lost, stored) = match fs::read(&path) {
+            Ok(b) => match serde_json::from_slice::<State>(&b) {
+                Ok(s) => (s, None, true),
+                Err(_) => (
+                    State::default(),
+                    Some("baseline: damaged, starting over"),
+                    false,
+                ),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let used = path.parent().is_some_and(report_store::has_reports);
+                let lost = used.then_some("baseline: missing, starting over");
+                (State::default(), lost, false)
             }
+            Err(_) => (
+                State::default(),
+                Some("baseline: unreadable, starting over"),
+                false,
+            ),
         };
-        Self {
+        if let Some(line) = lost {
+            log(line);
+            state.reset = true;
+        }
+        let base = Self {
             path: Some(path),
-            groups: Mutex::new(groups),
+            state: Mutex::new(state),
             log,
+        };
+        // Пишется сразу: отметка переживает перезапуск, а пустая база после установки не примется за пропавшую.
+        if !stored {
+            base.save(&base.lock());
+        }
+        base
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn save(&self, state: &State) {
+        if let Some(path) = &self.path {
+            if save(path, state).is_err() {
+                (self.log)("baseline: not saved");
+            }
+        }
+    }
+
+    /// Вклад в отчёт: после сброса списки изменений автозагрузки и программ неполны. Иначе — пусто.
+    pub fn reset_part(&self) -> ReportPart {
+        let reset = self.lock().reset;
+        ReportPart {
+            incomplete: [Component::Autostart, Component::Program]
+                .into_iter()
+                .filter(|_| reset)
+                .map(|c| (c, IncompleteReason::BaselineReset))
+                .collect(),
+            ..ReportPart::default()
+        }
+    }
+
+    /// Отчёт с отметкой отдан приложению — отметка снимается.
+    pub fn reset_delivered(&self) {
+        let mut state = self.lock();
+        if state.reset {
+            state.reset = false;
+            self.save(&state);
         }
     }
 
@@ -102,7 +172,8 @@ impl Baseline {
         now: u64,
         mut new_id: impl FnMut() -> String,
     ) -> Vec<Option<Added>> {
-        let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.lock();
+        let groups = &mut state.groups;
         let hashes: Vec<String> = keys.iter().map(|k| hash(k)).collect();
         let first = !groups.contains_key(group);
         if first && !complete {
@@ -139,18 +210,14 @@ impl Baseline {
             })
             .collect();
         if changed {
-            if let Some(path) = &self.path {
-                if save(path, &groups).is_err() {
-                    (self.log)("baseline: not saved");
-                }
-            }
+            self.save(&state);
         }
         out
     }
 }
 
 /// Атомарно, как отчёты: временный файл (`create_new` — по ссылке не пишет) и переименование.
-fn save(path: &Path, groups: &Groups) -> io::Result<()> {
+fn save(path: &Path, state: &State) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let m = fs::symlink_metadata(dir)?;
     if m.file_type().is_symlink() || !m.is_dir() {
@@ -159,7 +226,7 @@ fn save(path: &Path, groups: &Groups) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let _ = fs::remove_file(&tmp); // остаток прерванной записи
     let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    f.write_all(&serde_json::to_vec(groups)?)?;
+    f.write_all(&serde_json::to_vec(state)?)?;
     f.sync_all()?;
     drop(f);
     fs::rename(&tmp, path)

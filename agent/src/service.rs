@@ -270,11 +270,13 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         ReportStore::default_dir().join(baseline::FILE_NAME),
         |m| Log::new(&log_dir()).line(m),
     ));
+    let delivery_base = base.clone();
     let scanner = Scanner::new(
         live.clone(),
         Box::new(move |run| scan::full_scan(com, &scan_live, &base, run)),
         Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
+    scanner.watch_baseline(delivery_base);
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
     let background = monitor_thread(wake_rx, scanner);

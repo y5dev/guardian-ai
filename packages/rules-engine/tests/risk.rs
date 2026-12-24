@@ -68,10 +68,11 @@ fn load() -> Vec<Scenario> {
 fn event(i: usize, e: &Value) -> SecurityEvent {
     let subject = match (e.get("n"), e["p"].as_bool().unwrap_or(false)) {
         (Some(n), p) => {
-            let path = if p {
-                r#","path":"C:\\Program Files\\A\\a.exe""#
-            } else {
-                ""
+            // `p`: true — путь по умолчанию, строка — свой путь (признаки с одним путём — один объект).
+            let path = match e["p"].as_str() {
+                Some(own) => format!(r#","path":{}"#, Value::from(own)),
+                None if p => r#","path":"C:\\Program Files\\A\\a.exe""#.to_owned(),
+                None => String::new(),
             };
             format!(r#""subject":{{"name":{n}{path}}},"#)
         }
@@ -143,7 +144,11 @@ fn scenarios_match_labels() {
     }
 }
 
-/// Метрика ложных срабатываний на безобидных сценариях. Порог для критических — ноль; предупреждений (High и выше) — тоже ноль.
+/// Порог для релиза (docs/RISK_ENGINE.md): доля безобидных сценариев с рекомендацией (Medium и выше), в процентах.
+/// Предупреждений и критических на безобидных — ноль; тревожные обязаны достичь своей категории (`scenarios_match_labels`).
+const RELEASE_MAX_FALSE_RECOMMEND_PERCENT: usize = 20;
+
+/// Метрика ложных срабатываний на размеченных безобидных сценариях и порог для релиза (гейт CI).
 #[test]
 fn false_positive_metrics() {
     let benign: Vec<_> = load().into_iter().filter(|s| s.benign).collect();
@@ -157,7 +162,59 @@ fn false_positive_metrics() {
     );
     assert_eq!(critical, 0);
     assert_eq!(warn, 0);
-    assert!(benign.len() >= 9);
+    assert!(
+        recommend * 100 <= benign.len() * RELEASE_MAX_FALSE_RECOMMEND_PERCENT,
+        "рекомендаций на безобидных: {recommend} из {}",
+        benign.len()
+    );
+    assert!(benign.len() >= 12);
+}
+
+fn listen(path: &str, sev: &str) -> Value {
+    serde_json::json!({"k":"unusual_connection","c":"network","s":sev,"n":"listens_all_interfaces","p":path})
+}
+
+fn autostart(path: &str) -> Value {
+    serde_json::json!({"k":"autostart_added","c":"autostart","s":"info","n":"x","p":path})
+}
+
+/// T-0038: признаки с одним путём объекта из разных компонентов — один инцидент (регистр пути не важен).
+#[test]
+fn events_of_one_object_form_one_incident() {
+    let a = run(
+        &[
+            autostart("C:\\Tools\\x.exe"),
+            listen("c:\\tools\\X.exe", "low"),
+        ],
+        &REQUIRED,
+        &[],
+    );
+    assert_eq!(a.incidents.len(), 1, "{}", show(&a));
+    let i = &a.incidents[0];
+    assert_eq!(i.object.as_deref(), Some("c:\\tools\\x.exe"));
+    assert_eq!(i.component, Some(Component::Autostart));
+    assert_eq!(i.rule_ids, ["AUT-002", "NET-001"]);
+}
+
+/// Разные объекты не связываются, даже в одном компоненте; без пути группа — по компоненту, как в v1.
+#[test]
+fn different_objects_are_different_incidents() {
+    let a = run(
+        &[
+            listen("C:\\Tools\\a.exe", "low"),
+            listen("C:\\Tools\\b.exe", "medium"),
+            serde_json::json!({"k":"protection_state_changed","c":"firewall","s":"high"}),
+            serde_json::json!({"k":"protection_state_changed","c":"firewall","s":"low","n":"fw_profile_inactive"}),
+        ],
+        &REQUIRED,
+        &[],
+    );
+    assert_eq!(a.incidents.len(), 3, "{}", show(&a));
+    let firewall = &a.incidents[0];
+    assert_eq!(
+        (firewall.object.as_deref(), firewall.rule_ids.len()),
+        (None, 2)
+    );
 }
 
 #[test]
@@ -192,7 +249,9 @@ fn adding_events_never_lowers_risk() {
                 let f = full
                     .incidents
                     .iter()
-                    .find(|i| i.component == p.component)
+                    .find(|i| {
+                        i.object == p.object && (p.object.is_some() || i.component == p.component)
+                    })
                     .unwrap();
                 assert!(
                     f.risk >= p.risk && f.category >= p.category,
