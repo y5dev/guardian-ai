@@ -151,6 +151,48 @@ describe("отказ ядра (предел частоты) не считает�
   });
 });
 
+describe("откат касается только своего отчёта (T-0108)", () => {
+  it("автозагрузка: откат убирает только новые event_id, а не уже сказанные", () => {
+    const a = report({ report_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", events: [added("a")] });
+    const ab = report({ report_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", events: [added("a"), added("b")] });
+    const m0 = observe(null, report(), ON).mem;
+    const m1 = observe(m0, a, ON); // a новое → сказано
+    const m2 = observe(m1.mem, ab, ON); // b новое → ядро отказало
+    expect(m2.fire).toEqual(["autostart"]);
+    expect(retract(m2.mem, "autostart", ab).seen).toEqual(["a"]);
+  });
+
+  it("отказ по отчёту A после показанного B не меняет состояние B", () => {
+    const bad = report({ report_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", findings: [off("DEF-001")] });
+    const m0 = observe(null, report(), ON).mem;
+    const a = observe(m0, bad, ON); // A: выключено, отказ придёт позже
+    const b = observe(a.mem, report(), ON); // B: включено (новое состояние)
+    // Отказ по A приходит позже: текущее состояние «ok» ≠ «off» из A, значит откат ничего не стирает.
+    expect(retract(b.mem, "defender", bad)).toBe(b.mem);
+    // А если состояние всё ещё из A — откатываем.
+    expect(retract(a.mem, "defender", bad).known.defender).toBeUndefined();
+  });
+
+  it("равные значения из разных отчётов: отказ A не трогает записи B, отказ A и B откатывает каждый своё", () => {
+    const badA = report({ report_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", findings: [off("DEF-001")], events: [added("x")] });
+    const badB = report({ report_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", findings: [off("DEF-001")], events: [added("x"), added("y")] });
+    const m0 = observe(null, report(), ON).mem;
+    const a = observe(m0, badA, ON); // A: off и x записаны отчётом A
+    const ok = observe(a.mem, report(), ON); // защита снова в порядке
+    const b = observe(ok.mem, badB, ON); // B: тот же off, но записан отчётом B; y — новый
+    expect(retract(b.mem, "defender", badA)).toBe(b.mem); // off принадлежит B
+    expect(retract(b.mem, "defender", badB).known.defender).toBeUndefined();
+    expect(retract(b.mem, "autostart", badA).seen).toEqual(["y"]); // откат A: только x
+    expect(retract(b.mem, "autostart", badB).seen).toEqual(["x"]); // откат B: только y
+  });
+
+  it("выключено (DEF-001, уведомили) → частично подтверждён (DEF-007) → снова DEF-001: повторное уведомление", () => {
+    const bad = report({ findings: [off("DEF-001")] });
+    const partial = report({ findings: [off("DEF-007")] });
+    expect(run([report(), bad, partial, bad])).toEqual([[], ["defender"], [], ["defender"]]);
+  });
+});
+
 describe("сторонний антивирус и брандмауэр: ложных уведомлений нет (T-0107)", () => {
   // Сценарии общие с Rust-тестом правил (packages/rules-engine/tests/third_party.rs): событие агента → находки.
   // Здесь — следующий шаг: находки → решение уведомлять. Было «в порядке», стало состояние сценария.

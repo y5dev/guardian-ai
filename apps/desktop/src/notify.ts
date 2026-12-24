@@ -29,7 +29,12 @@ const OFF_RULES: Record<Protection, { component: "defender" | "firewall" | "wind
 const MAX_SEEN = 500;
 
 /** Что помним между отчётами. Только в памяти: после перезапуска первый отчёт — снова точка отсчёта. */
-export type Memory = { known: Partial<Record<Protection, Known>>; seen: string[] };
+export type Memory = {
+  known: Partial<Record<Protection, Known>>;
+  seen: string[];
+  /** Какой отчёт (`report_id`) записал состояние защиты или event_id автозапуска — для отката по источнику. */
+  src: Record<string, string>;
+};
 
 function known(r: ScanReport, p: Protection): Known | undefined {
   const { component, rules } = OFF_RULES[p];
@@ -46,32 +51,40 @@ function known(r: ScanReport, p: Protection): Known | undefined {
  * - Память обновляется и для отключённых пользователем категорий: включив категорию позже, он не получит старое.
  */
 export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Category, boolean>): { mem: Memory; fire: Category[] } {
-  const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [] };
+  const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [], src: { ...mem?.src } };
   const fire: Category[] = [];
   for (const p of Object.keys(OFF_RULES) as Protection[]) {
     const now = known(r, p);
     if (!now) continue;
     if (mem && now === "off" && mem.known[p] !== "off" && enabled[p]) fire.push(p);
+    if (next.known[p] !== now) next.src[p] = r.report_id; // источник — отчёт, сменивший значение
     next.known[p] = now;
   }
   const fresh = r.events.filter((e) => e.kind === "autostart_added" && !next.seen.includes(e.event_id));
+  for (const e of fresh) next.src[e.event_id] = r.report_id;
   next.seen = [...next.seen, ...fresh.map((e) => e.event_id)].slice(-MAX_SEEN);
+  for (const k of Object.keys(next.src)) if (!(k in OFF_RULES) && !next.seen.includes(k)) delete next.src[k];
   if (mem && fresh.length > 0 && enabled.autostart) fire.push("autostart");
   return { mem: next, fire };
 }
 
 /**
- * Ядро не показало уведомление (предел частоты, запрет системы): «сказано» не считается. Забываем состояние
- * категории по этому отчёту — следующий отчёт с тем же «выключено» попробует снова (ядро пропустит после окна).
+ * Ядро не показало уведомление (предел частоты, запрет системы): «сказано» не считается. Откатываем только записи,
+ * внесённые именно отчётом `r` (по `report_id`), а не по совпадению значений: если позже другой отчёт записал своё
+ * (в том числе показанное уведомление), отказ по старому отчёту его не стирает.
  */
 export function retract(mem: Memory, c: Category, r: ScanReport): Memory {
+  const src = { ...mem.src };
   if (c === "autostart") {
-    const ids = new Set(r.events.filter((e) => e.kind === "autostart_added").map((e) => e.event_id));
-    return { known: mem.known, seen: mem.seen.filter((id) => !ids.has(id)) };
+    const ids = new Set(r.events.filter((e) => e.kind === "autostart_added" && src[e.event_id] === r.report_id).map((e) => e.event_id));
+    ids.forEach((id) => delete src[id]);
+    return { known: mem.known, seen: mem.seen.filter((id) => !ids.has(id)), src };
   }
+  if (src[c] !== r.report_id) return mem;
   const known = { ...mem.known };
   delete known[c];
-  return { known, seen: mem.seen };
+  delete src[c];
+  return { known, seen: mem.seen, src };
 }
 
 // Настройки: только на этом компьютере (localStorage окна приложения), без облака и без службы.
