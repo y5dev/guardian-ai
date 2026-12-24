@@ -285,9 +285,11 @@ fn optional_incomplete_keeps_category_but_not_complete() {
     );
     assert!(!a.complete);
     let t = a.text_ru();
-    assert!(t.contains("Не всё удалось проверить"), "{t}");
+    assert!(t.contains("Проверено не всё"), "{t}");
     assert!(
-        !t.contains("обратить внимание") && !t.to_lowercase().contains("в порядке"),
+        !t.contains("обратить внимание")
+            && !t.contains("незначительные")
+            && !t.to_lowercase().contains("в порядке"),
         "{t}"
     );
     // Полностью проверенный чистый компьютер: без оговорки и тоже без «всё в порядке».
@@ -450,7 +452,9 @@ fn medium_only_from_incompleteness_says_not_everything_checked() {
     let t = a.text_ru();
     assert!(t.contains("Проверено не всё"), "{t}");
     assert!(
-        !t.contains("обратить внимание") && !t.to_lowercase().contains("в порядке"),
+        !t.contains("обратить внимание")
+            && !t.contains("незначительные")
+            && !t.to_lowercase().contains("в порядке"),
         "{t}"
     );
 }
@@ -469,4 +473,25 @@ fn medium_from_incompleteness_and_other_signs_keeps_signs_text() {
     let t = a.text_ru();
     assert!(t.contains("обратить внимание"), "{t}");
     assert!(!t.contains("Проверено не всё"), "{t}");
+}
+
+/// T-0098: не проверен обязательный компонент (CHK-100) — оценка неполная, «проблемы нет» и «не заражён» не говорим.
+#[test]
+fn unchecked_required_component_text_is_neutral() {
+    let a = run(
+        &[],
+        &[
+            Component::Firewall,
+            Component::WindowsUpdate,
+            Component::Autostart,
+        ],
+        &[],
+    );
+    assert!(!a.complete);
+    let t = a.text_ru();
+    assert!(t.contains("оценка неполная"), "{t}");
+    for bad in ["нет проблем", "не значит", "заражён", "в порядке"]
+    {
+        assert!(!t.to_lowercase().contains(bad), "{t}");
+    }
 }
