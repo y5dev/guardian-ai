@@ -264,49 +264,91 @@ pub struct RawUpdate {
     pub firewall_blocks_updates: Val<bool>,
 }
 
-/// Строка `hosts` → запись-заглушка для домена Windows Update. Заглушка — адрес `0.0.0.0`, `::`, `127.*`, `::1`:
-/// запись на реальный адрес (корпоративный прокси, зеркало) и посторонние домены находки не дают.
-fn hosts_blocks_updates(bytes: &[u8]) -> bool {
-    String::from_utf8_lossy(bytes).lines().any(|line| {
+/// Адрес-заглушка: пустой или loopback, в том числе IPv4 внутри IPv6 (`::ffff:127.0.0.1`).
+fn is_sinkhole(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// Содержимое `hosts` → блокирует ли он домены Windows Update. Заглушка (`0.0.0.0`, `::`, `127.*`, `::1`) для
+/// такого домена — `Set(true)`; запись на реальный адрес (прокси, зеркало организации) и посторонние домены —
+/// `Set(false)`; адрес, который не разобрался, при домене Windows Update — `Unknown` (находка важнее неизвестного).
+fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
+    let mut unknown = false;
+    for line in String::from_utf8_lossy(bytes).lines() {
         let line = line.split('#').next().unwrap_or("");
         let mut parts = line.split_whitespace();
         let Some(addr) = parts.next() else {
-            return false;
+            continue;
         };
-        let sink = matches!(addr, "0.0.0.0" | "::" | "::1") || addr.starts_with("127.");
-        sink && parts.any(|h| {
+        let hits = parts.any(|h| {
             let h = h.trim_end_matches('.').to_ascii_lowercase();
             UPDATE_DOMAINS
                 .iter()
                 .any(|d| h == *d || h.ends_with(&format!(".{d}")))
-        })
-    })
+        });
+        if !hits {
+            continue;
+        }
+        match addr
+            .split('%')
+            .next()
+            .unwrap_or(addr)
+            .parse::<std::net::IpAddr>()
+        {
+            Ok(ip) if is_sinkhole(ip) => return Val::Set(true),
+            Ok(_) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    if unknown {
+        Val::Unknown
+    } else {
+        Val::Set(false)
+    }
 }
 
 /// Правило брандмауэра (`v2.x|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|…`) → блокирует ли оно исходящие
-/// подключения службы обновлений. Правило с узким списком портов без 80/443 не считается. Правила по адресам
-/// (`RA4`/`RA6`) отнести к Windows Update нельзя — такой способ не определяется (см. DI-004).
+/// подключения службы обновлений: `Svc` — служба обновлений; либо `Svc=*`, либо службы нет и программа — `svchost.exe`
+/// (все службы), но только без ограничения по удалённым адресам. Порты (`RPort*`, поле может повторяться): правило с
+/// портами блокирует, если среди них 80, 443 или диапазон/маска; непонятный синтаксис считается блокирующим. Правила по
+/// адресам (`RA4`/`RA6`) отнести к Windows Update нельзя — такой способ не определяется (см. DI-004).
 fn firewall_rule_blocks_updates(rule: &str) -> bool {
-    let (mut block, mut active, mut out, mut svc, mut ports_ok) =
-        (false, false, false, false, true);
+    let (mut block, mut active, mut out) = (false, false, false);
+    let (mut svc, mut app_svchost, mut any_addr) = (None::<String>, false, false);
+    let (mut ports_seen, mut ports_hit) = (false, false);
     for f in rule.split('|') {
         let Some((k, v)) = f.split_once('=') else {
             continue;
         };
-        match k.to_ascii_lowercase().as_str() {
+        let k = k.to_ascii_lowercase();
+        match k.as_str() {
             "action" => block = v.eq_ignore_ascii_case("block"),
             "active" => active = v.eq_ignore_ascii_case("true"),
             "dir" => out = v.eq_ignore_ascii_case("out"),
-            "svc" => svc = UPDATE_SERVICES.iter().any(|s| v.eq_ignore_ascii_case(s)),
-            "rport" => {
-                ports_ok = v
-                    .split(',')
-                    .any(|p| matches!(p.trim(), "80" | "443") || p.contains('-') || p.contains('*'))
+            "svc" => svc = Some(v.to_ascii_lowercase()),
+            "app" => app_svchost = v.to_ascii_lowercase().ends_with("\\svchost.exe"),
+            "ra4" | "ra6" => any_addr = true,
+            _ if k.starts_with("rport") => {
+                ports_seen = true;
+                ports_hit |= v.split(',').any(|p| {
+                    let p = p.trim();
+                    !p.bytes().all(|b| b.is_ascii_digit()) || matches!(p, "80" | "443")
+                });
             }
             _ => {}
         }
     }
-    block && active && out && svc && ports_ok
+    let scope = match svc.as_deref() {
+        Some(s) if UPDATE_SERVICES.contains(&s) => true,
+        Some("*") => !any_addr,
+        None => app_svchost && !any_addr,
+        Some(_) => false,
+    };
+    block && active && out && scope && (!ports_seen || ports_hit)
 }
 
 /// Пауза через MDM по кандидатам-значениям (предположение: 0 — нет паузы, 1 — пауза; иное — неизвестно).
@@ -642,6 +684,7 @@ mod win {
     const TRUSTEDINSTALLER: &str = r"SYSTEM\CurrentControlSet\Services\TrustedInstaller";
     /// Кандидат на источник паузы через MDM (не подтверждён, см. `MDM_PAUSE_SOURCE_VERIFIED`).
     const UPDATE_POLICY_SETTINGS: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
+    const TCPIP_PARAMS: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
     const FIREWALL_RULES: &str =
         r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
     /// Предел числа правил брандмауэра при обходе и размера одного правила (в `u16`).
@@ -848,8 +891,30 @@ mod win {
     /// большой или нечитаем — `Unknown`. Сохраняется только признак.
     fn hosts_blocks() -> Val<bool> {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let path = std::path::PathBuf::from(root).join(r"System32\drivers\etc\hosts");
-        let f = match std::fs::File::open(path) {
+        // Каталог hosts задаёт `Tcpip\Parameters\DataBasePath` (штатно %SystemRoot%\System32\drivers\etc): читаем
+        // тот файл, который реально использует система. Нечитаемое значение — неизвестно.
+        let mut buf = [0u8; 1024];
+        let dir = match query(TCPIP_PARAMS, "DataBasePath", &mut buf) {
+            Ok(None) => std::path::PathBuf::from(&root).join(r"System32\drivers\etc"),
+            Ok(Some((REG_SZ | REG_EXPAND_SZ, size))) => {
+                let n = (size as usize).min(buf.len()) / 2;
+                let w: Vec<u16> = (0..n)
+                    .map(|i| u16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]))
+                    .collect();
+                let raw = from_wide(&w);
+                let root = root.to_string_lossy();
+                let expanded = match raw.to_ascii_lowercase().find("%systemroot%") {
+                    Some(at) => format!("{}{}{}", &raw[..at], root, &raw[at + 12..]),
+                    None => raw,
+                };
+                if expanded.contains('%') || expanded.is_empty() {
+                    return Val::Unknown;
+                }
+                std::path::PathBuf::from(expanded)
+            }
+            _ => return Val::Unknown,
+        };
+        let f = match std::fs::File::open(dir.join("hosts")) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Val::Unset,
             Err(_) => return Val::Unknown,
@@ -862,7 +927,7 @@ mod win {
         {
             return Val::Unknown;
         }
-        Val::Set(hosts_blocks_updates(&buf))
+        hosts_blocks_updates(&buf)
     }
 
     /// Есть ли блокирующее правило брандмауэра для службы обновлений. Раздела нет — `Unset`; любое нечитаемое
@@ -1307,12 +1372,12 @@ mod tests {
         r.wu_server_set = Val::Unset;
         r.wu_status_server_set = Val::Set(true);
         assert_eq!(subjects(&r), [SUBJECT_UPDATES_REDIRECTED]);
-        // UseWUServer = 0 или пустой/незаданный адрес — не перенаправлено.
+        // UseWUServer = 0 — не перенаправлено; пустой/незаданный адрес при UseWUServer = 1 — «адрес не задан».
         r.use_wu_server = Val::Set(0);
         assert!(events(&r).is_empty());
         r.use_wu_server = Val::Set(1);
         r.wu_status_server_set = Val::Set(false);
-        assert!(events(&r).is_empty());
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVER_MISSING]);
         // Нечитаемый адрес при включённом флаге — неизвестно; нечитаемый флаг — тоже.
         r.wu_server_set = Val::Unknown;
         assert_eq!(subjects(&r), [CHECK_FAILED]);
@@ -1542,7 +1607,7 @@ mod tests {
 
     #[test]
     fn hosts_only_sinkholed_update_domains_count() {
-        let hosts = |t: &str| hosts_blocks_updates(t.as_bytes());
+        let hosts = |t: &str| hosts_blocks_updates(t.as_bytes()) == Val::Set(true);
         // Посторонние записи, комментарии и пустой файл — не находка.
         assert!(!hosts(""));
         assert!(!hosts(
@@ -1569,6 +1634,21 @@ mod tests {
         assert!(hosts(
             "127.0.0.1 localhost\r\n0.0.0.0 sls.update.microsoft.com\r\n"
         ));
+        assert!(hosts("::ffff:127.0.0.1 download.windowsupdate.com"));
+        // Адрес, который не разобрался, при домене Windows Update — неизвестно, а не «в порядке».
+        assert_eq!(
+            hosts_blocks_updates(b"zero download.windowsupdate.com"),
+            Val::Unknown
+        );
+        assert_eq!(
+            hosts_blocks_updates(b"zero example.com\n10.0.0.5 update.microsoft.com"),
+            Val::Set(false)
+        );
+        // Находка важнее неизвестного соседа.
+        assert_eq!(
+            hosts_blocks_updates(b"zero update.microsoft.com\n0.0.0.0 update.microsoft.com"),
+            Val::Set(true)
+        );
     }
 
     #[test]
@@ -1593,6 +1673,27 @@ mod tests {
         // Узкий список портов без 80/443 (например, только почта) обновления не закрывает.
         assert!(!fw(
             "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=25|Svc=wuauserv|"
+        ));
+        // Поле портов повторяется: учитываются все; диапазон и непонятный синтаксис — блокирующие.
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=25|RPort=443|Svc=wuauserv|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort2_10=1-1024|Svc=wuauserv|"
+        ));
+        assert!(fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|RPort=any|Svc=wuauserv|"
+        ));
+        // Все службы (`Svc=*` или svchost.exe без службы) закрывают и обновления, если нет ограничения по адресам.
+        assert!(fw("v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=*|"));
+        assert!(fw(
+            r"v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\Windows\System32\svchost.exe|"
+        ));
+        assert!(!fw(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=*|RA4=203.0.113.7|"
+        ));
+        assert!(!fw(
+            r"v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\Windows\System32\svchost.exe|RA4=10.1.1.1|"
         ));
         assert!(!fw(""));
         assert!(!fw("мусор без разделителей"));
