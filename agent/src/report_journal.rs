@@ -14,7 +14,7 @@ use crate::report_store::{ReportStore, MIN_SAVE_GAP};
 use guardian_shared_types::{ReportStatus, ScanReport, Severity};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Внеочередных записей за [`MIN_SAVE_GAP`].
@@ -46,12 +46,20 @@ fn rank(s: ReportStatus) -> u8 {
     }
 }
 
-/// Находки high/critical: правило + событие (без содержимого событий).
+/// Находки high/critical: правило + компонент + метка субъекта. `event_id` в ключ не входит: он новый в каждой
+/// проверке, и та же находка считалась бы новой каждый раз.
 fn serious(r: &ScanReport) -> HashSet<String> {
     r.findings()
         .iter()
         .filter(|f| matches!(f.severity(), Severity::High | Severity::Critical))
-        .map(|f| format!("{}|{}", f.rule_id(), f.event_id().unwrap_or("")))
+        .map(|f| {
+            format!(
+                "{}|{:?}|{:?}",
+                f.rule_id(),
+                f.component(),
+                f.subject_label()
+            )
+        })
         .collect()
 }
 
@@ -113,13 +121,16 @@ impl Journal {
     /// При остановке службы: сохраняет последний несохранённый отчёт, ждёт не дольше `limit`. Запись идёт в
     /// отдельном потоке: если она зависла, остановка не ждёт (поток завершится вместе с процессом).
     pub fn flush_on_stop(&self, limit: Duration) {
-        let Some(report) = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .take()
-        else {
+        // try_lock: если поток проверки пишет на диск под замком, остановка его не ждёт (SCM ждёт не дольше `limit`).
+        let taken = match self.state.try_lock() {
+            Ok(mut st) => st.pending.take(),
+            Err(TryLockError::Poisoned(e)) => e.into_inner().pending.take(),
+            Err(TryLockError::WouldBlock) => {
+                (self.log)("report: not saved on stop");
+                return;
+            }
+        };
+        let Some(report) = taken else {
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -163,9 +174,10 @@ mod tests {
         .unwrap()
     }
 
-    fn with_finding(n: usize, rule: &str, sev: &str) -> ScanReport {
+    fn with_finding(n: usize, rule: &str, sev: &str, component: &str) -> ScanReport {
         let f: ReportFinding = serde_json::from_str(&format!(
-            r#"{{"rule_id":"{rule}","severity":"{sev}","points":0}}"#
+            r#"{{"rule_id":"{rule}","severity":"{sev}","component":"{component}","event_id":"{}","points":0}}"#,
+            id(n + 1000)
         ))
         .unwrap();
         ScanReport::new(
@@ -218,14 +230,30 @@ mod tests {
         let (d, j, _) = setup("finding");
         let t = Instant::now();
         j.offer(&report(1, ReportStatus::Ok), t);
-        j.offer(&with_finding(2, "r.a", "medium"), t);
+        j.offer(&with_finding(2, "r.a", "medium", "firewall"), t);
         assert_eq!(count(&d), 1);
-        j.offer(&with_finding(3, "r.a", "high"), t);
+        j.offer(&with_finding(3, "r.a", "high", "firewall"), t);
         assert_eq!(count(&d), 2);
         // Та же находка повторно — не «новая».
-        j.offer(&with_finding(4, "r.a", "high"), t);
+        j.offer(&with_finding(4, "r.a", "high", "firewall"), t);
         assert_eq!(count(&d), 2);
-        j.offer(&with_finding(5, "r.b", "critical"), t);
+        j.offer(&with_finding(5, "r.b", "critical", "firewall"), t);
+        assert_eq!(count(&d), 3);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn same_finding_with_new_event_ids_is_not_new_but_other_component_is() {
+        let (d, j, _) = setup("event-id");
+        let t = Instant::now();
+        j.offer(&with_finding(1, "r.a", "high", "firewall"), t);
+        // Те же правило и компонент, другой event_id в каждой проверке.
+        j.offer(&with_finding(2, "r.a", "high", "firewall"), t);
+        j.offer(&with_finding(3, "r.a", "high", "firewall"), t);
+        assert_eq!(count(&d), 1);
+        j.offer(&with_finding(4, "r.a", "high", "defender"), t);
+        assert_eq!(count(&d), 2);
+        j.offer(&with_finding(5, "r.b", "high", "defender"), t);
         assert_eq!(count(&d), 3);
         fs::remove_dir_all(d).unwrap();
     }
