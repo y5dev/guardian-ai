@@ -22,6 +22,10 @@ describe("стенд состояний (только dev)", () => {
       truncated: "Показано не всё",
       running: "Проверка идёт: 40%",
       canceled: "Ниже прежний отчёт",
+      logEmpty: "Изменений не было",
+      logEntries: "выполнено, результат проверен",
+      logUnavailable: "журнал получить не удалось",
+      settings: 'type="checkbox"',
     };
     expect(Object.keys(STATES)).toEqual(Object.keys(expected));
     for (const [id, text] of Object.entries(expected)) expect(view(id as keyof typeof STATES)).toContain(text);

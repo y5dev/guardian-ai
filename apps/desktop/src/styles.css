@@ -97,7 +97,6 @@ li { margin-bottom: var(--space-1); }
 .hero .verdict { font-size: var(--font-screen); line-height: 1.25; margin-bottom: var(--space-2); }
 .muted { color: var(--text-muted); }
 .shield { flex: none; width: 160px; }
-.tone-ok { color: var(--ok); }
 .tone-attention { color: var(--warn); }
 .tone-risk { color: var(--danger); }
 .tone-unknown { color: var(--text-muted); }
@@ -147,6 +146,37 @@ button:disabled { color: var(--text-muted); background: transparent; border-colo
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 
 input[type="checkbox"] { accent-color: var(--accent); }
+
+/* Строки списка: значок | текст | время, между строками разделитель. */
+.rows { list-style: none; margin: 0; padding: 0; }
+.rows li { display: flex; align-items: center; gap: var(--space-3); margin: 0; padding: var(--space-3) 0; }
+.rows li + li { border-top: 1px solid var(--border); }
+.row-icon { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--surface-raised); }
+.row-text { flex: 1; }
+.rows time { flex: none; color: var(--text-muted); font-size: var(--font-small); }
+.tone-ok { color: var(--ok); }
+.tone-info { color: var(--info); }
+.tone-warn { color: var(--warn); }
+.tone-danger { color: var(--danger); }
+
+/* Переключатель — нативный чекбокс: подпись слева, дорожка справа; кликается вся строка. */
+.switch { display: flex; flex: 1; flex-direction: row-reverse; justify-content: space-between; align-items: center; gap: var(--space-3); cursor: pointer; }
+.switch input {
+  appearance: none;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  border: 1px solid var(--text-muted);
+  border-radius: 11px;
+  background: radial-gradient(circle at 10px 50%, var(--text-muted) 7px, transparent 8px);
+  cursor: pointer;
+}
+.switch input:checked { border-color: var(--accent); background: radial-gradient(circle at 28px 50%, var(--on-accent) 7px, var(--accent) 8px); }
+/* Контрастные темы Windows убирают фоны — возвращаем обычный чекбокс. */
+@media (forced-colors: active) {
+  .switch input { appearance: auto; width: auto; height: auto; }
+}
 progress { display: block; width: 100%; height: var(--space-2); margin-top: var(--space-2); accent-color: var(--accent); }
 
 .alarm { color: var(--danger); font-weight: bold; border-left: 4px solid var(--danger); padding-left: var(--space-2); }
