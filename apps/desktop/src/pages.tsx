@@ -335,6 +335,13 @@ export function Dashboard({
                 Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
               </p>
             )}
+            {v?.diagnosticOnly && (
+              <p role="alert" className="alarm">
+                Эта версия Windows не поддерживается, поэтому Guardian работает в режиме диагностики: показывает состояние
+                защиты и ничего не исправляет. Перейдите на поддерживаемую версию Windows (если у вас действуют расширенные
+                обновления ESU, предупреждение может быть лишним).
+              </p>
+            )}
             <div role="status" aria-live="polite">
               {ended && <p>{NOTICES[scan.lastEnd as "canceled" | "failed"]}</p>}
               {scan.notice && scan.notice !== "canceled" && scan.notice !== "failed" && <p>{NOTICES[scan.notice]}</p>}

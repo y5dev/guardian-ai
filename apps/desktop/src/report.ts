@@ -249,7 +249,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     label,
     object,
     // При стороннем брандмауэре (подтверждённом, в том числе частично) Windows-брандмауэр не включаем.
-    fix: isFix(action) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
+    fix: isFix(action) && !unsupportedOs(r) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
     normalKey: normalKey(r, f),
   };
 }
@@ -273,6 +273,7 @@ export type DashboardView = {
   verdict: Verdict;
   verdictText: string;
   infected: boolean;
+  diagnosticOnly: boolean;
   infectionText: string;
   /** Не всё проверено: «в порядке» про итог утверждать нельзя. */
   partial: boolean;
@@ -303,6 +304,13 @@ const NEXT_STALE =
 const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
+
+/**
+ * Windows без поддержки — режим диагностики: предупреждаем и не предлагаем изменений. WU-004 — на случай урезанного
+ * отчёта, где событие выпало, а находка осталась.
+ */
+const unsupportedOs = (r: ScanReport): boolean =>
+  r.events.some((e) => e.component === "windows_update" && e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
 
 /** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
 export function buildView(
@@ -357,6 +365,7 @@ export function buildView(
     verdict,
     verdictText: VERDICT_TEXT[verdict],
     infected,
+    diagnosticOnly: unsupportedOs(r),
     infectionText: infected
       ? "Найдены признаки заражения (оценивается отдельно от баллов)."
       : "Проверка на заражение не выполнялась — это не «чисто».",
