@@ -283,7 +283,7 @@ mod win {
     use crate::signature::{inspect, TrustCache};
     use serde::Deserialize;
     use std::path::Path;
-    use wmi::WMIConnection;
+    use wmi::{AuthLevel, WMIConnection};
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -316,6 +316,7 @@ mod win {
     /// списка процессов — `Unavailable`. `ComSecurity` — безопасность COM процесса уже задана (`com::init`).
     pub fn collect(_com: &crate::com::ComSecurity, id: &Identity) -> SecurityCenter {
         let rows = WMIConnection::with_namespace_path("ROOT\\SecurityCenter2").and_then(|con| {
+            con.set_proxy_blanket(AuthLevel::PktPrivacy)?;
             let q = |class: &str| con.raw_query::<Row>(format!("SELECT {FIELDS} FROM {class}"));
             Ok([
                 (Kind::Antivirus, q("AntiVirusProduct")?),

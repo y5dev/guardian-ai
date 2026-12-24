@@ -217,7 +217,7 @@ pub use win::collect;
 mod win {
     use super::*;
     use serde::Deserialize;
-    use wmi::{WMIConnection, WMIError};
+    use wmi::{AuthLevel, WMIConnection, WMIError};
 
     /// HRESULT «нет пространства имён» / «нет класса»: Defender не установлен или заменён сторонним антивирусом.
     const WBEM_E_INVALID_NAMESPACE: i32 = 0x8004100Eu32 as i32;
@@ -240,7 +240,9 @@ mod win {
     /// Читает состояние Defender. Ошибка — только если состояние получить не удалось (нет прав, сбой WMI);
     /// отсутствие Defender — штатный результат `Mode::Absent`. `ComSecurity` — безопасность COM уже задана.
     pub fn collect(_com: &crate::com::ComSecurity) -> Result<DefenderStatus, WMIError> {
-        let con = match WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Defender") {
+        let con = match WMIConnection::with_namespace_path("ROOT\\Microsoft\\Windows\\Defender")
+            .and_then(|c| c.set_proxy_blanket(AuthLevel::PktPrivacy).map(|()| c))
+        {
             Ok(c) => c,
             Err(WMIError::HResultError { hres }) if hres == WBEM_E_INVALID_NAMESPACE => {
                 return Ok(classify(None))
