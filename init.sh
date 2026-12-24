@@ -29,6 +29,15 @@ else
   echo "WARN: cargo не найден — Rust-проверки пропущены локально (в CI обязательны)"
 fi
 
+echo "== облако (Hono + Workers + D1): валидаторы, lint, type-check, тесты в рантайме Workers с локальной D1"
+(
+  cd services/cloud
+  npm ci --ignore-scripts --no-audit --no-fund --silent
+  npm run lint
+  npm run typecheck
+  npm test
+)
+
 echo "== десктоп (Tauri + React): фронтенд"
 (
   cd apps/desktop
