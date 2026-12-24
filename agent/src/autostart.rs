@@ -12,6 +12,7 @@
 // data-inventory: DI-005 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
+use crate::part::ReportPart;
 use guardian_shared_types::{Component, Error, EventKind, SecurityEvent, Severity, Subject};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -176,20 +177,43 @@ fn event(
     )
 }
 
-/// События по двум снимкам («было» → «стало»). Чистая функция.
+/// Предел событий «появилась запись» за одно сравнение. Больше — вклад помечен «неполно» (лишние не выпускаются):
+/// мусорными записями нельзя ни раздуть отчёт, ни незаметно вытеснить из него нужную.
+pub const MAX_ADDED_EVENTS: usize = 200;
+
+/// Вклад автозагрузки по двум снимкам («было» → «стало»). Чистая функция.
 /// - Новая запись (нет в `prev`) → `autostart_added`, `info`: новое не значит вредоносное. Изменённая команда или
 ///   аргументы при том же имени — тоже новая запись (ключ включает хеш команды). Удаление событием не считается.
 /// - `prev = None` — первый снимок, это базовая линия: «новых» нет.
 /// - Источник, не прочитанный в одном из снимков, в сравнении не участвует (иначе его записи «появились» бы
 ///   после сбоя); сбой в текущем снимке → одно событие `check_failed`.
+/// - Новых записей больше [`MAX_ADDED_EVENTS`] — событий не больше предела, компонент «неполный».
+/// - Пользовательские источники не читаются — компонент «неполный» ([`incomplete`]).
 pub fn diff_events(
     prev: Option<&Snapshot>,
     cur: &Snapshot,
     now: &str,
     ident: &Identity,
+    new_id: impl FnMut() -> String,
+) -> Result<ReportPart, Error> {
+    let (events, over) = diff(prev, cur, now, ident, new_id)?;
+    Ok(ReportPart {
+        events,
+        checked: Some(Component::Autostart),
+        incomplete: over.then_some(Component::Autostart).or(incomplete()),
+    })
+}
+
+/// События сравнения и признак «упёрлись в [`MAX_ADDED_EVENTS`]».
+fn diff(
+    prev: Option<&Snapshot>,
+    cur: &Snapshot,
+    now: &str,
+    ident: &Identity,
     mut new_id: impl FnMut() -> String,
-) -> Result<Vec<SecurityEvent>, Error> {
+) -> Result<(Vec<SecurityEvent>, bool), Error> {
     let mut out = Vec::new();
+    let mut over = false;
     if let Some(prev) = prev {
         for e in &cur.entries {
             let skipped = |s: &Snapshot| s.failed.contains(&e.source);
@@ -199,6 +223,10 @@ pub fn diff_events(
                 .any(|p| p.source == e.source && p.key == e.key);
             if known || skipped(prev) || skipped(cur) {
                 continue;
+            }
+            if out.len() == MAX_ADDED_EVENTS {
+                over = true;
+                break;
             }
             let subject = |path: Option<String>| RawSubject {
                 name: e.name.clone(),
@@ -223,7 +251,7 @@ pub fn diff_events(
             ident,
         )?);
     }
-    Ok(out)
+    Ok((out, over))
 }
 
 /// Пределы обхода источников. Достигнутый предел — сбой источника (не «пусто» и не молчаливая обрезка): иначе
@@ -562,13 +590,59 @@ mod tests {
         }
     }
 
-    fn run(prev: Option<&Snapshot>, cur: &Snapshot) -> Vec<SecurityEvent> {
+    fn part(prev: Option<&Snapshot>, cur: &Snapshot) -> ReportPart {
         let mut n = 0u32;
         diff_events(prev, cur, "2026-12-20T10:00:00Z", &ident(), || {
             n += 1;
             format!("00000000-0000-4000-8000-{n:012}")
         })
         .unwrap()
+    }
+
+    fn run(prev: Option<&Snapshot>, cur: &Snapshot) -> Vec<SecurityEvent> {
+        part(prev, cur).events
+    }
+
+    #[test]
+    fn too_many_new_entries_is_incomplete_not_silent_truncation() {
+        let many = |n: usize| {
+            snap(
+                (0..n)
+                    .map(|i| RawEntry {
+                        source: Source::RunHklm,
+                        name: format!("e{i}"),
+                        command: None,
+                        content: None,
+                    })
+                    .collect(),
+            )
+        };
+        let empty = snap(vec![]);
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let (ev, over) = diff(
+            Some(&empty),
+            &many(MAX_ADDED_EVENTS),
+            "2026-12-20T10:00:00Z",
+            &ident(),
+            id,
+        )
+        .unwrap();
+        assert_eq!((ev.len(), over), (MAX_ADDED_EVENTS, false));
+        let (ev, over) = diff(
+            Some(&empty),
+            &many(MAX_ADDED_EVENTS + 1),
+            "2026-12-20T10:00:00Z",
+            &ident(),
+            id,
+        )
+        .unwrap();
+        assert_eq!((ev.len(), over), (MAX_ADDED_EVENTS, true));
+        // Превышение — «неполно» во вкладе (независимо от пользовательских источников).
+        let p = part(Some(&empty), &many(MAX_ADDED_EVENTS + 1));
+        assert_eq!(p.events.len(), MAX_ADDED_EVENTS);
+        assert_eq!(p.incomplete, Some(Component::Autostart));
+        assert_eq!(p.checked, Some(Component::Autostart));
+        assert_eq!(part(Some(&empty), &many(1)).incomplete, incomplete());
     }
 
     #[test]
