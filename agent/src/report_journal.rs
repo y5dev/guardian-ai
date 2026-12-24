@@ -92,7 +92,7 @@ impl Journal {
         }
         let regular = st
             .last_save
-            .map_or(true, |t| now.duration_since(t) >= MIN_SAVE_GAP);
+            .is_none_or(|t| now.duration_since(t) >= MIN_SAVE_GAP);
         let urgent = worse && !regular && st.urgent.len() < URGENT_MAX;
         if !regular && !urgent {
             st.pending = Some(report.clone());
