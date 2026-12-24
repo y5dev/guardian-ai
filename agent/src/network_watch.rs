@@ -171,7 +171,7 @@ mod win {
         max_age: Duration,
         recheck: impl Fn() -> Result<T, Error> + Send + Sync + 'static,
         stamp: impl Fn() -> u64 + Send + 'static,
-        publish: impl FnMut(u64, Got<T>) + Send + 'static,
+        mut publish: impl FnMut(u64, Got<T>) + Send + 'static,
     ) -> Watcher {
         let (tx, rx) = mpsc::channel::<()>();
         let keep = tx.clone();
@@ -257,7 +257,8 @@ mod win {
                 Duration::from_millis(10),
                 Duration::from_secs(3600),
                 || Ok(()),
-                |_| {},
+                || 0,
+                |_, _| {},
             );
             assert_eq!(w.nlm_error, None, "NLM создан");
             std::thread::sleep(Duration::from_millis(100));

@@ -1204,7 +1204,7 @@ mod tests {
                 let _ = gate.lock().unwrap().recv_timeout(LONG);
                 ok(Component::Firewall)
             });
-        assert_eq!(hung, Got::Failed);
+        assert!(matches!(hung, Got::Failed));
         // Метка — момент начала перепроверки (20), а не отказа.
         let (at, stale) = recheck_part(hung, 20, NOW, id).unwrap().unwrap();
         assert_eq!(at, 20, "при отказе метка — начало перепроверки");
