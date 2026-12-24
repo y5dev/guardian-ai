@@ -218,19 +218,23 @@ fn serve(log: &Log) -> windows_service::Result<()> {
                 )
                 .map(|p| (at, p))
             },
-            move |got| {
-                // Не удалось (завис) — прежний результат не свежий: `check_failed`, а не «здорово»; метка — момент
-                // отказа.
-                let (at, part) = match got {
-                    Some((at, p)) => (at, Some(p)),
-                    None => (live.stamp(), None),
-                };
-                let published = scan::recheck_part(part, &clock::now(), scan::new_id)
-                    .and_then(|p| live.publish_firewall(at, p, scan::new_id));
-                watch_log.line(match published {
-                    Ok(Some(_)) => "netwatch: firewall rechecked, report updated",
-                    Ok(None) => "netwatch: firewall rechecked, kept for the next report",
-                    Err(_) => "netwatch: firewall recheck rejected",
+            {
+                let live = live.clone();
+                move || live.stamp()
+            },
+            move |started, got| {
+                // Не удалось (завис) или место занято (прежняя перепроверка висит) — прежний результат не свежий:
+                // `check_failed`, а не «здорово»; метка — начало попытки. Различаются только строкой журнала.
+                let busy = matches!(got, scan::Got::Busy);
+                let published = scan::recheck_part(got, started, &clock::now(), scan::new_id)
+                    .and_then(|(at, p)| live.publish_firewall(at, p, scan::new_id));
+                watch_log.line(match (published, busy) {
+                    (Ok(Some(_)), true) => {
+                        "netwatch: previous recheck still running, firewall marked unknown"
+                    }
+                    (Ok(Some(_)), false) => "netwatch: firewall rechecked, report updated",
+                    (Ok(None), _) => "netwatch: firewall rechecked, kept for the next report",
+                    (Err(_), _) => "netwatch: firewall recheck rejected",
                 });
             },
         );
