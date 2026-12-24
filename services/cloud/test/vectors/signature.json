@@ -1,11 +1,13 @@
 {
-  "_comment": "Контрольный пример подписи запроса устройства (ADR 0004). Значения выдуманы, не секрет. Подпись посчитана независимо (node:crypto): HMAC-SHA256, ключ — строка токена (UTF-8), данные — method, path, timestamp, nonce, SHA-256 тела (hex) через \\n.",
-  "token": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "_comment": "Контрольный пример протокола устройства (ADR 0004). Значения выдуманы, не секрет; serverKey — тестовый. Посчитано независимо (node:crypto): secret = HMAC-SHA256(serverKey, \"secret\\n\" + keyId), hex; signature = HMAC-SHA256(ключ — строка secret в UTF-8; данные — method, path, timestamp, nonce, SHA-256 тела в hex через \\n), hex.",
+  "serverKey": "test-only-hash-key-A-0123456789abcdef",
+  "keyId": "0123456789abcdef0123456789abcdef",
+  "secret": "790a941dee6986c632ca6975744120be216a72f9941edb407d4766319148f05e",
   "method": "POST",
   "path": "/v1/events/check",
   "timestamp": "1767225600",
-  "nonce": "0123456789abcdef0123456789abcdef",
+  "nonce": "fedcba9876543210fedcba9876543210",
   "body": "{\"a\":1}",
   "bodySha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862",
-  "signature": "dd6f8fa41c60e67bf74d2d29badca4e43526f8b552706bda902b6da7c1c92d78"
+  "signature": "783c8ba6395c6519c55c1b1428e88303835838020622074711c943cd8fa8b1ce"
 }

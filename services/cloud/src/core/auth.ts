@@ -2,27 +2,41 @@
 import type { MiddlewareHandler } from "hono";
 import type { Deps } from "./app.js";
 
-export const TOKEN_TTL_SEC = 3600; // короткий срок: устройство ротирует токен до истечения, иначе регистрируется заново
-export const REPLAY_WINDOW_SEC = 60; // окно отметки времени; одноразовые значения живут в D1 столько же
+export const TOKEN_TTL_SEC = 3600; // короткий срок: устройство ротирует учётные данные до истечения, иначе регистрируется заново
+export const REPLAY_WINDOW_SEC = 60; // окно отметки времени
+export const NONCE_KEEP_SEC = 2 * REPLAY_WINDOW_SEC; // одноразовые значения живут дольше окна — запас на медленный запрос
 
 const enc = new TextEncoder();
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-const HEX = (n: number) => new RegExp(`^[0-9a-f]{${n}}$`);
-const IS_TOKEN = HEX(64), IS_NONCE = HEX(32), IS_SIG = HEX(64), IS_TS = /^\d{1,12}$/;
+const IS_ID = /^[0-9a-f]{32}$/, IS_NONCE = /^[0-9a-f]{32}$/, IS_SIG = /^[0-9a-f]{64}$/, IS_TS = /^\d{1,12}$/;
 
 const hmacKey = (raw: string, use: "sign" | "verify") => crypto.subtle.importKey("raw", enc.encode(raw), { name: "HMAC", hash: "SHA-256" }, false, [use]);
+const hmacHex = async (key: string, data: string) => hex(await crypto.subtle.sign("HMAC", await hmacKey(key, "sign"), enc.encode(data)));
 export const sha256Hex = async (data: ArrayBuffer | Uint8Array | string) =>
   hex(await crypto.subtle.digest("SHA-256", typeof data === "string" ? enc.encode(data) : data));
 
-/** 256 бит случайности: подобрать токен по хешу нельзя. */
-export const newToken = () => hex(crypto.getRandomValues(new Uint8Array(32)).buffer);
+/** Открытый идентификатор учётных данных устройства: 128 бит случайности. */
+export const newKeyId = () => hex(crypto.getRandomValues(new Uint8Array(16)).buffer);
 
 /**
- * В D1 хранится HMAC токена ключом сервера TOKEN_HASH_KEY (секрет Workers), а не сам токен. Смена ключа делает
- * все хеши в базе недействительными — так отзываются все токены разом (порядок после восстановления D1).
+ * Секрет устройства выводится из keyId ключом сервера TOKEN_HASH_KEY (секрет Workers) и нигде не хранится: облако
+ * отдаёт его один раз при выдаче, дальше по сети идут только keyId и подпись. Смена ключа сервера меняет все секреты
+ * и все хеши — так отзываются все учётные данные разом (порядок после восстановления D1).
  */
-export async function tokenHash(key: string, token: string) {
-  return hex(await crypto.subtle.sign("HMAC", await hmacKey(key, "sign"), enc.encode(token)));
+export const deriveSecret = (key: string, keyId: string) => hmacHex(key, `secret\n${keyId}`);
+/** Что лежит в D1 (`token_hash`): HMAC keyId с другой меткой — из хеша не вывести ни keyId, ни секрет. */
+export const tokenHash = (key: string, keyId: string) => hmacHex(key, `id\n${keyId}`);
+
+/** Ключ лимита по адресу: IPv4 целиком, IPv6 — префикс /64 (иначе один клиент обходит лимит сменой адреса в своей сети). */
+export function addressKey(ip: string): string {
+  const v4 = ip.match(/^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (v4) return v4[1];
+  if (!ip.includes(":")) return ip;
+  const [head, tail] = ip.toLowerCase().split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail === undefined ? [] : tail ? tail.split(":") : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+  return `${groups.slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16)).join(":")}::/64`;
 }
 
 /** "1.2.3" → [1,2,3]; другое — null. */
@@ -40,31 +54,36 @@ export const agentVersion = (min: string): MiddlewareHandler => async (c, next) 
 };
 
 /**
- * Подпись: HMAC-SHA256 ключом-токеном над `method\npath\ntimestamp\nnonce\nsha256(body)`. Порядок проверок: формат →
- * окно времени → лимит на токен → токен в D1 → подпись → одноразовое значение. Значение тратится только после
- * верной подписи: поддельный запрос не «сжигает» чужой nonce и не пишет в базу.
+ * Заголовки: x-guardian-key-id, x-guardian-timestamp, x-guardian-nonce, x-guardian-signature. Подпись — HMAC-SHA256
+ * секретом устройства над `method\npath\ntimestamp\nnonce\nsha256(body)`. Порядок: формат → окно → лимит на keyId →
+ * подпись (без базы: секрет выводится) → окно ещё раз (тело могли тянуть долго) → действует ли в D1 → одноразовое
+ * значение. Поддельный запрос не читает и не пишет базу и не «сжигает» значение настоящего запроса.
  */
 export const requireDevice = ({ config, store, limit, now }: Deps): MiddlewareHandler<{ Variables: { tokenHash: string } }> => async (c, next) => {
   const unauthorized = () => c.json({ error: "unauthorized" }, 401);
-  const token = c.req.header("authorization")?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
+  const stale = (t: number) => c.json({ error: "stale_timestamp", serverTime: t }, 401);
+  const keyId = c.req.header("x-guardian-key-id") ?? "";
   const ts = c.req.header("x-guardian-timestamp") ?? "";
   const nonce = c.req.header("x-guardian-nonce") ?? "";
   const sig = c.req.header("x-guardian-signature") ?? "";
-  if (!token || !IS_TOKEN.test(token) || !IS_TS.test(ts) || !IS_NONCE.test(nonce) || !IS_SIG.test(sig)) return unauthorized();
+  if (!IS_ID.test(keyId) || !IS_TS.test(ts) || !IS_NONCE.test(nonce) || !IS_SIG.test(sig)) return unauthorized();
 
-  const t = now();
-  if (Math.abs(t - Number(ts)) > REPLAY_WINDOW_SEC) return c.json({ error: "stale_timestamp", serverTime: t }, 401);
+  const t1 = now();
+  if (Math.abs(t1 - Number(ts)) > REPLAY_WINDOW_SEC) return stale(t1);
 
-  const hash = await tokenHash(config.tokenHashKey, token);
+  const hash = await tokenHash(config.tokenHashKey, keyId);
   if (!(await limit.token(`tok:${hash}`))) return c.json({ error: "rate_limited" }, 429);
-  if (!(await store.isValid(hash, t))) return unauthorized();
 
-  const body = await c.req.arrayBuffer(); // размер уже ограничен bodyLimit; Hono кеширует тело для обработчика
+  const body = await c.req.arrayBuffer(); // размер ограничен bodyLimit; Hono кеширует тело для обработчика
   const data = [c.req.method, new URL(c.req.url).pathname, ts, nonce, await sha256Hex(body)].join("\n");
   const sigBytes = new Uint8Array(sig.match(/../g)!.map((h) => parseInt(h, 16)));
-  if (!(await crypto.subtle.verify("HMAC", await hmacKey(token, "verify"), sigBytes, enc.encode(data)))) return unauthorized();
+  const secret = await deriveSecret(config.tokenHashKey, keyId);
+  if (!(await crypto.subtle.verify("HMAC", await hmacKey(secret, "verify"), sigBytes, enc.encode(data)))) return unauthorized();
 
-  if (!(await store.useNonce(nonce, Number(ts), t - REPLAY_WINDOW_SEC))) return c.json({ error: "replay" }, 401);
+  const t2 = now();
+  if (Math.abs(t2 - Number(ts)) > REPLAY_WINDOW_SEC) return stale(t2);
+  if (!(await store.isValid(hash, t2))) return unauthorized();
+  if (!(await store.useNonce(nonce, Number(ts), t2 - NONCE_KEEP_SEC))) return c.json({ error: "replay" }, 401);
   c.set("tokenHash", hash);
   await next();
 };

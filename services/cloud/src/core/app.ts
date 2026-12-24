@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkSecurityEvent } from "./validate.js";
-import { agentVersion, newToken, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
+import { addressKey, agentVersion, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
 export interface Deps {
@@ -33,26 +33,31 @@ export function createApp(deps: Deps) {
   const version = agentVersion(config.minAgentVersion);
   const device = requireDevice(deps);
   const issue = async () => {
-    const token = newToken();
-    return { token, hash: await tokenHash(config.tokenHashKey, token), expiresAt: now() + TOKEN_TTL_SEC };
+    const keyId = newKeyId();
+    const k = config.tokenHashKey;
+    return { keyId, secret: await deriveSecret(k, keyId), hash: await tokenHash(k, keyId), expiresAt: now() + TOKEN_TTL_SEC };
   };
+  // Выдача новых учётных данных (регистрация и ротация) — под общим лимитом на адрес: иначе ротация давала бы новый
+  // счётчик лимита на токен. Адрес — только хешем в ключе лимита, не в базе и журнале.
+  const addressAllowed = async (ip: string | undefined) => limit.register(`addr:${await sha256Hex(addressKey(ip ?? "none"))}`);
+  const credentials = (t: Awaited<ReturnType<typeof issue>>) => ({ keyId: t.keyId, secret: t.secret, expiresAt: t.expiresAt });
 
-  // Регистрация без аккаунта (ADR 0004): лимит на адрес; адрес — только хешем в ключе лимита, не в базе и журнале.
+  // Регистрация без аккаунта (ADR 0004).
   app.post("/v1/devices/register", limited, version, async (c) => {
-    const ip = c.req.header("cf-connecting-ip") ?? "none";
-    if (!(await limit.register(`reg:${await sha256Hex(ip)}`))) return c.json({ error: "rate_limited" }, 429);
+    if (!(await addressAllowed(c.req.header("cf-connecting-ip")))) return c.json({ error: "rate_limited" }, 429);
     await store.purgeExpired(now());
     const t = await issue();
     await store.add(t.hash, t.expiresAt);
     c.header("cache-control", "no-store");
-    return c.json({ token: t.token, expiresAt: t.expiresAt }, 201);
+    return c.json(credentials(t), 201);
   });
 
   app.post("/v1/devices/rotate", limited, version, device, async (c) => {
+    if (!(await addressAllowed(c.req.header("cf-connecting-ip")))) return c.json({ error: "rate_limited" }, 429);
     const t = await issue();
     if (!(await store.replace(c.get("tokenHash"), t.hash, t.expiresAt, now()))) return c.json({ error: "unauthorized" }, 401);
     c.header("cache-control", "no-store");
-    return c.json({ token: t.token, expiresAt: t.expiresAt });
+    return c.json(credentials(t));
   });
 
   app.post("/v1/devices/revoke", limited, version, device, async (c) => {

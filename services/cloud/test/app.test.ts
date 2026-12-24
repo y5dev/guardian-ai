@@ -14,8 +14,8 @@ const post = (a: ReturnType<typeof app>, body: BodyInit, headers: Record<string,
 // Подписанная отправка события от зарегистрированного устройства (протокол — ADR 0004).
 const postSigned = async (body: string) => {
   const a = app();
-  const { token } = (await register(a)).body;
-  return send(a, await signed(token, "/v1/events/check", body));
+  const { cred } = await register(a);
+  return send(a, await signed(cred, "/v1/events/check", body));
 };
 
 describe("вход по общей схеме", () => {

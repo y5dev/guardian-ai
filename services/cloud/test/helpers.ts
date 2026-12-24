@@ -13,15 +13,15 @@ const enc = new TextEncoder();
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 export const randHex = (bytes: number) => hex(crypto.getRandomValues(new Uint8Array(bytes)).buffer);
 
-export async function sign(token: string, method: string, path: string, ts: string, nonce: string, body: string) {
-  const key = await crypto.subtle.importKey("raw", enc.encode(token), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+export async function sign(secret: string, method: string, path: string, ts: string, nonce: string, body: string) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const bodyHash = hex(await crypto.subtle.digest("SHA-256", enc.encode(body)));
   return hex(await crypto.subtle.sign("HMAC", key, enc.encode([method, path, ts, nonce, bodyHash].join("\n"))));
 }
 
 export interface Opts {
   key?: string;
-  now?: number;
+  now?: number | (() => number);
   allowRegister?: boolean;
   allowToken?: boolean;
   log?: (l: LogLine) => void;
@@ -40,24 +40,26 @@ export function makeApp(o: Opts = {}) {
       register: async (k) => (o.limiterKeys?.push(k), o.allowRegister ?? true),
       token: async (k) => (o.limiterKeys?.push(k), o.allowToken ?? true),
     },
-    now: () => o.now ?? Math.floor(Date.now() / 1000),
+    now: typeof o.now === "function" ? o.now : () => (o.now as number | undefined) ?? Math.floor(Date.now() / 1000),
   };
   return createApp(deps);
 }
 
 type App = ReturnType<typeof makeApp>;
+export interface Cred { keyId: string; secret: string }
 
 export async function register(app: App, headers: Record<string, string> = {}) {
   const res = await app.request("/v1/devices/register", { method: "POST", headers: { ...VERSION, ...headers } });
-  return { res, body: (await res.json()) as { token: string; expiresAt: number; error?: string } };
+  const body = (await res.json()) as Cred & { expiresAt: number; error?: string };
+  return { res, body, cred: { keyId: body.keyId, secret: body.secret } as Cred };
 }
 
-export interface Signed { path: string; body: string; ts: string; nonce: string; sig: string; token: string }
+export interface Signed { path: string; body: string; ts: string; nonce: string; sig: string; keyId: string }
 
-export async function signed(token: string, path: string, body = "", ts?: number): Promise<Signed> {
+export async function signed(cred: Cred, path: string, body = "", ts?: number): Promise<Signed> {
   const t = String(ts ?? Math.floor(Date.now() / 1000));
   const nonce = randHex(16);
-  return { path, body, ts: t, nonce, sig: await sign(token, "POST", path, t, nonce, body), token };
+  return { path, body, ts: t, nonce, sig: await sign(cred.secret, "POST", path, t, nonce, body), keyId: cred.keyId };
 }
 
 export function send(app: App, s: Signed, patch: Partial<Signed> = {}, extra: Record<string, string> = {}) {
@@ -68,7 +70,7 @@ export function send(app: App, s: Signed, patch: Partial<Signed> = {}, extra: Re
     headers: {
       ...VERSION,
       "content-type": "application/json",
-      authorization: `Bearer ${r.token}`,
+      "x-guardian-key-id": r.keyId,
       "x-guardian-timestamp": r.ts,
       "x-guardian-nonce": r.nonce,
       "x-guardian-signature": r.sig,
