@@ -104,6 +104,29 @@ export interface ModelAdvice {
   action_id?: ActionId;
 }
 
+/** Находка для ИИ-отчёта (T-0032): только закрытые перечни, наши метки и ссылка на событие. Имён, издателей, путей и другого текста из системы здесь нет — в запрос к модели они не попадают. */
+export interface ModelFinding {
+  event_id: string;
+  rule_id: string;
+  kind: EventKind;
+  component: Component;
+  severity: Severity;
+  subject_label?: SubjectLabel;
+}
+
+/** Запрос ИИ-отчёта (T-0032, POST /v1/report): нормализованные находки, не события. Облако сверх схемы требует компонент из каталога данных (on_consent) и уникальные event_id. */
+export interface ReportRequest {
+  schema_version: SchemaVersion;
+  findings: ModelFinding[];
+}
+
+/** ИИ-отчёт — недоверенный ввод для службы и UI: только текст и выбор действия из перечня. Порядок advice — приоритет, посчитанный облаком по серьёзности находок, а не моделью. Совет ссылается только на event_id из запроса. */
+export interface AiReport {
+  schema_version: SchemaVersion;
+  summary: string;
+  advice: ModelAdvice[];
+}
+
 /** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
 export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log";
 

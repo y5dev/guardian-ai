@@ -3,12 +3,12 @@ import { validateEventBatch, validateSecurityEvent } from "../generated/validato
 import type { EventBatch, SecurityEvent } from "../../../../packages/shared-types/src/generated.js";
 
 interface AjvError { instancePath: string; keyword: string }
-type Validator = ((v: unknown) => boolean) & { errors?: AjvError[] | null };
+export type Validator = ((v: unknown) => boolean) & { errors?: AjvError[] | null };
 
 export type Checked<T> = { ok: true; value: T } | { ok: false; path: string; rule: string };
 
 /** Только путь и правило — значения из входа в ответ и журналы не попадают. */
-function schemaCheck<T>(check: Validator, input: unknown): Checked<T> {
+export function schemaCheck<T>(check: Validator, input: unknown): Checked<T> {
   if (check(input)) return { ok: true, value: input as T };
   const e = check.errors?.[0];
   return { ok: false, path: e?.instancePath ?? "", rule: e?.keyword ?? "schema" };

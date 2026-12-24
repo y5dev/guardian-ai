@@ -9,7 +9,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const schema = JSON.parse(readFileSync(join(root, "schema/guardian.schema.json"), "utf8"));
 const ajv = new Ajv({ strict: true, allErrors: true });
 ajv.addSchema(schema);
-const byPrefix = { event: "SecurityEvent", batch: "EventBatch", report: "ScanReport", advice: "ModelAdvice", program: "InstalledProgram", hello: "IpcHello", request: "IpcRequest", response: "IpcResponse" };
+const byPrefix = { event: "SecurityEvent", batch: "EventBatch", report: "ScanReport", advice: "ModelAdvice", airequest: "ReportRequest", aireport: "AiReport", program: "InstalledProgram", hello: "IpcHello", request: "IpcRequest", response: "IpcResponse" };
 const validatorFor = (file) => ajv.getSchema(`${schema.$id}#/$defs/${byPrefix[file.replace(/^sem-/, "").split("-")[0]]}`);
 const load = (dir) => readdirSync(join(root, "examples", dir)).map((f) => [f, JSON.parse(readFileSync(join(root, "examples", dir, f), "utf8"))]);
 

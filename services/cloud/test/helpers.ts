@@ -3,7 +3,7 @@
 import { env } from "cloudflare:workers";
 import { createApp, type Deps } from "../src/core/app";
 import { d1Store } from "../src/platform/store";
-import type { LogLine, TokenStore } from "../src/core/types";
+import type { LogLine, ModelProvider, TokenStore } from "../src/core/types";
 
 export const KEY_A = "test-only-hash-key-A-0123456789abcdef";
 export const KEY_B = "test-only-hash-key-B-0123456789abcdef";
@@ -24,6 +24,8 @@ export interface Opts {
   now?: number | (() => number);
   allowRegister?: boolean;
   allowToken?: boolean;
+  allowReport?: boolean;
+  model?: ModelProvider;
   log?: (l: LogLine) => void;
   limiterKeys?: string[];
   minAgentVersion?: string;
@@ -40,7 +42,9 @@ export function makeApp(o: Opts = {}) {
     limit: {
       register: async (k) => (o.limiterKeys?.push(k), o.allowRegister ?? true),
       token: async (k) => (o.limiterKeys?.push(k), o.allowToken ?? true),
+      report: async (k) => (o.limiterKeys?.push(k), o.allowReport ?? true),
     },
+    model: o.model,
     now: typeof o.now === "function" ? o.now : () => (o.now as number | undefined) ?? Math.floor(Date.now() / 1000),
   };
   return createApp(deps);
