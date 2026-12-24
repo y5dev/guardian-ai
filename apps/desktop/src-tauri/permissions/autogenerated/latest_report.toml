@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-latest-report"
+description = "Enables the latest_report command without any pre-configured scope."
+commands.allow = ["latest_report"]
+
+[[permission]]
+identifier = "deny-latest-report"
+description = "Denies the latest_report command without any pre-configured scope."
+commands.deny = ["latest_report"]
