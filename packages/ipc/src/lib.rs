@@ -347,7 +347,8 @@ pub fn new_uuid() -> io::Result<String> {
 }
 
 #[cfg(windows)]
-fn random(buf: &mut [u8]) -> io::Result<()> {
+/// Криптостойкие случайные байты ОС (BCryptGenRandom; вне Windows — /dev/urandom для тестов).
+pub fn random(buf: &mut [u8]) -> io::Result<()> {
     use windows_sys::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     };
@@ -368,7 +369,8 @@ fn random(buf: &mut [u8]) -> io::Result<()> {
 
 // ponytail: не-Windows — только для тестов протокола в Linux-джобе CI; продукт работает на Windows.
 #[cfg(not(windows))]
-fn random(buf: &mut [u8]) -> io::Result<()> {
+/// Криптостойкие случайные байты ОС (BCryptGenRandom; вне Windows — /dev/urandom для тестов).
+pub fn random(buf: &mut [u8]) -> io::Result<()> {
     use std::io::Read;
     std::fs::File::open("/dev/urandom")?.read_exact(buf)
 }
