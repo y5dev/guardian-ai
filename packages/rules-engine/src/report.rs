@@ -16,6 +16,7 @@
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
+<<<<<<< HEAD
     Component, Error, EventKind, IncompleteGap, IncompleteReason, InfectionAssessment,
     ReportFinding, ReportStatus, ScanReport, SchemaVersion, SecurityEvent, Severity, SubjectLabel,
     SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
@@ -25,6 +26,18 @@ use guardian_shared_types::{
     SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED, SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
     SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
     SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATE_SERVICE_DISABLED,
+=======
+    Component, Error, EventKind, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
+    SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
+    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE,
+    SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_UNSUPPORTED,
+    SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
+    SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATES_SERVERS_BLOCKED, SUBJECT_UPDATES_SERVER_MISSING,
+    SUBJECT_UPDATE_SERVICE_DISABLED,
+>>>>>>> origin/develop
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -167,6 +180,8 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATE_SERVICE_DISABLED => Some(SubjectLabel::UpdateServiceDisabled),
         SUBJECT_UPDATES_PAUSED => Some(SubjectLabel::UpdatesPaused),
         SUBJECT_UPDATES_INTERNET_BLOCKED => Some(SubjectLabel::UpdatesInternetBlocked),
+        SUBJECT_UPDATES_SERVER_MISSING => Some(SubjectLabel::UpdatesServerMissing),
+        SUBJECT_UPDATES_SERVERS_BLOCKED => Some(SubjectLabel::UpdatesServersBlocked),
         SUBJECT_THIRD_PARTY_AV_ACTIVE => Some(SubjectLabel::ThirdPartyAvActive),
         SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE => Some(SubjectLabel::ThirdPartyFirewallActive),
         SUBJECT_THIRD_PARTY_AV_UNVERIFIED => Some(SubjectLabel::ThirdPartyAvUnverified),
