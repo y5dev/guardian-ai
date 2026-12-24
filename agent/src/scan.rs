@@ -287,13 +287,14 @@ fn bounded<K: Hash + Eq + Copy + Send + 'static, T: Send + 'static>(
     let spawned = thread::Builder::new()
         .name("guardian-stage".into())
         .spawn(move || {
-            let _slot = slot;
-            // Паника — сбой этапа; её текст не сохраняется. Проверка могла уйти — тогда отправка не нужна.
-            let _ = tx.send(
-                catch_unwind(AssertUnwindSafe(work))
-                    .ok()
-                    .and_then(Result::ok),
-            );
+            // Паника — сбой этапа; её текст не сохраняется.
+            let got = catch_unwind(AssertUnwindSafe(work))
+                .ok()
+                .and_then(Result::ok);
+            // Место освобождается до отправки: кто получил результат, уже видит место свободным.
+            drop(slot);
+            // Проверка могла уйти — тогда отправка не нужна.
+            let _ = tx.send(got);
         });
     if spawned.is_err() {
         return Ok(None);
