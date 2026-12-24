@@ -2008,7 +2008,7 @@ mod tests {
         })
         .unwrap();
         assert!(called);
-        assert_eq!((p.checked, p.incomplete), (None, None));
+        assert_eq!((p.checked, p.incomplete), (None, vec![]));
         assert_eq!(p.events.len(), 1);
         assert_eq!(p.events[0].kind(), EventKind::CheckFailed);
     }
