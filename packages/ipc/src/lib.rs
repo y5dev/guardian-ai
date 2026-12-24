@@ -42,6 +42,8 @@ pub trait ReportBackend: Sync {
     fn latest_report(&self) -> ReportAnswer;
     fn rescan(&self) -> ReportAnswer;
     fn cancel_scan(&self) -> ReportAnswer;
+    /// Отчёт записан в канал клиенту.
+    fn delivered(&self, _report: &ScanReport) {}
 }
 
 /// Ответ бэкенда: код состояния, отчёт (если он есть и к состоянию применим) и прогресс идущей проверки, 0–100.

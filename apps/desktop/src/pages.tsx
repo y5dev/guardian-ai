@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ActionOutcome } from "../../../packages/shared-types/src/generated";
 import { Icon, type IconName } from "./icons";
+import { expire, loadNormal, saveNormal, type Mark } from "./normal";
 import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
 import {
   actionLog,
@@ -23,6 +24,7 @@ import {
   TARGET_TEXT,
   type DashboardView,
   type FixId,
+  type Problem,
 } from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
@@ -108,7 +110,48 @@ export function Fix({
   );
 }
 
-function ReportView({ v, apply }: { v: DashboardView; apply?: () => Promise<FixReply> }) {
+function MarkNormal({ p, onMark }: { p: Problem; onMark: (m: Mark) => void }) {
+  const key = p.normalKey;
+  if (key === null) return null;
+  return (
+    <p>
+      <button
+        type="button"
+        aria-label={`Это нормально: ${p.title}${p.object ? `, ${p.object}` : ""}`}
+        onClick={() => onMark({ key, title: p.title, object: p.object })}
+      >
+        Это нормально
+      </button>
+    </p>
+  );
+}
+
+function ReportView({
+  report,
+  stale,
+  running,
+  apply,
+}: {
+  report: Parameters<typeof buildView>[0];
+  stale: boolean;
+  running: boolean;
+  apply?: () => Promise<FixReply>;
+}) {
+  const [stored, setStored] = useState(loadNormal);
+  // Снятые отчётом отметки не показываем; из хранилища их убирает App (`syncNormal`) — и когда экран не открыт.
+  const marks = expire(stored, report);
+  useEffect(() => {
+    if (marks.length !== stored.length) {
+      saveNormal(marks);
+      setStored(marks);
+    }
+  });
+  const update = (next: Mark[]) => {
+    setStored(next);
+    saveNormal(next);
+  };
+  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
+  const v: DashboardView = buildView(report, stale, running, new Set(marks.map((m) => m.key)));
   return (
     <>
       {v.infected && (
@@ -156,7 +199,11 @@ function ReportView({ v, apply }: { v: DashboardView; apply?: () => Promise<FixR
       <section aria-labelledby="top-h">
         <h2 id="top-h">Главные проблемы</h2>
         {v.problems.length === 0 ? (
-          <p>Проблем в проверенном не найдено.</p>
+          <p>
+            {v.hidden > 0
+              ? "Кроме отмеченного вами как нормальное, проблем в проверенном не найдено."
+              : "Проблем в проверенном не найдено."}
+          </p>
         ) : (
           <ol>
             {v.problems.map((p) => (
@@ -170,12 +217,50 @@ function ReportView({ v, apply }: { v: DashboardView; apply?: () => Promise<FixR
                 <p>Почему: {p.why}</p>
                 <p>Что сделать вручную: {p.todo}</p>
                 {p.fix && <Fix fix={p.fix} apply={apply} />}
+                <MarkNormal p={p} onMark={mark} />
+                {p.related.length > 0 && (
+                  <>
+                    <p>Связано с тем же объектом:</p>
+                    <ul>
+                      {p.related.map((x) => (
+                        <li key={x.key}>
+                          {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
+                          <MarkNormal p={x} onMark={mark} />
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
               </li>
             ))}
           </ol>
         )}
         {v.more > 0 && <p>…и ещё {v.more}.</p>}
       </section>
+      {marks.length > 0 && (
+        <section aria-labelledby="normal-h">
+          <h2 id="normal-h">Отмечено вами как нормальное</h2>
+          <p>
+            Отмеченное не показывается в списке проблем и не вызывает уведомлений у вашей учётной записи. Оценку и итог
+            проверки отметки не меняют. Если находка пропадёт из проверенного, отметка снимется.
+          </p>
+          <ul>
+            {marks.map((m) => (
+              <li key={m.key}>
+                {safeText(m.title, 120)}
+                {m.object ? ` — ${safeText(m.object)}` : ""}{" "}
+                <button
+                  type="button"
+                  aria-label={`Вернуть в список: ${safeText(m.title, 120)}`}
+                  onClick={() => update(marks.filter((x) => x.key !== m.key))}
+                >
+                  Вернуть в список
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <section aria-labelledby="next-h">
         <h2 id="next-h">Следующий шаг</h2>
         <p>
@@ -285,7 +370,9 @@ export function Dashboard({
           </p>
         )}
       </div>
-      {load.kind === "report" && <ReportView v={buildView(load.report, stale, scan.running)} apply={onFix} />}
+      {load.kind === "report" && (
+        <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} />
+      )}
     </section>
   );
 }
