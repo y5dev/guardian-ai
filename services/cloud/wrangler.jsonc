@@ -1,0 +1,32 @@
+{
+  "name": "guardian-cloud",
+  "main": "src/platform/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "limits": { "cpu_ms": 50 },
+  "observability": { "enabled": false },
+  "vars": { "MAX_BODY_BYTES": "65536" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "guardian-cloud-local", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "env": {
+    "staging": {
+      "name": "guardian-cloud-staging",
+      "limits": { "cpu_ms": 50 },
+      "observability": { "enabled": false },
+      "vars": { "MAX_BODY_BYTES": "65536" },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "guardian-cloud-staging", "database_id": "REPLACE_AFTER_OWNER_CREATES_DB", "migrations_dir": "migrations" }
+      ]
+    },
+    "production": {
+      "name": "guardian-cloud",
+      "limits": { "cpu_ms": 50 },
+      "observability": { "enabled": false },
+      "vars": { "MAX_BODY_BYTES": "65536" },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "guardian-cloud-production", "database_id": "REPLACE_AFTER_OWNER_CREATES_DB", "migrations_dir": "migrations" }
+      ]
+    }
+  }
+}
