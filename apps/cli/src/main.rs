@@ -335,6 +335,7 @@ fn collect(now: &str) -> Result<ReportInput, String> {
     // Первый снимок — базовая линия: «новых» записей нет, есть только «не удалось прочитать источник».
     let snap = autostart::collect();
     checked.push(Component::Autostart);
+    incomplete.extend(autostart::incomplete());
     events.extend(
         autostart::diff_events(None, &snap, now, &Identity::from_system(), uuid_v4).map_err(err)?,
     );
@@ -572,6 +573,25 @@ mod tests {
             status_text(&r, Component::Defender),
             "проверено не полностью"
         );
+    }
+
+    /// T-0095: неполная автозагрузка видна в выводе и не выдана за «проверено».
+    #[test]
+    fn incomplete_autostart_is_shown_in_output() {
+        let i = ReportInput {
+            report_id: uuid_v4(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: vec![],
+            checked: all(),
+            incomplete: vec![Component::Autostart, Component::Program],
+        };
+        let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
+        let out = render(&r, &Engine::builtin(), "x.json");
+        assert!(
+            out.contains("Автозагрузка: проверено не полностью"),
+            "{out}"
+        );
+        assert!(out.contains("Установленные программы: список получен не полностью"));
     }
 
     #[test]
