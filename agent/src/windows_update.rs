@@ -677,6 +677,22 @@ pub fn events_from_check<E>(
     }
 }
 
+/// Результат чтения → часть отчёта: события, «проверено» и «неполно» в одном месте, чтобы ни один вызывающий не
+/// мог забыть про неполный результат. Правила брандмауэра не прочитались — компонент «неполон», не «проверен».
+pub fn report_part<E>(
+    result: Result<RawUpdate, E>,
+    now: &str,
+    new_id: impl FnMut() -> String,
+) -> Result<crate::part::ReportPart, Error> {
+    let partial = result.as_ref().is_ok_and(RawUpdate::is_incomplete);
+    let checked = (result.is_ok() && !partial).then_some(Component::WindowsUpdate);
+    Ok(crate::part::ReportPart {
+        events: events_from_check(result, now, new_id)?,
+        checked,
+        incomplete: partial.then_some(Component::WindowsUpdate),
+    })
+}
+
 #[cfg(windows)]
 pub use win::collect;
 
@@ -1816,6 +1832,23 @@ mod tests {
             r.mdm_pause_feature = v;
             assert_eq!(ev(&r, true), [None]);
         }
+    }
+
+    #[test]
+    fn report_part_never_checks_an_incomplete_component() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let part = |r: &RawUpdate| report_part::<()>(Ok(r.clone()), NOW, id).unwrap();
+        let p = part(&healthy());
+        assert_eq!(p.checked, Some(Component::WindowsUpdate));
+        assert_eq!(p.incomplete, None);
+        let mut r = healthy();
+        r.firewall_blocks_updates = Val::Unknown;
+        let p = part(&r);
+        assert_eq!(p.checked, None);
+        assert_eq!(p.incomplete, Some(Component::WindowsUpdate));
+        let p = report_part::<()>(Err(()), NOW, id).unwrap();
+        assert_eq!((p.checked, p.incomplete), (None, None));
+        assert_eq!(p.events.len(), 1);
     }
 
     #[test]

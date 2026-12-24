@@ -707,17 +707,7 @@ mod win {
                 Component::WindowsUpdate,
                 STAGE_TIMEOUT,
                 &now,
-                move || {
-                    let u = windows_update::collect();
-                    // Правила брандмауэра не прочитались — «неполно», а не «проверено» (T-0093).
-                    let partial = u.as_ref().is_ok_and(|r| r.is_incomplete());
-                    let checked = (u.is_ok() && !partial).then_some(Component::WindowsUpdate);
-                    Ok(ReportPart {
-                        events: windows_update::events_from_check(u, &t, new_id)?,
-                        checked,
-                        incomplete: partial.then_some(Component::WindowsUpdate),
-                    })
-                },
+                move || windows_update::report_part(windows_update::collect(), &t, new_id),
             )?);
 
             // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
