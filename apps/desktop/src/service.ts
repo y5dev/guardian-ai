@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import type { ActionRecord, ScanReport } from "../../../packages/shared-types/src/generated";
+import { ACTION_NAME, FIX_RESULT, OUTCOME_SHORT, TARGET_TEXT } from "./report";
 
 /** Что показать о службе. `alarm` — тревожное состояние (выделяется и объявляется экранным диктором). */
 export type ServiceView = { text: string; alarm: boolean };
@@ -228,6 +229,68 @@ export const latestReport = () => ask("latest_report");
 export const rescan = () => ask("rescan");
 /** Отмена идущей проверки. */
 export const cancelScan = () => ask("cancel_scan");
+
+/** Итог исправления: код `ActionOutcome` помощника или `cancelled`/`not_started`/`unknown` от ядра. */
+export type FixReply = keyof typeof FIX_RESULT;
+
+/** Ответ ядра на `enable_firewall`; незнакомое или не по форме — `unknown` (результат неизвестен, не «готово»). */
+export function parseFix(raw: unknown): FixReply {
+  const state = (raw as { state?: unknown } | null)?.state;
+  return typeof state === "string" && Object.hasOwn(FIX_RESULT, state) && Object.keys(raw as object).length === 1
+    ? (state as FixReply)
+    : "unknown";
+}
+
+/** Исправление «включить брандмауэр»: только после подтверждения в UI; дальше — окно UAC Windows. Параметров нет. */
+export async function enableFirewall(): Promise<FixReply> {
+  try {
+    return parseFix(await invoke<unknown>("enable_firewall"));
+  } catch {
+    return "unknown";
+  }
+}
+
+export type LogLoad =
+  | { kind: "loading" }
+  | { kind: "log"; log: ActionRecord[] }
+  | { kind: "unavailable" }
+  | { kind: "foreign" };
+
+const TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$/;
+
+function isRecord(r: unknown): r is ActionRecord {
+  if (typeof r !== "object" || r === null) return false;
+  const x = r as Record<string, unknown>;
+  return (
+    Object.keys(x).length === 4 &&
+    typeof x.action_id === "string" &&
+    Object.hasOwn(ACTION_NAME, x.action_id) &&
+    typeof x.target === "string" &&
+    Object.hasOwn(TARGET_TEXT, x.target) &&
+    typeof x.outcome === "string" &&
+    Object.hasOwn(OUTCOME_SHORT, x.outcome) &&
+    typeof x.at === "string" &&
+    x.at.length <= 40 &&
+    TIME.test(x.at)
+  );
+}
+
+/** Ответ ядра на `action_log`. Хоть одна запись не по форме — весь ответ не принят (частично не показываем). */
+export function parseLog(raw: unknown): LogLoad {
+  const x = raw as { state?: unknown; log?: unknown } | null;
+  if (x?.state === "foreign") return { kind: "foreign" };
+  if (x?.state === "log" && Array.isArray(x.log) && x.log.length <= 20 && x.log.every(isRecord))
+    return { kind: "log", log: x.log };
+  return { kind: "unavailable" };
+}
+
+export async function actionLog(): Promise<LogLoad> {
+  try {
+    return parseLog(await invoke<unknown>("action_log"));
+  } catch {
+    return { kind: "unavailable" };
+  }
+}
 
 /**
  * Один обмен со службой: ответ на `action` и, если нужно, ровно один повторный `latest_report` (без цикла:

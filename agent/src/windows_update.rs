@@ -331,6 +331,7 @@ fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
     let (mut app_seen, mut narrow) = (false, false);
     let (mut ports_seen, mut ports_hit) = (false, false);
     let mut addr = RaScope::Absent;
+    let mut singles = 0;
     for f in rule.split('|') {
         let Some((k, v)) = f.split_once('=') else {
             continue;
@@ -348,7 +349,7 @@ fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
             // Правило, суженное по протоколу (кроме TCP), локальному порту, пакету или пользователю, не «всё исходящее».
             "protocol" => narrow |= v != "6",
             "lport" | "lport2_10" | "apppkgid" | "luauth" | "lowner" | "ruauth" => narrow = true,
-            "ra4" | "ra6" => addr = addr.merge(ra_scope(v)),
+            "ra4" | "ra6" => addr = addr.merge(ra_scope(v, &mut singles)),
             _ if k.starts_with("rport") => {
                 ports_seen = true;
                 ports_hit |= v.split(',').any(|p| {
@@ -370,8 +371,9 @@ fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
     }
     match addr {
         RaScope::Absent | RaScope::Wide => Val::Set(true),
-        RaScope::Narrow => Val::Set(false),
-        RaScope::Unknown => Val::Unknown,
+        // Больше RA_MAX_SINGLE_PUBLIC одиночных публичных адресов — уже не «узко» (на всё правило, RA4 и RA6 вместе).
+        RaScope::Narrow if singles <= RA_MAX_SINGLE_PUBLIC => Val::Set(false),
+        RaScope::Narrow | RaScope::Unknown => Val::Unknown,
     }
 }
 
@@ -403,24 +405,45 @@ impl RaScope {
 const RA_MAX_LEN: usize = 4096;
 #[cfg(any(windows, test))]
 const RA_MAX_ITEMS: usize = 64;
+/// Больше одиночных публичных адресов в правиле — не сужение (похоже на обход), а «неизвестно».
+#[cfg(any(windows, test))]
+const RA_MAX_SINGLE_PUBLIC: usize = 4;
 
 /// Значение `RA4`/`RA6` (список через запятую) → сужает ли оно правило. Сужение — только одиночные хосты, диапазоны
 /// и подсети внутри частных блоков (10/8, 172.16/12, 192.168/16, fc00::/7, fe80::/10), `LocalSubnet`, `Intranet`.
 #[cfg(any(windows, test))]
-fn ra_scope(v: &str) -> RaScope {
+fn ra_scope(v: &str, singles: &mut usize) -> RaScope {
     if v.len() > RA_MAX_LEN {
         return RaScope::Unknown;
     }
     let mut n = 0;
     let mut res = RaScope::Narrow;
+    // Длина уже ограничена RA_MAX_LEN, поэтому разбираем всё: после 64 элементов широкий элемент всё равно ищем.
     for item in v.split(',') {
         n += 1;
-        if n > RA_MAX_ITEMS {
-            return RaScope::Unknown;
-        }
-        res = res.merge(ra_item(item.trim()));
+        let t = item.trim();
+        res = res.merge(ra_item(t));
+        *singles += is_single_public(t) as usize;
+    }
+    if n > RA_MAX_ITEMS && res != RaScope::Wide {
+        return RaScope::Unknown;
     }
     res
+}
+
+/// Одиночный публичный адрес: хост (`a`, `a/полный префикс`, `a-a`) вне частных блоков.
+#[cfg(any(windows, test))]
+fn is_single_public(t: &str) -> bool {
+    use std::net::IpAddr;
+    let ip = |s: &str| s.trim().parse::<IpAddr>().ok();
+    let host = if let Some((a, b)) = t.split_once('-') {
+        ip(a).zip(ip(b)).and_then(|(a, b)| (a == b).then_some(a))
+    } else if let Some((a, m)) = t.split_once('/') {
+        ip(a).filter(|a| prefix_len(*a, m.trim()) == Some(if a.is_ipv4() { 32 } else { 128 }))
+    } else {
+        ip(t)
+    };
+    host.is_some_and(|a| private_block(a).is_none())
 }
 
 #[cfg(any(windows, test))]
@@ -2099,6 +2122,29 @@ mod tests {
             assert_eq!(r(odd), Val::Unknown, "{odd}");
         }
         assert_eq!(r("RA4=мусор,Internet"), Val::Set(true));
+        // До 4 одиночных публичных адресов — узко; больше (в сумме по RA4 и RA6) — «неизвестно», широкое остаётся находкой.
+        assert_eq!(r("RA4=1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4"), Val::Set(false));
+        assert_eq!(
+            r("RA4=1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5"),
+            Val::Unknown
+        );
+        assert_eq!(
+            r("RA4=1.1.1.1,2.2.2.2,3.3.3.3|RA6=2001:db8::1,2001:db8::2"),
+            Val::Unknown
+        );
+        assert_eq!(
+            r("RA4=1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5,Internet"),
+            Val::Set(true)
+        );
+        assert_eq!(
+            r("RA4=10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5"),
+            Val::Set(false)
+        );
+        // Больше 64 элементов: широкий элемент среди них — находка, иначе «неизвестно».
+        let p = vec!["10.0.0.1"; 70].join(",");
+        assert_eq!(r(&format!("RA4={p}")), Val::Unknown);
+        assert_eq!(r(&format!("RA4={p},Internet")), Val::Set(true));
+        assert_eq!(r(&format!("RA4={p},0.0.0.0/0")), Val::Set(true));
         // Мусор в правиле, которое и так не блокирует, неизвестностью не становится.
         assert_eq!(
             firewall_rule_blocks_updates(

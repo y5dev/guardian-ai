@@ -314,6 +314,12 @@ fn scan_checks() {
     };
     // Отчёта до первой проверки нет — это не «в порядке».
     assert_eq!(answer(latest_report()).state, ReportState::NoReport);
+    // Журнал действий (T-0033) — по настоящему каналу. Служба действий не выполняет (команды нет в схеме), журнал
+    // пишет помощник исправлений; в CI его не запускают (система не меняется), поэтому журнал пуст.
+    assert_eq!(
+        guardian_ipc::pipe::action_log(),
+        guardian_ipc::pipe::ServiceReply::Answer(vec![])
+    );
     let started = answer(rescan());
     assert!(
         matches!(
