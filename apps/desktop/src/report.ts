@@ -279,7 +279,7 @@ const NEXT_CLEAN =
  * отчёта, где событие выпало, а находка осталась.
  */
 const unsupportedOs = (r: ScanReport): boolean =>
-  r.events.some((e) => e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
+  r.events.some((e) => e.component === "windows_update" && e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
 
 export function buildView(r: ScanReport, stale = false, running = false): DashboardView {
   const infected = r.infection_assessment === "indicators_found";

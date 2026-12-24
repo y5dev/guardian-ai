@@ -44,6 +44,13 @@ describe("неподдерживаемая Windows — режим диагнос
     expect(dash(r)).not.toContain("Исправить:");
   });
 
+  it("чужое имя «os_unsupported» (программа, автозагрузка) режим не включает", () => {
+    const fake = { ...event(2, "windows_update", "os_unsupported"), component: "program" as const };
+    const r = old({ events: [event(1, "firewall", "Public"), fake] });
+    expect(dash(r)).not.toContain("режиме диагностики");
+    expect(dash(r)).toContain("Исправить:");
+  });
+
   it("на поддерживаемой Windows — без предупреждения, исправление на месте", () => {
     const h = dash(old({ events: [event(1, "firewall", "Public")] }));
     expect(h).not.toContain("режиме диагностики");
