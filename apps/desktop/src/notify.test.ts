@@ -127,11 +127,12 @@ describe("отказ ядра (предел частоты) не считает�
     let mem: Memory | null = null;
     let calls = 0;
     return reports.map((r) => {
-      const o = observe(mem, r, ON);
+      const prev: Memory | null = mem;
+      const o = observe(prev, r, ON);
       mem = o.mem;
       return o.fire.map((c) => {
         const shown = shownFor(calls++);
-        if (!shown) mem = retract(mem!, c, r);
+        if (!shown) mem = retract(mem!, c, r, prev);
         return shown;
       });
     });
@@ -148,6 +149,35 @@ describe("отказ ядра (предел частоты) не считает�
     const a = report({ events: [added("a")] });
     const shown = [false, true];
     expect(app((i) => shown[i], [report(), a, a, a])).toEqual([[], [false], [true], []]);
+  });
+});
+
+describe("откат касается только своего отчёта (T-0108)", () => {
+  it("автозагрузка: откат убирает только новые event_id, а не уже сказанные", () => {
+    const a = report({ events: [added("a")] });
+    const ab = report({ events: [added("a"), added("b")] });
+    const m0 = observe(null, report(), ON).mem;
+    const m1 = observe(m0, a, ON); // a новое → сказано
+    const m2 = observe(m1.mem, ab, ON); // b новое → ядро отказало
+    expect(m2.fire).toEqual(["autostart"]);
+    expect(retract(m2.mem, "autostart", ab, m1.mem).seen).toEqual(["a"]);
+  });
+
+  it("отказ по отчёту A после показанного B не меняет состояние B", () => {
+    const bad = report({ findings: [off("DEF-001")] });
+    const m0 = observe(null, report(), ON).mem;
+    const a = observe(m0, bad, ON); // A: выключено, отказ придёт позже
+    const b = observe(a.mem, report(), ON); // B: включено (новое состояние)
+    // Отказ по A приходит позже: текущее состояние «ok» ≠ «off» из A, значит откат ничего не стирает.
+    expect(retract(b.mem, "defender", bad, m0)).toBe(b.mem);
+    // А если состояние всё ещё из A — откатываем.
+    expect(retract(a.mem, "defender", bad, m0).known.defender).toBeUndefined();
+  });
+
+  it("выключено (DEF-001, уведомили) → частично подтверждён (DEF-007) → снова DEF-001: повторное уведомление", () => {
+    const bad = report({ findings: [off("DEF-001")] });
+    const partial = report({ findings: [off("DEF-007")] });
+    expect(run([report(), bad, partial, bad])).toEqual([[], ["defender"], [], ["defender"]]);
   });
 });
 
