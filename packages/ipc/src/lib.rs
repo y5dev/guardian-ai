@@ -149,7 +149,7 @@ impl Session {
 }
 
 /// Ответ с отчётом целиком; не помещается в `limit` — урезаны `events` (находки, `checked_components` и
-/// `incomplete_components` не трогаются) и у отчёта выставлен `truncated`. Молча не режем. Даже без событий не
+/// `incomplete_components`, `incomplete_reasons` не трогаются) и у отчёта выставлен `truncated`. Молча не режем. Даже без событий не
 /// помещается (по схеме невозможно) — отчёта в ответе нет, клиент отвергнет ответ как непоследовательный.
 fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse {
     let make = |report: Option<ScanReport>| {
@@ -211,6 +211,7 @@ fn cut_events(r: &ScanReport, keep: usize) -> ScanReport {
         events,
         r.checked_components().to_vec(),
         r.incomplete_components().to_vec(),
+        r.incomplete_reasons().to_vec(),
         r.findings().to_vec(),
         r.infection_assessment(),
         Some(true),
@@ -502,6 +503,7 @@ mod tests {
             "events": events,
             "checked_components": ["defender"],
             "incomplete_components": ["program"],
+            "incomplete_reasons": [{"component":"program","reason":"source_unread"}],
             "findings": findings,
             "infection_assessment": "not_assessed"
         });
@@ -562,6 +564,7 @@ mod tests {
             "events": events,
             "checked_components": ["defender","firewall","smartscreen","windows_update","autostart","program","process","network"],
             "incomplete_components": ["defender","firewall","smartscreen","windows_update","autostart","program","process","network"],
+            "incomplete_reasons": [{"component":"defender","reason":"source_unread"},{"component":"firewall","reason":"source_unread"},{"component":"smartscreen","reason":"source_unread"},{"component":"windows_update","reason":"source_unread"},{"component":"autostart","reason":"source_unread"},{"component":"program","reason":"source_unread"},{"component":"process","reason":"source_unread"},{"component":"network","reason":"source_unread"}],
             "findings": findings,
             "infection_assessment": "indicators_found"
         });

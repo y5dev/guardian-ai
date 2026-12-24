@@ -3,7 +3,7 @@
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::risk::{assess, Assessment, Category, RiskConfig};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{parse_security_event, Component, SecurityEvent};
+use guardian_shared_types::{parse_security_event, Component, IncompleteReason, SecurityEvent};
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
@@ -100,7 +100,10 @@ fn run(events: &[Value], checked: &[Component], incomplete: &[Component]) -> Ass
                 .map(|(i, e)| event(i, e))
                 .collect(),
             checked: checked.to_vec(),
-            incomplete: incomplete.to_vec(),
+            incomplete: incomplete
+                .iter()
+                .map(|c| (*c, IncompleteReason::SourceUnread))
+                .collect(),
         },
     )
     .unwrap();

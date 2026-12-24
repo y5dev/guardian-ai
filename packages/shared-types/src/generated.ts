@@ -65,6 +65,15 @@ export interface ReportFinding {
   points: number;
 }
 
+/** Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей). */
+export type IncompleteReason = "user_profile_unread" | "source_unread" | "limit_reached";
+
+/** Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей. */
+export interface IncompleteGap {
+  component: Component;
+  reason: IncompleteReason;
+}
+
 /** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
@@ -75,6 +84,7 @@ export interface ScanReport {
   events: SecurityEvent[];
   checked_components: Component[];
   incomplete_components: Component[];
+  incomplete_reasons: IncompleteGap[];
   findings: ReportFinding[];
   infection_assessment: InfectionAssessment;
   truncated?: boolean;

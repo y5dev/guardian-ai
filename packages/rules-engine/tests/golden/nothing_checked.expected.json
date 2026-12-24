@@ -7,6 +7,7 @@
   "events": [],
   "checked_components": [],
   "incomplete_components": [],
+  "incomplete_reasons": [],
   "findings": [
     {
       "rule_id": "CHK-100",

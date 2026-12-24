@@ -4,7 +4,7 @@
 //! результат читает человек в diff).
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{parse_scan_report, parse_security_event, Component};
+use guardian_shared_types::{parse_scan_report, parse_security_event, Component, IncompleteReason};
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
@@ -34,7 +34,10 @@ fn run(name: &str) -> String {
                 .map(|e| parse_security_event(&e.to_string()).unwrap())
                 .collect(),
             checked: components(&v["checked"]),
-            incomplete: components(&v["incomplete"]),
+            incomplete: components(&v["incomplete"])
+                .into_iter()
+                .map(|c| (c, IncompleteReason::SourceUnread))
+                .collect(),
         },
     )
     .unwrap();

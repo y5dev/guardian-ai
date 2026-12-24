@@ -7,7 +7,7 @@
 
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
+    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
     SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
     SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
     SUBJECT_UPDATES_SERVERS_BLOCKED, SUBJECT_UPDATES_SERVER_MISSING,
@@ -689,7 +689,10 @@ pub fn report_part<E>(
     Ok(crate::part::ReportPart {
         events: events_from_check(result, now, new_id)?,
         checked,
-        incomplete: partial.then_some(Component::WindowsUpdate),
+        incomplete: partial
+            .then_some((Component::WindowsUpdate, IncompleteReason::SourceUnread))
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -1840,14 +1843,17 @@ mod tests {
         let part = |r: &RawUpdate| report_part::<()>(Ok(r.clone()), NOW, id).unwrap();
         let p = part(&healthy());
         assert_eq!(p.checked, Some(Component::WindowsUpdate));
-        assert_eq!(p.incomplete, None);
+        assert!(p.incomplete.is_empty());
         let mut r = healthy();
         r.firewall_blocks_updates = Val::Unknown;
         let p = part(&r);
         assert_eq!(p.checked, None);
-        assert_eq!(p.incomplete, Some(Component::WindowsUpdate));
+        assert_eq!(
+            p.incomplete,
+            [(Component::WindowsUpdate, IncompleteReason::SourceUnread)]
+        );
         let p = report_part::<()>(Err(()), NOW, id).unwrap();
-        assert_eq!((p.checked, p.incomplete), (None, None));
+        assert_eq!((p.checked, p.incomplete), (None, vec![]));
         assert_eq!(p.events.len(), 1);
     }
 
