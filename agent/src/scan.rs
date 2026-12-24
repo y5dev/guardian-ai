@@ -645,6 +645,17 @@ mod win {
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
 
+    /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
+    /// изменился с прошлой проверки (журнал не растёт от повторов).
+    fn note_windows_update(fields: &[windows_update::UnknownField]) {
+        static LAST: Mutex<Vec<windows_update::UnknownField>> = Mutex::new(Vec::new());
+        let lines = windows_update::journal_lines(&mut lock(&LAST), fields);
+        if !lines.is_empty() {
+            let log = crate::log::Log::new(&crate::service::log_dir());
+            lines.into_iter().for_each(|l| log.line(l));
+        }
+    }
+
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
     const STAGES: usize = 8;
@@ -707,7 +718,14 @@ mod win {
                 Component::WindowsUpdate,
                 STAGE_TIMEOUT,
                 &now,
-                move || windows_update::report_part(windows_update::collect(), &t, new_id),
+                move || {
+                    windows_update::report_part_noting(
+                        windows_update::collect(),
+                        &t,
+                        new_id,
+                        note_windows_update,
+                    )
+                },
             )?);
 
             // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
