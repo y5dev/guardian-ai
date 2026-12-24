@@ -1,0 +1,416 @@
+//! Решение «состояние сменилось» и доставка уведомлений. Перенесено из `apps/desktop/src/notify.test.ts` и
+//! `src-tauri/tests/notify.rs` (T-0040): то же поведение, теперь в ядре.
+use guardian_notify::{Prefs, State, Toast, CATEGORIES, MIN_GAP};
+use serde_json::{json, Value};
+
+const NOON: Option<u16> = Some(12 * 60);
+const NIGHT: Option<u16> = Some(23 * 60);
+const T0: u64 = 1_800_000_000;
+const DAY: u64 = 86_400;
+
+fn report(findings: &[(&str, &str)], events: &[&str], checked: &[&str]) -> Value {
+    json!({
+        "report_id": "22222222-2222-4222-8222-222222222222",
+        "checked_components": checked,
+        "findings": findings.iter().map(|(r, s)| json!({ "rule_id": r, "severity": s, "points": 10 })).collect::<Vec<_>>(),
+        "events": events.iter().map(|id| json!({
+            "event_id": id, "kind": "autostart_added", "component": "autostart", "severity": "info"
+        })).collect::<Vec<_>>(),
+    })
+}
+const ALL: [&str; 4] = ["defender", "firewall", "windows_update", "autostart"];
+fn ok() -> Value {
+    report(&[], &[], &ALL)
+}
+fn bad(rule: &str) -> Value {
+    report(&[(rule, "high")], &[], &ALL)
+}
+fn added(ids: &[&str]) -> Value {
+    report(&[], ids, &ALL)
+}
+
+/// Учесть отчёт и сразу доставить всё готовое; вернуть, о чём сказано.
+fn step(s: &mut State, r: &Value, now: u64) -> Vec<&'static str> {
+    s.observe(r);
+    deliver(s, now, NOON)
+}
+fn deliver(s: &mut State, now: u64, minute: Option<u16>) -> Vec<&'static str> {
+    match s.due(now, minute) {
+        Some(t) => {
+            s.shown(&t, now);
+            t.notices
+        }
+        None => vec![],
+    }
+}
+/// Отчёты подряд с интервалом больше предела частоты.
+fn run_with(prefs: Prefs, reports: &[Value]) -> Vec<Vec<&'static str>> {
+    let mut s = State::default();
+    s.set_prefs(prefs);
+    reports
+        .iter()
+        .enumerate()
+        .map(|(i, r)| step(&mut s, r, T0 + i as u64 * MIN_GAP))
+        .collect()
+}
+fn run(reports: &[Value]) -> Vec<Vec<&'static str>> {
+    run_with(Prefs::default(), reports)
+}
+const NONE: Vec<&str> = vec![];
+
+#[test]
+fn first_report_is_the_baseline_for_protection() {
+    assert_eq!(run(&[bad("DEF-001")]), [NONE]);
+}
+
+#[test]
+fn ok_to_off_notifies_once() {
+    let b = bad("DEF-001");
+    assert_eq!(
+        run(&[ok(), b.clone(), b.clone(), b]),
+        [NONE, vec!["defender"], NONE, NONE]
+    );
+}
+
+#[test]
+fn off_on_off_notifies_again() {
+    let b = bad("FW-001");
+    assert_eq!(
+        run(&[ok(), b.clone(), ok(), b]),
+        [NONE, vec!["firewall"], NONE, vec!["firewall"]]
+    );
+}
+
+#[test]
+fn unknown_keeps_what_was_remembered() {
+    let b = bad("WU-001");
+    let unknown = report(&[], &[], &["defender", "firewall", "autostart"]);
+    assert_eq!(
+        run(&[ok(), b.clone(), unknown.clone(), b]),
+        [NONE, vec!["windows_update"], NONE, NONE]
+    );
+    let unknown = report(&[], &[], &["firewall"]);
+    assert_eq!(
+        run(&[ok(), unknown, bad("DEF-001")]),
+        [NONE, NONE, vec!["defender"]]
+    );
+    let unchecked = report(&[("DEF-001", "high")], &[], &[]);
+    assert_eq!(run(&[ok(), unchecked]), [NONE, NONE]);
+}
+
+#[test]
+fn autostart_is_announced_by_new_event_id_including_the_first_report() {
+    let a = added(&["a"]);
+    let ab = added(&["a", "b"]);
+    assert_eq!(
+        run(&[a.clone(), a, ab.clone(), ab]),
+        [vec!["autostart"], NONE, vec!["autostart"], NONE]
+    );
+}
+
+#[test]
+fn disabled_category_is_silent_but_state_is_remembered() {
+    let mut off = Prefs {
+        defender: false,
+        ..Prefs::default()
+    };
+    let mut s = State::default();
+    s.set_prefs(off.clone());
+    assert_eq!(step(&mut s, &ok(), T0), NONE);
+    assert_eq!(step(&mut s, &bad("DEF-001"), T0), NONE);
+    s.set_prefs(Prefs::default());
+    assert_eq!(step(&mut s, &bad("DEF-001"), T0), NONE);
+    off.autostart = false;
+    assert_eq!(run_with(off, &[ok(), added(&["a"])]), [NONE, NONE]);
+}
+
+#[test]
+fn disabling_drops_what_was_waiting() {
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&bad("FW-001"));
+    let p = Prefs {
+        firewall: false,
+        ..Prefs::default()
+    };
+    s.set_prefs(p);
+    s.set_prefs(Prefs::default());
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+}
+
+#[test]
+fn partially_confirmed_third_party_antivirus() {
+    let partial = bad("DEF-007");
+    let confirmed = bad("DEF-006");
+    let p = vec!["third_party_av"];
+    assert_eq!(
+        run(&[ok(), partial.clone(), partial.clone()]),
+        [NONE, p.clone(), NONE]
+    );
+    assert_eq!(
+        run(&[ok(), confirmed.clone(), confirmed]),
+        [NONE, NONE, NONE]
+    );
+    assert_eq!(run(&[partial.clone(), partial.clone()]), [NONE, NONE]);
+    assert_eq!(
+        run(&[ok(), bad("DEF-001"), partial.clone()]),
+        [NONE, vec!["defender"], NONE]
+    );
+    let unknown = report(&[], &[], &["firewall"]);
+    assert_eq!(
+        run(&[ok(), partial.clone(), unknown, partial.clone()]),
+        [NONE, p, NONE, NONE]
+    );
+    let off = Prefs {
+        defender: false,
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(off, &[ok(), partial.clone()]), [NONE, NONE]);
+    // выключено → частично → снова выключено: новое событие
+    assert_eq!(
+        run(&[ok(), bad("DEF-001"), partial, bad("DEF-001")])[3],
+        ["defender"]
+    );
+}
+
+#[test]
+fn third_party_products_raise_no_false_alarms() {
+    // Сценарии общие с тестом правил (packages/rules-engine/tests/third_party.rs).
+    let all: Value = serde_json::from_str(include_str!(
+        "../../rules-engine/tests/third_party/scenarios.json"
+    ))
+    .unwrap();
+    for s in all.as_array().unwrap() {
+        let findings: Vec<(&str, &str)> = s["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r.as_str().unwrap(), s["severity"].as_str().unwrap()))
+            .collect();
+        let now = report(&findings, &[], &ALL);
+        let want: Vec<&str> = match (s["notify"].as_str(), s["notify"].as_bool()) {
+            (Some(n), _) => vec![n],
+            (_, Some(true)) => vec![s["component"].as_str().unwrap()],
+            _ => vec![],
+        };
+        let got = run(&[ok(), now.clone(), now.clone(), ok()]);
+        assert_eq!(got[1], want, "{}", s["name"]);
+        if want.is_empty() {
+            assert_eq!(run(&[ok(), now.clone(), ok(), now]).concat(), NONE);
+        }
+    }
+}
+
+#[test]
+fn entry_marked_normal_is_not_announced() {
+    let mut r = added(&["a"]);
+    r["findings"] = json!([{ "rule_id": "AUT-002", "severity": "info", "points": 0, "event_id": "a", "component": "autostart" }]);
+    r["events"][0]["subject"] = json!({ "name": "Updater", "path": "C:\\Apps\\Up.exe" });
+    // Та же строка, что строит normalKey в apps/desktop/src/normal.ts (см. normal.test.tsx).
+    let key = r#"["autostart","AUT-002","info","Updater","c:\\apps\\up.exe","a"]"#;
+    let marked = Prefs {
+        normal: vec![key.into()],
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(marked.clone(), &[r.clone()]), [NONE]);
+    // Пустой ключ не прячет ничего.
+    let empty = Prefs {
+        normal: vec![String::new()],
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(empty, &[r.clone()]), [["autostart"]]);
+    // Отметили, пока уведомление ждало конца тихих часов, — не показываем.
+    let mut s = State::default();
+    s.observe(&r);
+    s.set_prefs(marked);
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+    // Выключение защиты отметки не глушат.
+    let mut off = bad("FW-001");
+    off["events"] = r["events"].clone();
+    s.observe(&ok());
+    s.observe(&off);
+    assert_eq!(deliver(&mut s, T0, NOON), ["firewall"]);
+}
+
+#[test]
+fn priority_follows_finding_severity() {
+    let toast = |rule: &str, sev: &str| -> Toast {
+        let mut s = State::default();
+        s.observe(&ok());
+        s.observe(&report(&[(rule, sev)], &[], &ALL));
+        s.due(T0, NOON).unwrap()
+    };
+    assert!(toast("FW-001", "high").warning);
+    assert!(toast("FW-001", "high").title.contains("предупреждение"));
+    assert!(!toast("FW-002", "medium").warning);
+    assert!(toast("DEF-001", "critical").warning);
+}
+
+#[test]
+fn several_changes_are_grouped_into_one_toast_without_system_names() {
+    let mut s = State::default();
+    s.observe(&ok());
+    let mut r = report(&[("DEF-001", "high"), ("FW-002", "medium")], &["a"], &ALL);
+    r["events"][0]["subject"] = json!({ "name": "evil.exe", "path": "C:\\Users\\bob\\evil.exe" });
+    s.observe(&r);
+    let t = s.due(T0, NOON).unwrap();
+    assert_eq!(t.notices.len(), 3);
+    assert!(t.warning);
+    for part in ["Defender", "брандмауэр", "автозагрузк", "Откройте Guardian"]
+    {
+        assert!(t.body.contains(part), "{part}: {}", t.body);
+    }
+    assert!(!format!("{} {}", t.title, t.body).contains("evil"));
+    s.shown(&t, T0);
+    assert_eq!(s.due(T0 + DAY, NOON), None);
+}
+
+#[test]
+fn not_shown_stays_waiting() {
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&bad("DEF-001"));
+    let t = s.due(T0, NOON).unwrap(); // система не показала: `shown` не вызываем
+    assert_eq!(s.due(T0 + 1, NOON), Some(t));
+}
+
+#[test]
+fn recovered_before_delivery_is_not_announced() {
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&bad("FW-001"));
+    s.observe(&ok());
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+}
+
+#[test]
+fn rate_limit_per_category() {
+    let mut s = State::default();
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &bad("DEF-001"), T0), ["defender"]);
+    step(&mut s, &ok(), T0 + 1);
+    assert_eq!(step(&mut s, &bad("DEF-001"), T0 + 2), NONE);
+    // Другая категория считается отдельно.
+    assert_eq!(
+        step(
+            &mut s,
+            &report(&[("DEF-001", "high"), ("FW-001", "high")], &[], &ALL),
+            T0 + 3
+        ),
+        ["firewall"]
+    );
+    // Отложенное приходит после окна; «время назад» окно не открывает.
+    assert_eq!(deliver(&mut s, T0 - 5, NOON), NONE);
+    assert_eq!(deliver(&mut s, T0 + MIN_GAP - 1, NOON), NONE);
+    assert_eq!(deliver(&mut s, T0 + MIN_GAP, NOON), ["defender"]);
+}
+
+#[test]
+fn frequency_setting_limits_recommendations_only() {
+    let day = Prefs {
+        gap_minutes: 1440,
+        ..Prefs::default()
+    };
+    let mut s = State::default();
+    s.set_prefs(day);
+    assert_eq!(step(&mut s, &added(&["a"]), T0), ["autostart"]);
+    assert_eq!(step(&mut s, &added(&["a", "b"]), T0 + MIN_GAP), NONE);
+    assert_eq!(deliver(&mut s, T0 + DAY, NOON), ["autostart"]);
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &bad("FW-001"), T0 + DAY), ["firewall"]);
+    step(&mut s, &ok(), T0 + DAY + 1);
+    assert_eq!(
+        step(&mut s, &bad("FW-001"), T0 + DAY + MIN_GAP),
+        ["firewall"]
+    );
+}
+
+#[test]
+fn quiet_hours_defer_recommendations_and_let_warnings_through() {
+    let quiet = Prefs {
+        quiet: true,
+        quiet_from: 22,
+        quiet_to: 8,
+        ..Prefs::default()
+    };
+    let mut s = State::default();
+    s.set_prefs(quiet);
+    s.observe(&ok());
+    s.observe(&added(&["a"]));
+    assert_eq!(deliver(&mut s, T0, NIGHT), NONE);
+    assert_eq!(deliver(&mut s, T0, Some(7 * 60 + 59)), NONE);
+    s.observe(&bad("DEF-001"));
+    assert_eq!(deliver(&mut s, T0, NIGHT), ["defender"]);
+    assert_eq!(deliver(&mut s, T0, Some(8 * 60)), ["autostart"]);
+}
+
+#[test]
+fn quiet_hours_off_by_default_and_unknown_time_is_not_quiet() {
+    let mut s = State::default();
+    s.observe(&added(&["a"]));
+    assert_eq!(deliver(&mut s, T0, NIGHT), ["autostart"]);
+    let mut s = State::default();
+    s.set_prefs(Prefs {
+        quiet: true,
+        quiet_from: 0,
+        quiet_to: 23,
+        ..Prefs::default()
+    });
+    s.observe(&added(&["a"]));
+    assert_eq!(deliver(&mut s, T0, None), ["autostart"]);
+}
+
+#[test]
+fn counts_shown_toasts_for_thirty_days() {
+    let mut s = State::default();
+    step(&mut s, &added(&["a"]), T0);
+    step(&mut s, &added(&["a", "b"]), T0 + DAY);
+    assert_eq!(s.shown_30d(T0 + DAY), 2);
+    assert_eq!(s.shown_30d(T0 + 30 * DAY), 1);
+    assert_eq!(s.shown_30d(T0 + 60 * DAY), 0);
+}
+
+#[test]
+fn state_survives_restart_and_corrupt_file_is_ignored() {
+    let path = std::env::temp_dir().join(format!("guardian-notify-{}.json", std::process::id()));
+    let mut s = State::default();
+    assert_eq!(step(&mut s, &added(&["a"]), T0), ["autostart"]);
+    s.save(&path).unwrap();
+    let mut again = State::load(&path);
+    assert_eq!(step(&mut again, &added(&["a"]), T0 + DAY), NONE);
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(State::load(&path), State::default());
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn prefs_from_the_window_are_strict() {
+    let p: Prefs = serde_json::from_value(json!({ "firewall": false })).unwrap();
+    assert!(!p.firewall && p.defender && !p.quiet);
+    assert!(serde_json::from_value::<Prefs>(json!({ "title": "x" })).is_err());
+}
+
+#[test]
+fn texts_are_calm_and_fixed() {
+    for c in &CATEGORIES[..4] {
+        for warning in [false, true] {
+            let (title, body) = guardian_notify::text(c, warning).expect(c);
+            assert!(!title.is_empty());
+            assert!(body.contains("Откройте Guardian"));
+            assert!(body.contains("не доказательство"));
+            let all = format!("{title} {body}").to_lowercase();
+            for scary in ["взлом", "вирус", "заражен", "срочно", "угроз", "!"]
+            {
+                assert!(!all.contains(scary), "{c}: {scary}");
+            }
+        }
+    }
+    for c in ["", "Defender", "defender ", "C:\\evil.exe", "program"] {
+        assert!(guardian_notify::text(c, false).is_none(), "{c}");
+    }
+    // Текст утверждён владельцем (T-0110) — дословно, без общей приписки.
+    assert_eq!(
+        guardian_notify::text("third_party_av", false).unwrap().1,
+        "Защиту теперь обеспечивает другой антивирус. Если вы его не устанавливали, откройте Guardian."
+    );
+}

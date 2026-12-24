@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-// T-0149: запись, найденная пока приложение было закрыто, даёт уведомление один раз — и после перезапусков тоже.
+// T-0040: окно не решает, о чём уведомлять; оно присылает настройки и открывает «Главные проблемы» по нажатию.
+import userEvent from "@testing-library/user-event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -13,56 +14,50 @@ beforeAll(() => {
 beforeEach(() => localStorage.clear());
 afterEach(() => clearMocks());
 
-const found = report({
-  events: [
-    {
-      schema_version: "2.0",
-      event_id: "11111111-1111-4111-8111-111111111111",
-      occurred_at: "2026-12-20T10:00:00Z",
-      kind: "autostart_added",
-      component: "autostart",
-      severity: "info",
-      anonymized: true,
-    },
-  ],
-});
+const tick = () => act(async () => new Promise((r) => setTimeout(r, 0)));
 
-/** Запуск приложения: открыть, дождаться отчёта службы, закрыть. Возвращает показанные уведомления. */
-async function launch(shown = true) {
-  const notices: unknown[] = [];
-  mockIPC((cmd, args) => {
+async function launch() {
+  const calls: string[] = [];
+  mockIPC((cmd) => {
+    calls.push(cmd);
     if (cmd === "service_status") return "running";
-    if (cmd === "notify_change") {
-      notices.push((args as { category: string }).category);
-      return shown;
-    }
-    return { state: "report", report: found };
+    if (cmd === "notify_prefs") return 0;
+    return { state: "report", report: report({ findings: [{ rule_id: "DEF-001", severity: "high", points: 30 }] }) };
   });
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   await act(async () => root.render(<App />));
-  await act(async () => new Promise((r) => setTimeout(r, 0)));
-  act(() => root.unmount());
-  host.remove();
-  return notices;
+  await tick();
+  const close = () => {
+    act(() => root.unmount());
+    host.remove();
+  };
+  return { calls, host, close };
 }
 
-describe("уведомление о новой записи и перезапуск приложения", () => {
-  it("первый запуск говорит о записи, следующие — нет", async () => {
-    expect(await launch()).toEqual(["autostart"]);
-    expect(await launch()).toEqual([]);
-    expect(await launch()).toEqual([]);
+describe("окно и уведомления", () => {
+  it("при запуске ядру уходят настройки — до первого запроса отчёта; решения окно не принимает", async () => {
+    const { calls, close } = await launch();
+    expect(calls.indexOf("notify_prefs")).toBeLessThan(calls.indexOf("latest_report"));
+    expect(calls).not.toContain("notify_change");
+    close();
   });
 
-  it("отклонённое ядром уведомление не считается сказанным", async () => {
-    expect(await launch(false)).toEqual(["autostart"]);
-    expect(await launch()).toEqual(["autostart"]);
-    expect(await launch()).toEqual([]);
-  });
-
-  it("повреждённое хранилище не мешает", async () => {
-    localStorage.setItem("guardian.notified.v1", "{not json");
-    expect(await launch()).toEqual(["autostart"]);
-    expect(await launch()).toEqual([]);
+  it("нажатие на уведомление открывает главные проблемы и берёт свежий отчёт", async () => {
+    const { calls, host, close } = await launch();
+    const settings = [...host.querySelectorAll("nav button")].find((b) => b.textContent === "Настройки")!;
+    await act(() => userEvent.setup().click(settings));
+    expect(host.querySelector("#top-h")).toBeNull();
+    const before = calls.filter((c) => c === "latest_report").length;
+    for (let i = 0; i < 2; i++) {
+      await act(async () => {
+        window.location.hash = "problems";
+      });
+      await tick();
+      expect(window.location.hash).toBe("");
+    }
+    expect(host.querySelector("#top-h")?.textContent).toBe("Главные проблемы");
+    expect(calls.filter((c) => c === "latest_report").length).toBe(before + 2);
+    close();
   });
 });
