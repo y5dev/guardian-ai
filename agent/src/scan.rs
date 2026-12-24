@@ -448,7 +448,7 @@ mod win {
                         parts.other.push(ReportPart {
                             events: autostart::diff_events(None, &snap, &now, &ident, new_id)?,
                             checked: Some(Component::Autostart),
-                            incomplete: None,
+                            incomplete: autostart::incomplete(),
                         });
                     }
                     _ => parts.other.extend(inventory_parts(
