@@ -355,10 +355,11 @@ fn scan_checks() {
     );
     // На клиентской Windows у Windows Update нет `check_failed`: `Err` из `windows_update::collect()` и «неизвестно»
     // по любому полю дают его, а `incomplete` при этом пуст — одной проверки выше мало. Причина (имя поля) — в
-    // журнале службы строкой `windows_update: unknown <Поле>`. На Server (`EditionID` с `Server`; `windows-latest`)
+    // журнале службы строкой `windows_update: unknown <Поле>`. На Server (`edition_from_id` == `NoTerm`, не `ServerRdsh`; `windows-latest`)
     // срок поддержки неизвестен по построению (`Edition::NoTerm`), там `check_failed` штатен: утверждение пропущено.
+    use guardian_agent::windows_update::{edition_from_id, Edition};
     let edition = edition_id();
-    if edition.starts_with("Server") {
+    if edition_from_id(Some(&edition)) == Edition::NoTerm {
         eprintln!(
             "scan_checks: EditionID={edition}: утверждение «у windows_update нет check_failed» ПРОПУЩЕНО (Server); события: {wu:?}"
         );
