@@ -175,7 +175,9 @@ pub fn report_part<E>(
         Err(_) => part::failed(Component::Program, now, new_id()),
         Ok(inv) => Ok(ReportPart {
             checked: Some(Component::Program),
-            incomplete: (!inv.is_complete()).then_some(Component::Program),
+            // HKCU не читается (`USER_SOURCE_COLLECTED`): без него перечень неполон даже при прочитанном HKLM.
+            incomplete: (!inv.is_complete() || !USER_SOURCE_COLLECTED)
+                .then_some(Component::Program),
             ..ReportPart::default()
         }),
     }

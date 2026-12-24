@@ -356,6 +356,57 @@ fn truncated_report_with_dropped_threat_event() {
     );
 }
 
+/// T-0094: угроза Defender любой серьёзности (info/low), с находкой правила и без неё, — общая категория не ниже Medium.
+#[test]
+fn threat_floors_overall_at_medium() {
+    for sev in ["info", "low"] {
+        let threat = serde_json::json!({"k":"threat_detected","c":"defender","s":sev});
+        // С находкой (событие покрыто правилом, если оно есть) и без неё; рядом слабая находка другого компонента.
+        let variants = [
+            vec![threat.clone()],
+            vec![
+                threat.clone(),
+                serde_json::json!({"k":"protection_state_changed","c":"defender","s":"low","n":"third_party_av_unverified"}),
+            ],
+        ];
+        for evs in variants {
+            let a = run(&evs, &REQUIRED, &[]);
+            assert!(a.threat_reported, "{sev}");
+            assert!(a.overall >= Category::Medium, "{sev}: {}", show(&a));
+        }
+    }
+}
+
+/// T-0094: событие угрозы выброшено при урезании, но `infection_assessment = IndicatorsFound` — не ниже Medium.
+#[test]
+fn dropped_threat_event_still_floors_at_medium() {
+    let mut evs: Vec<Value> = (0..1100)
+        .map(|_| serde_json::json!({"k":"update_missing","c":"windows_update","s":"info"}))
+        .collect();
+    evs.push(serde_json::json!({"k":"threat_detected","c":"defender","s":"info"}));
+    let w = Weights::builtin();
+    let report = build_report(
+        &Engine::builtin(),
+        &w,
+        ReportInput {
+            report_id: "33333333-3333-4333-8333-333333333333".into(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: evs.iter().enumerate().map(|(i, e)| event(i, e)).collect(),
+            checked: REQUIRED.to_vec(),
+            incomplete: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(report.truncated(), Some(true));
+    assert!(report
+        .events()
+        .iter()
+        .all(|e| e.kind() != guardian_shared_types::EventKind::ThreatDetected));
+    let a = assess(&report, &[], &w, &RiskConfig::builtin());
+    assert!(a.threat_reported);
+    assert!(a.overall >= Category::Medium, "{}", show(&a));
+}
+
 #[test]
 fn truncated_alone_is_not_complete() {
     let evs: Vec<Value> = (0..1001)

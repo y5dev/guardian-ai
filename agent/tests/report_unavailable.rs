@@ -1,4 +1,5 @@
 //! Сборщик → события → отчёт: «не удалось проверить» не превращается в «защищён» (ревью PR #93, #94).
+use guardian_agent::autostart;
 use guardian_agent::defender::{events_from_check, DefenderStatus};
 use guardian_agent::firewall::{FirewallStatus, Unavailable};
 use guardian_agent::part::ReportPart;
@@ -175,9 +176,73 @@ fn complete_collectors_are_checked() {
         programs::report_part::<()>(Ok(inv), NOW, ids()).unwrap(),
         process::report_part::<()>(Ok(proc_list(10, 0)), NOW, ids()).unwrap(),
     ]);
-    assert!(r.checked_components().contains(&Component::Program));
     assert!(r.checked_components().contains(&Component::Process));
-    assert!(r.incomplete_components().is_empty());
+    // Program «проверен» только когда читается и раздел пользователя (T-0095).
+    assert_eq!(
+        r.checked_components().contains(&Component::Program),
+        programs::USER_SOURCE_COLLECTED
+    );
+    assert_eq!(
+        r.incomplete_components().contains(&Component::Program),
+        !programs::USER_SOURCE_COLLECTED
+    );
+}
+
+/// T-0095: HKLM прочитан целиком, но HKCU нет — Program неполон; снимается вместе с `USER_SOURCE_COLLECTED`.
+#[test]
+fn program_is_incomplete_while_user_source_unread() {
+    let inv = Inventory {
+        programs: vec![],
+        missing: vec![],
+    };
+    let p = programs::report_part::<()>(Ok(inv), NOW, ids()).unwrap();
+    assert_eq!(
+        p.incomplete,
+        (!programs::USER_SOURCE_COLLECTED).then_some(Component::Program)
+    );
+    let r = with_parts(vec![p]);
+    assert_eq!(
+        r.incomplete_components().contains(&Component::Program),
+        !programs::USER_SOURCE_COLLECTED
+    );
+}
+
+/// T-0095: то же для автозагрузки; находки по прочитанным источникам не теряются.
+#[test]
+fn autostart_is_incomplete_while_user_sources_unread() {
+    assert_eq!(
+        autostart::incomplete(),
+        (!autostart::USER_SOURCES_COLLECTED).then_some(Component::Autostart)
+    );
+    let part = ReportPart {
+        checked: Some(Component::Autostart),
+        incomplete: autostart::incomplete(),
+        ..ReportPart::default()
+    };
+    let others: Vec<ReportPart> = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+    ]
+    .into_iter()
+    .map(|c| ReportPart {
+        checked: Some(c),
+        ..ReportPart::default()
+    })
+    .collect();
+    let (mut ev, mut checked, mut inc) = (vec![], vec![], vec![]);
+    for p in others.into_iter().chain([part]) {
+        p.merge_into(&mut ev, &mut checked, &mut inc);
+    }
+    let r = report(ev, &checked, &inc);
+    assert_eq!(
+        r.incomplete_components().contains(&Component::Autostart),
+        !autostart::USER_SOURCES_COLLECTED
+    );
+    assert_eq!(
+        r.checked_components().contains(&Component::Autostart),
+        autostart::USER_SOURCES_COLLECTED
+    );
 }
 
 #[test]
