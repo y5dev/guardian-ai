@@ -585,3 +585,69 @@ fn unchecked_required_component_text_is_neutral() {
         assert!(!t.to_lowercase().contains(bad), "{t}");
     }
 }
+
+const ADVICE: &str = "Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.";
+
+/// T-0144 (УГ-11): сбой или отсутствие проверки обязательного компонента — в тексте есть совет о повторном сбое.
+#[test]
+fn required_component_failure_advises_full_scan() {
+    let w = Weights::builtin();
+    for (i, c) in REQUIRED.iter().enumerate() {
+        let name = serde_json::to_value(c).unwrap();
+        let ev = serde_json::json!({"k":"check_failed","c":name,"s":"info"});
+        let a = run(std::slice::from_ref(&ev), &REQUIRED, &[]);
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        // Не проверен без события сбоя.
+        let mut checked = REQUIRED.to_vec();
+        checked.remove(i);
+        let a = run(&[], &checked, &[]);
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        // Сбой рядом с другим признаком.
+        let other = serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"});
+        let a = run(&[ev.clone(), other], &REQUIRED, &[]);
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        // Сбой и ограничение версии у того же компонента: сбой всё равно виден.
+        let a = run(&[ev], &REQUIRED, std::slice::from_ref(c));
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        assert!(w.required_components.contains(c));
+    }
+}
+
+/// T-0144: необязательный компонент (NET-003) и только неполнота (CHK-101) — совета нет.
+#[test]
+fn optional_failure_and_incomplete_give_no_advice() {
+    let net = serde_json::json!({"k":"check_failed","c":"network","s":"info"});
+    let cases = [
+        run(&[net], &REQUIRED, &[]),
+        run(&[], &REQUIRED, &[Component::Autostart]),
+        run(&[], &REQUIRED, &[Component::Program]),
+        run(&[], &REQUIRED, &[]),
+    ];
+    for a in cases {
+        assert!(
+            !a.text_ru().contains("Если сбой повторится"),
+            "{}",
+            a.text_ru()
+        );
+    }
+}
+
+/// T-0144 + T-0038: признаки связаны в инцидент объекта — совет о повторном сбое остаётся.
+#[test]
+fn advice_survives_object_incidents() {
+    let a = run(
+        &[
+            autostart("C:\\Tools\\x.exe"),
+            listen("c:\\tools\\X.exe", "low"),
+            serde_json::json!({"k":"check_failed","c":"autostart","s":"info"}),
+        ],
+        &REQUIRED,
+        &[],
+    );
+    assert!(
+        a.incidents.iter().any(|i| i.object.is_some()),
+        "{}",
+        show(&a)
+    );
+    assert!(a.text_ru().contains(ADVICE), "{}", a.text_ru());
+}
