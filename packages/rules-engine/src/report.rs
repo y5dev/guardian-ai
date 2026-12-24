@@ -24,6 +24,7 @@ use guardian_shared_types::{
     SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
     SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
     SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATES_SERVERS_BLOCKED, SUBJECT_UPDATES_SERVER_MISSING,
     SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 use serde::Deserialize;
@@ -166,6 +167,8 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATE_SERVICE_DISABLED => Some(SubjectLabel::UpdateServiceDisabled),
         SUBJECT_UPDATES_PAUSED => Some(SubjectLabel::UpdatesPaused),
         SUBJECT_UPDATES_INTERNET_BLOCKED => Some(SubjectLabel::UpdatesInternetBlocked),
+        SUBJECT_UPDATES_SERVER_MISSING => Some(SubjectLabel::UpdatesServerMissing),
+        SUBJECT_UPDATES_SERVERS_BLOCKED => Some(SubjectLabel::UpdatesServersBlocked),
         SUBJECT_THIRD_PARTY_AV_ACTIVE => Some(SubjectLabel::ThirdPartyAvActive),
         SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE => Some(SubjectLabel::ThirdPartyFirewallActive),
         SUBJECT_THIRD_PARTY_AV_UNVERIFIED => Some(SubjectLabel::ThirdPartyAvUnverified),

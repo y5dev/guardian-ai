@@ -26,6 +26,13 @@ fn healthy() -> RawUpdate {
         policy_pause_feature_start: Val::Unset,
         policy_pause_quality_start: Val::Unset,
         do_not_connect_internet: Val::Unset,
+        bits_start: Val::Set(3),
+        crypt_start: Val::Set(2),
+        installer_start: Val::Set(3),
+        mdm_pause_quality: Val::Unset,
+        mdm_pause_feature: Val::Unset,
+        hosts_blocks_updates: Val::Set(false),
+        firewall_blocks_updates: Val::Set(false),
         service_start: Some(3),
         last_install_day: Some(TODAY - 3),
         reboot_pending: Some(false),
@@ -113,6 +120,35 @@ fn update_tampering_fixtures_give_expected_findings() {
         |r: &mut RawUpdate| r.disable_wu_access = Val::Unknown,
         |r: &mut RawUpdate| r.uso_start = Val::Unknown,
         |r: &mut RawUpdate| r.pause_end_day = Val::Unknown,
+    ] {
+        let mut r = healthy();
+        f(&mut r);
+        assert_eq!(ids(&r), ["CHK-004"]);
+    }
+}
+
+#[test]
+fn indirect_update_blocking_fixtures_give_expected_findings() {
+    let mut r = healthy();
+    r.use_wu_server = Val::Set(1); // свой сервер включён, адреса нет
+    assert_eq!(ids(&r), ["WU-010"]);
+    r = healthy();
+    r.bits_start = Val::Set(4);
+    assert_eq!(ids(&r), ["WU-007"]);
+    r = healthy();
+    r.hosts_blocks_updates = Val::Set(true);
+    assert_eq!(ids(&r), ["WU-011"]);
+    r = healthy();
+    r.firewall_blocks_updates = Val::Set(true);
+    assert_eq!(ids(&r), ["WU-011"]);
+    // Неожиданное или нечитаемое значение — «не проверено», а не «здоров».
+    for f in [
+        |r: &mut RawUpdate| r.use_wu_server = Val::Set(2),
+        |r: &mut RawUpdate| r.disable_wu_access = Val::Set(2),
+        |r: &mut RawUpdate| r.crypt_start = Val::Unknown,
+        |r: &mut RawUpdate| r.installer_start = Val::Unset,
+        |r: &mut RawUpdate| r.hosts_blocks_updates = Val::Unknown,
+        |r: &mut RawUpdate| r.firewall_blocks_updates = Val::Unknown,
     ] {
         let mut r = healthy();
         f(&mut r);

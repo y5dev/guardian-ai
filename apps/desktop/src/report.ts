@@ -69,6 +69,8 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   update_service_disabled: "служба обновлений отключена",
   updates_paused: "обновления приостановлены",
   updates_internet_blocked: "связь с интернет-адресами Windows Update запрещена политикой",
+  updates_server_missing: "сервер обновлений в политике не указан",
+  updates_servers_blocked: "доступ к серверам обновлений закрыт (hosts или брандмауэр)",
   third_party_av_active: "работает сторонний антивирус",
   third_party_firewall_active: "работает сторонний брандмауэр",
   fw_profile_inactive: "ослаблен неиспользуемый профиль брандмауэра",
