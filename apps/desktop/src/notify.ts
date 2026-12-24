@@ -20,11 +20,8 @@ export const CATEGORY_LABEL: Record<Category, string> = {
 };
 
 type Protection = Exclude<Category, "autostart">;
-/**
- * `partial` — только Defender: защиту перехватил сторонний антивирус, подтверждённый лишь частично (DEF-007).
- * `muted` — все находки «выключено» отмечены «это нормально»: это не «уже сказали», новая неотмеченная уведомит.
- */
-type Known = "ok" | "off" | "partial" | "muted";
+/** `partial` — только Defender: защиту перехватил сторонний антивирус, подтверждённый лишь частично (DEF-007). */
+type Known = "ok" | "off" | "partial";
 
 /** Находки, означающие «выключено»; компонент не проверен — состояние неизвестно, а не «в порядке». */
 const OFF_RULES: Record<Protection, { component: "defender" | "firewall" | "windows_update"; rules: string[] }> = {
@@ -43,11 +40,10 @@ export type Memory = {
   src: Record<string, string>;
 };
 
-function known(r: ScanReport, p: Protection, marked: (f: ScanReport["findings"][number]) => boolean): Known | undefined {
+function known(r: ScanReport, p: Protection): Known | undefined {
   const { component, rules } = OFF_RULES[p];
   if (!r.checked_components.includes(component)) return undefined;
-  const off = r.findings.filter((f) => rules.includes(f.rule_id));
-  if (off.length > 0) return off.every(marked) ? "muted" : "off";
+  if (r.findings.some((f) => rules.includes(f.rule_id))) return "off";
   return p === "defender" && r.findings.some((f) => f.rule_id === "DEF-007") ? "partial" : "ok";
 }
 
@@ -60,7 +56,7 @@ function known(r: ScanReport, p: Protection, marked: (f: ScanReport["findings"][
  * - «Неизвестно» не меняет запомненное: «выключено → не удалось проверить → выключено» не повторяется,
  *   а «не удалось проверить» никогда не читается как «снова включено».
  * - Память обновляется и для отключённых пользователем категорий: включив категорию позже, он не получит старое.
- * - Отмеченное «это нормально» (`normal`) запоминается, но не объявляется.
+ * - Отмеченная «это нормально» (`normal`) запись автозагрузки не объявляется; выключение защиты отметки не глушат.
  */
 export function observe(
   mem: Memory | null,
@@ -68,11 +64,10 @@ export function observe(
   enabled: Record<Category, boolean>,
   normal: ReadonlySet<string> = new Set(),
 ): { mem: Memory; fire: Notice[] } {
-  const marked = (f: ScanReport["findings"][number]) => normal.has(normalKey(r, f) ?? "");
   const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [], src: { ...mem?.src } };
   const fire: Notice[] = [];
   for (const p of Object.keys(OFF_RULES) as Protection[]) {
-    const now = known(r, p, marked);
+    const now = known(r, p);
     if (!now) continue;
     if (mem && now === "off" && mem.known[p] !== "off" && enabled[p]) fire.push(p);
     if (mem && now === "partial" && (mem.known[p] ?? "ok") === "ok" && enabled[p]) fire.push("third_party_av");
@@ -85,7 +80,7 @@ export function observe(
   for (const k of Object.keys(next.src)) if (!(k in OFF_RULES) && !next.seen.includes(k)) delete next.src[k];
   const unmarked = fresh.some((e) => {
     const own = r.findings.filter((f) => f.event_id === e.event_id);
-    return own.length === 0 || !own.every(marked);
+    return own.length === 0 || !own.every((f) => normal.has(normalKey(r, f) ?? ""));
   });
   if (mem && unmarked && enabled.autostart) fire.push("autostart");
   return { mem: next, fire };

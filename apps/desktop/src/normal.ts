@@ -12,7 +12,8 @@ export const eventOf = (r: ScanReport, f: ReportFinding): SecurityEvent | undefi
   f.event_id ? r.events.find((e) => e.event_id === f.event_id) : undefined;
 
 /**
- * Ключ отметки или `null`, если отмечать нельзя: важное (high/critical), непроверенное, угроза, а также то, про что
+ * Ключ отметки или `null`, если отмечать нельзя: важное (high/critical), непроверенное, угроза, брандмауэр (одна
+ * находка `FW-*` значит и «профиль выключен», и «входящие разрешены» — отметка скрыла бы худшее), а также то, про что
  * неизвестно, к чему оно относится. Серьёзность в ключе: ставшее серьёзнее появится снова.
  * Запись автозапуска и программа отмечаются по `event_id`: служба держит его, пока запись новая, а смена команды или
  * повторное появление дают новый — имя и путь (общий интерпретатор) для этого мало.
@@ -20,7 +21,8 @@ export const eventOf = (r: ScanReport, f: ReportFinding): SecurityEvent | undefi
  * хеш или подпись в событии).
  */
 export function normalKey(r: ScanReport, f: ReportFinding): string | null {
-  if (f.severity === "high" || f.severity === "critical" || f.rule_id.startsWith("CHK-")) return null;
+  if (f.severity === "high" || f.severity === "critical") return null;
+  if (f.rule_id.startsWith("CHK-") || f.rule_id.startsWith("FW-")) return null;
   const e = eventOf(r, f);
   if (f.event_id && !e) return null;
   if (e?.kind === "check_failed" || e?.kind === "threat_detected") return null;

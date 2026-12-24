@@ -161,26 +161,31 @@ describe("«это нормально»", () => {
     expect(get(saved)).toHaveLength(200);
   });
 
-  it("отмеченная находка не глушит настоящее выключение, появившееся позже", () => {
+  it("брандмауэр отметить нельзя: «входящие разрешены», ставшее «профиль выключен», видно и уведомляет", () => {
     const on = { defender: true, firewall: true, windows_update: true, autostart: true };
-    const fw = (n: number, severity: "medium" | "high") =>
-      event(n, { kind: "protection_state_changed", component: "firewall", severity });
-    const weak = report([fw(9, "medium")], [finding("FW-002", "medium", 9)]);
-    const off = report([fw(9, "medium"), fw(8, "high")], [finding("FW-002", "medium", 9), finding("FW-001", "high", 8)]);
-    const marked = new Set([normalKey(weak, weak.findings[0])!]);
-    const first = observe(null, report([], []), on).mem;
-    const quiet = observe(first, weak, on, marked);
-    expect(quiet.fire).toEqual([]);
-    expect(observe(quiet.mem, off, on, marked).fire).toEqual(["firewall"]);
+    const fw = event(9, {
+      kind: "protection_state_changed",
+      component: "firewall",
+      severity: "medium",
+      subject: { name: "Private" },
+    });
+    for (const rule of ["FW-002", "FW-004", "FW-005"]) {
+      const r = report([fw], [finding(rule, "medium", 9)]);
+      expect(normalKey(r, r.findings[0]), rule).toBeNull();
+    }
+    // Старая отметка с тем же правилом и профилем (если бы она была) тоже ничего не скрывает.
+    const r = report([fw], [finding("FW-002", "medium", 9)]);
+    const stale = new Set([JSON.stringify(["FW-002", "medium", "Private", "", ""])]);
+    expect(buildView(r, false, false, stale).problems).toHaveLength(1);
+    expect(observe(observe(null, report([], []), on).mem, r, on, stale).fire).toEqual(["firewall"]);
   });
 
-  it("уведомление об отмеченной записи автозагрузки и ослабленном брандмауэре не приходит", () => {
+  it("уведомление об отмеченной записи автозагрузки не приходит", () => {
     const on = { defender: true, firewall: true, windows_update: true, autostart: true };
     const first = observe(null, report([], []), on).mem;
-    const fw = event(9, { kind: "protection_state_changed", component: "firewall", severity: "medium" });
-    const r = report([auto(1, "C:\\a.exe"), fw], [finding("AUT-002", "info", 1), finding("FW-002", "medium", 9)]);
-    const marked = new Set(r.findings.map((f) => normalKey(r, f)!));
+    const r = report([auto(1, "C:\\a.exe")], [finding("AUT-002", "info", 1)]);
+    const marked = new Set([normalKey(r, r.findings[0])!]);
     expect(observe(first, r, on, marked).fire).toEqual([]);
-    expect(observe(first, r, on).fire).toEqual(["firewall", "autostart"]);
+    expect(observe(first, r, on).fire).toEqual(["autostart"]);
   });
 });
