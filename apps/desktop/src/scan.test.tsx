@@ -1,9 +1,10 @@
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
 import { Dashboard } from "./pages";
 import { buildView } from "./report";
-import { INITIAL, MAX_LOST, needsRefresh, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
+import { exchange, INITIAL, MAX_LOST, needsRefresh, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
 
 const svc = { text: "работает", alarm: false };
 const report = (o: Partial<ScanReport> = {}): ScanReport => ({
@@ -309,10 +310,69 @@ describe("прежний отчёт не выглядит текущим", () =>
   it("«Срочных действий нет» — только для текущего неурезанного отчёта", () => {
     const all = ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const;
     const text = (o: Partial<ScanReport>, stale = false) => buildView(report({ checked_components: [...all], ...o }), stale).next.text;
-    expect(text({})).toContain("Срочных действий нет");
+    expect(text({})).toContain("В проверенном срочных действий не найдено")
+    expect(text({})).toContain("программы, процессы и автозагрузка из профиля пользователя");
     expect(text({}, true)).toContain("прежний отчёт");
     expect(text({ truncated: true })).toContain("Показано не всё");
     // Сеть не проверена — это не «чисто».
     expect(buildView(report()).next.text).not.toContain("Срочных действий нет");
+  });
+
+  it("старой фразы «Срочных действий нет» в интерфейсе нет", () => {
+    const all = ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const;
+    const h = view({ ...idleWithOld, load: { kind: "report", report: report({ checked_components: [...all] }) } });
+    expect(h).toContain("В проверенном срочных действий не найдено");
+    expect(h).not.toContain("Срочных действий нет");
+    for (const f of ["report.ts", "pages.tsx", "App.tsx"])
+      expect(readFileSync(new URL(`./${f}`, import.meta.url), "utf8")).not.toContain("Срочных действий нет");
+  });
+
+  it("пока новая проверка идёт, у прежнего отчёта совет «Дождитесь конца проверки»", () => {
+    const s = run(idleWithOld, "scan_started", "rescan", { progress: 5 });
+    const h = view(s);
+    expect(h).toContain("Дождитесь конца проверки");
+    expect(h).not.toContain("Запустите проверку ещё раз");
+    // Проверка не идёт (отменена): совет прежний.
+    const done = view(run(s, "scan_canceled", "poll", { report: OLD }));
+    expect(done).toContain("Запустите проверку ещё раз");
+    expect(done).not.toContain("Дождитесь конца проверки");
+  });
+});
+
+describe("повторный запрос latest_report (exchange, им пользуется App)", () => {
+  const go = async (first: Reply | null, again: Reply | null) => {
+    const calls: string[] = [];
+    const seen: Screen[] = [];
+    await exchange(
+      async () => first,
+      "rescan",
+      (f) => seen.push(f(INITIAL)),
+      async () => (calls.push("latest_report"), again),
+    );
+    return { calls, seen };
+  };
+
+  it("too_often и not_running: ровно один повторный запрос", async () => {
+    for (const st of ["too_often", "not_running"] as const) {
+      const r = await go({ state: st }, { state: "scan_running", progress: 1 });
+      expect(r.calls).toEqual(["latest_report"]);
+      expect(r.seen).toHaveLength(2);
+    }
+  });
+
+  it("повтор не зацикливается, даже если он снова too_often", async () => {
+    const r = await go({ state: "too_often" }, { state: "too_often" });
+    expect(r.calls).toHaveLength(1);
+  });
+
+  it("остальные ответы и null: повторного запроса нет", async () => {
+    for (const first of [{ state: "report", report: OLD }, { state: "scan_started", progress: 0 }, null] as (Reply | null)[])
+      expect((await go(first, null)).calls).toHaveLength(0);
+  });
+
+  it("App.tsx вызывает exchange, а не свой цикл", () => {
+    const src = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+    expect(src).toContain("exchange(");
+    expect(src).not.toContain("needsRefresh");
   });
 });
