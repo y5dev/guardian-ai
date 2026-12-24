@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Shield } from "./icons";
 import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
 import {
   actionLog,
@@ -106,75 +107,68 @@ export function Fix({
   );
 }
 
+/** Карточки под итогом. Обёртки — места сетки: score (T-0130), main (T-0131, T-0132), side (T-0130, T-0133). */
 function ReportView({ v, apply }: { v: DashboardView; apply?: () => Promise<FixReply> }) {
   return (
     <>
-      {v.infected && (
-        <p role="alert" className="alarm">
-          Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
-        </p>
-      )}
-      <section aria-labelledby="score-h">
+      <section className="home-score" aria-labelledby="score-h">
         <h2 id="score-h">Состояние защиты</h2>
-        <p className={`verdict verdict-${v.verdict}`}>{v.verdictText}</p>
         <p>
           Оценка: <strong className="score">{v.score}</strong> из 100 (начальная версия оценки
           {v.partial ? ", только по проверенному" : ""}).
         </p>
         <p>{v.infectionText}</p>
-        <p>Отчёт от {v.generatedAt}</p>
       </section>
-      {v.truncated && (
-        <p role="note">
-          Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные оставлены).
-        </p>
-      )}
-      <section aria-labelledby="comp-h">
-        <h2 id="comp-h">Что проверено</h2>
-        <ul>
-          {v.components.map((c) => (
-            <li key={c.id}>
-              {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
-              {c.note ? ` — ${c.note}` : ""}
-            </li>
-          ))}
-        </ul>
-        <p>
-          Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
-          не «в порядке».
-        </p>
-      </section>
-      <section aria-labelledby="top-h">
-        <h2 id="top-h">Главные проблемы</h2>
-        {v.problems.length === 0 ? (
-          <p>Проблем в проверенном не найдено.</p>
-        ) : (
-          <ol>
-            {v.problems.map((p) => (
-              <li key={p.key}>
-                <h3>{p.title}</h3>
-                <p>
-                  Важность: {p.severity} ({p.ruleId})
-                  {p.label ? ` — ${p.label}` : ""}
-                  {p.object ? ` — объект: ${p.object}` : ""}
-                </p>
-                <p>Почему: {p.why}</p>
-                <p>Что сделать вручную: {p.todo}</p>
-                {p.fix && <Fix fix={p.fix} apply={apply} />}
+      <div className="home-main">
+        <section aria-labelledby="top-h">
+          <h2 id="top-h">Главные проблемы</h2>
+          {v.problems.length === 0 ? (
+            <p>Проблем в проверенном не найдено.</p>
+          ) : (
+            <ol>
+              {v.problems.map((p) => (
+                <li key={p.key}>
+                  <h3>{p.title}</h3>
+                  <p>
+                    Важность: {p.severity} ({p.ruleId})
+                    {p.label ? ` — ${p.label}` : ""}
+                    {p.object ? ` — объект: ${p.object}` : ""}
+                  </p>
+                  <p>Почему: {p.why}</p>
+                  <p>Что сделать вручную: {p.todo}</p>
+                  {p.fix && <Fix fix={p.fix} apply={apply} />}
+                </li>
+              ))}
+            </ol>
+          )}
+          {v.more > 0 && <p>…и ещё {v.more}.</p>}
+        </section>
+        <section aria-labelledby="next-h">
+          <h2 id="next-h">Следующий шаг</h2>
+          <p>
+            {v.next.from ? `${v.next.from}: ` : ""}
+            {v.next.text}
+          </p>
+        </section>
+      </div>
+      <div className="home-side">
+        <section aria-labelledby="comp-h">
+          <h2 id="comp-h">Что проверено</h2>
+          <ul>
+            {v.components.map((c) => (
+              <li key={c.id}>
+                {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
+                {c.note ? ` — ${c.note}` : ""}
               </li>
             ))}
-          </ol>
-        )}
-        {v.more > 0 && <p>…и ещё {v.more}.</p>}
-      </section>
-      <section aria-labelledby="next-h">
-        <h2 id="next-h">Следующий шаг</h2>
-        <p>
-          {v.next.from ? `${v.next.from}: ` : ""}
-          {v.next.text}
-        </p>
-      </section>
-      <p>Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
+          </ul>
+          <p>
+            Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
+            не «в порядке».
+          </p>
+        </section>
+      </div>
+      <p className="home-foot">Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
     </>
   );
 }
@@ -239,44 +233,61 @@ export function Dashboard({
   // «слишком часто» или «нечего отменять» его не отменяют).
   const ended = !scan.running && (scan.lastEnd === "canceled" || scan.lastEnd === "failed");
   const stale = load.kind === "report" && (scan.running || ended);
+  const v = load.kind === "report" ? buildView(load.report, stale, scan.running) : null;
+  // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
+  const tone = !v || (stale && v.verdict === "ok") ? "unknown" : v.verdict;
   return (
     <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="dash-h">Dashboard</h1>
-      <p role={service.alarm ? "alert" : undefined} className={service.alarm ? "alarm" : undefined}>
-        Служба: {service.text}
-      </p>
-      {first && (
-        <section aria-labelledby="first-h">
-          <h2 id="first-h">Первая проверка</h2>
-          <p>
-            Проверка только читает состояние защиты Windows, ничего не меняет и не требует учётной записи или
-            интернета. Результат останется на этом компьютере.
-          </p>
+      <div className="home">
+        <section className="hero" aria-labelledby="hero-h">
+          <div>
+            {/* Тревогу объявляет строка состояния (App): здесь только текст, без второго role="alert". */}
+            <p className={service.alarm ? "alarm" : undefined}>Служба: {service.text}</p>
+            {v?.infected && (
+              <p role="alert" className="alarm">
+                Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
+              </p>
+            )}
+            <div role="status" aria-live="polite">
+              {ended && <p>{NOTICES[scan.lastEnd as "canceled" | "failed"]}</p>}
+              {scan.notice && scan.notice !== "canceled" && scan.notice !== "failed" && <p>{NOTICES[scan.notice]}</p>}
+              {load.kind === "loading" && <p>Загрузка отчёта…</p>}
+              {load.kind !== "loading" && load.kind !== "report" && <p>{MESSAGES[load.kind]}</p>}
+              {stale && v && <p>Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</p>}
+            </div>
+            <h2 id="hero-h" className={v ? `verdict verdict-${v.verdict}` : "verdict"}>
+              {v ? v.verdictText : first ? "Первая проверка" : "Состояние защиты неизвестно"}
+            </h2>
+            {first && (
+              <p>
+                Проверка только читает состояние защиты Windows, ничего не меняет и не требует учётной записи или
+                интернета. Результат останется на этом компьютере.
+              </p>
+            )}
+            {v && <p className="muted">Отчёт от {v.generatedAt}</p>}
+            {v?.truncated && (
+              <p role="note">
+                Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные
+                оставлены).
+              </p>
+            )}
+            <p>
+              <button
+                type="button"
+                className="primary"
+                onClick={onRescan}
+                disabled={scan.running || load.kind === "loading" || load.kind === "foreign"}
+              >
+                {scan.running ? "Проверка…" : first ? "Проверить компьютер" : "Проверить ещё раз"}
+              </button>
+            </p>
+            {scan.running && <Progress scan={scan} onCancel={onCancel} />}
+          </div>
+          <Shield tone={tone} />
         </section>
-      )}
-      <p>
-        <button
-          type="button"
-          className="primary"
-          onClick={onRescan}
-          disabled={scan.running || load.kind === "loading" || load.kind === "foreign"}
-        >
-          {scan.running ? "Проверка…" : first ? "Проверить компьютер" : "Проверить ещё раз"}
-        </button>
-      </p>
-      {scan.running && <Progress scan={scan} onCancel={onCancel} />}
-      <div role="status" aria-live="polite">
-        {ended && <p>{NOTICES[scan.lastEnd as "canceled" | "failed"]}</p>}
-        {scan.notice && scan.notice !== "canceled" && scan.notice !== "failed" && <p>{NOTICES[scan.notice]}</p>}
-        {load.kind === "loading" && <p>Загрузка отчёта…</p>}
-        {load.kind !== "loading" && load.kind !== "report" && <p>{MESSAGES[load.kind]}</p>}
-        {stale && load.kind === "report" && (
-          <p>
-            Ниже прежний отчёт от {buildView(load.report, true).generatedAt}: новой полной проверки он не отражает.
-          </p>
-        )}
+        {v && <ReportView v={v} apply={onFix} />}
       </div>
-      {load.kind === "report" && <ReportView v={buildView(load.report, stale, scan.running)} apply={onFix} />}
     </section>
   );
 }

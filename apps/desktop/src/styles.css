@@ -86,6 +86,25 @@ section section, [role="group"] {
 }
 [role="group"] { background: var(--surface-raised); }
 li { margin-bottom: var(--space-1); }
+
+/* Главный экран (T-0129): итог и оценка сверху, ниже — две колонки карточек; в узком окне всё в один столбец. */
+.home { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); align-items: start; }
+.home > *, .home > * > section { margin: 0; min-width: 0; }
+.home-main, .home-side { display: grid; gap: var(--space-4); }
+.hero { display: flex; align-items: center; gap: var(--space-4); align-self: stretch; }
+.home > .hero { background: linear-gradient(110deg, var(--surface) 45%, color-mix(in srgb, var(--accent) 14%, var(--surface))); }
+.hero > div { flex: 1; min-width: 0; }
+.hero .verdict { font-size: var(--font-screen); line-height: 1.25; margin-bottom: var(--space-2); }
+.muted { color: var(--text-muted); }
+.shield { flex: none; width: 160px; }
+.tone-ok { color: var(--ok); }
+.tone-attention { color: var(--warn); }
+.tone-risk { color: var(--danger); }
+.tone-unknown { color: var(--text-muted); }
+@media (min-width: 1100px) {
+  .home { grid-template-columns: minmax(0, 1fr) 320px; }
+  .hero:only-child, .home-foot { grid-column: 1 / -1; }
+}
 [role="note"] { color: var(--text-muted); font-size: var(--font-small); }
 
 nav { display: flex; flex-direction: column; gap: var(--space-1); padding: 0 var(--space-3) var(--space-3); }
