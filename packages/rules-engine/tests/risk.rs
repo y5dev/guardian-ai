@@ -435,3 +435,38 @@ fn defender_threat_text_is_specific_and_does_not_claim_infection() {
     // Событие и признак на одной угрозе — один раз.
     assert_eq!(a.incidents[0].risk, 40);
 }
+
+/// T-0098: Medium только из-за неполноты — текст про «проверено не всё», без «признаков» и «всё в порядке».
+#[test]
+fn medium_only_from_incompleteness_says_not_everything_checked() {
+    let checked = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+    ];
+    let a = run(&[], &checked, &[Component::Autostart]);
+    assert_eq!(a.overall, Category::Medium, "{}", show(&a));
+    assert!(!a.complete);
+    let t = a.text_ru();
+    assert!(t.contains("Проверено не всё"), "{t}");
+    assert!(
+        !t.contains("обратить внимание") && !t.to_lowercase().contains("в порядке"),
+        "{t}"
+    );
+}
+
+/// T-0098: неполнота плюс другой признак — текст про признаки остаётся.
+#[test]
+fn medium_from_incompleteness_and_other_signs_keeps_signs_text() {
+    let checked = [
+        Component::Defender,
+        Component::Firewall,
+        Component::WindowsUpdate,
+    ];
+    let evs = [serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"})];
+    let a = run(&evs, &checked, &[Component::Autostart]);
+    assert_eq!(a.overall, Category::Medium, "{}", show(&a));
+    let t = a.text_ru();
+    assert!(t.contains("обратить внимание"), "{t}");
+    assert!(!t.contains("Проверено не всё"), "{t}");
+}

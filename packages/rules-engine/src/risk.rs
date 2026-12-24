@@ -145,9 +145,26 @@ impl Assessment {
         self.overall.notice()
     }
 
+    /// Только неполнота проверки (T-0098): есть инциденты, все они — служебные находки неполноты `CHK-100`/`CHK-101`,
+    /// угрозы Defender нет. Определяется по признакам, а не по тексту. Если есть хоть один другой признак или угроза,
+    /// текст про признаки остаётся.
+    fn only_incompleteness(&self) -> bool {
+        !self.threat_reported
+            && !self.incidents.is_empty()
+            && self.incidents.iter().all(|i| {
+                i.rule_ids.iter().all(|r| {
+                    r == crate::report::RULE_NOT_CHECKED || r == crate::report::RULE_INCOMPLETE
+                })
+            })
+    }
+
     /// Общий текст с учётом `complete` и сообщения Defender об угрозе: «всё в порядке» не выводится никогда; без признаков, но с неполной проверкой —
-    /// честно «не всё удалось проверить».
+    /// честно «не всё удалось проверить». Если Medium получен только из-за неполноты, говорим, что проверено не всё, а не
+    /// про «признаки, на которые стоит обратить внимание». Выводящая оценку задача показывает этот текст без изменений.
     pub fn text_ru(&self) -> String {
+        if !self.complete && self.overall <= Category::Medium && self.only_incompleteness() {
+            return "Проверено не всё, поэтому полной картины нет. Это не значит, что есть проблема или что компьютер заражён — подробности в отчёте.".to_owned();
+        }
         let base = if self.threat_reported {
             "Defender сообщил об угрозе. Откройте журнал Defender и проверьте, что с ней сделано."
         } else if self.incidents.is_empty() {
