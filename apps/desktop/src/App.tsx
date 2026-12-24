@@ -36,13 +36,14 @@ export function App() {
   const memory = useRef<Memory | null>(null);
   useEffect(() => {
     if (screen.load.kind !== "report") return;
-    const r = observe(memory.current, screen.load.report, loadSettings());
+    const prev = memory.current;
+    const r = observe(prev, screen.load.report, loadSettings());
     memory.current = r.mem;
     const report = screen.load.report;
     r.fire.forEach((c) =>
       void notify(c).then((shown) => {
         // Ядро отказало (предел частоты): не считаем сказанным, следующий отчёт попробует снова.
-        if (!shown && memory.current) memory.current = retract(memory.current, c, report);
+        if (!shown && memory.current) memory.current = retract(memory.current, c, report, prev);
       }),
     );
   }, [screen.load]);
