@@ -8,7 +8,7 @@ use guardian_agent::part::{self, ReportPart};
 use guardian_agent::process::{self, ProcessInfo, RawProcess};
 use guardian_agent::programs::{self, Inventory, MissingSource};
 use guardian_agent::report_state::{LiveReport, Parts};
-use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Scanner, Steps};
+use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Scanner, Stage, Steps};
 use guardian_ipc::{report_info, ReportBackend, Session};
 use guardian_rules_engine::report::Weights;
 use guardian_rules_engine::risk::{assess, Category, RiskConfig};
@@ -252,11 +252,11 @@ fn ipc_path_before_during_and_after_a_scan() {
             let gate = gate.clone();
             run_stages(run, 2, |st| {
                 // Первый этап ждёт разрешения: проверка «идёт».
-                st.run(WAIT, move || {
+                st.run(Stage::Defender, WAIT, move || {
                     let _ = gate.lock().unwrap().recv_timeout(WAIT);
                     Ok(())
                 })?;
-                st.run(WAIT, || Ok(()))?;
+                st.run(Stage::Firewall, WAIT, || Ok(()))?;
                 Ok(Parts {
                     other: base(),
                     ..Parts::default()
@@ -319,15 +319,19 @@ fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
                 if !first {
                     for i in 0..3 {
                         let (r, gate, started_tx) = (r.clone(), gate.clone(), started_tx.clone());
-                        st.run(WAIT, move || {
-                            r.fetch_add(1, Ordering::Relaxed);
-                            if i == 0 {
-                                // Этап 0 ждёт разрешения: за это время приходит отмена.
-                                let _ = started_tx.lock().unwrap().send(());
-                                let _ = gate.lock().unwrap().recv_timeout(WAIT);
-                            }
-                            Ok(())
-                        })?;
+                        st.run(
+                            [Stage::Defender, Stage::Firewall, Stage::Autostart][i],
+                            WAIT,
+                            move || {
+                                r.fetch_add(1, Ordering::Relaxed);
+                                if i == 0 {
+                                    // Этап 0 ждёт разрешения: за это время приходит отмена.
+                                    let _ = started_tx.lock().unwrap().send(());
+                                    let _ = gate.lock().unwrap().recv_timeout(WAIT);
+                                }
+                                Ok(())
+                            },
+                        )?;
                     }
                 }
                 Ok(Parts {
@@ -422,21 +426,34 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
                     Err(guardian_shared_types::Subject::new(String::new(), None, None).unwrap_err())
                 };
                 let mut parts = Parts::default();
-                parts
-                    .other
-                    .push(st.part(Component::Defender, WAIT, NOW, schema_error)?);
-                parts
-                    .other
-                    .push(st.part(Component::WindowsUpdate, WAIT, NOW, || {
-                        panic!("сборщик упал")
-                    })?);
-                let hung = st.part(Component::Firewall, limit, NOW, move || {
-                    // Как зависший запрос WMI.
-                    let _ = gate.lock().unwrap().recv_timeout(WAIT);
-                    ok(Component::Firewall)()
-                })?;
+                parts.other.push(st.part(
+                    Stage::Defender,
+                    Component::Defender,
+                    WAIT,
+                    NOW,
+                    schema_error,
+                )?);
+                parts.other.push(st.part(
+                    Stage::WindowsUpdate,
+                    Component::WindowsUpdate,
+                    WAIT,
+                    NOW,
+                    || panic!("сборщик упал"),
+                )?);
+                let hung = st.part(
+                    Stage::Firewall,
+                    Component::Firewall,
+                    limit,
+                    NOW,
+                    move || {
+                        // Как зависший запрос WMI.
+                        let _ = gate.lock().unwrap().recv_timeout(WAIT);
+                        ok(Component::Firewall)()
+                    },
+                )?;
                 parts.firewall = Some((0, hung));
                 parts.other.push(st.part(
+                    Stage::Autostart,
                     Component::Autostart,
                     WAIT,
                     NOW,
