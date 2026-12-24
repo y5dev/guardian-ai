@@ -2,8 +2,8 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { applyD1Migrations } from "cloudflare:test";
 import vector from "./vectors/access-status.json";
-import { ACCESS_TTL_SEC, signStatus } from "../src/core/access";
-import { makeApp, register, send, signed } from "./helpers";
+import { ACCESS_TTL_SEC, RFC8032_TEST_SEED, signStatus } from "../src/core/access";
+import { VERSION, makeApp, register, send, signed } from "./helpers";
 
 beforeAll(() => applyD1Migrations(env.DB, env.TEST_MIGRATIONS));
 
@@ -41,5 +41,21 @@ describe("статус доступа: решает и подписывает с
   it("без подписи устройства статуса нет", async () => {
     const res = await makeApp().request("/v1/access", { method: "POST", headers: { "x-guardian-agent-version": "1.2.3" } });
     expect(res.status).toBe(401);
+  });
+});
+
+describe("настоящий Worker: ключ статуса нужен только /v1/access", () => {
+  const call = async (path: string, key: string | undefined, ip: string) => {
+    const { default: worker } = await import("../src/platform/index");
+    return worker.fetch(new Request(`https://x.test${path}`, { method: "POST", headers: { ...VERSION, "cf-connecting-ip": ip } }), { ...env, STATUS_SIGNING_KEY: key });
+  };
+  it.each([["не задан", undefined], ["тестовый seed RFC 8032", RFC8032_TEST_SEED], ["не 64 hex", "abc"]])("%s: регистрация работает, /v1/access — 500 config", async (_n, key) => {
+    expect(RFC8032_TEST_SEED).toBe(vector.seed);
+    expect((await call("/v1/devices/register", key, "198.51.100.61")).status).toBe(201);
+    const res = await call("/v1/access", key, "198.51.100.61");
+    expect([res.status, await res.json()]).toEqual([500, { error: "config" }]);
+  });
+  it("с годным ключом /v1/access доходит до проверки устройства (401 без подписи)", async () => {
+    expect((await call("/v1/access", "ab".repeat(32), "198.51.100.62")).status).toBe(401);
   });
 });

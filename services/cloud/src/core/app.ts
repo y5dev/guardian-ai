@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkSecurityEvent } from "./validate.js";
@@ -67,9 +67,12 @@ export function createApp(deps: Deps) {
   });
 
   // Статус доступа (T-0043): решает сервер, подпись Ed25519, привязка к keyId запроса. Ничего не сохраняется.
-  app.post("/v1/access", limited, noQuery, version, device, async (c) => {
+  // Без ключа — 500 до проверки подписи: ни базы, ни одноразового значения не трогаем.
+  const statusKey = config.statusKey;
+  const keyReady: MiddlewareHandler = async (c, next) => (statusKey ? next() : c.json({ error: "config" }, 500));
+  app.post("/v1/access", keyReady, limited, noQuery, version, device, async (c) => {
     c.header("cache-control", "no-store");
-    return c.json(await signStatus(config.statusKey, c.req.header("x-guardian-key-id")!, now()));
+    return c.json(await signStatus(statusKey!, c.req.header("x-guardian-key-id")!, now()));
   });
 
   // Проверка события по общей схеме. Событие живёт только в памяти этого запроса: не сохраняется и не логируется.

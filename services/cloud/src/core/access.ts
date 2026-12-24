@@ -7,6 +7,9 @@ export const ACCESS_TTL_SEC = 14 * 86400;
 
 export type Access = "basic" | "extended";
 
+/** Seed из RFC 8032 (тест 1) — им подписан контрольный пример; как боевой ключ не принимается (platform/index.ts). */
+export const RFC8032_TEST_SEED = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+
 // PKCS#8 для Ed25519 — постоянный префикс и 32 байта seed (RFC 8410): секрет хранится как hex seed.
 const PKCS8_PREFIX = "302e020100300506032b657004220420";
 const bytes = (h: string) => new Uint8Array(h.match(/../g)!.map((x) => parseInt(x, 16)));

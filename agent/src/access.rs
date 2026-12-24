@@ -164,6 +164,14 @@ mod tests {
     }
 
     #[test]
+    fn test_vector_key_is_not_trusted() {
+        // Ключ контрольного примера (RFC 8032) — публичный: в боевом списке его быть не должно.
+        assert!(!STATUS_KEYS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&field("publicKey"))));
+    }
+
+    #[test]
     fn suspicious_times_are_basic() {
         assert_eq!(eff(&ext(), KEY_ID, T - MAX_SKEW), Access::Extended); // часы слегка отстают
         assert_eq!(eff(&ext(), KEY_ID, T - MAX_SKEW - 1), Access::Basic); // часы переведены назад

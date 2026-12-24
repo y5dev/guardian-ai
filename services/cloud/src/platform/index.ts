@@ -1,6 +1,7 @@
 // Единственный слой привязок платформы: D1, ограничение частоты, переменные и секрет, console как приёмник журнала.
 import { createApp } from "../core/app.js";
 import { parseVersion } from "../core/auth.js";
+import { RFC8032_TEST_SEED } from "../core/access.js";
 import type { LogLine } from "../core/types.js";
 import { d1Store } from "./store.js";
 
@@ -10,8 +11,8 @@ export interface Env {
   MIN_AGENT_VERSION: string;
   /** Секрет Workers (wrangler secret put), в репо и конфиге его нет. */
   TOKEN_HASH_KEY: string;
-  /** Секрет Workers: seed Ed25519 подписи статуса доступа, 64 hex (T-0043). */
-  STATUS_SIGNING_KEY: string;
+  /** Секрет Workers: seed Ed25519 подписи статуса доступа, 64 hex (T-0043). Нужен только /v1/access. */
+  STATUS_SIGNING_KEY?: string;
   REG_LIMITER: RateLimit;
   TOKEN_LIMITER: RateLimit;
 }
@@ -25,9 +26,11 @@ export default {
     if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) return new Response("config", { status: 500 });
     if (typeof env.TOKEN_HASH_KEY !== "string" || env.TOKEN_HASH_KEY.length < 32) return new Response("config", { status: 500 });
     if (!parseVersion(env.MIN_AGENT_VERSION)) return new Response("config", { status: 500 });
-    if (!/^[0-9a-f]{64}$/.test(env.STATUS_SIGNING_KEY ?? "")) return new Response("config", { status: 500 });
+    // Ключ статуса нужен только /v1/access (core/app.ts): без него или с тестовым seed RFC 8032 остальное работает.
+    const sk = env.STATUS_SIGNING_KEY;
+    const statusKey = typeof sk === "string" && /^[0-9a-f]{64}$/.test(sk) && sk !== RFC8032_TEST_SEED ? sk : null;
     return createApp({
-      config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION, statusKey: env.STATUS_SIGNING_KEY },
+      config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION, statusKey },
       log: sink,
       store: d1Store(env.DB),
       limit: { register: limiter(env.REG_LIMITER), token: limiter(env.TOKEN_LIMITER) },
