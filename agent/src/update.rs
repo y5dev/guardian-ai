@@ -221,7 +221,7 @@ struct Places {
     windows: PathBuf,
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut p: PWSTR = null_mut();
     // SAFETY: выходной указатель валиден; строку освобождает CoTaskMemFree ниже в любом случае.
     let hr = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut p) };

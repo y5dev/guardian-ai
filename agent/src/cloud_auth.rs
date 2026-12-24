@@ -199,12 +199,12 @@ pub mod store {
             Self { dir: dir.into() }
         }
 
-        /// `%ProgramData%\GuardianAI`.
-        pub fn default_dir() -> PathBuf {
-            PathBuf::from(
-                std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()),
-            )
-            .join("GuardianAI")
+        /// `%ProgramData%\GuardianAI` по известной папке Windows (`SHGetKnownFolderPath`), как в установщике и
+        /// `update.rs`, а не по переменной окружения: её может подменить тот, кто запускает процесс. `None` — папку
+        /// узнать не удалось (догадки вроде `C:\ProgramData` нет).
+        pub fn default_dir() -> Option<PathBuf> {
+            use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
+            Some(crate::update::known_folder(&FOLDERID_ProgramData)?.join("GuardianAI"))
         }
 
         fn path(&self) -> PathBuf {
@@ -543,6 +543,23 @@ mod tests {
             let blob = dpapi::protect(b"x", b"e").unwrap();
             let flags = u32::from_le_bytes(blob[40..44].try_into().unwrap());
             assert_ne!(flags & 0x4, 0, "CRYPTPROTECT_LOCAL_MACHINE: {flags:#x}");
+        }
+
+        #[test]
+        fn default_dir_matches_installer() {
+            let d = CredentialStore::default_dir().expect("ProgramData");
+            assert!(d.is_absolute() && d.ends_with("GuardianAI"), "{d:?}");
+            // Тот же путь, что берёт install-service.ps1: [Environment]::GetFolderPath('CommonApplicationData').
+            let ps = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "[Environment]::GetFolderPath('CommonApplicationData')",
+                ])
+                .output()
+                .unwrap();
+            let expected = String::from_utf8(ps.stdout).unwrap();
+            assert_eq!(d.parent().unwrap(), std::path::Path::new(expected.trim()));
         }
 
         #[test]
