@@ -49,6 +49,12 @@ export interface SecurityEvent {
   anonymized: boolean;
 }
 
+/** Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004). */
+export interface EventBatch {
+  schema_version: SchemaVersion;
+  events: SecurityEvent[];
+}
+
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
 export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "updates_internet_blocked" | "updates_server_missing" | "updates_servers_blocked" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
 

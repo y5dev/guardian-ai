@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
-import { checkSecurityEvent } from "./validate.js";
+import { checkEventBatch, checkSecurityEvent } from "./validate.js";
 import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
@@ -71,6 +71,16 @@ export function createApp(deps: Deps) {
     try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
     const r = checkSecurityEvent(body);
     return r.ok ? c.json({ ok: true }) : c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
+  });
+
+  // Пакет событий (T-0031). Повтор отклоняет одноразовое значение запроса (requireDevice). События обрабатываются в
+  // памяти этого запроса и не сохраняются: ни в D1, ни в кэше, ни в журнале. Размер — bodyLimit и maxItems схемы.
+  app.post("/v1/events/batch", limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
+    const r = checkEventBatch(body);
+    return r.ok ? c.json({ ok: true, received: r.value.events.length }) : c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
   });
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));
