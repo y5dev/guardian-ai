@@ -44,7 +44,7 @@ describe("состояние службы", () => {
 
 describe("УГ-18: исходники фронтенда", () => {
   it("не используют dangerouslySetInnerHTML, innerHTML и eval", () => {
-    for (const f of ["App.tsx", "pages.tsx", "service.ts", "main.tsx", "report.ts"]) {
+    for (const f of ["App.tsx", "pages.tsx", "icons.tsx", "service.ts", "main.tsx", "report.ts"]) {
       const src = readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
       expect(src).not.toMatch(/dangerouslySetInnerHTML|innerHTML|\beval\(|new Function/);
     }
