@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isMarked } from "./normal";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
 
 // Локальные уведомления о значимых изменениях (T-0035). Источник — отчёты службы, которые десктоп уже получает;
@@ -59,8 +60,15 @@ function known(r: ScanReport, p: Protection): Known | undefined {
  * - «Неизвестно» не меняет запомненное: «выключено → не удалось проверить → выключено» не повторяется,
  *   а «не удалось проверить» никогда не читается как «снова включено».
  * - Память обновляется и для отключённых пользователем категорий: включив категорию позже, он не получит старое.
+ * - Отмеченная «это нормально» (`normal`) запись автозагрузки не объявляется; выключение защиты отметки не глушат.
  */
-export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Category, boolean>, told?: string[]): { mem: Memory; fire: Notice[] } {
+export function observe(
+  mem: Memory | null,
+  r: ScanReport,
+  enabled: Record<Category, boolean>,
+  normal: ReadonlySet<string> = new Set(),
+  told?: string[],
+): { mem: Memory; fire: Notice[] } {
   const next: Memory = { known: { ...mem?.known }, seen: [...(mem?.seen ?? told ?? [])], src: { ...mem?.src } };
   const fire: Notice[] = [];
   for (const p of Object.keys(OFF_RULES) as Protection[]) {
@@ -75,7 +83,11 @@ export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Categ
   for (const e of fresh) next.src[e.event_id] = r.report_id;
   next.seen = [...next.seen, ...fresh.map((e) => e.event_id)].slice(-MAX_SEEN);
   for (const k of Object.keys(next.src)) if (!(k in OFF_RULES) && !next.seen.includes(k)) delete next.src[k];
-  if ((mem || told) && fresh.length > 0 && enabled.autostart) fire.push("autostart");
+  const unmarked = fresh.some((e) => {
+    const own = r.findings.filter((f) => f.event_id === e.event_id);
+    return own.length === 0 || !own.every((f) => isMarked(r, f, normal));
+  });
+  if ((mem || told) && unmarked && enabled.autostart) fire.push("autostart");
   return { mem: next, fire };
 }
 

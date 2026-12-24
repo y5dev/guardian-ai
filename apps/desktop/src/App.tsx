@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName, Logo } from "./icons";
+import { syncNormal } from "./normal";
 import { loadSeen, loadSettings, notify, observe, retract, saveSeen, type Memory } from "./notify";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import {
@@ -45,7 +46,8 @@ export function App() {
   const memory = useRef<Memory | null>(null);
   useEffect(() => {
     if (screen.load.kind !== "report") return;
-    const r = observe(memory.current, screen.load.report, loadSettings(), loadSeen());
+    const normal = new Set(syncNormal(screen.load.report).map((m) => m.key));
+    const r = observe(memory.current, screen.load.report, loadSettings(), normal, loadSeen());
     memory.current = r.mem;
     saveSeen(r.mem.seen);
     const report = screen.load.report;
