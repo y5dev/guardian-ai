@@ -704,7 +704,7 @@ pub fn parse_report_finding(s: &str) -> Result<ReportFinding, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей).
+/// Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей); baseline_reset — база мониторинга пропала и начата заново, прежние изменения неизвестны.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncompleteReason {
     #[serde(rename = "user_profile_unread")]
@@ -713,6 +713,8 @@ pub enum IncompleteReason {
     SourceUnread,
     #[serde(rename = "limit_reached")]
     LimitReached,
+    #[serde(rename = "baseline_reset")]
+    BaselineReset,
 }
 
 /// Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей.

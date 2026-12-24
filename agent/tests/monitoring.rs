@@ -5,10 +5,11 @@ use guardian_agent::autostart::{self, RawEntry, Snapshot, Source};
 use guardian_agent::baseline::{Baseline, RECENT_SECS};
 use guardian_agent::monitor::{self, Schedule, Signal, INTERVAL, RESUME_DELAY, START_DELAY};
 use guardian_agent::programs::{self, Inventory, MissingSource, RawProgram};
-use guardian_agent::report_state::Parts;
-use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Run};
-use guardian_shared_types::{Component, EventKind, ProgramSource, SecurityEvent};
-use std::sync::mpsc;
+use guardian_agent::report_state::{LiveReport, Parts};
+use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Run, Scanner};
+use guardian_ipc::ReportBackend;
+use guardian_shared_types::{Component, EventKind, IncompleteReason, ProgramSource, SecurityEvent};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const DAY0: u64 = 1_790_000_000;
@@ -315,4 +316,137 @@ fn too_many_new_programs_are_reported_as_incomplete() {
     assert_eq!((ev.len(), over), (max, false));
     let (ev, over) = run(max + 1);
     assert_eq!((ev.len(), over), (max, true));
+}
+
+// --- Сброс базы (T-0148) ---
+
+const REPORT_FILE: &str = "report-22222222-2222-4222-8222-222222222222.json";
+
+thread_local! {
+    static JOURNAL: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn load_journaled(path: &std::path::Path) -> (Baseline, Vec<&'static str>) {
+    JOURNAL.take();
+    let b = Baseline::load_logged(path, |m| JOURNAL.with_borrow_mut(|j| j.push(m)));
+    (b, JOURNAL.take())
+}
+
+/// Каталог отчётов: прежний отчёт есть, а что с `baseline.json` — решает вызывающий.
+fn used_dir(tag: &str) -> std::path::PathBuf {
+    let path = file(tag);
+    std::fs::write(path.with_file_name(REPORT_FILE), b"{}").unwrap();
+    path
+}
+
+/// Причины неполноты в отчёте, собранном из одной отметки базы.
+fn gaps(b: &Baseline) -> Vec<(Component, IncompleteReason)> {
+    let report = LiveReport::new()
+        .complete(
+            Parts {
+                firewall: None,
+                other: vec![b.reset_part()],
+            },
+            "2026-12-24T10:00:00Z",
+            ids(),
+        )
+        .unwrap();
+    report
+        .incomplete_reasons()
+        .iter()
+        .map(|g| (g.component(), g.reason()))
+        .collect()
+}
+
+fn assert_reset(b: &Baseline) {
+    let got = gaps(b);
+    for c in [Component::Autostart, Component::Program] {
+        assert!(
+            got.contains(&(c, IncompleteReason::BaselineReset)),
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn deleted_baseline_is_reported_as_reset() {
+    let path = used_dir("deleted");
+    let (b, journal) = load_journaled(&path);
+    assert_reset(&b);
+    assert_eq!(journal, ["baseline: missing, starting over"]);
+    cleanup(&path);
+}
+
+#[test]
+fn damaged_baseline_is_reported_as_reset() {
+    let path = file("damaged-reset");
+    std::fs::write(&path, b"{not json").unwrap();
+    let (b, journal) = load_journaled(&path);
+    assert_reset(&b);
+    assert_eq!(journal, ["baseline: damaged, starting over"]);
+    cleanup(&path);
+}
+
+#[test]
+fn unreadable_baseline_is_reported_as_reset() {
+    let path = file("unreadable");
+    std::fs::create_dir(&path).unwrap(); // вместо файла каталог: не читается и не NotFound
+    let (b, journal) = load_journaled(&path);
+    assert_reset(&b);
+    assert_eq!(journal[0], "baseline: unreadable, starting over");
+    cleanup(&path);
+}
+
+#[test]
+fn first_start_after_install_is_not_a_reset() {
+    let path = file("first");
+    let (b, journal) = load_journaled(&path);
+    assert!(gaps(&b).is_empty());
+    assert!(journal.is_empty());
+    // Служба перезапущена до первой записи базы, а отчёт уже есть: это всё ещё не сброс.
+    std::fs::write(path.with_file_name(REPORT_FILE), b"{}").unwrap();
+    let (b, journal) = load_journaled(&path);
+    assert!(gaps(&b).is_empty());
+    assert!(journal.is_empty());
+    cleanup(&path);
+}
+
+#[test]
+fn baseline_of_previous_version_is_not_a_reset() {
+    let path = used_dir("previous");
+    std::fs::write(&path, br#"{"autostart:RunHklm":{}}"#).unwrap();
+    let (b, journal) = load_journaled(&path);
+    assert!(gaps(&b).is_empty());
+    assert!(journal.is_empty());
+    cleanup(&path);
+}
+
+#[test]
+fn reset_mark_survives_restart_until_delivered_to_the_app() {
+    let path = used_dir("delivered");
+    drop(Baseline::load(&path));
+    let base = Arc::new(Baseline::load(&path)); // перезапуск до передачи
+    let job = base.clone();
+    let scanner = Scanner::new(
+        Arc::new(LiveReport::new()),
+        Box::new(move |_| {
+            Outcome::Done(Parts {
+                firewall: None,
+                other: vec![job.reset_part()],
+            })
+        }),
+        Box::new(|_| {}),
+    );
+    scanner.watch_baseline(base.clone());
+    scanner.rescan();
+    assert!(scanner.wait_idle(Duration::from_secs(10)));
+    // Отчёт собран и прочитан из службы, но до приложения не дошёл — отметка на месте.
+    let report = scanner.latest_report().report.unwrap();
+    assert_reset(&base);
+    assert_reset(&Baseline::load(&path));
+
+    scanner.delivered(&report);
+    assert!(gaps(&base).is_empty());
+    assert!(gaps(&Baseline::load(&path)).is_empty());
+    cleanup(&path);
 }
