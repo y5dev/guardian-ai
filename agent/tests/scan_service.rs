@@ -7,7 +7,7 @@ use guardian_agent::part::{self, ReportPart};
 use guardian_agent::process::{self, ProcessInfo, RawProcess};
 use guardian_agent::programs::{Inventory, MissingSource};
 use guardian_agent::report_state::{LiveReport, Parts};
-use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Scanner};
+use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Scanner, Steps};
 use guardian_ipc::{report_info, ReportBackend, Session};
 use guardian_shared_types::{
     parse_ipc_response, Component, EventKind, IpcCommand, IpcRequest, ReportState, ScanReport,
@@ -22,15 +22,7 @@ use std::time::Duration;
 const NOW: &str = "2026-12-20T10:00:00Z";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn ids() -> impl FnMut() -> String {
-    let mut n = 0u32;
-    move || {
-        n += 1;
-        format!("00000000-0000-4000-8000-{n:012}")
-    }
-}
-
-/// Четыре обязательных компонента проверены (как после настоящих этапов 0–3); остальное — из `inventory_parts`.
+/// Четыре обязательных компонента проверены (как после настоящих этапов до программ); остальное — из `inventory_parts`.
 fn base() -> Vec<ReportPart> {
     [
         Component::Defender,
@@ -80,6 +72,27 @@ fn inventory(complete: bool) -> Inventory {
     }
 }
 
+fn inventory_steps(
+    st: &mut Steps<'_>,
+    programs: fn() -> io::Result<Inventory>,
+    procs: fn() -> io::Result<Vec<ProcessInfo>>,
+    scan: fn(&[ProcessInfo], &mut HashSet<String>) -> io::Result<Analysis>,
+) -> Result<Parts, guardian_agent::scan::Stop> {
+    let mut parts = Parts {
+        other: base(),
+        ..Parts::default()
+    };
+    parts.other.extend(inventory_parts(
+        st,
+        programs,
+        procs,
+        scan,
+        NOW,
+        Arc::new(Identity::default()),
+    )?);
+    Ok(parts)
+}
+
 /// Сканер с заданным результатом сбора программ/процессов (путь службы: `inventory_parts` → `LiveReport`).
 fn scanner(
     programs: fn() -> io::Result<Inventory>,
@@ -88,24 +101,7 @@ fn scanner(
     let live = Arc::new(LiveReport::new());
     Scanner::new(
         live,
-        Box::new(move |run| {
-            run_stages(
-                1,
-                |_, parts| {
-                    parts.other.extend(base());
-                    parts.other.extend(inventory_parts(
-                        programs(),
-                        procs(),
-                        no_conn,
-                        NOW,
-                        &Identity::default(),
-                        ids(),
-                    )?);
-                    Ok(())
-                },
-                run,
-            )
-        }),
+        Box::new(move |run| run_stages(run, 3, |st| inventory_steps(st, programs, procs, no_conn))),
         Box::new(|_| {}),
     )
 }
@@ -166,16 +162,20 @@ fn incomplete_program_list_is_incomplete() {
 /// `fresh()` — только для уведомлений «появилось новое» — съел бы его (`seen` общий между проверками).
 #[test]
 fn unusual_connection_stays_in_every_report() {
-    let found = || Analysis {
-        unusual: vec![Unusual {
-            label: Label::UnsignedUnusualOutbound,
-            path: None,
-            key: "UnsignedUnusualOutbound|<no-path>|443".into(),
-        }],
-        unverified: false,
-    };
+    fn found() -> Analysis {
+        Analysis {
+            unusual: vec![Unusual {
+                label: Label::UnsignedUnusualOutbound,
+                path: None,
+                key: "UnsignedUnusualOutbound|<no-path>|443".into(),
+            }],
+            unverified: false,
+        }
+    }
     // Как настоящий `network::scan`: анализ, затем `fresh` по переданному множеству «виденного».
-    let scan = |_: &[ProcessInfo], seen: &mut HashSet<String>| Ok(network::fresh(seen, found()));
+    fn scan(_: &[ProcessInfo], seen: &mut HashSet<String>) -> io::Result<Analysis> {
+        Ok(network::fresh(seen, found()))
+    }
     let live = LiveReport::new();
     let unusual = |r: &ScanReport| {
         r.events()
@@ -184,21 +184,11 @@ fn unusual_connection_stays_in_every_report() {
             .count()
     };
     for round in 1..=3 {
-        let mut parts = Parts {
-            other: base(),
-            ..Parts::default()
+        let Outcome::Done(parts) = run_stages(&Default::default(), 3, |st| {
+            inventory_steps(st, || Ok(inventory(true)), || Ok(proc_list(3, 0)), scan)
+        }) else {
+            panic!("проверка не завершилась")
         };
-        parts.other.extend(
-            inventory_parts(
-                Ok(inventory(true)),
-                Ok(proc_list(3, 0)),
-                scan,
-                NOW,
-                &Identity::default(),
-                ids(),
-            )
-            .unwrap(),
-        );
         let r = live
             .complete(parts, NOW, || {
                 format!("00000000-0000-4000-8000-{round:012}")
@@ -246,23 +236,24 @@ fn ask(s: &Scanner, command: IpcCommand) -> guardian_shared_types::IpcResponse {
 #[test]
 fn ipc_path_before_during_and_after_a_scan() {
     let (release, gate) = mpsc::channel::<()>();
-    let gate = Mutex::new(gate);
+    let gate = Arc::new(Mutex::new(gate));
     let live = Arc::new(LiveReport::new());
     let s = Scanner::new(
         live,
         Box::new(move |run| {
-            run_stages(
-                2,
-                |i, parts| {
-                    if i == 0 {
-                        // Первый этап ждёт разрешения: проверка «идёт».
-                        let _ = gate.lock().unwrap().recv_timeout(WAIT);
-                        parts.other.extend(base());
-                    }
+            let gate = gate.clone();
+            run_stages(run, 2, |st| {
+                // Первый этап ждёт разрешения: проверка «идёт».
+                st.run(WAIT, move || {
+                    let _ = gate.lock().unwrap().recv_timeout(WAIT);
                     Ok(())
-                },
-                run,
-            )
+                })?;
+                st.run(WAIT, || Ok(()))?;
+                Ok(Parts {
+                    other: base(),
+                    ..Parts::default()
+                })
+            })
         }),
         Box::new(|_| {}),
     );
@@ -303,36 +294,39 @@ fn ipc_path_before_during_and_after_a_scan() {
     );
 }
 
-/// Отменённая проверка не заменяет прошлый полный отчёт и не выдаётся за завершённую; отмена останавливает работу
-/// между этапами; проверка после отменённой отмене не поддаётся и доходит до конца.
+/// Отменённая проверка не заменяет прошлый полный отчёт и не выдаётся за завершённую; отмена действует, пока идёт
+/// этап, и следующие этапы не начинаются; проверка после отменённой отмене не поддаётся и доходит до конца.
 #[test]
 fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
     let (release, gate) = mpsc::channel::<()>();
     let (started_tx, started) = mpsc::channel::<()>();
-    let (gate, started_tx) = (Mutex::new(gate), Mutex::new(started_tx));
+    let (gate, started_tx) = (Arc::new(Mutex::new(gate)), Arc::new(Mutex::new(started_tx)));
     let (calls, stages_run) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (c, r) = (calls.clone(), stages_run.clone());
     let s = Scanner::with_interval(
         Arc::new(LiveReport::new()),
         Box::new(move |run| {
             let first = c.fetch_add(1, Ordering::Relaxed) == 0;
-            run_stages(
-                3,
-                |i, parts| {
-                    if first {
-                        parts.other.extend(base());
-                        return Ok(());
+            run_stages(run, 3, |st| {
+                if !first {
+                    for i in 0..3 {
+                        let (r, gate, started_tx) = (r.clone(), gate.clone(), started_tx.clone());
+                        st.run(WAIT, move || {
+                            r.fetch_add(1, Ordering::Relaxed);
+                            if i == 0 {
+                                // Этап 0 ждёт разрешения: за это время приходит отмена.
+                                let _ = started_tx.lock().unwrap().send(());
+                                let _ = gate.lock().unwrap().recv_timeout(WAIT);
+                            }
+                            Ok(())
+                        })?;
                     }
-                    r.fetch_add(1, Ordering::Relaxed);
-                    if i == 0 {
-                        // Этап 0 ждёт разрешения: за это время приходит отмена.
-                        let _ = started_tx.lock().unwrap().send(());
-                        let _ = gate.lock().unwrap().recv_timeout(WAIT);
-                    }
-                    Ok(())
-                },
-                run,
-            )
+                }
+                Ok(Parts {
+                    other: base(),
+                    ..Parts::default()
+                })
+            })
         }),
         Box::new(|_| {}),
         Duration::ZERO, // интервал между проверками проверяется в `scan::tests`; здесь важны отмена и отчёт
@@ -342,7 +336,7 @@ fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
     started.recv_timeout(WAIT).expect("этап 0 начался");
     assert_eq!(s.cancel_scan().state, ReportState::ScanCanceled);
-    release.send(()).unwrap();
+    // Отмена не ждёт, пока этап 0 доработает.
     assert!(s.wait_idle(WAIT));
     let a = s.latest_report();
     assert_eq!(a.state, ReportState::ScanCanceled, "{a:?}");
@@ -356,6 +350,7 @@ fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
         1,
         "этапы 1 и 2 не начаты"
     );
+    release.send(()).unwrap(); // брошенный этап 0 дорабатывает сам
 
     // Следующая проверка отмене не поддаётся и завершается отчётом.
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
@@ -391,4 +386,89 @@ fn panic_in_collector_does_not_wedge_the_service() {
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
     assert!(s.wait_idle(WAIT), "проверка помечена оконченной");
     assert_eq!(s.latest_report().state, ReportState::ScanFailed);
+}
+
+/// Путь службы при сбое и зависании этапа: ошибка схемы, паника и зависание дают `check_failed` только своему
+/// компоненту, отчёт сохраняется; отмена действует во время зависшего этапа; следующая проверка проходит без
+/// перезапуска.
+#[test]
+fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let hang_limit = Arc::new(Mutex::new(Duration::from_millis(50)));
+    let (g, l) = (gate.clone(), hang_limit.clone());
+    let s = Scanner::with_interval(
+        Arc::new(LiveReport::new()),
+        Box::new(move |run| {
+            let (gate, limit) = (g.clone(), *l.lock().unwrap());
+            run_stages(run, 4, |st| {
+                let ok = |c| {
+                    move || {
+                        Ok(ReportPart {
+                            checked: Some(c),
+                            ..ReportPart::default()
+                        })
+                    }
+                };
+                let schema_error = || {
+                    Err(guardian_shared_types::Subject::new(String::new(), None, None).unwrap_err())
+                };
+                let mut parts = Parts::default();
+                parts
+                    .other
+                    .push(st.part(Component::Defender, WAIT, NOW, schema_error)?);
+                parts
+                    .other
+                    .push(st.part(Component::WindowsUpdate, WAIT, NOW, || {
+                        panic!("сборщик упал")
+                    })?);
+                let hung = st.part(Component::Firewall, limit, NOW, move || {
+                    // Как зависший запрос WMI.
+                    let _ = gate.lock().unwrap().recv_timeout(WAIT);
+                    ok(Component::Firewall)()
+                })?;
+                parts.firewall = Some((0, hung));
+                parts.other.push(st.part(
+                    Component::Autostart,
+                    WAIT,
+                    NOW,
+                    ok(Component::Autostart),
+                )?);
+                Ok(parts)
+            })
+        }),
+        Box::new(|_| {}),
+        Duration::ZERO,
+    );
+    let failed = |r: &ScanReport, c| {
+        !checked(r, c)
+            && r.events()
+                .iter()
+                .any(|e| e.kind() == EventKind::CheckFailed && e.component() == c)
+    };
+    let r = scan_once(&s);
+    for c in [
+        Component::Defender,
+        Component::WindowsUpdate,
+        Component::Firewall,
+    ] {
+        assert!(failed(&r, c), "{c:?}: «не удалось проверить»");
+    }
+    assert!(checked(&r, Component::Autostart), "остальные этапы прошли");
+
+    // Отмена во время зависшего этапа (предел большой) срабатывает, не дожидаясь его.
+    *hang_limit.lock().unwrap() = WAIT * 10;
+    assert_eq!(s.rescan().state, ReportState::ScanStarted);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.cancel_scan().state, ReportState::ScanCanceled);
+    assert!(s.wait_idle(WAIT), "отмена не ждала зависший этап");
+    assert_eq!(s.latest_report().state, ReportState::ScanCanceled);
+
+    // Следующая проверка — без перезапуска службы (зависшие этапы отпущены).
+    *hang_limit.lock().unwrap() = Duration::from_millis(50);
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let again = scan_once(&s);
+    assert!(checked(&again, Component::Autostart));
+    assert_ne!(again.report_id(), r.report_id());
 }

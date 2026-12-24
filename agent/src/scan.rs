@@ -11,15 +11,22 @@
 //! - сама проверка идёт в отдельном потоке, поток обслуживания канала лишь запускает её и читает готовое
 //!   (`service_status` не ждёт проверку). Паника сборщика не оставляет службу «вечно проверяющей».
 //!
-//! Отмена — флаг, который проверяется между этапами: этап, который уже идёт, дорабатывает (прерывать сборщики
-//! посреди системного вызова небезопасно). Отменённая проверка отчёта не заменяет.
+//! Этапы изолированы ([`Steps`]): каждый идёт в своём потоке и отдаёт готовый вклад, общее состояние проверки
+//! меняет только поток проверки. Ошибка схемы, паника или зависание этапа дольше предела ([`WMI_TIMEOUT`],
+//! [`STAGE_TIMEOUT`]) — `check_failed` только его компоненту, остальные этапы идут дальше и отчёт сохраняется.
+//! Данные сборщиков частично контролируют посторонние программы: текст ошибки или паники этапа никуда не пишется.
+//!
+//! Отмена — флаг: он проверяется перед этапом и пока проверка ждёт этап (в том числе запрос WMI). Зависший поток
+//! не убивается (прерывать сборщик посреди системного вызова небезопасно) — его бросают, он доработает сам.
+//! Брошенные потоки не копятся без предела: живых потоков этапов не больше [`MAX_STAGE_THREADS`] на службу, при
+//! исчерпании этап сразу даёт `check_failed`, пока зависшие не завершатся. Отменённая проверка отчёта не заменяет.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::Identity;
 use crate::clock;
 use crate::firewall::FirewallStatus;
 use crate::network::{self, Analysis};
-use crate::part::ReportPart;
+use crate::part::{self, ReportPart};
 use crate::process::{self, ProcessInfo};
 use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
@@ -29,7 +36,8 @@ use guardian_shared_types::{Component, Error, ReportState, ScanReport};
 use std::collections::HashSet;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,11 +45,23 @@ use std::time::{Duration, Instant};
 /// Минимальный интервал между полными проверками по запросу: от окончания прошлой до старта следующей.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Идущая проверка: флаг отмены и прогресс (0–100), общие с потоком проверки.
+/// Предел этапа с запросами WMI (Центр безопасности, Defender, брандмауэр); обычно они идут секунды.
+pub const WMI_TIMEOUT: Duration = Duration::from_secs(30);
+/// Предел остальных этапов (реестр, файлы задач, процессы, проверка подписей у соединений).
+pub const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Живых потоков этапов на службу, включая брошенные зависшими. Этапы идут по одному, так что зависнуть может не
+/// больше `MAX_STAGE_THREADS` потоков; дальше этапы сразу дают `check_failed`, пока зависшие не завершатся.
+pub const MAX_STAGE_THREADS: usize = 4;
+/// Как часто ожидание этапа смотрит на флаг отмены.
+const POLL: Duration = Duration::from_millis(20);
+
+/// Идущая проверка: флаг отмены и прогресс (0–100), общие с потоком проверки. `threads` — счётчик живых потоков
+/// этапов, общий для всех проверок одного [`Control`] (см. [`MAX_STAGE_THREADS`]).
 #[derive(Clone, Default)]
 pub struct Run {
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<AtomicU8>,
+    pub threads: Arc<AtomicUsize>,
 }
 
 /// Чем кончилась последняя проверка.
@@ -92,6 +112,7 @@ struct Inner {
 pub struct Control {
     inner: Mutex<Inner>,
     interval: Duration,
+    threads: Arc<AtomicUsize>,
 }
 
 impl Default for Control {
@@ -105,6 +126,7 @@ impl Control {
         Self {
             inner: Mutex::default(),
             interval,
+            threads: Arc::default(),
         }
     }
 
@@ -122,7 +144,10 @@ impl Control {
         {
             return Begin::TooOften;
         }
-        let run = Run::default();
+        let run = Run {
+            threads: self.threads.clone(),
+            ..Run::default()
+        };
         let cancelable = !g.protect_next;
         g.active = Some(Active {
             run: run.clone(),
@@ -175,26 +200,127 @@ pub enum Outcome {
     Failed,
 }
 
-/// Выполняет `n` этапов по порядку; перед каждым смотрит флаг отмены. Ошибка этапа (событие не прошло схему) —
-/// проверка не удалась, а не «чисто». Отмена после последнего этапа уже ничего не отменяет: данные собраны целиком.
-pub fn run_stages(
-    n: usize,
-    mut stage: impl FnMut(usize, &mut Parts) -> Result<(), Error>,
-    run: &Run,
-) -> Outcome {
-    let mut parts = Parts::default();
-    for i in 0..n {
+/// Почему проверка прервана целиком (сбой одного этапа её не прерывает).
+#[derive(Debug)]
+pub enum Stop {
+    Canceled,
+    /// Не собралось даже событие `check_failed` (нет источника случайных чисел) — fail closed.
+    Failed,
+}
+
+impl From<Error> for Stop {
+    fn from(_: Error) -> Self {
+        Stop::Failed
+    }
+}
+
+/// Место в [`MAX_STAGE_THREADS`]: освобождается, когда поток этапа кончился (как угодно, в том числе паникой).
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Этапы одной проверки по порядку; перед каждым — флаг отмены и прогресс.
+pub struct Steps<'a> {
+    run: &'a Run,
+    total: usize,
+    done: usize,
+}
+
+impl Steps<'_> {
+    /// Этап в своём потоке. `Ok(None)` — этап не удался: ошибка схемы, паника, не уложился в `limit` или живых
+    /// потоков этапов уже [`MAX_STAGE_THREADS`] (тогда `work` не запускается). `Err(Canceled)` — отмена до или во
+    /// время этапа. Зависший поток не ждут: он доработает сам и освободит место.
+    pub fn run<T: Send + 'static>(
+        &mut self,
+        limit: Duration,
+        work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<Option<T>, Stop> {
+        let run = self.run;
         if run.cancel.load(Ordering::Relaxed) {
-            return Outcome::Canceled;
+            return Err(Stop::Canceled);
         }
-        run.progress
-            .store(u8::try_from(i * 100 / n).unwrap_or(100), Ordering::Relaxed);
-        if stage(i, &mut parts).is_err() {
-            return Outcome::Failed;
+        run.progress.store(
+            u8::try_from(self.done * 100 / self.total.max(1)).unwrap_or(100),
+            Ordering::Relaxed,
+        );
+        self.done += 1;
+        if run.threads.fetch_add(1, Ordering::SeqCst) >= MAX_STAGE_THREADS {
+            run.threads.fetch_sub(1, Ordering::SeqCst);
+            return Ok(None);
+        }
+        let slot = Slot(run.threads.clone());
+        let (tx, rx) = mpsc::sync_channel(1);
+        // Не запустился — замыкание со `slot` уничтожено, место освобождено.
+        let spawned = thread::Builder::new()
+            .name("guardian-stage".into())
+            .spawn(move || {
+                let _slot = slot;
+                // Паника — сбой этапа; её текст не сохраняется. Проверка могла уйти — тогда отправка не нужна.
+                let _ = tx.send(
+                    catch_unwind(AssertUnwindSafe(work))
+                        .ok()
+                        .and_then(Result::ok),
+                );
+            });
+        if spawned.is_err() {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            if run.cancel.load(Ordering::Relaxed) {
+                return Err(Stop::Canceled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            match rx.recv_timeout(left.min(POLL)) {
+                Ok(v) => return Ok(v),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
         }
     }
-    run.progress.store(100, Ordering::Relaxed);
-    Outcome::Done(parts)
+
+    /// Этап одного компонента: не удался — `check_failed` этого компонента, а не «проверен» и не «чисто».
+    pub fn part(
+        &mut self,
+        c: Component,
+        limit: Duration,
+        now: &str,
+        work: impl FnOnce() -> Result<ReportPart, Error> + Send + 'static,
+    ) -> Result<ReportPart, Stop> {
+        match self.run(limit, work)? {
+            Some(p) => Ok(p),
+            None => Ok(part::failed(c, now, new_id())?),
+        }
+    }
+}
+
+/// Проверка из `total` этапов: `body` проходит их через [`Steps`] и собирает вклады. Отмена после последнего
+/// этапа уже ничего не отменяет: данные собраны целиком.
+pub fn run_stages(
+    run: &Run,
+    total: usize,
+    body: impl FnOnce(&mut Steps<'_>) -> Result<Parts, Stop>,
+) -> Outcome {
+    let mut steps = Steps {
+        run,
+        total,
+        done: 0,
+    };
+    match body(&mut steps) {
+        Ok(parts) => {
+            run.progress.store(100, Ordering::Relaxed);
+            Outcome::Done(parts)
+        }
+        Err(Stop::Canceled) => Outcome::Canceled,
+        Err(Stop::Failed) => Outcome::Failed,
+    }
 }
 
 /// Вклад брандмауэра. Как в CLI: компонент отмечен «проверен» всегда — «не удалось проверить» отражено событием
@@ -212,32 +338,47 @@ pub fn firewall_part(
     })
 }
 
-/// Программы, процессы и сетевые соединения → вклады в отчёт. Только через `programs::report_part`,
-/// `process::report_part` и `network::report_part`: `Err` сборщика и закрытые процессы чужих сеансов не дают
-/// отметку «проверен».
+/// Программы, процессы и сетевые соединения — три этапа ([`STAGE_TIMEOUT`]) → вклады в отчёт. Только через
+/// `programs::report_part`, `process::report_part` и `network::report_part`: `Err` сборщика и закрытые процессы
+/// чужих сеансов не дают отметку «проверен». Соединения привязываются к процессам по PID, поэтому без списка
+/// процессов они «не удалось проверить»; сбой анализа соединений вклад процессов не трогает.
 ///
 /// В отчёт идёт **полный** результат анализа соединений, а не `network::fresh()`: `scan` получает пустое
 /// множество «виденного» при каждой проверке, поэтому одно и то же необычное соединение есть в каждом отчёте
 /// подряд. `fresh()` — только для уведомлений «появилось новое».
 pub fn inventory_parts(
-    programs: io::Result<Inventory>,
-    procs: io::Result<Vec<ProcessInfo>>,
-    scan: impl FnOnce(&[ProcessInfo], &mut HashSet<String>) -> io::Result<Analysis>,
+    steps: &mut Steps<'_>,
+    collect_programs: impl FnOnce() -> io::Result<Inventory> + Send + 'static,
+    collect_procs: impl FnOnce() -> io::Result<Vec<ProcessInfo>> + Send + 'static,
+    scan: impl FnOnce(&[ProcessInfo], &mut HashSet<String>) -> io::Result<Analysis> + Send + 'static,
     now: &str,
-    id: &Identity,
-    mut new_id: impl FnMut() -> String,
-) -> Result<Vec<ReportPart>, Error> {
-    let net = match &procs {
-        Ok(list) => scan(list, &mut HashSet::new()),
-        Err(_) => Err(io::Error::other("нет списка процессов")),
+    id: Arc<Identity>,
+) -> Result<Vec<ReportPart>, Stop> {
+    let t = now.to_owned();
+    let programs = steps.part(Component::Program, STAGE_TIMEOUT, now, move || {
+        programs::report_part(collect_programs(), &t, new_id)
+    })?;
+    let t = now.to_owned();
+    let procs = steps.run(STAGE_TIMEOUT, move || {
+        let r = collect_procs();
+        let list = r.as_ref().ok().cloned();
+        Ok((process::report_part(r, &t, new_id)?, list))
+    })?;
+    let (process, list) = match procs {
+        Some(v) => v,
+        None => (part::failed(Component::Process, now, new_id())?, None),
     };
-    // Пути процессов видны не у большинства (LocalService) — «чисто» по соединениям утверждать нельзя.
-    let hidden = procs.as_ref().is_ok_and(|l| process::is_incomplete(l));
-    Ok(vec![
-        programs::report_part(programs, now, &mut new_id)?,
-        network::report_part(net, hidden, now, id, &mut new_id)?,
-        process::report_part(procs, now, &mut new_id)?,
-    ])
+    let t = now.to_owned();
+    let network = steps.part(Component::Network, STAGE_TIMEOUT, now, move || {
+        let net = match &list {
+            Some(l) => scan(l, &mut HashSet::new()),
+            None => Err(io::Error::other("нет списка процессов")),
+        };
+        // Пути процессов видны не у большинства (LocalService) — «чисто» по соединениям утверждать нельзя.
+        let hidden = list.as_deref().is_some_and(process::is_incomplete);
+        network::report_part(net, hidden, &t, &id, new_id)
+    })?;
+    Ok(vec![programs, network, process])
 }
 
 /// Идентификатор отчёта. Источник случайных чисел недоступен — пустая строка не пройдёт схему, проверка упадёт
@@ -391,79 +532,88 @@ mod win {
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
 
-    /// Этапы: Defender и Центр безопасности; брандмауэр; Windows Update; автозагрузка; программы, процессы и
+    /// Этапы: Центр безопасности; Defender; брандмауэр; Windows Update; автозагрузка; программы; процессы;
     /// соединения.
-    const STAGES: usize = 5;
+    const STAGES: usize = 8;
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
-    /// `&ComSecurity` — доказательство, что безопасность COM процесса уже задана (`com::init`).
+    /// `&ComSecurity` — доказательство, что безопасность COM процесса уже задана (`com::init`); потоки этапов входят
+    /// в MTA процесса неявно (счётчик MTA держит `com::init`).
     pub fn full_scan(com: &'static ComSecurity, live: &LiveReport, run: &Run) -> Outcome {
         let now = clock::now();
-        let ident = Identity::from_system();
-        let mut wsc: Option<SecurityCenter> = None;
-        run_stages(
-            STAGES,
-            |i, parts| {
-                match i {
-                    0 => {
-                        let w = security_center::collect(com, &ident);
-                        let host = security_center::host();
-                        let d = defender::collect(com);
-                        let checked = d.is_ok().then_some(Component::Defender);
-                        let events = match d {
-                            Ok(s) => {
-                                s.to_events_with(w.third_party(Kind::Antivirus), host, &now, new_id)
-                            }
-                            Err(e) => defender::events_from_check(Err(e), &now, new_id),
-                        }?;
-                        parts.other.push(ReportPart {
-                            events,
-                            checked,
-                            incomplete: None,
-                        });
-                        wsc = Some(w);
-                    }
-                    1 => {
-                        let f = firewall::collect(com);
-                        let at = live.stamp();
-                        let third = wsc
-                            .as_ref()
-                            .map_or(ThirdParty::Unknown, |w| w.third_party(Kind::Firewall));
-                        parts.firewall = Some((at, firewall_part(&f, third, &now, new_id)?));
-                    }
-                    2 => {
-                        let u = windows_update::collect();
-                        let checked = u.is_ok().then_some(Component::WindowsUpdate);
-                        parts.other.push(ReportPart {
-                            events: windows_update::events_from_check(u, &now, new_id)?,
-                            checked,
-                            incomplete: None,
-                        });
-                    }
-                    3 => {
-                        // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
-                        // не сообщается, только сбой источника. Сравнение со снимком — когда появится хранилище снимков (F004).
-                        let snap = autostart::collect();
-                        parts.other.push(ReportPart {
-                            events: autostart::diff_events(None, &snap, &now, &ident, new_id)?,
-                            checked: Some(Component::Autostart),
-                            incomplete: None,
-                        });
-                    }
-                    _ => parts.other.extend(inventory_parts(
-                        programs::collect(),
-                        process::collect(&ident),
-                        network::scan,
-                        &now,
-                        &ident,
-                        new_id,
-                    )?),
-                }
-                Ok(())
-            },
-            run,
-        )
+        let ident = Arc::new(Identity::from_system());
+        run_stages(run, STAGES, |st| {
+            let mut parts = Parts::default();
+            // У Центра безопасности нет своего компонента: не прочитан — сторонние продукты «неизвестно» (строже).
+            let id = ident.clone();
+            let wsc = st
+                .run(WMI_TIMEOUT, move || Ok(security_center::collect(com, &id)))?
+                .unwrap_or(SecurityCenter::Unavailable);
+            let (av, fw) = (
+                wsc.third_party(Kind::Antivirus),
+                wsc.third_party(Kind::Firewall),
+            );
+
+            let t = now.clone();
+            parts
+                .other
+                .push(st.part(Component::Defender, WMI_TIMEOUT, &now, move || {
+                    let d = defender::collect(com);
+                    let checked = d.is_ok().then_some(Component::Defender);
+                    let events = match d {
+                        Ok(s) => s.to_events_with(av, security_center::host(), &t, new_id),
+                        Err(e) => defender::events_from_check(Err(e), &t, new_id),
+                    }?;
+                    Ok(ReportPart {
+                        events,
+                        checked,
+                        incomplete: None,
+                    })
+                })?);
+
+            let t = now.clone();
+            let f = st.part(Component::Firewall, WMI_TIMEOUT, &now, move || {
+                firewall_part(&firewall::collect(com), fw, &t, new_id)
+            })?;
+            parts.firewall = Some((live.stamp(), f));
+
+            let t = now.clone();
+            parts.other.push(st.part(
+                Component::WindowsUpdate,
+                STAGE_TIMEOUT,
+                &now,
+                move || {
+                    let u = windows_update::collect();
+                    let checked = u.is_ok().then_some(Component::WindowsUpdate);
+                    Ok(ReportPart {
+                        events: windows_update::events_from_check(u, &t, new_id)?,
+                        checked,
+                        incomplete: None,
+                    })
+                },
+            )?);
+
+            // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
+            // не сообщается, только сбой источника. Сравнение со снимком — когда появится хранилище снимков (F004).
+            let (t, id) = (now.clone(), ident.clone());
+            parts
+                .other
+                .push(st.part(Component::Autostart, STAGE_TIMEOUT, &now, move || {
+                    autostart::diff_events(None, &autostart::collect(), &t, &id, new_id)
+                })?);
+
+            let id = ident.clone();
+            parts.other.extend(inventory_parts(
+                st,
+                programs::collect,
+                move || process::collect(&id),
+                network::scan,
+                &now,
+                ident.clone(),
+            )?);
+            Ok(parts)
+        })
     }
 }
 
@@ -556,45 +706,203 @@ mod tests {
         assert_eq!(c.cancel(), CancelResult::Requested);
     }
 
+    fn ok(c: Component) -> Result<ReportPart, Error> {
+        Ok(ReportPart {
+            checked: Some(c),
+            ..ReportPart::default()
+        })
+    }
+
+    fn schema_error() -> Error {
+        guardian_shared_types::Subject::new(String::new(), None, None).unwrap_err()
+    }
+
+    const NOW: &str = "2026-12-20T10:00:00Z";
+    const LONG: Duration = Duration::from_secs(10);
+
     #[test]
-    fn stages_run_in_order_and_stop_between_stages_on_cancel() {
+    fn stages_run_in_order_and_cancel_stops_the_rest() {
         let run = Run::default();
-        let mut seen = vec![];
-        let out = run_stages(
-            4,
-            |i, _| {
-                seen.push(i);
-                if i == 1 {
-                    run.cancel.store(true, Ordering::Relaxed); // отмена, пока идёт этап 1
-                }
-                Ok(())
-            },
-            &run,
-        );
-        // Этап 1 доработал, этап 2 не начат.
+        let seen = Arc::new(Mutex::new(vec![]));
+        let out = run_stages(&run, 4, |st| {
+            for i in 0..4 {
+                let (seen, cancel) = (seen.clone(), run.cancel.clone());
+                st.run(LONG, move || {
+                    seen.lock().unwrap().push(i);
+                    if i == 1 {
+                        cancel.store(true, Ordering::Relaxed); // отмена, пока идёт этап 1
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(Parts::default())
+        });
         assert!(matches!(out, Outcome::Canceled));
-        assert_eq!(seen, [0, 1]);
+        assert_eq!(*seen.lock().unwrap(), [0, 1], "этап 2 не начат");
         assert_eq!(run.progress.load(Ordering::Relaxed), 25);
     }
 
     #[test]
-    fn finished_scan_reports_full_progress_and_stage_error_is_failure() {
+    fn finished_scan_reports_full_progress() {
         let run = Run::default();
-        assert!(matches!(
-            run_stages(3, |_, _| Ok(()), &run),
-            Outcome::Done(_)
-        ));
+        let out = run_stages(&run, 2, |st| {
+            st.run(LONG, || Ok(()))?;
+            st.run(LONG, || Ok(()))?;
+            Ok(Parts::default())
+        });
+        assert!(matches!(out, Outcome::Done(_)));
         assert_eq!(run.progress.load(Ordering::Relaxed), 100);
-        let bad = |i: usize, _: &mut Parts| {
-            if i == 1 {
-                Err(guardian_shared_types::Subject::new(String::new(), None, None).unwrap_err())
-            } else {
-                Ok(())
+    }
+
+    /// Ошибка схемы и паника этапа — `check_failed` только его компоненту; следующие этапы идут.
+    #[test]
+    fn schema_error_or_panic_fails_only_its_component() {
+        let run = Run::default();
+        let Outcome::Done(parts) = run_stages(&run, 3, |st| {
+            let mut p = Parts::default();
+            p.other
+                .push(st.part(Component::Defender, LONG, NOW, || Err(schema_error()))?);
+            p.other
+                .push(st.part(Component::WindowsUpdate, LONG, NOW, || {
+                    panic!("сборщик упал")
+                })?);
+            p.other
+                .push(st.part(Component::Autostart, LONG, NOW, || ok(Component::Autostart))?);
+            Ok(p)
+        }) else {
+            panic!("проверка не завершилась")
+        };
+        let failed = |c| {
+            parts.other.iter().any(|p| {
+                p.checked.is_none()
+                    && p.events.iter().any(|e| {
+                        e.kind() == guardian_shared_types::EventKind::CheckFailed
+                            && e.component() == c
+                    })
+            })
+        };
+        assert!(failed(Component::Defender) && failed(Component::WindowsUpdate));
+        assert!(!failed(Component::Autostart));
+        assert_eq!(parts.other[2].checked, Some(Component::Autostart));
+        assert_eq!(
+            run.threads.load(Ordering::SeqCst),
+            0,
+            "потоки этапов кончились"
+        );
+    }
+
+    /// Зависший этап прерывается по пределу времени, отмена действует во время ожидания этапа.
+    #[test]
+    fn hung_stage_times_out_and_cancel_works_while_waiting() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let hang = move || {
+            let gate = gate.clone();
+            move || {
+                let _ = gate.lock().unwrap().recv_timeout(LONG);
+                ok(Component::Firewall)
             }
         };
-        assert!(matches!(
-            run_stages(3, bad, &Run::default()),
-            Outcome::Failed
-        ));
+        let run = Run::default();
+        let t = Instant::now();
+        let Outcome::Done(parts) = run_stages(&run, 2, |st| {
+            let mut p = Parts::default();
+            p.other
+                .push(st.part(Component::Firewall, Duration::from_millis(50), NOW, hang())?);
+            p.other
+                .push(st.part(Component::Autostart, LONG, NOW, || ok(Component::Autostart))?);
+            Ok(p)
+        }) else {
+            panic!("проверка не завершилась")
+        };
+        assert!(t.elapsed() < LONG, "не ждали зависший этап");
+        assert_eq!(parts.other[0].checked, None);
+        assert_eq!(parts.other[1].checked, Some(Component::Autostart));
+
+        // Отмена во время зависшего этапа (предел большой).
+        let cancel = run.cancel.clone();
+        let canceler = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        let out = run_stages(&run, 1, |st| {
+            st.part(Component::Firewall, LONG, NOW, hang())?;
+            Ok(Parts::default())
+        });
+        assert!(matches!(out, Outcome::Canceled));
+        assert!(t.elapsed() < LONG, "отмена не ждала этап");
+        canceler.join().unwrap();
+        // Зависшие доработали — места освобождены.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let end = Instant::now() + LONG;
+        while run.threads.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run.threads.load(Ordering::SeqCst), 0);
+    }
+
+    /// Повторные зависания не копят потоки: живых потоков этапов не больше `MAX_STAGE_THREADS`, лишние этапы
+    /// не запускаются и дают `check_failed`; когда зависшие кончились, этапы снова работают.
+    #[test]
+    fn repeated_hangs_are_bounded_by_max_stage_threads() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let started = Arc::new(AtomicUsize::new(0));
+        let run = Run::default();
+        for _ in 0..MAX_STAGE_THREADS + 3 {
+            let (gate, started) = (gate.clone(), started.clone());
+            let out = run_stages(&run, 1, |st| {
+                let p = st.part(
+                    Component::Firewall,
+                    Duration::from_millis(20),
+                    NOW,
+                    move || {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let _ = gate.lock().unwrap().recv_timeout(LONG);
+                        ok(Component::Firewall)
+                    },
+                )?;
+                assert_eq!(p.checked, None, "зависший этап — не «проверен»");
+                Ok(Parts::default())
+            });
+            assert!(matches!(out, Outcome::Done(_)));
+            assert!(run.threads.load(Ordering::SeqCst) <= MAX_STAGE_THREADS);
+        }
+        // Первый поток держит замок, остальные ждут его: запущено не больше предела.
+        assert!(started.load(Ordering::SeqCst) <= MAX_STAGE_THREADS);
+        assert_eq!(run.threads.load(Ordering::SeqCst), MAX_STAGE_THREADS);
+        for _ in 0..MAX_STAGE_THREADS {
+            release.send(()).unwrap();
+        }
+        let end = Instant::now() + LONG;
+        while run.threads.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run.threads.load(Ordering::SeqCst), 0);
+        let out = run_stages(&run, 1, |st| {
+            assert_eq!(
+                st.part(Component::Firewall, LONG, NOW, || ok(Component::Firewall))?
+                    .checked,
+                Some(Component::Firewall)
+            );
+            Ok(Parts::default())
+        });
+        assert!(matches!(out, Outcome::Done(_)));
+    }
+
+    /// Все проверки одного `Control` делят счётчик потоков этапов: предел — на службу, а не на проверку.
+    #[test]
+    fn stage_threads_are_counted_per_control_not_per_run() {
+        let c = Control::new(Duration::ZERO);
+        let Begin::Started(a) = c.begin(t0()) else {
+            panic!("не запустилась")
+        };
+        c.end(t0(), Last::Done);
+        let Begin::Started(b) = c.begin(t0()) else {
+            panic!("не запустилась")
+        };
+        assert!(Arc::ptr_eq(&a.threads, &b.threads));
     }
 }
