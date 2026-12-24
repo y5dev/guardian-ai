@@ -223,18 +223,18 @@ fn serve(log: &Log) -> windows_service::Result<()> {
                 move || live.stamp()
             },
             move |started, got| {
-                // Не удалось (завис) — прежний результат не свежий: `check_failed`, а не «здорово»; метка — начало
-                // перепроверки. Место занято — публиковать нечего: прежний `check_failed` уже стоит.
+                // Не удалось (завис) или место занято (прежняя перепроверка висит) — прежний результат не свежий:
+                // `check_failed`, а не «здорово»; метка — начало попытки. Различаются только строкой журнала.
+                let busy = matches!(got, scan::Got::Busy);
                 let published = scan::recheck_part(got, started, &clock::now(), scan::new_id)
-                    .and_then(|p| match p {
-                        Some((at, p)) => live.publish_firewall(at, p, scan::new_id).map(Some),
-                        None => Ok(None),
-                    });
-                watch_log.line(match published {
-                    Ok(Some(Some(_))) => "netwatch: firewall rechecked, report updated",
-                    Ok(Some(None)) => "netwatch: firewall rechecked, kept for the next report",
-                    Ok(None) => "netwatch: firewall recheck skipped, previous one still running",
-                    Err(_) => "netwatch: firewall recheck rejected",
+                    .and_then(|(at, p)| live.publish_firewall(at, p, scan::new_id));
+                watch_log.line(match (published, busy) {
+                    (Ok(Some(_)), true) => {
+                        "netwatch: previous recheck still running, firewall marked unknown"
+                    }
+                    (Ok(Some(_)), false) => "netwatch: firewall rechecked, report updated",
+                    (Ok(None), _) => "netwatch: firewall rechecked, kept for the next report",
+                    (Err(_), _) => "netwatch: firewall recheck rejected",
                 });
             },
         );

@@ -347,21 +347,22 @@ impl Rechecks {
     }
 }
 
-/// Вклад брандмауэра после перепроверки, с меткой свежести. `started` — метка момента начала перепроверки.
-/// Сделано — вклад со своей меткой (взятой сразу после чтения). Не удалось (`Failed`) — прежний результат больше не
-/// свежий: вместо него `check_failed` («неизвестно», а не «здорово») с меткой начала перепроверки, а не отказа;
-/// сборка отчёта снимает отметку «проверен». Место занято (`Busy`) — публиковать нечего: `check_failed` от прежней
-/// перепроверки уже стоит, и новая метка не должна его перекрывать.
+/// Вклад брандмауэра после перепроверки, с меткой свежести. `started` — метка момента начала попытки.
+/// Сделано — вклад со своей меткой (взятой сразу после чтения). Не удалось (`Failed`) или место занято (`Busy`,
+/// прежняя перепроверка ещё висит) — прежний результат больше не свежий: вместо него `check_failed` («неизвестно», а
+/// не «здорово») с меткой начала попытки, а не отказа. Так «здорово», прочитанное до начала попытки, устаревает, а
+/// более свежее чтение (метка позже `started`) остаётся; сборка отчёта снимает отметку «проверен».
 pub fn recheck_part(
     got: Got<(u64, ReportPart)>,
     started: u64,
     now: &str,
     new_id: impl FnOnce() -> String,
-) -> Result<Option<(u64, ReportPart)>, Error> {
+) -> Result<(u64, ReportPart), Error> {
     match got {
-        Got::Done(v) => Ok(Some(v)),
-        Got::Failed => part::failed(Component::Firewall, now, new_id()).map(|p| Some((started, p))),
-        Got::Busy => Ok(None),
+        Got::Done(v) => Ok(v),
+        Got::Failed | Got::Busy => {
+            part::failed(Component::Firewall, now, new_id()).map(|p| (started, p))
+        }
     }
 }
 
@@ -1206,7 +1207,7 @@ mod tests {
             });
         assert!(matches!(hung, Got::Failed));
         // Метка — момент начала перепроверки (20), а не отказа.
-        let (at, stale) = recheck_part(hung, 20, NOW, id).unwrap().unwrap();
+        let (at, stale) = recheck_part(hung, 20, NOW, id).unwrap();
         assert_eq!(at, 20, "при отказе метка — начало перепроверки");
         assert_eq!(stale.checked, None);
         let report = live.publish_firewall(at, stale, id).unwrap().unwrap();
@@ -1217,22 +1218,32 @@ mod tests {
         assert!(!checked(&live.latest().unwrap()));
     }
 
-    /// Место занято: ничего не публикуется, прежний `check_failed` остаётся (новая метка его не перекрывает).
+    /// Откат «неизвестно → здорово» невозможен: R1 завис и опубликовал `check_failed`(10), полная проверка прочитала
+    /// «здорово»(15), сеть сменилась (R2 — место занято, метка 20): «здорово» из до-смены читается как неизвестное.
     #[test]
-    fn busy_recheck_publishes_nothing_and_keeps_previous_check_failed() {
+    fn busy_recheck_makes_older_healthy_firewall_unknown_but_keeps_newer() {
         let live = LiveReport::new();
         let id = || "00000000-0000-4000-8000-000000000001".to_owned();
-        let healthy = Parts {
-            firewall: Some((10, ok(Component::Firewall).unwrap())),
+        let checked = |r: &guardian_shared_types::ScanReport| {
+            r.checked_components().contains(&Component::Firewall)
+        };
+        let (at, failed) = recheck_part(Got::Failed, 10, NOW, id).unwrap();
+        live.publish_firewall(at, failed, id).unwrap();
+        let healthy = |at| Parts {
+            firewall: Some((at, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
         };
-        live.complete(healthy, NOW, id).unwrap();
-        let (at, failed) = recheck_part(Got::Failed, 20, NOW, id).unwrap().unwrap();
-        let before = live.publish_firewall(at, failed, id).unwrap().unwrap();
+        assert!(checked(&live.complete(healthy(15), NOW, id).unwrap()));
 
-        assert!(recheck_part(Got::Busy, 30, NOW, id).unwrap().is_none());
-        let after = live.latest().unwrap();
-        assert!(Arc::ptr_eq(&before, &after), "отчёт не менялся");
-        assert!(!after.checked_components().contains(&Component::Firewall));
+        let (at, failed) = recheck_part(Got::Busy, 20, NOW, id).unwrap();
+        assert_eq!(at, 20);
+        let report = live.publish_firewall(at, failed, id).unwrap().unwrap();
+        assert!(!checked(&report), "«здорово»(15) старше попытки(20)");
+
+        // Более свежее «здорово» (25) попытку(20) переживает.
+        assert!(checked(&live.complete(healthy(25), NOW, id).unwrap()));
+        let (at, failed) = recheck_part(Got::Busy, 20, NOW, id).unwrap();
+        assert!(live.publish_firewall(at, failed, id).unwrap().is_none());
+        assert!(checked(&live.latest().unwrap()));
     }
 }
