@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName, Logo } from "./icons";
-import { loadSettings, notify, observe, retract, type Memory } from "./notify";
+import { loadSeen, loadSettings, notify, observe, retract, saveSeen, type Memory } from "./notify";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import {
   cancelScan,
@@ -45,13 +45,17 @@ export function App() {
   const memory = useRef<Memory | null>(null);
   useEffect(() => {
     if (screen.load.kind !== "report") return;
-    const r = observe(memory.current, screen.load.report, loadSettings());
+    const r = observe(memory.current, screen.load.report, loadSettings(), loadSeen());
     memory.current = r.mem;
+    saveSeen(r.mem.seen);
     const report = screen.load.report;
     r.fire.forEach((c) =>
       void notify(c).then((shown) => {
         // Ядро отказало (предел частоты): не считаем сказанным, следующий отчёт попробует снова.
-        if (!shown && memory.current) memory.current = retract(memory.current, c, report);
+        if (!shown && memory.current) {
+          memory.current = retract(memory.current, c, report);
+          saveSeen(memory.current.seen);
+        }
       }),
     );
   }, [screen.load]);

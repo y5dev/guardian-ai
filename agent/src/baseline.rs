@@ -9,14 +9,14 @@
 //! отчёты в том же каталоге. Отметка о сбросе делает `autostart` и `program` неполными ([`Baseline::reset_part`]),
 //! пока отчёт с ней не отдан приложению ([`Baseline::reset_delivered`]).
 //!
-//! Новая запись остаётся «новой» [`RECENT_SECS`] с тем же id события и временем: каждая проверка за этот срок
-//! повторяет то же событие, поэтому оно не теряется между проверками и записями журнала отчётов, а десктоп не
-//! уведомляет о нём повторно.
+//! Новая запись остаётся «новой», пока отчёт с ней не отдан приложению ([`Baseline::events_delivered`]), и ещё
+//! [`RECENT_SECS`] после первой передачи (T-0149); без передачи — не дольше срока хранения отчётов. Каждая проверка
+//! за это время повторяет то же событие с тем же id и временем, поэтому десктоп не уведомляет о нём повторно.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::part::ReportPart;
 use crate::report_store;
-use guardian_shared_types::{Component, IncompleteReason};
+use guardian_shared_types::{Component, IncompleteReason, SecurityEvent};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -25,8 +25,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Сколько новая запись остаётся изменением (событием в отчётах). История старше — T-0039.
+/// Сколько новая запись остаётся изменением после первой передачи приложению. История старше — T-0039.
 pub const RECENT_SECS: u64 = 24 * 60 * 60;
+
+/// Предел для записи, о которой приложению так и не сообщили.
+const UNDELIVERED_SECS: u64 = report_store::RETENTION_DAYS * 24 * 60 * 60;
 
 /// Имя файла в каталоге отчётов; его знают `install-service.ps1` и `uninstall-service.ps1`.
 pub const FILE_NAME: &str = "baseline.json";
@@ -37,6 +40,20 @@ struct Item {
     event_id: String,
     /// `false` — было при снятии базы.
     added: bool,
+    /// Когда отчёт с записью впервые отдан приложению.
+    #[serde(default)]
+    delivered: Option<u64>,
+}
+
+impl Item {
+    /// Часы, переведённые назад, дают нулевой возраст, а не переполнение.
+    fn is_recent(&self, now: u64) -> bool {
+        let (since, limit) = match self.delivered {
+            Some(at) => (at, RECENT_SECS),
+            None => (self.first_seen, UNDELIVERED_SECS),
+        };
+        self.added && now.saturating_sub(since) < limit
+    }
 }
 
 /// Источник → хеш ключа → запись. Источника нет — его базы ещё нет.
@@ -161,6 +178,22 @@ impl Baseline {
         }
     }
 
+    /// События отчёта отданы приложению: у записей из него начинается срок [`RECENT_SECS`].
+    pub fn events_delivered(&self, events: &[SecurityEvent], now: u64) {
+        let ids: HashSet<&str> = events.iter().map(SecurityEvent::event_id).collect();
+        let mut state = self.lock();
+        let mut changed = false;
+        for item in state.groups.values_mut().flat_map(BTreeMap::values_mut) {
+            if item.added && item.delivered.is_none() && ids.contains(item.event_id.as_str()) {
+                item.delivered = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&state);
+        }
+    }
+
     /// Сверяет записи источника с базой; ответ — по одному на ключ, `Some` — недавно появившаяся.
     /// `complete = false` (источник прочитан не целиком): база не снимается и ничего не забывается, но запись,
     /// которой нет в уже снятой базе, всё равно новая.
@@ -188,6 +221,7 @@ impl Baseline {
                     first_seen: now,
                     event_id: if first { String::new() } else { new_id() },
                     added: !first,
+                    delivered: None,
                 }
             });
         }
@@ -200,13 +234,10 @@ impl Baseline {
         let out = hashes
             .iter()
             .map(|h| {
-                items
-                    .get(h)
-                    .filter(|i| i.added && now.saturating_sub(i.first_seen) < RECENT_SECS)
-                    .map(|i| Added {
-                        at: i.first_seen,
-                        event_id: i.event_id.clone(),
-                    })
+                items.get(h).filter(|i| i.is_recent(now)).map(|i| Added {
+                    at: i.first_seen,
+                    event_id: i.event_id.clone(),
+                })
             })
             .collect();
         if changed {
