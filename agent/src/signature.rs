@@ -625,7 +625,11 @@ mod tests {
             )
         );
         assert!(t.sha256.is_some());
-        assert!(t0.elapsed() < Duration::from_secs(600), "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(600),
+            "{:?}",
+            t0.elapsed()
+        );
         assert!(c.0.is_empty(), "таймаут не кэшируется");
     }
 
