@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Гейт фабрики агентов: feature_list.json валиден, doc/ игнорируется и не в git, в git нет секретов.
+// Гейт фабрики агентов: feature_list.json валиден, doc/ игнорируется и не в git, в git нет секретов,
+// workflow запускаются только на self-hosted раннерах.
 // Запуск: node tools/check-harness.mjs (входит в bash init.sh и CI).
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -55,10 +56,25 @@ export function checkRepo(gitignore, tracked) {
   return out;
 }
 
+// Решение владельца: на раннерах GitHub ничего не запускаем. Каждый runs-on — в одну строку и с меткой self-hosted;
+// выражение или многострочная форма тоже ошибка (не проверить).
+export function checkRunners(files) {
+  const out = [];
+  for (const [name, text] of files) {
+    for (const m of text.matchAll(/^\s*runs-on:(.*)$/gm)) {
+      if (!/\bself-hosted\b/.test(m[1])) {
+        out.push(err(`${name}: runs-on:${m[1]}`, 'на раннерах GitHub ничего не запускаем', 'runs-on: [self-hosted, <os>, x64, guardian]'));
+      }
+    }
+  }
+  return out;
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const errors = [
     ...checkFeatures(JSON.parse(readFileSync('feature_list.json', 'utf8'))),
     ...checkRepo(readFileSync('.gitignore', 'utf8'), execFileSync('git', ['ls-files'], { encoding: 'utf8' }).split('\n').filter(Boolean)),
+    ...checkRunners(readdirSync('.github/workflows').filter((f) => /\.ya?ml$/.test(f)).map((f) => [f, readFileSync(`.github/workflows/${f}`, 'utf8')])),
   ];
   if (errors.length) {
     console.error(errors.join('\n'));

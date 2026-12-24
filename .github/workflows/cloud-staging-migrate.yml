@@ -9,7 +9,7 @@ permissions:
 jobs:
   migrate-staging:
     if: false
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, guardian]
     timeout-minutes: 10
     environment: cloud-staging
     steps:

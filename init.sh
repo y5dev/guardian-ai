@@ -56,7 +56,7 @@ if [ "${OS:-}" = "Windows_NT" ] && { [ -n "${CI:-}" ] || [ "${GUARDIAN_DESKTOP_R
     cargo test --locked
   )
 else
-  echo "WARN: сборка Tauri пропущена (не Windows или не CI) — обязательна в CI на windows-latest"
+  echo "WARN: сборка Tauri пропущена (не Windows или не CI) — обязательна в CI в job agent-windows"
 fi
 
 echo "== baseline OK"
