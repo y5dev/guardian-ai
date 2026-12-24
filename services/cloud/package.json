@@ -1,0 +1,32 @@
+{
+  "name": "guardian-cloud",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Облачный API Guardian AI: Hono + Cloudflare Workers + D1 (ADR 0002). Только локальный запуск и тесты.",
+  "scripts": {
+    "build:validators": "node scripts/build-validators.mjs",
+    "pretypecheck": "npm run build:validators",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "pretest": "npm run build:validators",
+    "test": "vitest run",
+    "dev": "npm run build:validators && wrangler dev --local"
+  },
+  "dependencies": {
+    "hono": "5.0.5"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@eslint/js": "9.39.5",
+    "@types/node": "22.20.8",
+    "ajv": "8.20.0",
+    "eslint": "9.39.5",
+    "globals": "17.15.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "4.1.12",
+    "wrangler": "4.124.0"
+  }
+}

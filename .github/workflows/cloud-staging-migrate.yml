@@ -1,0 +1,27 @@
+name: Cloud staging migrations (DISABLED)
+# ВЫКЛЮЧЕНО: базу и токен создаёт только владелец проекта (T-0028, ADR 0002). Чтобы включить: владелец создаёт базу staging,
+# вписывает её database_id в services/cloud/wrangler.jsonc, заводит защищённое окружение GitHub `cloud-staging` с секретом
+# CLOUDFLARE_API_TOKEN (права только на миграции этой базы) и убирает `if: false` ниже. Сначала staging, затем production.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  migrate-staging:
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: cloud-staging
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: services/cloud
+      - run: npx wrangler d1 migrations apply DB --env staging --remote
+        working-directory: services/cloud
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
