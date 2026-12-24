@@ -432,6 +432,70 @@ fn policy_pause_end(flag: Val<u32>, start: Val<i64>, today: Option<i64>) -> Val<
     }
 }
 
+/// Какое поле [`RawUpdate`] дало «неизвестно» и тем самым `check_failed`. Только фиксированное имя варианта: значения,
+/// пути и тексты ОС в причину не попадают (журнал службы публичен для локальных администраторов, DI-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnknownField {
+    OsSupport,
+    PolicyUnknown,
+    ServiceStart,
+    UseWuServer,
+    WuServerSet,
+    DisableWuAccess,
+    DoNotConnectInternet,
+    UsoStart,
+    WaasMedicStart,
+    BitsStart,
+    CryptStart,
+    InstallerStart,
+    PauseEndDay,
+    PolicyPauseFeature,
+    PolicyPauseQuality,
+    MdmPauseQuality,
+    MdmPauseFeature,
+    HostsBlocksUpdates,
+    LastInstallDay,
+    RebootPending,
+}
+
+impl UnknownField {
+    /// Строка журнала службы: фиксированная, по одной на поле.
+    pub const fn log_line(self) -> &'static str {
+        match self {
+            Self::OsSupport => "windows_update: unknown OsSupport",
+            Self::PolicyUnknown => "windows_update: unknown PolicyUnknown",
+            Self::ServiceStart => "windows_update: unknown ServiceStart",
+            Self::UseWuServer => "windows_update: unknown UseWuServer",
+            Self::WuServerSet => "windows_update: unknown WuServerSet",
+            Self::DisableWuAccess => "windows_update: unknown DisableWuAccess",
+            Self::DoNotConnectInternet => "windows_update: unknown DoNotConnectInternet",
+            Self::UsoStart => "windows_update: unknown UsoStart",
+            Self::WaasMedicStart => "windows_update: unknown WaasMedicStart",
+            Self::BitsStart => "windows_update: unknown BitsStart",
+            Self::CryptStart => "windows_update: unknown CryptStart",
+            Self::InstallerStart => "windows_update: unknown InstallerStart",
+            Self::PauseEndDay => "windows_update: unknown PauseEndDay",
+            Self::PolicyPauseFeature => "windows_update: unknown PolicyPauseFeature",
+            Self::PolicyPauseQuality => "windows_update: unknown PolicyPauseQuality",
+            Self::MdmPauseQuality => "windows_update: unknown MdmPauseQuality",
+            Self::MdmPauseFeature => "windows_update: unknown MdmPauseFeature",
+            Self::HostsBlocksUpdates => "windows_update: unknown HostsBlocksUpdates",
+            Self::LastInstallDay => "windows_update: unknown LastInstallDay",
+            Self::RebootPending => "windows_update: unknown RebootPending",
+        }
+    }
+}
+
+/// Что дописать в журнал службы: набор причин `check_failed` в журнал идёт только когда он изменился с прошлой
+/// проверки (повторные проверки с тем же набором журнал не растят). Возвращает новые строки и запоминает набор.
+pub fn journal_lines(last: &mut Vec<UnknownField>, now: &[UnknownField]) -> Vec<&'static str> {
+    if last.as_slice() == now {
+        return Vec::new();
+    }
+    *last = now.to_vec();
+    now.iter().map(|f| f.log_line()).collect()
+}
+
 impl RawUpdate {
     /// Результат неполон: правила брандмауэра не прочитались, признак «серверы закрыты брандмауэром» не проверен.
     /// Это не «здорово»: компонент не отмечается проверенным, а находки по остальным признакам сохраняются.
@@ -452,13 +516,23 @@ impl RawUpdate {
     fn to_events_with(
         &self,
         now: &str,
-        mut new_id: impl FnMut() -> String,
+        new_id: impl FnMut() -> String,
         mdm_verified: bool,
     ) -> Result<Vec<SecurityEvent>, Error> {
+        self.analyze(now, new_id, mdm_verified).map(|(e, _)| e)
+    }
+
+    /// Находки и поля, давшие «неизвестно» (причина `check_failed`; пусто — события без `check_failed`).
+    fn analyze(
+        &self,
+        now: &str,
+        mut new_id: impl FnMut() -> String,
+        mdm_verified: bool,
+    ) -> Result<(Vec<SecurityEvent>, Vec<UnknownField>), Error> {
         let today = day_of(now);
         let mut found: Vec<(EventKind, Severity, Option<&str>)> = Vec::new();
         // Хоть одно не определившееся поле — это «не проверено», а не «всё в порядке».
-        let mut unknown = false;
+        let mut unknown: Vec<UnknownField> = Vec::new();
 
         let support = today.map_or(OsSupport::Unknown, |t| os_support(self, t));
         match support {
@@ -467,13 +541,15 @@ impl RawUpdate {
                 Severity::High,
                 Some(SUBJECT_OS_UNSUPPORTED),
             )),
-            OsSupport::Unknown => unknown = true,
+            OsSupport::Unknown => unknown.push(UnknownField::OsSupport),
             OsSupport::Supported => {}
         }
 
-        unknown |= self.policy_unknown;
+        if self.policy_unknown {
+            unknown.push(UnknownField::PolicyUnknown);
+        }
         match self.service_start {
-            None => unknown = true,
+            None => unknown.push(UnknownField::ServiceStart),
             Some(start) => {
                 let off = start == 4
                     || self.policy_no_auto_update == Some(1)
@@ -490,14 +566,14 @@ impl RawUpdate {
 
         // Перенаправление на свой сервер: UseWUServer = 1 и задан непустой WUServer/WUStatusServer. Адрес не читаем.
         match self.use_wu_server {
-            Val::Unknown => unknown = true,
+            Val::Unknown => unknown.push(UnknownField::UseWuServer),
             Val::Set(1) => match (self.wu_server_set, self.wu_status_server_set) {
                 (Val::Set(true), _) | (_, Val::Set(true)) => found.push((
                     EventKind::ProtectionStateChanged,
                     Severity::Medium,
                     Some(SUBJECT_UPDATES_REDIRECTED),
                 )),
-                (Val::Unknown, _) | (_, Val::Unknown) => unknown = true,
+                (Val::Unknown, _) | (_, Val::Unknown) => unknown.push(UnknownField::WuServerSet),
                 // Свой сервер включён, а адреса нет: Windows некуда ходить за обновлениями.
                 _ => found.push((
                     EventKind::ProtectionStateChanged,
@@ -506,23 +582,23 @@ impl RawUpdate {
                 )),
             },
             Val::Set(0) | Val::Unset => {}
-            Val::Set(_) => unknown = true, // странное значение — не «всё в порядке»
+            Val::Set(_) => unknown.push(UnknownField::UseWuServer), // странное значение — не «всё в порядке»
         }
         match self.disable_wu_access {
-            Val::Unknown => unknown = true,
+            Val::Unknown => unknown.push(UnknownField::DisableWuAccess),
             Val::Set(1) => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Medium,
                 Some(SUBJECT_UPDATES_ACCESS_DISABLED),
             )),
             Val::Set(0) | Val::Unset => {}
-            Val::Set(_) => unknown = true,
+            Val::Set(_) => unknown.push(UnknownField::DisableWuAccess),
         }
         // Политика «не ходить на публичные адреса» действует только при своём сервере обновлений (документация
         // «Do not connect to any Windows Update Internet locations»): без UseWUServer = 1 это не находка.
         match (self.do_not_connect_internet, self.use_wu_server) {
-            (Val::Unknown, _) => unknown = true,
-            (Val::Set(n), _) if n > 1 => unknown = true, // странное значение
+            (Val::Unknown, _) => unknown.push(UnknownField::DoNotConnectInternet),
+            (Val::Set(n), _) if n > 1 => unknown.push(UnknownField::DoNotConnectInternet), // странное значение
             (Val::Set(1), Val::Set(1)) => found.push((
                 EventKind::ProtectionStateChanged,
                 Severity::Low,
@@ -534,19 +610,26 @@ impl RawUpdate {
         // на сборках до 1803: её там нет штатно. Номер сборки не прочитан — вывода не делаем и проверку не скрываем.
         let medic_may_be_absent = self.build.is_some_and(|b| b < WAAS_MEDIC_SINCE_BUILD);
         let svc = [self.uso_start, self.waas_medic_start];
-        if self.uso_start == Val::Unknown
-            || self.uso_start == Val::Unset
-            || self.waas_medic_start == Val::Unknown
+        if self.uso_start == Val::Unknown || self.uso_start == Val::Unset {
+            unknown.push(UnknownField::UsoStart);
+        }
+        if self.waas_medic_start == Val::Unknown
             || (self.waas_medic_start == Val::Unset && !medic_may_be_absent)
         {
-            unknown = true;
+            unknown.push(UnknownField::WaasMedicStart);
         }
         // BITS, CryptSvc, TrustedInstaller: «по требованию» (3) и «автоматически» (2) — штатно, находка только при 4.
         // Нет службы, нечитаемо или тип вне 0..=4 — неизвестно.
         let deps = [self.bits_start, self.crypt_start, self.installer_start];
-        unknown |= deps
-            .iter()
-            .any(|v| matches!(v, Val::Unknown | Val::Unset | Val::Set(5..)));
+        for (v, f) in deps.iter().zip([
+            UnknownField::BitsStart,
+            UnknownField::CryptStart,
+            UnknownField::InstallerStart,
+        ]) {
+            if matches!(v, Val::Unknown | Val::Unset | Val::Set(5..)) {
+                unknown.push(f);
+            }
+        }
         if svc.contains(&Val::Set(4)) || deps.contains(&Val::Set(4)) {
             found.push((
                 EventKind::ProtectionStateChanged,
@@ -556,31 +639,40 @@ impl RawUpdate {
         }
         // Пауза из «Параметров» и из политик. Действующая пауза не скрывается нечитаемым соседним значением.
         let pauses = [
-            self.pause_end_day,
-            policy_pause_end(
-                self.policy_pause_feature,
-                self.policy_pause_feature_start,
-                today,
+            (self.pause_end_day, UnknownField::PauseEndDay),
+            (
+                policy_pause_end(
+                    self.policy_pause_feature,
+                    self.policy_pause_feature_start,
+                    today,
+                ),
+                UnknownField::PolicyPauseFeature,
             ),
-            policy_pause_end(
-                self.policy_pause_quality,
-                self.policy_pause_quality_start,
-                today,
+            (
+                policy_pause_end(
+                    self.policy_pause_quality,
+                    self.policy_pause_quality_start,
+                    today,
+                ),
+                UnknownField::PolicyPauseQuality,
             ),
         ];
         let mut paused = false;
         if mdm_verified {
-            for v in [self.mdm_pause_quality, self.mdm_pause_feature] {
+            for (v, f) in [
+                (self.mdm_pause_quality, UnknownField::MdmPauseQuality),
+                (self.mdm_pause_feature, UnknownField::MdmPauseFeature),
+            ] {
                 match mdm_pause(v) {
                     Val::Set(true) => paused = true,
-                    Val::Unknown => unknown = true,
+                    Val::Unknown => unknown.push(f),
                     _ => {}
                 }
             }
         }
-        for p in pauses {
+        for (p, f) in pauses {
             match (p, today) {
-                (Val::Unknown, _) | (Val::Set(_), None) => unknown = true,
+                (Val::Unknown, _) | (Val::Set(_), None) => unknown.push(f),
                 (Val::Set(end), Some(t)) if end >= t => paused = true,
                 _ => {}
             }
@@ -596,7 +688,9 @@ impl RawUpdate {
         // Косвенная блокировка серверов обновлений: hosts и правила брандмауэра. Нечитаемое — неизвестно.
         // Нечитаемый `hosts` — `check_failed`. Нечитаемые правила брандмауэра — не `check_failed` всего компонента, а
         // «неполно» (`is_incomplete`): остальные признаки остаются в силе, но компонент не считается проверенным.
-        unknown |= self.hosts_blocks_updates == Val::Unknown;
+        if self.hosts_blocks_updates == Val::Unknown {
+            unknown.push(UnknownField::HostsBlocksUpdates);
+        }
         let ind = [self.hosts_blocks_updates, self.firewall_blocks_updates];
         if ind.contains(&Val::Set(true)) {
             found.push((
@@ -611,7 +705,7 @@ impl RawUpdate {
                 found.push((EventKind::UpdateMissing, Severity::Medium, None))
             }
             (Some(_), Some(_)) => {}
-            _ => unknown = true,
+            _ => unknown.push(UnknownField::LastInstallDay),
         }
 
         match self.reboot_pending {
@@ -621,16 +715,19 @@ impl RawUpdate {
                 Some(SUBJECT_REBOOT_PENDING),
             )),
             Some(false) => {}
-            None => unknown = true,
+            None => unknown.push(UnknownField::RebootPending),
         }
 
-        if unknown {
+        if !unknown.is_empty() {
             found.push((EventKind::CheckFailed, Severity::Info, None));
         }
-        found
+        let events = found
             .into_iter()
             .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        unknown.sort();
+        unknown.dedup();
+        Ok((events, unknown))
     }
 }
 
@@ -684,10 +781,32 @@ pub fn report_part<E>(
     now: &str,
     new_id: impl FnMut() -> String,
 ) -> Result<crate::part::ReportPart, Error> {
+    report_part_noting(result, now, new_id, |_| {})
+}
+
+/// То же, что [`report_part`]; `note` получает поля, давшие `check_failed` (пусто — их нет). `Err` сборщика
+/// полей не даёт: `check_failed` там от сбоя чтения целиком, а не от одного поля.
+pub fn report_part_noting<E>(
+    result: Result<RawUpdate, E>,
+    now: &str,
+    mut new_id: impl FnMut() -> String,
+    note: impl FnOnce(&[UnknownField]),
+) -> Result<crate::part::ReportPart, Error> {
     let partial = result.as_ref().is_ok_and(RawUpdate::is_incomplete);
     let checked = (result.is_ok() && !partial).then_some(Component::WindowsUpdate);
+    let events = match &result {
+        Ok(r) => {
+            let (events, unknown) = r.analyze(now, &mut new_id, MDM_PAUSE_SOURCE_VERIFIED)?;
+            note(&unknown);
+            events
+        }
+        Err(_) => {
+            note(&[]);
+            events_from_check(result, now, new_id)?
+        }
+    };
     Ok(crate::part::ReportPart {
-        events: events_from_check(result, now, new_id)?,
+        events,
         checked,
         incomplete: partial.then_some(Component::WindowsUpdate),
     })
@@ -1849,6 +1968,59 @@ mod tests {
         let p = report_part::<()>(Err(()), NOW, id).unwrap();
         assert_eq!((p.checked, p.incomplete), (None, None));
         assert_eq!(p.events.len(), 1);
+    }
+
+    #[test]
+    fn unknown_fields_are_reported_by_field_name_only() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let mut fields = None;
+        let mut r = healthy();
+        r.service_start = None;
+        r.bits_start = Val::Set(7);
+        let p = report_part_noting::<()>(Ok(r), NOW, id, |f| fields = Some(f.to_vec())).unwrap();
+        assert!(p.events.iter().any(|e| e.kind() == EventKind::CheckFailed));
+        let f = fields.unwrap();
+        assert_eq!(f, [UnknownField::ServiceStart, UnknownField::BitsStart]);
+        // Строка журнала — фиксированная, без значений (7 из `bits_start` в неё не попадает).
+        for l in f.iter().map(|f| f.log_line()) {
+            assert!(l.starts_with("windows_update: unknown "));
+            assert!(!l.bytes().any(|b| b.is_ascii_digit()));
+        }
+        // Здоровое состояние причин не даёт.
+        let mut none = None;
+        report_part_noting::<()>(Ok(healthy()), NOW, id, |f| none = Some(f.to_vec())).unwrap();
+        assert_eq!(none, Some(vec![]));
+    }
+
+    #[test]
+    fn err_from_collect_is_check_failed_not_checked_not_incomplete() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let mut called = false;
+        let p = report_part_noting::<()>(Err(()), NOW, id, |f| {
+            called = true;
+            assert!(f.is_empty());
+        })
+        .unwrap();
+        assert!(called);
+        assert_eq!((p.checked, p.incomplete), (None, None));
+        assert_eq!(p.events.len(), 1);
+        assert_eq!(p.events[0].kind(), EventKind::CheckFailed);
+    }
+
+    #[test]
+    fn journal_does_not_grow_from_repeats() {
+        let mut last = Vec::new();
+        let set = [UnknownField::ServiceStart, UnknownField::BitsStart];
+        assert_eq!(journal_lines(&mut last, &set).len(), 2);
+        for _ in 0..100 {
+            assert!(journal_lines(&mut last, &set).is_empty());
+        }
+        assert_eq!(
+            journal_lines(&mut last, &[UnknownField::RebootPending]).len(),
+            1
+        );
+        assert!(journal_lines(&mut last, &[]).is_empty());
+        assert_eq!(journal_lines(&mut last, &set).len(), 2);
     }
 
     #[test]

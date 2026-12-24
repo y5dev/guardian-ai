@@ -248,6 +248,26 @@ fn ipc_checks() {
     set_image_path("service");
 }
 
+/// `EditionID` из реестра (`reg query`); не прочитан — пустая строка, и проверка идёт как для клиентской Windows
+/// (строже: молча пропускать утверждение нельзя).
+fn edition_id() -> String {
+    let out = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "/v",
+            "EditionID",
+        ])
+        .output()
+        .expect("reg.exe");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("EditionID"))
+        .and_then(|r| r.trim().strip_prefix("REG_SZ"))
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
+}
+
 /// Полная проверка на настоящей службе (LocalService, ограниченный токен): rescan → ожидание конца → разбор отчёта.
 /// То, что служба под этим токеном прочитать не может (пути процессов других сеансов, HKCU), не должно попасть в
 /// `checked`; файл отчёта записан и разбирается. Клиент — в dev-режиме (путь и подпись клиента не проверяются).
@@ -322,8 +342,7 @@ fn scan_checks() {
         "Process и Network не должны быть в checked: {checked:?}"
     );
     // Правила брандмауэра (источник признака «серверы обновлений закрыты», T-0093) читаются под LocalService:
-    // иначе Windows Update был бы «неполон». `check_failed` у компонента здесь не требуем: его дают и другие
-    // источники (раздел CBS и т. п.), недоступные LocalService, — это отдельный вопрос. Выводим виды и метки событий.
+    // иначе Windows Update был бы «неполон». Выводим виды и метки событий.
     let wu: Vec<String> = report
         .events()
         .iter()
@@ -334,6 +353,26 @@ fn scan_checks() {
         !incomplete.contains(&Component::WindowsUpdate),
         "правила брандмауэра под LocalService не читаются: события Windows Update: {wu:?}"
     );
+    // На клиентской Windows у Windows Update нет `check_failed`: `Err` из `windows_update::collect()` и «неизвестно»
+    // по любому полю дают его, а `incomplete` при этом пуст — одной проверки выше мало. Причина (имя поля) — в
+    // журнале службы строкой `windows_update: unknown <Поле>`. На Server (`EditionID` с `Server`; `windows-latest`)
+    // срок поддержки неизвестен по построению (`Edition::NoTerm`), там `check_failed` штатен: утверждение пропущено.
+    let edition = edition_id();
+    if edition.starts_with("Server") {
+        eprintln!(
+            "scan_checks: EditionID={edition}: утверждение «у windows_update нет check_failed» ПРОПУЩЕНО (Server); события: {wu:?}"
+        );
+    } else {
+        assert!(
+            !wu.iter().any(|e| e.starts_with("CheckFailed")),
+            "EditionID={edition}: у windows_update не должно быть check_failed: {wu:?}\n{}",
+            agent_log()
+        );
+        assert!(
+            checked.contains(&Component::WindowsUpdate),
+            "EditionID={edition}: windows_update должен быть проверен: checked={checked:?}"
+        );
+    }
     // Каждый обязательный компонент отмечен: проверен, неполон или есть `check_failed` — иначе он молча пропал.
     let failed: Vec<Component> = report
         .events()
