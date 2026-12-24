@@ -17,6 +17,11 @@
     </Property>
     <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR NOT GUARDIANSERVICEKEY"
             Message="Служба GuardianAI уже установлена. Если Guardian AI есть в списке приложений, удалите его там. Если службу ставили скриптом, запустите uninstall-service.ps1 -PurgeLogs. Журнал и отчёты при этом удаляются, нужные скопируйте заранее." />
+    <!-- Откат выключен (политика DisableRollback): Windows Installer не выполнит ни отката файлов, ни наших rollback-действий,
+         и сорванная установка оставила бы машину без службы. Microsoft советует не начинать установку. Installed — ремонт и
+         удаление уже установленного продукта не блокируются; новая и обновляющая версия (продукт ещё не установлен) — да. -->
+    <Launch Condition="Installed OR NOT RollbackDisabled"
+            Message="В Windows выключен откат установки (политика DisableRollback). Без него сорванная установка или обновление Guardian AI может оставить компьютер без защиты службы, поэтому установка не начата. Установленная версия не изменена. Включите откат (параметр DisableRollback в политиках Windows Installer) и повторите." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
