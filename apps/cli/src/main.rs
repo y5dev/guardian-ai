@@ -1,20 +1,23 @@
 //! `guardian` — консольный прототип диагностики (T-0012): собирает состояние защиты, строит отчёт и печатает его
 //! простым языком. Запускается обычным пользователем (не службой), без сети, без повышения прав, ничего не
 //! исправляет: подсказки — только текстом. JSON-отчёт сохраняется в каталог пользователя, не в каталог службы.
-// data-inventory: DI-011 (docs/DATA_INVENTORY.md)
+// data-inventory: DI-011, DI-023 (docs/DATA_INVENTORY.md)
 
-use guardian_agent::clock::now;
+use guardian_agent::anonymize::{redact, Identity};
+use guardian_agent::clock::{now, now_secs};
 use guardian_agent::report_store::ReportStore;
 use guardian_rules_engine::report::{
     build_report, ReportInput, Weights, RULE_INCOMPLETE, RULE_NOT_CHECKED,
 };
+use guardian_rules_engine::vulns::{self, Feed};
 use guardian_rules_engine::Engine;
 use guardian_shared_types::{
-    Component, InfectionAssessment, ReportStatus, ScanReport, SecurityEvent, Severity,
+    Component, Confidence, InfectionAssessment, InstalledProgram, ReportStatus, ScanReport,
+    SecurityEvent, Severity, ThreatSourceId, ThreatSourceState,
 };
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Коды возврата (описаны в README).
@@ -33,6 +36,8 @@ const TOP: usize = 5;
 const MAX_TEXT: usize = 60;
 /// Предел совета из `ru.json` (в тексты там тот же лимит 400 символов).
 const MAX_HINT: usize = 400;
+/// Предел размера одного файла источника (годовой фид NVD — сотни мегабайт).
+const MAX_FEED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
 const SHOWN: [(Component, &str); 7] = [
@@ -284,6 +289,7 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
             let _ = writeln!(o, "…и ещё {} — в JSON-отчёте.", all.len() - TOP);
         }
     }
+    o.push_str(&vulnerability_text(r));
     let _ = writeln!(
         o,
         "\nJSON-отчёт: {json}\nПрограмма ничего не изменяет на компьютере."
@@ -291,11 +297,137 @@ fn render(r: &ScanReport, engine: &Engine, json: &str) -> String {
     o
 }
 
+/// Раздел об уязвимостях программ: без `--threat-data` и без действующих данных — «не проверялись», не «чисто».
+fn vulnerability_text(r: &ScanReport) -> String {
+    use std::fmt::Write;
+    let mut o = String::from("\nУязвимости программ:\n");
+    let Some(v) = r.vulnerabilities() else {
+        o.push_str("  не проверялись: не переданы данные открытых источников (--threat-data).\n");
+        return o;
+    };
+    for s in v.sources() {
+        let name = match s.source() {
+            ThreatSourceId::CisaKev => "CISA KEV",
+            ThreatSourceId::Nvd => "NVD",
+        };
+        let date = s.as_of().and_then(|d| d.get(..10)).unwrap_or("?");
+        let _ = match s.state() {
+            ThreatSourceState::Fresh => writeln!(o, "  - {name}: данные от {date}"),
+            ThreatSourceState::Expired => writeln!(
+                o,
+                "  - {name}: данные от {date} устарели и не использованы — скачайте свежие"
+            ),
+            ThreatSourceState::Unavailable => writeln!(o, "  - {name}: данных нет"),
+        };
+    }
+    if v.sources()
+        .iter()
+        .all(|s| s.state() != ThreatSourceState::Fresh)
+    {
+        o.push_str("  Не проверялись: действующих данных нет.\n");
+        return o;
+    }
+    if v.items().is_empty() {
+        o.push_str(
+            "  Совпадений не найдено. Это не значит «уязвимостей нет»: сравниваются только названия и версии.\n",
+        );
+        return o;
+    }
+    for m in v.items().iter().take(TOP) {
+        let confidence = match m.confidence() {
+            Confidence::High => "высокая",
+            Confidence::Medium => "средняя",
+            Confidence::Low => "низкая, версия не проверялась",
+        };
+        let exploited = if m.known_exploited() {
+            ", эксплуатируется"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            o,
+            "  * {} {} — {}{exploited} (достоверность: {confidence})",
+            safe(m.program()),
+            safe(m.version().unwrap_or("")),
+            safe(m.cve()),
+        );
+    }
+    let more = v.items().len().saturating_sub(TOP) + v.omitted() as usize;
+    if more > 0 {
+        let _ = writeln!(o, "  …и ещё {more} (в JSON — до 200).");
+    }
+    o.push_str(
+        "  Что сделать вручную: обновите программу с сайта производителя.\n  This product uses data from the NVD but is not endorsed or certified by the NVD.\n",
+    );
+    o
+}
+
+/// Файлы источников из каталога пользователя: `known_exploited_vulnerabilities.json` и `nvdcve-2.0-*.json`.
+/// Ничего не скачивается. Нечитаемый или неразобранный файл пропускается с предупреждением.
+fn load_feeds(dir: &Path) -> std::io::Result<(Option<Feed>, Vec<Feed>)> {
+    use std::io::Read;
+    let read = |p: &Path, parse: fn(&str) -> Result<Feed, String>| {
+        let mut s = String::new();
+        let ok = std::fs::File::open(p)
+            .and_then(|f| f.take(MAX_FEED_BYTES + 1).read_to_string(&mut s))
+            .is_ok_and(|n| n as u64 <= MAX_FEED_BYTES);
+        let feed = ok.then(|| parse(&s).ok()).flatten();
+        if feed.is_none() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            eprintln!(
+                "Предупреждение: файл {} не прочитан и не использован.",
+                safe(&name)
+            );
+        }
+        feed
+    };
+    let (mut kev, mut nvd) = (None, Vec::new());
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !path.is_file() {
+            continue;
+        }
+        if name == "known_exploited_vulnerabilities.json" {
+            kev = read(&path, vulns::parse_kev);
+        } else if name.starts_with("nvdcve-2.0-") && name.ends_with(".json") {
+            nvd.extend(read(&path, vulns::parse_nvd));
+        }
+    }
+    Ok((kev, nvd))
+}
+
+/// Сопоставляет программы с источниками из `dir` и добавляет результат в отчёт. Имена обезличиваются до сравнения.
+fn with_vulnerabilities(
+    report: ScanReport,
+    programs: &[InstalledProgram],
+    dir: &Path,
+    now: u64,
+) -> Result<ScanReport, String> {
+    let (kev, nvd) = load_feeds(dir).map_err(|_| "каталог --threat-data не читается".to_owned())?;
+    let ident = Identity::from_system();
+    let clean: Vec<_> = programs
+        .iter()
+        .filter_map(|p| {
+            InstalledProgram::new(
+                redact(p.name(), &ident),
+                p.publisher().map(|s| redact(s, &ident)),
+                p.source(),
+                p.hidden(),
+                p.version().map(|s| redact(s, &ident)),
+            )
+            .ok()
+        })
+        .collect();
+    vulns::check(&clean, kev.as_ref(), &nvd, now)
+        .and_then(|c| vulns::attach(&report, c))
+        .map_err(|_| "отчёт не прошёл проверку схемы".to_owned())
+}
+
 #[cfg(windows)]
-fn collect(now: &str) -> Result<ReportInput, String> {
+fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
     use guardian_agent::{
-        anonymize::Identity, autostart, defender, firewall, network, process, programs,
-        security_center, windows_update,
+        autostart, defender, firewall, network, process, programs, security_center, windows_update,
     };
     use security_center::Kind;
     let com =
@@ -338,7 +470,11 @@ fn collect(now: &str) -> Result<ReportInput, String> {
         .merge_into(e, c, i);
 
     // Программы и процессы: `Err` → check_failed, неполный перечень → «неполно» (общая логика — agent::part).
-    programs::report_part(programs::collect(), now, uuid_v4)
+    let inventory = programs::collect();
+    let installed = inventory
+        .as_ref()
+        .map_or_else(|_| Vec::new(), |i| i.programs.clone());
+    programs::report_part(inventory, now, uuid_v4)
         .map_err(err)?
         .merge_into(e, c, i);
     // Соединения привязываются к процессам по PID; пути процессов не видны (LocalService) → «неполно», не «чисто».
@@ -355,17 +491,18 @@ fn collect(now: &str) -> Result<ReportInput, String> {
     process::report_part(procs, now, uuid_v4)
         .map_err(err)?
         .merge_into(e, c, i);
-    Ok(ReportInput {
+    let input = ReportInput {
         report_id: uuid_v4(),
         generated_at: now.to_owned(),
         events,
         checked,
         incomplete,
-    })
+    };
+    Ok((input, installed))
 }
 
 #[cfg(not(windows))]
-fn collect(_now: &str) -> Result<ReportInput, String> {
+fn collect(_now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
     Err("диагностика работает только в Windows".into())
 }
 
@@ -392,12 +529,16 @@ fn out_dir(arg: Option<String>) -> Result<PathBuf, String> {
 }
 
 fn run(args: &[String]) -> i32 {
-    let mut out = None;
+    let (mut out, mut threat_data) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out" => match it.next() {
                 Some(v) if out.is_none() => out = Some(v.clone()),
+                _ => return usage(),
+            },
+            "--threat-data" => match it.next() {
+                Some(v) if threat_data.is_none() => threat_data = Some(PathBuf::from(v)),
                 _ => return usage(),
             },
             "--help" | "-h" => {
@@ -416,9 +557,13 @@ fn run(args: &[String]) -> i32 {
         Err(e) => return fail(&e),
     };
     let t = now();
-    let report = collect(&t).and_then(|i| {
-        build_report(&Engine::builtin(), &Weights::builtin(), i)
-            .map_err(|_| "отчёт не прошёл проверку схемы".to_owned())
+    let report = collect(&t).and_then(|(i, installed)| {
+        let r = build_report(&Engine::builtin(), &Weights::builtin(), i)
+            .map_err(|_| "отчёт не прошёл проверку схемы".to_owned())?;
+        match &threat_data {
+            Some(d) => with_vulnerabilities(r, &installed, d, now_secs()),
+            None => Ok(r),
+        }
     });
     let report = match report {
         Ok(r) => r,
@@ -444,6 +589,7 @@ fn run(args: &[String]) -> i32 {
 fn exit_code(r: &ScanReport) -> i32 {
     if r.status() == ReportStatus::Risk
         || r.infection_assessment() == InfectionAssessment::IndicatorsFound
+        || r.vulnerabilities().is_some_and(|v| !v.items().is_empty())
     {
         EXIT_RISK
     } else if is_partial(r) {
@@ -494,7 +640,7 @@ fn is_elevated() -> Option<bool> {
     Some(false)
 }
 
-const HELP: &str = "guardian [--out <каталог>]\n  Диагностика защиты Windows; ничего не изменяет.\n  --out  куда сохранить JSON (по умолчанию %LOCALAPPDATA%\\GuardianAI\\cli)\nКоды возврата: 0 — готово, 1 — ошибка, 2 — частичный результат, 3 — неверные аргументы, 4 — риск или признаки заражения, 5 — запущено с правами администратора.";
+const HELP: &str = "guardian [--out <каталог>] [--threat-data <каталог>]\n  Диагностика защиты Windows; ничего не изменяет.\n  --out  куда сохранить JSON (по умолчанию %LOCALAPPDATA%\\GuardianAI\\cli)\n  --threat-data  каталог со скачанными файлами CISA KEV и NVD: сопоставить с установленными программами\nКоды возврата: 0 — готово, 1 — ошибка, 2 — частичный результат, 3 — неверные аргументы, 4 — риск, признаки заражения или найденные уязвимости программ, 5 — запущено с правами администратора.";
 
 fn usage() -> i32 {
     eprintln!("{HELP}");
@@ -514,7 +660,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guardian_agent::anonymize::{event, Identity, RawSubject};
+    use guardian_agent::anonymize::{event, RawSubject};
     use guardian_agent::clock::utc;
     use guardian_shared_types::{EventKind, IncompleteReason};
 
@@ -777,5 +923,41 @@ mod tests {
     fn bad_args_give_usage_code() {
         assert_eq!(run(&["--nope".into()]), EXIT_USAGE);
         assert_eq!(run(&["--out".into()]), EXIT_USAGE);
+    }
+
+    #[test]
+    fn threat_data_dir_is_matched_and_shown_without_claiming_clean() {
+        let dir = std::env::temp_dir().join(format!("guardian-feeds-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = now_secs();
+        let kev = format!(
+            r#"{{"dateReleased":"{}","vulnerabilities":[{{"cveID":"CVE-2024-0001","vendorProject":"7-Zip","product":"7-Zip"}}]}}"#,
+            utc(t)
+        );
+        std::fs::write(dir.join("known_exploited_vulnerabilities.json"), kev).unwrap();
+        std::fs::write(dir.join("nvdcve-2.0-modified.json"), "broken").unwrap();
+        let p = InstalledProgram::new(
+            "7-Zip 23.01 (x64)".into(),
+            Some("Igor Pavlov".into()),
+            guardian_shared_types::ProgramSource::Machine,
+            None,
+            Some("23.01".into()),
+        )
+        .unwrap();
+        let plain = build(vec![], vec![]);
+        assert!(vulnerability_text(&plain).contains("не проверялись"));
+        let r = with_vulnerabilities(plain, std::slice::from_ref(&p), &dir, t).unwrap();
+        let text = vulnerability_text(&r);
+        assert!(text.contains("CVE-2024-0001, эксплуатируется"), "{text}");
+        assert!(text.contains("NVD: данных нет"), "{text}");
+        assert_eq!(exit_code(&r), EXIT_RISK);
+        // Через 8 дней те же файлы устарели.
+        let old = with_vulnerabilities(build(vec![], vec![]), &[p], &dir, t + 8 * 86_400).unwrap();
+        let text = vulnerability_text(&old);
+        assert!(
+            text.contains("устарели") && text.contains("Не проверялись"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

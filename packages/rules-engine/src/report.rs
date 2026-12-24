@@ -344,6 +344,7 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         reasons,
         findings,
         infection,
+        None,
         truncated.then_some(true),
     )
 }

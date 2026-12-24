@@ -109,6 +109,23 @@
       "status": "passing",
       "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass.",
       "notes": "Набор синтетический, на реальных устройствах доля ложных срабатываний не измерялась."
+    },
+    {
+      "id": "F009",
+      "priority": 9,
+      "area": "core",
+      "title": "Уязвимости установленных программ по открытым источникам (CLI)",
+      "behavior": "guardian --threat-data <каталог> сопоставляет программы с локально скачанными CISA KEV и NVD; в отчёте у каждого совпадения источник, дата актуальности и достоверность; снимки старше 7 дней не используются; сеть не используется.",
+      "source": "Issue #50 (T-0045), docs/THREAT_SOURCES.md.",
+      "verification": [
+        "cargo test -p guardian-rules-engine --test vulns",
+        "cargo test -p guardian-cli",
+        "bash init.sh"
+      ],
+      "depends_on": [],
+      "status": "passing",
+      "evidence": "2026-12-25, локально на Windows: GUARDIAN_DESKTOP_RUST=1 bash init.sh — exit 0 (11 тестов cargo test -p guardian-rules-engine --test vulns; тест threat_data_dir_is_matched_and_shown_without_claiming_clean в guardian-cli).",
+      "notes": "Только CLI. Автоматическая загрузка источников и показ в приложении — после решения владельца."
     }
   ]
 }
