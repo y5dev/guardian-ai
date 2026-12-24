@@ -138,6 +138,8 @@ pub struct Assessment {
     pub complete: bool,
     /// Defender сообщил об угрозе (событие `threat_detected` или `infection_assessment = IndicatorsFound`).
     pub threat_reported: bool,
+    /// Признаки есть, и все они — неполнота проверки, угрозы нет (для [`Assessment::text_ru`]).
+    only_incompleteness: bool,
 }
 
 impl Assessment {
@@ -145,24 +147,11 @@ impl Assessment {
         self.overall.notice()
     }
 
-    /// Только неполнота проверки (T-0098): есть инциденты, все они — служебные находки неполноты `CHK-100`/`CHK-101`,
-    /// угрозы Defender нет. Определяется по признакам, а не по тексту. Если есть хоть один другой признак или угроза,
-    /// текст про признаки остаётся.
-    fn only_incompleteness(&self) -> bool {
-        !self.threat_reported
-            && !self.incidents.is_empty()
-            && self.incidents.iter().all(|i| {
-                i.rule_ids.iter().all(|r| {
-                    r == crate::report::RULE_NOT_CHECKED || r == crate::report::RULE_INCOMPLETE
-                })
-            })
-    }
-
     /// Общий текст с учётом `complete` и сообщения Defender об угрозе: «всё в порядке» не выводится никогда; без признаков, но с неполной проверкой —
     /// честно «не всё удалось проверить». Если все признаки — только неполнота проверки (любая категория), говорим, что проверено не всё, а не
     /// про «признаки, на которые стоит обратить внимание». Выводящая оценку задача показывает этот текст без изменений.
     pub fn text_ru(&self) -> String {
-        if !self.complete && self.only_incompleteness() {
+        if !self.complete && self.only_incompleteness {
             return "Проверено не всё, поэтому оценка неполная: по непроверенному нельзя сказать, защищён ли компьютер. В проверенном других признаков не найдено — что не удалось проверить, указано в отчёте.".to_owned();
         }
         let base = if self.threat_reported {
@@ -371,6 +360,17 @@ pub fn assess(
         });
     }
     let incidents = assess_signals(&signals, contexts, weights, cfg);
+    // Только неполнота (T-0098, T-0105): каждый признак — служебная находка `CHK-100`/`CHK-101` или находка по событию
+    // `check_failed`. Определяется по признакам, а не по тексту; признак `THREAT` появляется только вместе с угрозой.
+    let only_incompleteness = !threat_reported
+        && !signals.is_empty()
+        && report.findings().iter().all(|f| {
+            f.rule_id() == crate::report::RULE_NOT_CHECKED
+                || f.rule_id() == crate::report::RULE_INCOMPLETE
+                || report.events().iter().any(|e| {
+                    e.kind() == EventKind::CheckFailed && f.event_id() == Some(e.event_id())
+                })
+        });
     // Проверено целиком: отчёт не урезан, нет неполных компонентов и сбоев проверки (у любого компонента, в том числе
     // необязательного) и проверены все обязательные. Необязательный компонент, которого в отчёте нет совсем, не
     // считается: списка ожидаемых компонентов у движка нет.
@@ -408,6 +408,7 @@ pub fn assess(
         overall,
         complete,
         threat_reported,
+        only_incompleteness,
     }
 }
 

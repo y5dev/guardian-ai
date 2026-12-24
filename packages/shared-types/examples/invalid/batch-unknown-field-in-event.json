@@ -1,0 +1,1 @@
+{"schema_version":"2.0","events":[{"schema_version":"2.0","event_id":"22222222-2222-4222-8222-222222222222","occurred_at":"2026-12-20T10:00:00.123Z","kind":"program_installed","component":"program","severity":"info","subject":{"name":"Example App","publisher":"Example Corp","path":"%USERPROFILE%\\AppData\\Local\\Example\\app.exe"},"anonymized":true,"hostname":"PC-IVAN"}]}

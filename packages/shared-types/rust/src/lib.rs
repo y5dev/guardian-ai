@@ -1,4 +1,4 @@
-//! Контракты данных Guardian (SecurityEvent, ScanReport, ModelAdvice) и сообщения IPC десктоп ↔ служба (Ipc*).
+//! Контракты данных Guardian (SecurityEvent, EventBatch, ScanReport, ModelAdvice) и сообщения IPC десктоп ↔ служба (Ipc*).
 //! Типы генерируются из `../schema/guardian.schema.json` — руками `generated.rs` не править.
 //!
 //! Непроверенный объект собрать нельзя: поля приватны, а `parse_*`, `new()` и serde-десериализация проходят
@@ -84,6 +84,7 @@ mod tests {
     fn parses(name: &str, json: &str) -> bool {
         match name.trim_start_matches("sem-").split('-').next().unwrap() {
             "event" => parse_security_event(json).is_ok(),
+            "batch" => parse_event_batch(json).is_ok(),
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
             "program" => parse_installed_program(json).is_ok(),
