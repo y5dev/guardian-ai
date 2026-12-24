@@ -61,17 +61,22 @@ export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Categ
 }
 
 /**
- * Ядро не показало уведомление (предел частоты, запрет системы): «сказано» не считается. Забываем состояние
- * категории по этому отчёту — следующий отчёт с тем же «выключено» попробует снова (ядро пропустит после окна).
+ * Ядро не показало уведомление (предел частоты, запрет системы): «сказано» не считается. Откатываем только то, что
+ * внесён именно этим отчётом `r`; `prev` — память до `observe` для него.
+ * - autostart: забываем только event_id, новые в этом отчёте (старые уже были сказаны раньше).
+ * - защита: забываем состояние, только если оно всё ещё равно значению из этого отчёта; если позже пришёл другой
+ *   отчёт и поменял его (в том числе показанное уведомление), отказ по старому отчёту его не стирает.
  */
-export function retract(mem: Memory, c: Category, r: ScanReport): Memory {
+export function retract(mem: Memory, c: Category, r: ScanReport, prev: Memory | null): Memory {
   if (c === "autostart") {
-    const ids = new Set(r.events.filter((e) => e.kind === "autostart_added").map((e) => e.event_id));
+    const old = new Set(prev?.seen);
+    const ids = new Set(r.events.filter((e) => e.kind === "autostart_added" && !old.has(e.event_id)).map((e) => e.event_id));
     return { known: mem.known, seen: mem.seen.filter((id) => !ids.has(id)) };
   }
-  const known = { ...mem.known };
-  delete known[c];
-  return { known, seen: mem.seen };
+  if (mem.known[c] !== known(r, c)) return mem;
+  const next = { ...mem.known };
+  delete next[c];
+  return { known: next, seen: mem.seen };
 }
 
 // Настройки: только на этом компьютере (localStorage окна приложения), без облака и без службы.
