@@ -98,6 +98,27 @@ describe("аутентифицированный запрос", () => {
     expect((await send(app, await check(cred))).status).toBe(429);
     expect(keys.join()).not.toContain(cred.keyId);
   });
+  it("подделка с чужим keyId не расходует его лимит (лимит — после подписи)", async () => {
+    const keys: string[] = [];
+    const app = makeApp({ limiterKeys: keys });
+    const { cred } = await register(app);
+    keys.length = 0;
+    const res = await send(app, await check({ keyId: cred.keyId, secret: randHex(32) }));
+    expect(res.status).toBe(401);
+    expect(keys).toEqual([]);
+  });
+  it("query-параметры на маршрутах устройства отклоняются", async () => {
+    const app = makeApp();
+    for (const q of ["?x=1", "?"]) {
+      const r = await app.request(`/v1/devices/register${q}`, { method: "POST", headers: VERSION });
+      expect([r.status, await err(r)]).toEqual([400, "query_not_allowed"]);
+    }
+    const { cred } = await register(app);
+    const s = await check(cred);
+    const res = await send(app, s, { path: `${s.path}?a=1` });
+    expect([res.status, await err(res)]).toEqual([400, "query_not_allowed"]);
+    expect((await send(app, s)).status).toBe(200); // значение не потрачено
+  });
   it("старая версия агента не проходит и с действующими учётными данными", async () => {
     const { cred } = await register(makeApp());
     expect((await send(makeApp({ minAgentVersion: "2.0.0" }), await check(cred))).status).toBe(426);
@@ -250,6 +271,24 @@ describe("восстановление D1 на прошлый момент (ADR 
     expect((await send(appB, await signed(cred, "/v1/devices/rotate"))).status).toBe(401);
     const fresh = (await register(appB)).cred;
     expect((await send(appB, await check(fresh))).status).toBe(200);
+  });
+
+  it("порядок ADR: сначала новый ключ, потом восстановление — отозванное не действует ни минуты", async () => {
+    const appA = makeApp({ key: KEY_A });
+    const { cred } = await register(appA);
+    const snapshot = await row(await tokenHash(KEY_A, cred.keyId));
+    expect((await send(appA, await signed(cred, "/v1/devices/revoke"))).status).toBe(204);
+
+    const appB = makeApp({ key: KEY_B }); // шаг 1: новый TOKEN_HASH_KEY
+    const between = (await register(appB)).cred; // устройство успело зарегистрироваться до восстановления
+    const betweenHash = await tokenHash(KEY_B, between.keyId);
+    // шаг 2: восстановление — вернулась старая строка, пропала строка, выданная после момента восстановления
+    await env.DB.prepare("INSERT INTO device_tokens (token_hash, expires_at) VALUES (?, ?)").bind(snapshot!.token_hash, snapshot!.expires_at).run();
+    await env.DB.prepare("DELETE FROM device_tokens WHERE token_hash = ?").bind(betweenHash).run();
+    expect((await send(appB, await check(cred))).status).toBe(401);
+    expect((await send(appB, await check(between))).status).toBe(401);
+    const again = (await register(appB)).cred; // шаг 3: служба регистрируется заново
+    expect((await send(appB, await check(again))).status).toBe(200);
   });
 });
 

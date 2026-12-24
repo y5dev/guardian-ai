@@ -1,8 +1,11 @@
 // Хранилище токенов и одноразовых значений на D1. Обычный SQL (SQLite/PostgreSQL), без особенностей D1.
 import type { TokenStore } from "../core/types.js";
 
+/** Запросы очистки — отдельно: тест проверяет по EXPLAIN QUERY PLAN, что они идут по индексам (0003). */
+export const PURGE_TOKENS = "DELETE FROM device_tokens WHERE expires_at <= ?";
+export const PURGE_NONCES = "DELETE FROM request_nonces WHERE ts < ?";
+
 export function d1Store(db: D1Database): TokenStore {
-  // ponytail: удаление истёкших — полный проход без индекса; индекс по expires_at, если таблица вырастет.
   return {
     async add(hash, expiresAt) {
       await db.prepare("INSERT INTO device_tokens (token_hash, expires_at) VALUES (?, ?)").bind(hash, expiresAt).run();
@@ -22,11 +25,11 @@ export function d1Store(db: D1Database): TokenStore {
       await db.prepare("DELETE FROM device_tokens WHERE token_hash = ?").bind(hash).run();
     },
     async purgeExpired(now) {
-      await db.prepare("DELETE FROM device_tokens WHERE expires_at <= ?").bind(now).run();
+      await db.prepare(PURGE_TOKENS).bind(now).run();
     },
     async useNonce(nonce, ts, oldest) {
       const [, ins] = await db.batch([
-        db.prepare("DELETE FROM request_nonces WHERE ts < ?").bind(oldest),
+        db.prepare(PURGE_NONCES).bind(oldest),
         db.prepare("INSERT INTO request_nonces (nonce, ts) VALUES (?, ?) ON CONFLICT (nonce) DO NOTHING").bind(nonce, ts),
       ]);
       return ins.meta.changes === 1;

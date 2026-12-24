@@ -46,6 +46,12 @@ export function parseVersion(v: string | undefined): number[] | null {
 }
 const older = (a: number[], b: number[]) => { for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i]; return false; };
 
+/** Маршруты устройства query не принимают: подпись покрывает путь без query, неподписанные параметры не нужны. */
+export const noQuery: MiddlewareHandler = async (c, next) => {
+  if (c.req.url.includes("?")) return c.json({ error: "query_not_allowed" }, 400);
+  await next();
+};
+
 export const agentVersion = (min: string): MiddlewareHandler => async (c, next) => {
   const v = parseVersion(c.req.header("x-guardian-agent-version"));
   if (!v) return c.json({ error: "bad_version" }, 400);
@@ -55,9 +61,10 @@ export const agentVersion = (min: string): MiddlewareHandler => async (c, next) 
 
 /**
  * Заголовки: x-guardian-key-id, x-guardian-timestamp, x-guardian-nonce, x-guardian-signature. Подпись — HMAC-SHA256
- * секретом устройства над `method\npath\ntimestamp\nnonce\nsha256(body)`. Порядок: формат → окно → лимит на keyId →
- * подпись (без базы: секрет выводится) → окно ещё раз (тело могли тянуть долго) → действует ли в D1 → одноразовое
- * значение. Поддельный запрос не читает и не пишет базу и не «сжигает» значение настоящего запроса.
+ * секретом устройства над `method\npath\ntimestamp\nnonce\nsha256(body)`. Порядок: формат → окно → подпись (без базы:
+ * секрет выводится) → лимит на keyId → окно ещё раз (тело могли тянуть долго) → действует ли в D1 → одноразовое
+ * значение. Лимит — после подписи: зная чужой keyId, без секрета его счётчик не израсходовать. Поддельный запрос не
+ * читает и не пишет базу и не «сжигает» значение настоящего запроса.
  */
 export const requireDevice = ({ config, store, limit, now }: Deps): MiddlewareHandler<{ Variables: { tokenHash: string } }> => async (c, next) => {
   const unauthorized = () => c.json({ error: "unauthorized" }, 401);
@@ -71,14 +78,15 @@ export const requireDevice = ({ config, store, limit, now }: Deps): MiddlewareHa
   const t1 = now();
   if (Math.abs(t1 - Number(ts)) > REPLAY_WINDOW_SEC) return stale(t1);
 
-  const hash = await tokenHash(config.tokenHashKey, keyId);
-  if (!(await limit.token(`tok:${hash}`))) return c.json({ error: "rate_limited" }, 429);
 
   const body = await c.req.arrayBuffer(); // размер ограничен bodyLimit; Hono кеширует тело для обработчика
   const data = [c.req.method, new URL(c.req.url).pathname, ts, nonce, await sha256Hex(body)].join("\n");
   const sigBytes = new Uint8Array(sig.match(/../g)!.map((h) => parseInt(h, 16)));
   const secret = await deriveSecret(config.tokenHashKey, keyId);
   if (!(await crypto.subtle.verify("HMAC", await hmacKey(secret, "verify"), sigBytes, enc.encode(data)))) return unauthorized();
+
+  const hash = await tokenHash(config.tokenHashKey, keyId);
+  if (!(await limit.token(`tok:${hash}`))) return c.json({ error: "rate_limited" }, 429);
 
   const t2 = now();
   if (Math.abs(t2 - Number(ts)) > REPLAY_WINDOW_SEC) return stale(t2);

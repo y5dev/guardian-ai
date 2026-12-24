@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkSecurityEvent } from "./validate.js";
-import { addressKey, agentVersion, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
+import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
 export interface Deps {
@@ -43,7 +43,7 @@ export function createApp(deps: Deps) {
   const credentials = (t: Awaited<ReturnType<typeof issue>>) => ({ keyId: t.keyId, secret: t.secret, expiresAt: t.expiresAt });
 
   // Регистрация без аккаунта (ADR 0004).
-  app.post("/v1/devices/register", limited, version, async (c) => {
+  app.post("/v1/devices/register", limited, noQuery, version, async (c) => {
     if (!(await addressAllowed(c.req.header("cf-connecting-ip")))) return c.json({ error: "rate_limited" }, 429);
     await store.purgeExpired(now());
     const t = await issue();
@@ -52,7 +52,7 @@ export function createApp(deps: Deps) {
     return c.json(credentials(t), 201);
   });
 
-  app.post("/v1/devices/rotate", limited, version, device, async (c) => {
+  app.post("/v1/devices/rotate", limited, noQuery, version, device, async (c) => {
     if (!(await addressAllowed(c.req.header("cf-connecting-ip")))) return c.json({ error: "rate_limited" }, 429);
     const t = await issue();
     if (!(await store.replace(c.get("tokenHash"), t.hash, t.expiresAt, now()))) return c.json({ error: "unauthorized" }, 401);
@@ -60,13 +60,13 @@ export function createApp(deps: Deps) {
     return c.json(credentials(t));
   });
 
-  app.post("/v1/devices/revoke", limited, version, device, async (c) => {
+  app.post("/v1/devices/revoke", limited, noQuery, version, device, async (c) => {
     await store.remove(c.get("tokenHash"));
     return c.body(null, 204);
   });
 
   // Проверка события по общей схеме. Событие живёт только в памяти этого запроса: не сохраняется и не логируется.
-  app.post("/v1/events/check", limited, version, device, async (c) => {
+  app.post("/v1/events/check", limited, noQuery, version, device, async (c) => {
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
     const r = checkSecurityEvent(body);
