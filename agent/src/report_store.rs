@@ -36,6 +36,16 @@ pub struct ReportStore {
     dir: PathBuf,
 }
 
+/// Есть ли в каталоге отчёты службы. Каталог есть, но не читается, — считается, что есть (fail closed).
+pub(crate) fn has_reports(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .any(|e| e.file_name().to_str().is_some_and(is_ours)),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 fn bad(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }

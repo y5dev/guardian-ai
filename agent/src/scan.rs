@@ -30,6 +30,7 @@
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::Identity;
+use crate::baseline::Baseline;
 use crate::clock;
 use crate::firewall::FirewallStatus;
 use crate::network::{self, Analysis};
@@ -39,14 +40,16 @@ use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
 use guardian_ipc::{ReportAnswer, ReportBackend};
-use guardian_shared_types::{Component, Error, ReportState, ScanReport};
+use guardian_shared_types::{
+    Component, Error, IncompleteGap, IncompleteReason, ReportState, ScanReport,
+};
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -518,6 +521,8 @@ struct Shared {
     live: Arc<LiveReport>,
     job: Box<Job>,
     on_report: Box<OnReport>,
+    /// База мониторинга, чья отметка о сбросе снимается передачей отчёта приложению.
+    baseline: OnceLock<Arc<Baseline>>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -543,7 +548,13 @@ impl Scanner {
             live,
             job,
             on_report,
+            baseline: OnceLock::new(),
         }))
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_baseline(&self, baseline: Arc<Baseline>) {
+        let _ = self.0.baseline.set(baseline);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -587,6 +598,15 @@ impl Scanner {
 }
 
 impl ReportBackend for Scanner {
+    fn delivered(&self, report: &ScanReport) {
+        let reset = |g: &IncompleteGap| g.reason() == IncompleteReason::BaselineReset;
+        if let Some(b) = self.0.baseline.get() {
+            if report.incomplete_reasons().iter().any(reset) {
+                b.reset_delivered();
+            }
+        }
+    }
+
     fn latest_report(&self) -> ReportAnswer {
         let sh = &self.0;
         // Сначала состояние проверки, потом отчёт: `complete()` всегда раньше `end()`. Если проверка кончится между
@@ -785,6 +805,7 @@ mod win {
                 }
             }
             parts.other.extend(inventory);
+            parts.other.push(baseline.reset_part());
             Ok(parts)
         })
     }

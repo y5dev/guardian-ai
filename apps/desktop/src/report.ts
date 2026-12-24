@@ -9,6 +9,7 @@ import type {
   Severity,
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
+import { eventOf, isMarked, normalKey } from "./normal";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
 import rules from "../../../packages/rules-engine/rules/v0.json";
 
@@ -186,7 +187,12 @@ export type Problem = {
   object?: string;
   /** Исправление, которое можно запустить (с подтверждением в программе и в окне Windows). */
   fix?: FixId;
+  /** Ключ отметки «это нормально»; `null` — отметить нельзя. */
+  normalKey: string | null;
 };
+
+/** Инцидент: главный признак и остальные признаки того же объекта (обезличенный путь). */
+export type Incident = Problem & { related: Problem[] };
 
 function compName(c?: Component): string {
   return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
@@ -199,27 +205,38 @@ const PROFILE_GAP: Text = {
   todo: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
 };
 
+/** База мониторинга пропала и начата заново (T-0148). Это не ограничение версии: текст о профиле сюда не годится. */
+const RESET_GAP = "Список изменений начат заново: прежние изменения неизвестны.";
+const RESET_TODO = "Посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах»: нет ли незнакомого.";
+
 const THIRD_PARTY_FW = ["third_party_firewall_active", "third_party_firewall_unverified"];
 const thirdPartyFirewall = (r: ScanReport) =>
   r.events.some((e) => e.component === "firewall" && THIRD_PARTY_FW.includes(e.subject?.name ?? ""));
 
 function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
   const base = TEXTS[f.rule_id] ?? FALLBACK;
-  const reasons = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const all = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const reset = all.includes("baseline_reset");
+  const reasons = all.filter((x) => x !== "baseline_reset");
   const profile = reasons.includes("user_profile_unread");
   // Есть и другая причина (раздел не прочитан, упёрлись в предел): общий текст остаётся, профиль — лишь добавка к нему.
   const other = reasons.some((x) => x !== "user_profile_unread");
-  const t = !profile
+  const gap = !profile
     ? base
     : other
       ? { what: base.what, why: `${PROFILE_GAP.why} ${base.why}`, todo: `${PROFILE_GAP.why} ${base.todo}` }
       : { ...PROFILE_GAP, what: base.what };
+  const t = !reset
+    ? gap
+    : reasons.length
+      ? { what: gap.what, why: `${RESET_GAP} ${gap.why}`, todo: `${RESET_GAP} ${gap.todo}` }
+      : { what: gap.what, why: RESET_GAP, todo: `${RESET_GAP} ${RESET_TODO}` };
   let title = t.what;
   if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
   if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;
   const label = f.subject_label ? LABEL_TEXT[f.subject_label] : undefined;
   // Имя объекта — данные из системы; нашу метку (subject.name) за объект не выдаём.
-  const name = f.event_id && !f.subject_label ? r.events.find((e) => e.event_id === f.event_id)?.subject?.name : undefined;
+  const name = f.subject_label ? undefined : eventOf(r, f)?.subject?.name;
   const object = name ? safeText(name) : undefined;
   const action = RULE_ACTION.get(f.rule_id);
   return {
@@ -233,6 +250,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     object,
     // При стороннем брандмауэре (подтверждённом, в том числе частично) Windows-брандмауэр не включаем.
     fix: isFix(action) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
+    normalKey: normalKey(r, f),
   };
 }
 
@@ -247,8 +265,10 @@ export type DashboardView = {
   /** Не всё проверено: «в порядке» про итог утверждать нельзя. */
   partial: boolean;
   components: { id: Component; name: string; state: ComponentState; text: string; note?: string }[];
-  problems: Problem[];
+  problems: Incident[];
   more: number;
+  /** Сколько признаков скрыто отметками «это нормально». */
+  hidden: number;
   generatedAt: string;
   /** Служба урезала отчёт по размеру: показано не всё. */
   truncated: boolean;
@@ -273,7 +293,12 @@ const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 
 /** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
-export function buildView(r: ScanReport, stale = false, running = false): DashboardView {
+export function buildView(
+  r: ScanReport,
+  stale = false,
+  running = false,
+  normal: ReadonlySet<string> = new Set(),
+): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
@@ -288,7 +313,18 @@ export function buildView(r: ScanReport, stale = false, running = false): Dashbo
   const all = r.findings
     .map((f, i) => ({ f, i }))
     .sort((a, b) => RANK[b.f.severity] - RANK[a.f.severity] || b.f.points - a.f.points || a.i - b.i);
-  const problems = all.slice(0, TOP).map(({ f, i }) => problem(r, f, i));
+  const shown = all.filter(({ f }) => !isMarked(r, f, normal));
+  // Та же связь, что в риск-движке: один путь объекта — один инцидент; без пути признак сам по себе.
+  const groups = new Map<string | number, typeof shown>();
+  for (const x of shown) {
+    const object = eventOf(r, x.f)?.subject?.path?.toLowerCase() ?? x.i;
+    groups.set(object, [...(groups.get(object) ?? []), x]);
+  }
+  const incidents = [...groups.values()];
+  const problems = incidents.slice(0, TOP).map(([head, ...rest]) => ({
+    ...problem(r, head.f, head.i),
+    related: rest.map(({ f, i }) => problem(r, f, i)),
+  }));
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
     : problems.length > 0
@@ -315,7 +351,8 @@ export function buildView(r: ScanReport, stale = false, running = false): Dashbo
     partial,
     components,
     problems,
-    more: Math.max(0, all.length - TOP),
+    more: Math.max(0, incidents.length - TOP),
+    hidden: all.length - shown.length,
     generatedAt: safeText(r.generated_at, 30),
     truncated: r.truncated === true,
     next,

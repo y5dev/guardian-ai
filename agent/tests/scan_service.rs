@@ -363,6 +363,7 @@ fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
         "этапы 1 и 2 не начаты"
     );
     release.send(()).unwrap(); // брошенный этап 0 дорабатывает сам
+    wait_stages_free(&s); // пока его поток жив, место занято и следующая проверка этап 0 не запустит
 
     // Следующая проверка отмене не поддаётся и завершается отчётом.
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
@@ -407,12 +408,14 @@ fn panic_in_collector_does_not_wedge_the_service() {
 fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
     let (release, gate) = mpsc::channel::<()>();
     let gate = Arc::new(Mutex::new(gate));
+    let (started_tx, started) = mpsc::channel::<()>();
     let hang_limit = Arc::new(Mutex::new(Duration::from_millis(50)));
     let (g, l) = (gate.clone(), hang_limit.clone());
     let s = Scanner::with_interval(
         Arc::new(LiveReport::new()),
         Box::new(move |run| {
             let (gate, limit) = (g.clone(), *l.lock().unwrap());
+            let started_tx = started_tx.clone();
             run_stages(run, 4, |st| {
                 let ok = |c| {
                     move || {
@@ -446,6 +449,7 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
                     limit,
                     NOW,
                     move || {
+                        let _ = started_tx.send(());
                         // Как зависший запрос WMI.
                         let _ = gate.lock().unwrap().recv_timeout(WAIT);
                         ok(Component::Firewall)()
@@ -484,11 +488,14 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
     // Зависший этап проверки 1 отпущен: у этапа одно место, пока его поток жив, новый не запускается.
     release.send(()).unwrap();
     wait_stages_free(&s);
+    started
+        .recv_timeout(WAIT)
+        .expect("брандмауэр проверки 1 начался"); // забрать сигнал, чтобы ниже ждать новый
 
     // Отмена во время зависшего этапа (предел большой) срабатывает, не дожидаясь его.
     *hang_limit.lock().unwrap() = WAIT * 10;
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
-    std::thread::sleep(Duration::from_millis(100));
+    started.recv_timeout(WAIT).expect("брандмауэр начался");
     assert_eq!(s.cancel_scan().state, ReportState::ScanCanceled);
     assert!(s.wait_idle(WAIT), "отмена не ждала зависший этап");
     assert_eq!(s.latest_report().state, ReportState::ScanCanceled);
