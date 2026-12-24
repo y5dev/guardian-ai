@@ -138,10 +138,12 @@ impl Credentials {
     }
 
     /// Только для своего хранилища: строки, которые шифрует DPAPI.
+    #[cfg(any(windows, test))]
     fn to_plain(&self) -> String {
         format!("v1\n{}\n{}\n{}", self.key_id, self.secret, self.expires_at)
     }
 
+    #[cfg(any(windows, test))]
     fn from_plain(s: &str) -> Option<Self> {
         let mut it = s.split('\n');
         let (Some("v1"), Some(id), Some(sec), Some(exp), None) =
