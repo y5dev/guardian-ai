@@ -173,14 +173,36 @@
       }
         },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
       "type": "string",
       "enum": ["bad_request", "bad_token", "stale_snapshot"]
+    },
+    "ActionTarget": {
+      "description": "Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего.",
+      "type": "string",
+      "enum": ["firewall_domain", "firewall_private", "firewall_public"]
+    },
+    "ActionOutcome": {
+      "description": "Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.",
+      "type": "string",
+      "enum": ["done", "already_done", "not_applicable", "managed_by_policy", "not_effective", "rolled_back", "no_permission", "too_often", "failed"]
+    },
+    "ActionRecord": {
+      "description": "Запись журнала действий (DI-012): какое действие из перечня, над каким объектом, когда и чем кончилось. Пишет помощник исправлений в каталог журналов службы (у пользователя нет записи), служба только читает. Без путей, имён и текста модели.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action_id", "target", "at", "outcome"],
+      "properties": {
+        "action_id": { "$ref": "#/$defs/ActionId" },
+        "target": { "$ref": "#/$defs/ActionTarget" },
+        "at": { "$ref": "#/$defs/Timestamp" },
+        "outcome": { "$ref": "#/$defs/ActionOutcome" }
+      }
     },
     "ServiceState": {
       "type": "string",
@@ -220,7 +242,7 @@
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state или report_state) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -231,7 +253,8 @@
         "report_state": { "$ref": "#/$defs/ReportState" },
         "report": { "description": "Полный отчёт, целиком (без передачи по кускам): только вместе с report_state report, scan_running, scan_canceled или scan_failed. Лимит ответа latest_report — MAX_REPORT_MESSAGE крейта ipc; общий лимит сообщения не менялся.", "$ref": "#/$defs/ScanReport" },
         "scan_progress": { "description": "Прогресс идущей проверки, 0–100 (по завершённым этапам). Только при scan_started и scan_running.", "type": "integer", "minimum": 0, "maximum": 100 },
-        "error": { "$ref": "#/$defs/IpcError" }
+        "error": { "$ref": "#/$defs/IpcError" },
+        "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } }
       }
     }
   }

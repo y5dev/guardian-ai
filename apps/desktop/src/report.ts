@@ -1,4 +1,7 @@
 import type {
+  ActionId,
+  ActionOutcome,
+  ActionTarget,
   Component,
   ReportFinding,
   ReportStatus,
@@ -7,6 +10,7 @@ import type {
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
+import rules from "../../../packages/rules-engine/rules/v0.json";
 
 // Модель экрана по ScanReport. Тексты — только наши (ru.json, метки); данные из системы (имена) — обезличены,
 // очищены и ограничены по длине, выводятся текстом JSX.
@@ -100,6 +104,77 @@ export function safeText(s: unknown, max = MAX_TEXT): string {
   return chars.length > max ? chars.slice(0, max).join("") + "…" : chars.join("");
 }
 
+/** Исправления, которые десктоп умеет запустить (команда Tauri без параметров на каждое). */
+export type FixId = "enable_firewall";
+
+/**
+ * Что показать до исправления. Тексты — наши, из описания действия, а не из ответа модели (УГ-03). Объект действия
+ * помощник определяет сам свежим чтением системы, поэтому здесь он описан, а не передаётся.
+ */
+export const FIX_TEXT: Record<FixId, { button: string; change: string; rights: string; undo: string; confirm: string }> = {
+  enable_firewall: {
+    button: "Исправить: включить брандмауэр…",
+    change:
+      "Guardian включит брандмауэр Windows для публичных сетей, если он выключен (это и нашла проверка). Перед включением помощник Guardian заново проверит состояние, после — убедится, что брандмауэр включился; если нет — вернёт как было. Правила брандмауэра, другие профили, программы и файлы не меняются. Если на компьютере работает другой брандмауэр, Guardian ничего не включит.",
+    rights:
+      "Менять брандмауэр могут только администраторы. Поэтому Windows покажет своё окно «Разрешить этому приложению вносить изменения на вашем устройстве?» для «Guardian AI» — это окно Windows, а не Guardian. Если нажмёте «Нет» или у вас нет пароля администратора, ничего не изменится.",
+    undo: "Вернуть как было можно в «Безопасность Windows» → «Брандмауэр и защита сети» (нужны права администратора). Из Guardian выключить брандмауэр нельзя: это ослабило бы защиту.",
+    confirm: "Продолжить: Windows спросит разрешение",
+  },
+};
+
+/** Итог исправления для человека. `unknown` — итог неизвестен: это не «готово». */
+export const FIX_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "unknown", string> = {
+  done: "Готово: брандмауэр включён, результат проверен. Запустите проверку ещё раз, чтобы обновить отчёт.",
+  already_done: "Брандмауэр уже включён — ничего не менялось. Запустите проверку ещё раз, чтобы обновить отчёт.",
+  not_applicable:
+    "Исправлять нечего: по свежей проверке выключенного публичного профиля нет или работает другой брандмауэр. Ничего не изменено.",
+  managed_by_policy:
+    "Брандмауэром управляет политика организации (групповая политика) — Guardian её не меняет. Обратитесь к администратору.",
+  not_effective:
+    "Включение не подействовало (настройку перекрывает политика или другая программа) — прежнее значение возвращено.",
+  rolled_back:
+    "Во время включения произошёл сбой или Windows не ответила вовремя — прежнее значение возвращено. Можно попробовать ещё раз через минуту или включить брандмауэр самостоятельно в «Безопасность Windows».",
+  no_permission:
+    "Не хватило прав администратора. Ничего не изменено: включите брандмауэр сами в «Безопасность Windows» → «Брандмауэр и защита сети».",
+  too_often: "Исправление можно запускать не чаще раза в минуту. Ничего не изменено — попробуйте чуть позже.",
+  failed:
+    "Не удалось выполнить исправление, и неизвестно, вернулось ли прежнее значение. Проверьте брандмауэр в «Безопасность Windows» → «Брандмауэр и защита сети» и запустите проверку ещё раз.",
+  cancelled: "Вы отказали в окне Windows — ничего не изменено.",
+  not_started:
+    "Помощник Guardian не запустился (возможно, установка повреждена). Ничего не изменено: включите брандмауэр сами в «Безопасность Windows».",
+  unknown: "Неизвестно, выполнено ли исправление. Посмотрите журнал действий или запустите проверку ещё раз.",
+};
+
+/** Журнал действий: только наши тексты по кодам из перечней схемы. */
+export const ACTION_NAME: Record<ActionId, string> = {
+  enable_defender_realtime: "включить защиту Defender в реальном времени",
+  update_defender_signatures: "обновить базы Defender",
+  enable_firewall: "включить брандмауэр",
+};
+export const TARGET_TEXT: Record<ActionTarget, string> = {
+  firewall_domain: "доменный профиль",
+  firewall_private: "частный профиль",
+  firewall_public: "публичный профиль",
+};
+export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
+  done: "выполнено, результат проверен",
+  already_done: "уже было включено",
+  not_applicable: "не понадобилось",
+  managed_by_policy: "управляется политикой, не менялось",
+  not_effective: "не подействовало, возвращено как было",
+  rolled_back: "сбой при изменении, возвращено как было",
+  no_permission: "нет прав, не менялось",
+  too_often: "слишком часто, не менялось",
+  failed: "сбой, прежнее значение могло не вернуться",
+};
+
+/** Действие, которое правило движка рекомендует (rules/v0.json — тот же источник, что у службы). */
+const RULE_ACTION = new Map<string, string | undefined>(
+  (rules as { id: string; action?: string }[]).map((r) => [r.id, r.action]),
+);
+const isFix = (a: unknown): a is FixId => typeof a === "string" && a in FIX_TEXT;
+
 export type Problem = {
   key: string;
   ruleId: string;
@@ -109,6 +184,8 @@ export type Problem = {
   todo: string;
   label?: string;
   object?: string;
+  /** Исправление, которое можно запустить (с подтверждением в программе и в окне Windows). */
+  fix?: FixId;
 };
 
 function compName(c?: Component): string {
@@ -121,6 +198,10 @@ const PROFILE_GAP: Text = {
   why: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии.",
   todo: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
 };
+
+const THIRD_PARTY_FW = ["third_party_firewall_active", "third_party_firewall_unverified"];
+const thirdPartyFirewall = (r: ScanReport) =>
+  r.events.some((e) => e.component === "firewall" && THIRD_PARTY_FW.includes(e.subject?.name ?? ""));
 
 function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
   const base = TEXTS[f.rule_id] ?? FALLBACK;
@@ -140,6 +221,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
   // Имя объекта — данные из системы; нашу метку (subject.name) за объект не выдаём.
   const name = f.event_id && !f.subject_label ? r.events.find((e) => e.event_id === f.event_id)?.subject?.name : undefined;
   const object = name ? safeText(name) : undefined;
+  const action = RULE_ACTION.get(f.rule_id);
   return {
     key: `${i}-${safeText(f.rule_id, 20)}`,
     ruleId: safeText(f.rule_id, 20),
@@ -149,6 +231,8 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     todo: t.todo,
     label,
     object,
+    // При стороннем брандмауэре (подтверждённом, в том числе частично) Windows-брандмауэр не включаем.
+    fix: isFix(action) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
   };
 }
 
@@ -168,7 +252,7 @@ export type DashboardView = {
   generatedAt: string;
   /** Служба урезала отчёт по размеру: показано не всё. */
   truncated: boolean;
-  /** Следующий шаг: только совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
+  /** Следующий шаг: совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
   next: { text: string; from?: string };
 };
 
@@ -186,7 +270,7 @@ const NEXT_STALE =
   "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
 const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
 const NEXT_CLEAN =
-  "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
+  "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 
 /** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
 export function buildView(r: ScanReport, stale = false, running = false): DashboardView {

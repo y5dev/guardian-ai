@@ -198,7 +198,7 @@ for (const [name, d] of Object.entries(defs)) {
       let ret, expr;
       if (kd === "str") [ret, expr] = [req(k) ? "&str" : "Option<&str>", req(k) ? `&self.${k}` : `self.${k}.as_deref()`];
       else if (kd === "obj") [ret, expr] = [req(k) ? `&${r}` : `Option<&${r}>`, req(k) ? `&self.${k}` : `self.${k}.as_ref()`];
-      else if (kd === "vec") [ret, expr] = [`&[${rsType(p.items)}]`, `&self.${k}`];
+      else if (kd === "vec") [ret, expr] = req(k) ? [`&[${rsType(p.items)}]`, `&self.${k}`] : [`Option<&[${rsType(p.items)}]>`, `self.${k}.as_deref()`];
       else [ret, expr] = [rt(k, p), `self.${k}`];
       rs += `\n    pub fn ${k}(&self) -> ${ret} {\n        ${expr}\n    }\n`;
     }

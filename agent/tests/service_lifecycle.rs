@@ -1,6 +1,6 @@
 //! Интеграционный тест жизненного цикла службы на Windows: install → start → stop → uninstall.
 //! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1`
-//! (включено в CI на windows-latest; локально без этого тест пропускается). В CI пропуск запрещён: без флага на
+//! (включено в CI в job agent-windows; локально без этого тест пропускается). В CI пропуск запрещён: без флага на
 //! GitHub-hosted раннере тест падает — проверку restricted sidtype и IPC на настоящей службе не отключить молча.
 #![cfg(windows)]
 
@@ -314,6 +314,12 @@ fn scan_checks() {
     };
     // Отчёта до первой проверки нет — это не «в порядке».
     assert_eq!(answer(latest_report()).state, ReportState::NoReport);
+    // Журнал действий (T-0033) — по настоящему каналу. Служба действий не выполняет (команды нет в схеме), журнал
+    // пишет помощник исправлений; в CI его не запускают (система не меняется), поэтому журнал пуст.
+    assert_eq!(
+        guardian_ipc::pipe::action_log(),
+        guardian_ipc::pipe::ServiceReply::Answer(vec![])
+    );
     let started = answer(rescan());
     assert!(
         matches!(
@@ -374,7 +380,7 @@ fn scan_checks() {
     );
     // На клиентской Windows у Windows Update нет `check_failed`: `Err` из `windows_update::collect()` и «неизвестно»
     // по любому полю дают его, а `incomplete` при этом пуст — одной проверки выше мало. Причина (имя поля) — в
-    // журнале службы строкой `windows_update: unknown <Поле>`. На Server (`edition_from_id` == `NoTerm`, не `ServerRdsh`; `windows-latest`)
+    // журнале службы строкой `windows_update: unknown <Поле>`. На Server (`edition_from_id` == `NoTerm`, не `ServerRdsh`; образ GitHub-hosted)
     // срок поддержки неизвестен по построению (`Edition::NoTerm`), там `check_failed` штатен: утверждение пропущено.
     use guardian_agent::windows_update::{edition_from_id, Edition};
     let edition = edition_id();
