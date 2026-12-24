@@ -857,9 +857,9 @@ mod tests {
         let run = Run::default();
         let seen = Arc::new(Mutex::new(vec![]));
         let out = run_stages(&run, 4, |st| {
-            for i in 0..4 {
+            for (i, stage) in ORDER.into_iter().enumerate() {
                 let (seen, cancel) = (seen.clone(), run.cancel.clone());
-                st.run(ORDER[i], LONG, move || {
+                st.run(stage, LONG, move || {
                     seen.lock().unwrap().push(i);
                     if i == 1 {
                         cancel.store(true, Ordering::Relaxed); // отмена, пока идёт этап 1
