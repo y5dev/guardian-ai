@@ -25,6 +25,10 @@ pub const RETENTION_DAYS: u64 = 90;
 /// и частые запросы не вытесняют историю (T-0022).
 pub const MAX_REPORTS: usize = 5000;
 
+/// Предел суммарного размера файлов каталога (байты): сверх него удаляются самые старые отчёты, даже не достигшие
+/// срока хранения (T-0092). Срок хранения [`RETENTION_DAYS`] этим не меняется.
+pub const MAX_DIR_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Не чаще одного сохранения за этот промежуток; остальные отчёты живут только в памяти службы.
 pub const MIN_SAVE_GAP: Duration = Duration::from_secs(3600);
 
@@ -99,13 +103,13 @@ impl ReportStore {
         }
     }
 
-    /// Удаляет отчёты старше [`RETENTION_DAYS`] (по времени изменения), затем самые старые сверх [`MAX_REPORTS`] (страховка).
+    /// Удаляет отчёты старше [`RETENTION_DAYS`] (по времени изменения), затем самые старые сверх [`MAX_REPORTS`] файлов и [`MAX_DIR_BYTES`] байт.
     /// Возвращает число удалённых.
     pub fn prune(&self, now: SystemTime) -> io::Result<usize> {
-        self.prune_to(now, MAX_REPORTS)
+        self.prune_to(now, MAX_REPORTS, MAX_DIR_BYTES)
     }
 
-    fn prune_to(&self, now: SystemTime, max: usize) -> io::Result<usize> {
+    fn prune_to(&self, now: SystemTime, max: usize, max_bytes: u64) -> io::Result<usize> {
         self.check_dir()?;
         let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
         let mut n = 0;
@@ -119,13 +123,24 @@ impl ReportStore {
             if at.checked_add(limit).is_some_and(|t| t < now) {
                 n += usize::from(fs::remove_file(e.path()).is_ok());
             } else {
-                kept.push((at, e.path()));
+                kept.push((at, e.metadata()?.len(), e.path()));
             }
         }
         kept.sort();
         let extra = kept.len().saturating_sub(max);
-        for (_, path) in kept.into_iter().take(extra) {
-            n += usize::from(fs::remove_file(path).is_ok());
+        let mut total: u64 = kept.iter().skip(extra).map(|k| k.1).sum();
+        for (i, (_, len, path)) in kept.into_iter().enumerate() {
+            // Самые старые — пока не уложимся и в число файлов, и в объём.
+            if i < extra || total > max_bytes {
+                if fs::remove_file(path).is_ok() {
+                    n += 1;
+                    if i >= extra {
+                        total = total.saturating_sub(len);
+                    }
+                }
+            } else {
+                break;
+            }
         }
         Ok(n)
     }
@@ -274,8 +289,29 @@ mod tests {
                 .set_modified(now - Duration::from_secs((8 - i) * 60))
                 .unwrap();
         }
-        assert_eq!(s.prune_to(now, 5).unwrap(), 3);
+        assert_eq!(s.prune_to(now, 5, u64::MAX).unwrap(), 3);
         assert!(!name(0).exists() && !name(2).exists() && name(3).exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_dir_under_byte_cap_dropping_the_oldest() {
+        let d = tmp("prune-bytes");
+        let s = ReportStore::new(&d);
+        let now = SystemTime::now();
+        let name = |i: u64| d.join(format!("report-{i:08x}-1111-4111-8111-111111111111.json"));
+        for i in 0..6 {
+            fs::write(name(i), [b'x'; 10]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(name(i))
+                .unwrap()
+                .set_modified(now - Duration::from_secs((6 - i) * 60))
+                .unwrap();
+        }
+        // 60 байт при пределе 35: остаются три самых новых (30 байт).
+        assert_eq!(s.prune_to(now, 100, 35).unwrap(), 3);
+        assert!(!name(2).exists() && name(3).exists() && name(5).exists());
         fs::remove_dir_all(d).unwrap();
     }
 
