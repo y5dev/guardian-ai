@@ -140,6 +140,8 @@ pub struct Assessment {
     pub threat_reported: bool,
     /// Признаки есть, и все они — неполнота проверки, угрозы нет (для [`Assessment::text_ru`]).
     only_incompleteness: bool,
+    /// Обязательный компонент не проверен из-за сбоя (не из-за ограничения версии) — нужен совет о повторном сбое.
+    required_failed: bool,
 }
 
 impl Assessment {
@@ -149,8 +151,18 @@ impl Assessment {
 
     /// Общий текст с учётом `complete` и сообщения Defender об угрозе: «всё в порядке» не выводится никогда; без признаков, но с неполной проверкой —
     /// честно «не всё удалось проверить». Если все признаки — только неполнота проверки (любая категория), говорим, что проверено не всё, а не
-    /// про «признаки, на которые стоит обратить внимание». Выводящая оценку задача показывает этот текст без изменений.
+    /// про «признаки, на которые стоит обратить внимание». При сбое проверки обязательного компонента (УГ-11) добавляется
+    /// совет на случай повторения. Выводящая оценку задача показывает этот текст без изменений.
     pub fn text_ru(&self) -> String {
+        let text = self.summary_ru();
+        if self.required_failed {
+            format!("{text} Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.")
+        } else {
+            text
+        }
+    }
+
+    fn summary_ru(&self) -> String {
         if !self.complete && self.only_incompleteness {
             return "Проверено не всё, поэтому оценка неполная: по непроверенному нельзя сказать, защищён ли компьютер. В проверенном других признаков не найдено — что не удалось проверить, указано в отчёте.".to_owned();
         }
@@ -390,6 +402,15 @@ pub fn assess(
         .required_components
         .iter()
         .any(|c| !report.checked_components().contains(c));
+    // T-0144: сбой события или обязательный компонент без отметки; только неполнота (`CHK-101`) — не сбой.
+    let required_failed = weights.required_components.iter().any(|c| {
+        report
+            .events()
+            .iter()
+            .any(|e| e.kind() == EventKind::CheckFailed && e.component() == *c)
+            || (!report.checked_components().contains(c)
+                && !report.incomplete_components().contains(c))
+    });
     let mut overall = incidents
         .iter()
         .map(|i| i.category)
@@ -409,6 +430,7 @@ pub fn assess(
         complete,
         threat_reported,
         only_incompleteness,
+        required_failed,
     }
 }
 
