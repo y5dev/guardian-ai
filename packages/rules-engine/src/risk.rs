@@ -162,7 +162,7 @@ impl Assessment {
     /// честно «не всё удалось проверить». Если Medium получен только из-за неполноты, говорим, что проверено не всё, а не
     /// про «признаки, на которые стоит обратить внимание». Выводящая оценку задача показывает этот текст без изменений.
     pub fn text_ru(&self) -> String {
-        if !self.complete && self.overall <= Category::Medium && self.only_incompleteness() {
+        if !self.complete && self.overall == Category::Medium && self.only_incompleteness() {
             return "Проверено не всё, поэтому полной картины нет. Это не значит, что есть проблема или что компьютер заражён — подробности в отчёте.".to_owned();
         }
         let base = if self.threat_reported {
