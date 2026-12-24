@@ -7,6 +7,7 @@ pub mod actions;
 pub mod anonymize;
 pub mod autostart;
 pub mod clock;
+pub mod cloud_auth;
 #[cfg(windows)]
 pub mod com;
 pub mod defender;
