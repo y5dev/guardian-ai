@@ -369,3 +369,62 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    `HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules` — иначе проверка
    правил брандмауэра даст `check_failed`; добавить правило `Block / Out / Svc=wuauserv` и запись `0.0.0.0
    download.windowsupdate.com` в `hosts` — ожидается находка WU-011 и ничего лишнего с посторонними правилами и записями.
+
+### S5. Подкоманда `update`: враждебные HKCU, корень пользователя, подложенные DLL, ВМ L01 (T-0115, #228)
+
+Проверка «Требований к PR 3» из [ADR 0003](adr/0003-signed-updates.md), которую нельзя сделать в CI: там нет ключей
+владельца, сертификата и чистой Windows. Прогон делает **только владелец**. Что проверяет код и чего ждать — в
+[agent/README.md](../agent/README.md), раздел «Обновление: подкоманда `update`».
+
+**Лабораторная сборка (хост, компьютер для подписи без AI-агентов; в репозиторий ничего не коммитится).**
+1. Лабораторные ключ выпуска и сертификаты — **не** настоящие ключи владельца: `minisign -G -p lab.pub -s lab.key`;
+   корень `Guardian Lab Root` и выданный им сертификат подписи кода `Guardian AI Lab` (`New-SelfSignedCertificate
+   -Type CodeSigningCert -Signer <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем
+   `Guardian AI Lab`; ещё один сертификат `Guardian AI Lab` от `Guardian Lab Root`, но с прошедшим сроком (`-NotAfter`
+   в прошлом).
+2. В локальной копии (не коммитить): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
+   `lab.pub`; `PUBLISHER` в `agent/src/update.rs` — `name: "Guardian AI Lab"` и отпечаток корня:
+   `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7).
+3. `installer\build.ps1 -Version 0.1.0` (ставится как прошлая версия) и `-Version 0.2.0` (обновление). Подписать
+   0.2.0 **четыре раза** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
+   оговорённого: `good` (`Guardian AI Lab` от `Guardian Lab Root`), `evil` (от `Guardian Lab Evil`), `expired`
+   (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине).
+4. Манифест `release-v1.json` на 0.2.0 (`sequence` — сегодняшний день и `01`, срок 30 дней, `size` и `sha256` — у
+   `good`) и подпись `minisign -S -s lab.key -m release-v1.json -x release-v1.json.lab.minisig`. Для `evil`, `expired`
+   и `tampered` — свои манифесты с их хешем и `sequence` `02`, `03`, `04`.
+5. MSI, манифесты, подписи, `Guardian Lab Root.cer` и `Guardian Lab Evil.cer` — в ISO (как в S3, метка `GUARDIAN_LAB`).
+
+**Порядок (ВМ L01, снимок `golden`; PowerShell от администратора).** Каждый блок для гостя начинается с тех же трёх
+строк проверки «это ВМ», что в S3. Между пунктами — откат на снимок `lab-update` (после шага 1).
+1. `Guardian Lab Root.cer` → `Cert:\LocalMachine\Root`; поставить 0.1.0 (`msiexec /i … /qn`); создать
+   `C:\ProgramData\GuardianAI\updates`. Снимок `lab-update`.
+2. **Положительный случай.** В `updates` — `GuardianAI-0.2.0.msi` (`good`), манифест и подпись. Запуск
+   `& "$env:ProgramFiles\GuardianAI\guardian-agent.exe" update; $LASTEXITCODE` — **0**, Windows Installer ставит 0.2.0;
+   в `…\GuardianAI\staging\<имя>\` есть `update.log` и `msiexec.log`; `reg query HKLM\SOFTWARE\GuardianAI\Update`
+   показывает запись с `sequence`. Повторный запуск с тем же манифестом пока тоже даёт **0**: версия exe — 0.0.0, а
+   равенство номеров exe и MSI (ADR, «Установщик») ещё не сделано; после него ожидается **1** (`Version`).
+3. **Враждебный `State`.** От имени того же пользователя:
+   `Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\WinTrust\Trust Providers\Software Publishing' State 0x23FA0`
+   (к значению по умолчанию 0x23C00 добавлены WTPF_TRUSTTEST, WTPF_TESTCANBEVALID, WTPF_IGNOREEXPIRATION и
+   WTPF_IGNOREREVOKATION). Положить
+   `expired` с его манифестом, запустить `update` — **1**, в `update.log` `NoTimestamp` или `Chain`/`Policy`, установки
+   нет. `Get-AuthenticodeSignature` на тот же файл в этом окне может показать `Valid` — это и есть влияние `State`, наша
+   проверка его не читает. Затем `good` с `State` — **0** (константы не ослабляют и не ужесточают проверку от `State`).
+4. **Корень пользователя.** `certutil -user -addstore Root "Guardian Lab Evil.cer"` (подтвердить окно), положить
+   `evil` — **1** (`Chain` или `Issuer`), хотя `Get-AuthenticodeSignature` под этим пользователем — `Valid`. Тот же
+   результат, если `Guardian Lab Evil` создан с именем `Guardian Lab Root` (то же имя центра, другой ключ).
+5. **Изменённый пакет.** `tampered` с его манифестом — **1** (`Signature`). `good` с манифестом от `tampered` — **1**
+   (`Package`: хеш копии не совпал).
+6. **Подложенные DLL и `.local`.** Скопировать `guardian-agent.exe` в `C:\Users\<пользователь>\Downloads\t\`, рядом —
+   `version.dll`, `userenv.dll`, `msi.dll`, `cryptsp.dll` (любые чужие DLL, переименованные), каталог
+   `guardian-agent.exe.local\` с теми же DLL и внешний `guardian-agent.exe.manifest`. Запустить копию с `update` от
+   администратора под Process Monitor (фильтр: имя процесса `guardian-agent.exe`, операция `Load Image`) — код **1**
+   (`Place`), ни одна загрузка не из `…\Downloads\t`.
+7. **Враждебные переменные среды.** `HKCU\Environment`: `COR_ENABLE_PROFILING=1`, `COR_PROFILER={…}`,
+   `COR_PROFILER_PATH=C:\Users\Public\evil.dll`, `PSModulePath=C:\Users\Public\mods`; выйти и войти. Повторить шаг 2 под
+   Process Monitor (все процессы, `Load Image` и `CreateFile` по `C:\Users\Public`) — ни одного обращения. Иначе — по
+   ADR: PowerShell из MSI убирается до выпуска.
+
+**Ожидается:** коды и причины как выше; в шагах 3–7 ничего не установлено и служба 0.1.0 работает. Результат — в журнал
+прогона (#228): ID ВМ, сборка Windows, коммит, коды выхода и строки `update.log` по шагам. Лабораторные ключи и
+сертификаты после прогона удалить; в тикет — только их назначение, не файлы.
