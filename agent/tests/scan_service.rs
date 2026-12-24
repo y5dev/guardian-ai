@@ -460,6 +460,10 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
     }
     assert!(checked(&r, Component::Autostart), "остальные этапы прошли");
 
+    // Зависший этап проверки 1 отпущен: у этапа одно место, пока его поток жив, новый не запускается.
+    release.send(()).unwrap();
+    wait_stages_free(&s);
+
     // Отмена во время зависшего этапа (предел большой) срабатывает, не дожидаясь его.
     *hang_limit.lock().unwrap() = WAIT * 10;
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
@@ -468,13 +472,29 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
     assert!(s.wait_idle(WAIT), "отмена не ждала зависший этап");
     assert_eq!(s.latest_report().state, ReportState::ScanCanceled);
 
-    // Следующая проверка — без перезапуска службы (зависшие этапы отпущены).
+    // Следующая проверка — без перезапуска службы, хотя поток брандмауэра от отменённой ещё висит: брандмауэр
+    // сразу «не удалось проверить» (второй поток не запускается), остальные этапы проходят.
     *hang_limit.lock().unwrap() = Duration::from_millis(50);
-    release.send(()).unwrap();
-    release.send(()).unwrap();
+    assert_eq!(s.stage_threads(), 1);
     let again = scan_once(&s);
+    assert!(failed(&again, Component::Firewall));
     assert!(checked(&again, Component::Autostart));
     assert_ne!(again.report_id(), r.report_id());
+    assert_eq!(
+        s.stage_threads(),
+        1,
+        "второй поток зависшего этапа не запущен"
+    );
+    release.send(()).unwrap();
+    wait_stages_free(&s);
+}
+
+fn wait_stages_free(s: &Scanner) {
+    let end = std::time::Instant::now() + WAIT;
+    while s.stage_threads() > 0 && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.stage_threads(), 0, "зависшие потоки не кончились");
 }
 
 /// T-0095: HKLM прочитан целиком, но пользовательские источники не читаются — Autostart и Program неполны

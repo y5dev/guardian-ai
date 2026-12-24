@@ -18,8 +18,10 @@
 //!
 //! Отмена — флаг: он проверяется перед этапом и пока проверка ждёт этап (в том числе запрос WMI). Зависший поток
 //! не убивается (прерывать сборщик посреди системного вызова небезопасно) — его бросают, он доработает сам.
-//! Брошенные потоки не копятся без предела: живых потоков этапов не больше [`MAX_STAGE_THREADS`] на службу, при
-//! исчерпании этап сразу даёт `check_failed`, пока зависшие не завершатся. Отменённая проверка отчёта не заменяет.
+//! Брошенные потоки не копятся без предела: у каждого этапа одно место на службу (этап узнаётся по номеру в
+//! проверке — порядок этапов у всех проверок один). Если поток этапа от прошлой проверки ещё жив, этап сразу даёт
+//! `check_failed` своему компоненту и второй поток не запускает; остальные этапы это не задевает. Живых потоков
+//! этапов не больше, чем этапов в проверке (в службе — 8). Отменённая проверка отчёта не заменяет.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::Identity;
@@ -36,7 +38,7 @@ use guardian_shared_types::{Component, Error, ReportState, ScanReport};
 use std::collections::HashSet;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -49,19 +51,30 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(60);
 pub const WMI_TIMEOUT: Duration = Duration::from_secs(30);
 /// Предел остальных этапов (реестр, файлы задач, процессы, проверка подписей у соединений).
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Живых потоков этапов на службу, включая брошенные зависшими. Этапы идут по одному, так что зависнуть может не
-/// больше `MAX_STAGE_THREADS` потоков; дальше этапы сразу дают `check_failed`, пока зависшие не завершатся.
-pub const MAX_STAGE_THREADS: usize = 4;
 /// Как часто ожидание этапа смотрит на флаг отмены.
 const POLL: Duration = Duration::from_millis(20);
 
-/// Идущая проверка: флаг отмены и прогресс (0–100), общие с потоком проверки. `threads` — счётчик живых потоков
-/// этапов, общий для всех проверок одного [`Control`] (см. [`MAX_STAGE_THREADS`]).
+/// Номера этапов, чей поток ещё жив (в том числе брошенный зависшим), — общие для всех проверок одного [`Control`].
+type Busy = Arc<Mutex<HashSet<usize>>>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Под этими замками ничего не паникует; отравленный — данные целы, берём как есть.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Идущая проверка: флаг отмены и прогресс (0–100), общие с потоком проверки, и занятые места этапов.
 #[derive(Clone, Default)]
 pub struct Run {
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<AtomicU8>,
-    pub threads: Arc<AtomicUsize>,
+    busy: Busy,
+}
+
+impl Run {
+    /// Сколько потоков этапов сейчас живо (включая брошенные зависшими).
+    pub fn stage_threads(&self) -> usize {
+        lock(&self.busy).len()
+    }
 }
 
 /// Чем кончилась последняя проверка.
@@ -112,7 +125,7 @@ struct Inner {
 pub struct Control {
     inner: Mutex<Inner>,
     interval: Duration,
-    threads: Arc<AtomicUsize>,
+    busy: Busy,
 }
 
 impl Default for Control {
@@ -126,12 +139,12 @@ impl Control {
         Self {
             inner: Mutex::default(),
             interval,
-            threads: Arc::default(),
+            busy: Busy::default(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     pub fn begin(&self, now: Instant) -> Begin {
@@ -145,7 +158,7 @@ impl Control {
             return Begin::TooOften;
         }
         let run = Run {
-            threads: self.threads.clone(),
+            busy: self.busy.clone(),
             ..Run::default()
         };
         let cancelable = !g.protect_next;
@@ -192,6 +205,11 @@ impl Control {
     pub fn last(&self) -> Last {
         self.lock().last.unwrap_or(Last::Never)
     }
+
+    /// Сколько потоков этапов сейчас живо (включая брошенные зависшими).
+    pub fn stage_threads(&self) -> usize {
+        lock(&self.busy).len()
+    }
 }
 
 pub enum Outcome {
@@ -214,12 +232,12 @@ impl From<Error> for Stop {
     }
 }
 
-/// Место в [`MAX_STAGE_THREADS`]: освобождается, когда поток этапа кончился (как угодно, в том числе паникой).
-struct Slot(Arc<AtomicUsize>);
+/// Место этапа: освобождается, когда его поток кончился (как угодно, в том числе паникой).
+struct Slot(Busy, usize);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        lock(&self.0).remove(&self.1);
     }
 }
 
@@ -231,9 +249,9 @@ pub struct Steps<'a> {
 }
 
 impl Steps<'_> {
-    /// Этап в своём потоке. `Ok(None)` — этап не удался: ошибка схемы, паника, не уложился в `limit` или живых
-    /// потоков этапов уже [`MAX_STAGE_THREADS`] (тогда `work` не запускается). `Err(Canceled)` — отмена до или во
-    /// время этапа. Зависший поток не ждут: он доработает сам и освободит место.
+    /// Этап в своём потоке. `Ok(None)` — этап не удался: ошибка схемы, паника, не уложился в `limit` или поток
+    /// этого же этапа от прошлой проверки ещё жив (тогда `work` не запускается). `Err(Canceled)` — отмена до или во
+    /// время этапа. Зависший поток не ждут: он доработает сам и освободит место своего этапа.
     pub fn run<T: Send + 'static>(
         &mut self,
         limit: Duration,
@@ -247,12 +265,12 @@ impl Steps<'_> {
             u8::try_from(self.done * 100 / self.total.max(1)).unwrap_or(100),
             Ordering::Relaxed,
         );
+        let stage = self.done;
         self.done += 1;
-        if run.threads.fetch_add(1, Ordering::SeqCst) >= MAX_STAGE_THREADS {
-            run.threads.fetch_sub(1, Ordering::SeqCst);
+        if !lock(&run.busy).insert(stage) {
             return Ok(None);
         }
-        let slot = Slot(run.threads.clone());
+        let slot = Slot(run.busy.clone(), stage);
         let (tx, rx) = mpsc::sync_channel(1);
         // Не запустился — замыкание со `slot` уничтожено, место освобождено.
         let spawned = thread::Builder::new()
@@ -445,6 +463,11 @@ impl Scanner {
         sh.control.end(Instant::now(), last);
     }
 
+    /// Сколько потоков этапов сейчас живо (включая брошенные зависшими).
+    pub fn stage_threads(&self) -> usize {
+        self.0.control.stage_threads()
+    }
+
     /// Ждёт окончания идущей проверки (для тестов и остановки службы).
     pub fn wait_idle(&self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
@@ -620,6 +643,7 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn t0() -> Instant {
         Instant::now()
@@ -784,11 +808,7 @@ mod tests {
         assert!(failed(Component::Defender) && failed(Component::WindowsUpdate));
         assert!(!failed(Component::Autostart));
         assert_eq!(parts.other[2].checked, Some(Component::Autostart));
-        assert_eq!(
-            run.threads.load(Ordering::SeqCst),
-            0,
-            "потоки этапов кончились"
-        );
+        assert_eq!(run.stage_threads(), 0, "потоки этапов кончились");
     }
 
     /// Зависший этап прерывается по пределу времени, отмена действует во время ожидания этапа.
@@ -818,6 +838,8 @@ mod tests {
         assert!(t.elapsed() < LONG, "не ждали зависший этап");
         assert_eq!(parts.other[0].checked, None);
         assert_eq!(parts.other[1].checked, Some(Component::Autostart));
+        release.send(()).unwrap();
+        wait_free(&run);
 
         // Отмена во время зависшего этапа (предел большой).
         let cancel = run.cancel.clone();
@@ -833,68 +855,108 @@ mod tests {
         assert!(matches!(out, Outcome::Canceled));
         assert!(t.elapsed() < LONG, "отмена не ждала этап");
         canceler.join().unwrap();
-        // Зависшие доработали — места освобождены.
+        // Зависший доработал — место освобождено.
         release.send(()).unwrap();
-        release.send(()).unwrap();
-        let end = Instant::now() + LONG;
-        while run.threads.load(Ordering::SeqCst) > 0 && Instant::now() < end {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(run.threads.load(Ordering::SeqCst), 0);
+        wait_free(&run);
     }
 
-    /// Повторные зависания не копят потоки: живых потоков этапов не больше `MAX_STAGE_THREADS`, лишние этапы
-    /// не запускаются и дают `check_failed`; когда зависшие кончились, этапы снова работают.
+    fn wait_free(run: &Run) {
+        let end = Instant::now() + LONG;
+        while run.stage_threads() > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(run.stage_threads(), 0, "зависшие потоки не кончились");
+    }
+
+    /// WMI завис навсегда: этапы с WMI висят три проверки подряд, а этапы без WMI в каждой из них «проверены».
+    /// Потоки не копятся: зависший этап не запускает второй поток, пока жив первый (живых — не больше числа этапов);
+    /// когда зависшие кончились, этап снова работает.
     #[test]
-    fn repeated_hangs_are_bounded_by_max_stage_threads() {
+    fn hung_wmi_stage_three_scans_in_a_row_fails_only_its_own_stages() {
         let (release, gate) = mpsc::channel::<()>();
         let gate = Arc::new(Mutex::new(gate));
+        let hang = Arc::new(AtomicBool::new(true));
         let started = Arc::new(AtomicUsize::new(0));
-        let run = Run::default();
-        for _ in 0..MAX_STAGE_THREADS + 3 {
-            let (gate, started) = (gate.clone(), started.clone());
-            let out = run_stages(&run, 1, |st| {
-                let p = st.part(
-                    Component::Firewall,
-                    Duration::from_millis(20),
-                    NOW,
-                    move || {
-                        started.fetch_add(1, Ordering::SeqCst);
-                        let _ = gate.lock().unwrap().recv_timeout(LONG);
-                        ok(Component::Firewall)
-                    },
-                )?;
-                assert_eq!(p.checked, None, "зависший этап — не «проверен»");
-                Ok(Parts::default())
+        let wmi = || {
+            let (gate, hang, started) = (gate.clone(), hang.clone(), started.clone());
+            move || {
+                if hang.load(Ordering::SeqCst) {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.lock().unwrap().recv_timeout(LONG);
+                }
+                ok(Component::Defender)
+            }
+        };
+        let c = Control::new(Duration::ZERO);
+        let scan = || {
+            let Begin::Started(run) = c.begin(t0()) else {
+                panic!("не запустилась")
+            };
+            let limit = Duration::from_millis(20);
+            let out = run_stages(&run, 4, |st| {
+                let mut p = Parts::default();
+                // Центр безопасности: своё место, сбой — сторонние продукты «неизвестно».
+                let wsc = wmi();
+                let read = st.run(limit, move || wsc().map(|_| ()))?.is_some();
+                assert_eq!(read, !hang.load(Ordering::SeqCst));
+                p.other
+                    .push(st.part(Component::Defender, limit, NOW, wmi())?);
+                p.other
+                    .push(st.part(Component::Autostart, LONG, NOW, || ok(Component::Autostart))?);
+                p.other
+                    .push(st.part(Component::Program, LONG, NOW, || ok(Component::Program))?);
+                Ok(p)
             });
-            assert!(matches!(out, Outcome::Done(_)));
-            assert!(run.threads.load(Ordering::SeqCst) <= MAX_STAGE_THREADS);
+            c.end(t0(), Last::Done);
+            assert!(run.stage_threads() <= 4);
+            match out {
+                Outcome::Done(p) => (p, run),
+                _ => panic!("проверка не завершилась"),
+            }
+        };
+        for round in 1..=3 {
+            let (p, run) = scan();
+            assert_eq!(p.other[0].checked, None, "проверка {round}: Defender висит");
+            assert_eq!(
+                p.other[1].checked,
+                Some(Component::Autostart),
+                "проверка {round}"
+            );
+            assert_eq!(
+                p.other[2].checked,
+                Some(Component::Program),
+                "проверка {round}"
+            );
+            assert_eq!(
+                run.stage_threads(),
+                2,
+                "проверка {round}: по потоку на зависший этап"
+            );
         }
-        // Первый поток держит замок, остальные ждут его: запущено не больше предела.
-        assert!(started.load(Ordering::SeqCst) <= MAX_STAGE_THREADS);
-        assert_eq!(run.threads.load(Ordering::SeqCst), MAX_STAGE_THREADS);
-        for _ in 0..MAX_STAGE_THREADS {
-            release.send(()).unwrap();
-        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            2,
+            "второй поток этапа не запускался"
+        );
+        hang.store(false, Ordering::SeqCst);
+        release.send(()).unwrap();
+        release.send(()).unwrap();
         let end = Instant::now() + LONG;
-        while run.threads.load(Ordering::SeqCst) > 0 && Instant::now() < end {
+        while c.stage_threads() > 0 && Instant::now() < end {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(run.threads.load(Ordering::SeqCst), 0);
-        let out = run_stages(&run, 1, |st| {
-            assert_eq!(
-                st.part(Component::Firewall, LONG, NOW, || ok(Component::Firewall))?
-                    .checked,
-                Some(Component::Firewall)
-            );
-            Ok(Parts::default())
-        });
-        assert!(matches!(out, Outcome::Done(_)));
+        assert_eq!(c.stage_threads(), 0, "зависшие потоки не кончились");
+        let (p, _) = scan();
+        assert_eq!(
+            p.other[0].checked,
+            Some(Component::Defender),
+            "зависшие кончились — этап снова работает"
+        );
     }
 
-    /// Все проверки одного `Control` делят счётчик потоков этапов: предел — на службу, а не на проверку.
+    /// Все проверки одного `Control` делят места этапов: предел — на службу, а не на проверку.
     #[test]
-    fn stage_threads_are_counted_per_control_not_per_run() {
+    fn stage_slots_are_shared_per_control_not_per_run() {
         let c = Control::new(Duration::ZERO);
         let Begin::Started(a) = c.begin(t0()) else {
             panic!("не запустилась")
@@ -903,6 +965,6 @@ mod tests {
         let Begin::Started(b) = c.begin(t0()) else {
             panic!("не запустилась")
         };
-        assert!(Arc::ptr_eq(&a.threads, &b.threads));
+        assert!(Arc::ptr_eq(&a.busy, &b.busy));
     }
 }
