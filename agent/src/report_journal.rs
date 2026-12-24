@@ -56,7 +56,10 @@ fn serious(r: &ScanReport) -> HashSet<String> {
 }
 
 impl Journal {
-    pub fn new(dir: impl Into<PathBuf>, log: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
+    pub fn new(
+        dir: impl Into<PathBuf>,
+        log: impl Fn(&'static str) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             dir: dir.into(),
             log: Box::new(log),
@@ -75,14 +78,21 @@ impl Journal {
     pub fn offer(&self, report: &ScanReport, now: Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = (report.status(), serious(report));
-        let worse = st.seen.as_ref().is_some_and(|(s, f)| {
-            rank(cur.0) > rank(*s) || cur.1.iter().any(|k| !f.contains(k))
-        });
+        let worse = st
+            .seen
+            .as_ref()
+            .is_some_and(|(s, f)| rank(cur.0) > rank(*s) || cur.1.iter().any(|k| !f.contains(k)));
         st.seen = Some(cur);
-        while st.urgent.front().is_some_and(|t| now.duration_since(*t) >= MIN_SAVE_GAP) {
+        while st
+            .urgent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= MIN_SAVE_GAP)
+        {
             st.urgent.pop_front();
         }
-        let regular = st.last_save.map_or(true, |t| now.duration_since(t) >= MIN_SAVE_GAP);
+        let regular = st
+            .last_save
+            .map_or(true, |t| now.duration_since(t) >= MIN_SAVE_GAP);
         let urgent = worse && !regular && st.urgent.len() < URGENT_MAX;
         if !regular && !urgent {
             st.pending = Some(report.clone());
@@ -226,7 +236,11 @@ mod tests {
         let t = Instant::now();
         j.offer(&report(0, ReportStatus::Ok), t);
         for n in 1..=50 {
-            let s = if n % 2 == 1 { ReportStatus::Risk } else { ReportStatus::Ok };
+            let s = if n % 2 == 1 {
+                ReportStatus::Risk
+            } else {
+                ReportStatus::Ok
+            };
             j.offer(&report(n, s), t);
         }
         assert_eq!(count(&d), 1 + URGENT_MAX);

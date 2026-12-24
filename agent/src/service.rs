@@ -5,8 +5,8 @@
 use crate::anonymize::Identity;
 use crate::clock;
 use crate::log::Log;
-use crate::report_state::LiveReport;
 use crate::report_journal::Journal;
+use crate::report_state::LiveReport;
 use crate::report_store::ReportStore;
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
