@@ -327,6 +327,17 @@ describe("прежний отчёт не выглядит текущим", () =>
       expect(readFileSync(new URL(`./${f}`, import.meta.url), "utf8")).not.toContain("Срочных действий нет");
   });
 
+  it("неполнота профиля пользователя: честный текст без совета повторить проверку", () => {
+    const f = (component: "autostart" | "program" | "defender") => ({ rule_id: "CHK-101", severity: "info" as const, points: 0, component });
+    for (const c of ["autostart", "program"] as const) {
+      const v = buildView(report({ findings: [f(c)], incomplete_components: [c], checked_components: ["defender"] }));
+      expect(v.next.text).toContain("пока не проверяются; это ограничение версии, а не проблема компьютера");
+      expect(v.next.text).not.toMatch(/запустите проверку|ещё раз|снова/i);
+    }
+    // Другие компоненты — по спецификации, текст из ru.json.
+    expect(buildView(report({ findings: [f("defender")], incomplete_components: ["defender"] })).next.text).not.toContain("ограничение версии");
+  });
+
   it("пока новая проверка идёт, у прежнего отчёта совет «Дождитесь конца проверки»", () => {
     const s = run(idleWithOld, "scan_started", "rescan", { progress: 5 });
     const h = view(s);
