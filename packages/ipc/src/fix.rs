@@ -66,7 +66,8 @@ pub enum Launch {
     Finished(ActionOutcome),
     /// Пользователь отказал в окне UAC — помощник не запускался, ничего не изменено.
     Cancelled,
-    /// Помощника нет рядом с десктопом или Windows не запустила его.
+    /// Помощника нет рядом с десктопом, он не прошёл проверку пути и подписи ([`trusted_helper`]) или Windows не
+    /// запустила его.
     NotStarted,
     /// Запустился, но итог неизвестен: не дождались, чужой код выхода.
     Unknown,
@@ -75,8 +76,62 @@ pub enum Launch {
 /// Сколько десктоп ждёт помощника: у каждого шага помощника свой предел, шагов конечное число.
 pub const WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// `%ProgramFiles%` по известной папке Windows (`SHGetKnownFolderPath`), а не по переменной среды: её задаёт
+/// запустивший процесс.
+#[cfg(windows)]
+pub fn program_files() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: выходной указатель валиден; строку освобождает CoTaskMemFree ниже в любом случае.
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) };
+    let out = (hr == 0 && !p.is_null()).then(|| {
+        // SAFETY: функция вернула строку с завершающим нулём; читаем `len` символов до него.
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+            std::slice::from_raw_parts(p, len)
+        }))
+    });
+    // SAFETY: память выделена SHGetKnownFolderPath (или null).
+    unsafe { CoTaskMemFree(p as *const std::ffi::c_void) };
+    out
+}
+
+/// `path` лежит внутри `root`: оба абсолютные, сравнение по компонентам без учёта регистра, после `root` — только
+/// обычные имена (без `..`). Короткие имена 8.3 и другие записи того же пути не совпадут — это отказ, а не допуск.
+#[cfg(windows)]
+pub fn is_under(path: &std::path::Path, root: &std::path::Path) -> bool {
+    use std::path::Component;
+    let low = |c: Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let (mut p, r) = (path.components(), root.components());
+    path.is_absolute()
+        && root.is_absolute()
+        && r.into_iter()
+            .all(|rc| p.next().is_some_and(|pc| low(pc) == low(rc)))
+        && p.clone().next().is_some()
+        && p.all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Помощник можно запускать (T-0120): лежит под `program_files` (запись туда — только администраторам, файл не
+/// подменить между проверкой и запуском) и подписан действительной подписью Authenticode **тем же сертификатом**,
+/// что и `desktop` — так же служба проверяет десктоп (`pipe::signer`). Неподписанный десктоп не запускает ничего.
+#[cfg(windows)]
+pub fn trusted_helper(
+    helper: &std::path::Path,
+    desktop: &std::path::Path,
+    program_files: &std::path::Path,
+) -> bool {
+    is_under(helper, program_files)
+        && helper.is_file()
+        && crate::pipe::signer(desktop)
+            .is_some_and(|own| crate::pipe::signer(helper).as_deref() == Some(own.as_slice()))
+}
+
 /// Запуск помощника через окно UAC (`runas`) и ожидание итога. Путь — `guardian-fix.exe` в каталоге этого exe
-/// (каталог установки: служба пускает по IPC только десктоп оттуда). Параметр — только код действия.
+/// (каталог установки: служба пускает по IPC только десктоп оттуда); до запуска — [`trusted_helper`]: не под
+/// `%ProgramFiles%` или без подписи продукта — `NotStarted`, окно UAC не появляется. Параметр — только код действия.
 #[cfg(windows)]
 pub fn launch(id: ActionId) -> Launch {
     use std::os::windows::ffi::OsStrExt;
@@ -89,11 +144,10 @@ pub fn launch(id: ActionId) -> Launch {
         SHELLEXECUTEINFOW,
     };
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-    let Some(helper) = std::env::current_exe()
-        .ok()
-        .map(|p| p.with_file_name(FIX_EXE))
-        .filter(|p| p.is_file())
-    else {
+    let Some(helper) = std::env::current_exe().ok().and_then(|me| {
+        let helper = me.with_file_name(FIX_EXE);
+        trusted_helper(&helper, &me, &program_files()?).then_some(helper)
+    }) else {
         return Launch::NotStarted;
     };
     let Some(dir) = helper.parent().map(|d| wide(d.as_os_str())) else {
@@ -179,6 +233,149 @@ mod tests {
             "C:\\Windows\\System32\\cmd.exe",
         ] {
             assert_eq!(parse_arg(bad), None, "{bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    mod helper {
+        use super::super::*;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        fn tmp(name: &str) -> PathBuf {
+            let d = std::env::temp_dir()
+                .join(format!("guardian-fix-check-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        /// exe с действительной встроенной подписью (Microsoft, с меткой времени); на раннере есть PowerShell 7.
+        fn signed_exe() -> Option<PathBuf> {
+            let exe = program_files()?.join(r"PowerShell\7\pwsh.exe");
+            if !exe.exists() {
+                assert!(std::env::var_os("CI").is_none(), "в CI ожидается {exe:?}");
+                eprintln!("пропуск: нет {exe:?}");
+                return None;
+            }
+            Some(exe)
+        }
+
+        /// Подписать `file` новым самоподписанным сертификатом подписи кода (корень не доверен). Сертификат с ключом
+        /// создаётся в хранилище текущего пользователя только на время подписи и сразу удаляется.
+        fn sign_with_test_cert(file: &Path) {
+            let script = "$ErrorActionPreference='Stop'; \
+                Import-Module Microsoft.PowerShell.Security, PKI; \
+                $c =New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Guardian AI test' \
+                  -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(1); \
+                try { $null = Set-AuthenticodeSignature -LiteralPath $env:GUARDIAN_SIGN_FILE -Certificate $c; \
+                  if ((Get-AuthenticodeSignature -LiteralPath $env:GUARDIAN_SIGN_FILE).SignerCertificate.Thumbprint -eq $c.Thumbprint) { 'signed' } } \
+                finally { Remove-Item -LiteralPath (Join-Path Cert:\\CurrentUser\\My $c.Thumbprint) -DeleteKey }";
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("GUARDIAN_SIGN_FILE", file)
+                // Модули — из поставки Windows PowerShell, а не из PSModulePath запустившего (например, pwsh 7).
+                .env_remove("PSModulePath")
+                .output()
+                .expect("powershell");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "signed",
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        #[test]
+        fn program_files_is_the_known_folder() {
+            let pf = program_files().expect("Program Files");
+            assert!(pf.is_absolute() && pf.is_dir(), "{pf:?}");
+        }
+
+        #[test]
+        fn path_must_be_under_root() {
+            let root = Path::new(r"C:\Program Files");
+            assert!(is_under(
+                Path::new(r"c:\program files\GuardianAI\guardian-fix.exe"),
+                root
+            ));
+            for bad in [
+                r"C:\Users\u\AppData\Local\Temp\GuardianAI\guardian-fix.exe",
+                r"C:\Program Files (x86)\GuardianAI\guardian-fix.exe",
+                r"C:\Program FilesX\guardian-fix.exe",
+                r"C:\Program Files",
+                r"C:\Program Files\..\Users\u\guardian-fix.exe",
+                r"C:\PROGRA~1\GuardianAI\guardian-fix.exe",
+                r"D:\Program Files\GuardianAI\guardian-fix.exe",
+                r"\\server\share\Program Files\GuardianAI\guardian-fix.exe",
+                r"Program Files\GuardianAI\guardian-fix.exe",
+                r"guardian-fix.exe",
+            ] {
+                assert!(!is_under(Path::new(bad), root), "{bad}");
+            }
+        }
+
+        /// Помощник вне `%ProgramFiles%` не запускается даже с подписью продукта.
+        #[test]
+        fn helper_outside_program_files_is_refused() {
+            let Some(desktop) = signed_exe() else { return };
+            let d = tmp("outside");
+            let helper = d.join(FIX_EXE);
+            std::fs::copy(&desktop, &helper).unwrap();
+            // Та же подпись, что у «десктопа»: допускается, только если корнем объявлен этот каталог.
+            assert!(trusted_helper(&helper, &desktop, &d));
+            assert!(!trusted_helper(
+                &helper,
+                &desktop,
+                &program_files().unwrap()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Помощник без подписи продукта не запускается: без подписи, подписан тестовым сертификатом, изменён после
+        /// подписи; и любой помощник — при неподписанном десктопе.
+        #[test]
+        fn helper_without_product_signature_is_refused() {
+            let Some(desktop) = signed_exe() else { return };
+            let d = tmp("unsigned");
+            let helper = d.join(FIX_EXE);
+
+            std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+            assert!(!trusted_helper(&helper, &desktop, &d), "без подписи");
+
+            sign_with_test_cert(&helper);
+            assert!(
+                !trusted_helper(&helper, &desktop, &d),
+                "тестовый сертификат"
+            );
+            // Десктоп подписан тем же тестовым сертификатом — недоверенная подпись не равна «подписи продукта».
+            let test_desktop = d.join("guardian-desktop.exe");
+            std::fs::copy(&helper, &test_desktop).unwrap();
+            assert!(
+                !trusted_helper(&helper, &test_desktop, &d),
+                "оба на тестовом"
+            );
+
+            let mut data = std::fs::read(&desktop).unwrap();
+            let mid = data.len() / 2;
+            data[mid] ^= 0xff;
+            std::fs::write(&helper, &data).unwrap();
+            assert!(
+                !trusted_helper(&helper, &desktop, &d),
+                "изменён после подписи"
+            );
+
+            std::fs::copy(&desktop, &helper).unwrap();
+            let unsigned_desktop = std::env::current_exe().unwrap();
+            assert!(
+                !trusted_helper(&helper, &unsigned_desktop, &d),
+                "десктоп без подписи"
+            );
+            assert!(
+                !trusted_helper(&d.join("missing.exe"), &desktop, &d),
+                "нет файла"
+            );
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 }
