@@ -63,7 +63,7 @@
       "depends_on": ["F003"],
       "status": "in_progress",
       "evidence": "",
-      "notes": "Model: Opus (изменения системы). T-0033: помощник исправлений guardian-fix.exe с окном UAC (agent/src/actions.rs, manifest requireAdministrator) с одним действием enable_firewall; служба только читает; подтверждение — экран в десктопе и окно Windows; журнал действий actions.log; тесты actions::tests, journal::tests, tests/fix_helper.rs, packages/ipc fix::tests, apps/desktop/src/fix.test.tsx. Не сделано: остальные действия, откат по просьбе пользователя, подпись сборок."
+      "notes": "Model: Opus (изменения системы). T-0033: помощник исправлений guardian-fix.exe с окном UAC (agent/src/actions.rs, manifest requireAdministrator) с одним действием enable_firewall; служба только читает; подтверждение — экран в десктопе и окно Windows; журнал действий actions.log; тесты actions::tests, journal::tests, tests/fix_helper.rs, packages/ipc fix::tests, apps/desktop/src/fix.test.tsx. Не сделано: остальные действия, откат по просьбе пользователя, подпись сборок. T-0030 (issue #35, облачная часть): регистрация устройства без общего ключа: keyId и выводимый секрет на 1 час (в D1 — HMAC keyId и срок; секрет по сети — только при выдаче), подпись запроса, одноразовое значение и окно ±60 с, ротация и отзыв, лимиты частоты (адрес, IPv6 по /64; учётные данные), отзыв всех сменой TOKEN_HASH_KEY после восстановления D1 — docs/adr/0004-device-auth.md, тесты services/cloud/test/auth.test.ts; хранение учётных данных службой под DPAPI — следующий PR по #35. Статус не меняется."
     },
     {
       "id": "F006",

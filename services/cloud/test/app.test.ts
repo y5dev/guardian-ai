@@ -1,13 +1,22 @@
-import { describe, expect, it, vi } from "vitest";
-import { exports } from "cloudflare:workers";
-import { createApp } from "../src/core/app";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { env, exports } from "cloudflare:workers";
+import { applyD1Migrations } from "cloudflare:test";
 import type { LogLine } from "../src/core/types";
+import { VERSION, makeApp, register, send, signed } from "./helpers";
+
+beforeAll(() => applyD1Migrations(env.DB, env.TEST_MIGRATIONS));
 
 // Общие примеры схемы — без копий: читаем прямо из packages/shared-types.
 const examples = import.meta.glob("../../../packages/shared-types/examples/{valid,invalid}/{event-*,sem-event-*}.json", { eager: true, query: "?raw", import: "default" }) as Record<string, string>;
-const app = (maxBodyBytes = 65536, log: (l: LogLine) => void = () => {}) => createApp({ config: { maxBodyBytes }, log });
+const app = (maxBodyBytes = 65536, log: (l: LogLine) => void = () => {}) => makeApp({ maxBodyBytes, log });
 const post = (a: ReturnType<typeof app>, body: BodyInit, headers: Record<string, string> = {}) =>
   a.request("/v1/events/check", { method: "POST", body, headers: { "content-type": "application/json", ...headers } });
+// Подписанная отправка события от зарегистрированного устройства (протокол — ADR 0004).
+const postSigned = async (body: string) => {
+  const a = app();
+  const { cred } = await register(a);
+  return send(a, await signed(cred, "/v1/events/check", body));
+};
 
 describe("вход по общей схеме", () => {
   const cases = Object.entries(examples);
@@ -15,17 +24,18 @@ describe("вход по общей схеме", () => {
   for (const [path, raw] of cases) {
     const valid = path.includes("/valid/");
     it(`${path.split("/examples/")[1]} → ${valid ? 200 : 400}`, async () => {
-      const res = await post(app(), raw);
+      const res = await postSigned(raw);
       expect(res.status).toBe(valid ? 200 : 400);
     });
   }
   it("неизвестное поле отклоняется", async () => {
     const ev = JSON.parse(Object.entries(examples).find(([p]) => p.endsWith("valid/event-minimal.json"))![1]);
-    const res = await post(app(), JSON.stringify({ ...ev, extra: 1 }));
+    const res = await postSigned(JSON.stringify({ ...ev, extra: 1 }));
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: "invalid", rule: "additionalProperties" });
   });
-  it("не JSON → 400", async () => expect((await post(app(), "{")).status).toBe(400));
+  it("не JSON → 400", async () => expect((await postSigned("{")).status).toBe(400));
+  it("без подписи устройства → 401", async () => expect((await post(app(), "{}", VERSION)).status).toBe(401));
 });
 
 describe("лимит размера тела", () => {
@@ -67,7 +77,7 @@ describe("журналы без чувствительного", () => {
 
   it("ошибка 500 не раскрывает причину", async () => {
     const lines: LogLine[] = [];
-    const b = createApp({ config: { maxBodyBytes: 1 }, log: (l) => lines.push(l) });
+    const b = app(1, (l) => lines.push(l));
     b.get("/boom", () => { throw new Error(SECRET); });
     const res = await b.request("/boom");
     expect(res.status).toBe(500);
