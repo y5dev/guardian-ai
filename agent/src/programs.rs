@@ -8,7 +8,9 @@
 // data-inventory: DI-006 (docs/DATA_INVENTORY.md)
 
 use crate::part::{self, ReportPart};
-use guardian_shared_types::{Component, HiddenReason, InstalledProgram, ProgramSource};
+use guardian_shared_types::{
+    Component, HiddenReason, IncompleteReason, InstalledProgram, ProgramSource,
+};
 
 const MAX_NAME_CHARS: usize = 256;
 const MAX_PUBLISHER_CHARS: usize = 256;
@@ -176,8 +178,13 @@ pub fn report_part<E>(
         Ok(inv) => Ok(ReportPart {
             checked: Some(Component::Program),
             // HKCU не читается (`USER_SOURCE_COLLECTED`): без него перечень неполон даже при прочитанном HKLM.
-            incomplete: (!inv.is_complete() || !USER_SOURCE_COLLECTED)
-                .then_some(Component::Program),
+            // Две независимые причины: раздел HKLM не прочитан и профиль пользователя не читается — видны обе.
+            incomplete: (!inv.is_complete())
+                .then_some(IncompleteReason::SourceUnread)
+                .into_iter()
+                .chain((!USER_SOURCE_COLLECTED).then_some(IncompleteReason::UserProfileUnread))
+                .map(|r| (Component::Program, r))
+                .collect(),
             ..ReportPart::default()
         }),
     }

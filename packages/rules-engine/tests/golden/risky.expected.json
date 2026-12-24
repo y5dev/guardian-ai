@@ -52,6 +52,7 @@
     "autostart"
   ],
   "incomplete_components": [],
+  "incomplete_reasons": [],
   "findings": [
     {
       "rule_id": "DEF-001",

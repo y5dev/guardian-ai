@@ -1551,6 +1551,7 @@ mod tests {
             "events": events,
             "checked_components": ["network"],
             "incomplete_components": [],
+            "incomplete_reasons": [],
             "findings": [],
             "infection_assessment": "not_assessed"
         });
