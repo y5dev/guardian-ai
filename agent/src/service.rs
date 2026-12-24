@@ -6,16 +6,17 @@ use crate::anonymize::Identity;
 use crate::clock;
 use crate::log::Log;
 use crate::report_state::LiveReport;
-use crate::report_store::{ReportStore, MIN_SAVE_GAP};
+use crate::report_journal::Journal;
+use crate::report_store::ReportStore;
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use windows_service::service::{
     PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
     ServiceStatus, ServiceType,
@@ -233,28 +234,16 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     // Состояние отчёта — один владелец (`LiveReport`): его меняют проверка по запросу и перепроверка брандмауэра.
     let live = Arc::new(LiveReport::new());
     let scan_live = live.clone();
+    // Журнал отчётов (DI-011): политика записи — `Journal`; в журнал службы идёт только фиксированная строка.
     let saved_log = Log::new(&log_dir());
-    let last_save: Mutex<Option<Instant>> = Mutex::new(None);
+    let journal = Arc::new(Journal::new(ReportStore::default_dir(), move |m| {
+        saved_log.line(m)
+    }));
+    let offer_journal = journal.clone();
     let scanner = Scanner::new(
         live.clone(),
         Box::new(move |run| scan::full_scan(com, &scan_live, run)),
-        // Журнал отчётов (DI-011): сбой записи не ломает проверку; в журнал службы — только фиксированная строка.
-        Box::new(move |report| {
-            // Не чаще раза в `MIN_SAVE_GAP`: частыми запросами проверки историю не вытеснить и диск не заполнить.
-            let mut last = last_save.lock().unwrap_or_else(PoisonError::into_inner);
-            if last.is_some_and(|t| t.elapsed() < MIN_SAVE_GAP) {
-                return;
-            }
-            let store = ReportStore::new(ReportStore::default_dir());
-            // Метка — только после успешной записи: сбой не «съедает» окно, следующая проверка (не чаще раза в
-            // минуту) попробует снова.
-            if store.save(report).is_ok() {
-                *last = Some(Instant::now());
-            } else {
-                saved_log.line("report: not saved");
-            }
-            let _ = store.prune(SystemTime::now());
-        }),
+        Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner);
@@ -263,6 +252,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     // фиксированная строка.
     let watch_log = Log::new(&log_dir());
     let recheck_live = live.clone();
+    let recheck_journal = journal.clone();
     let watch = {
         let w = crate::network_watch::start(
             com,
@@ -296,7 +286,11 @@ fn serve(log: &Log) -> windows_service::Result<()> {
                 let published = scan::recheck_part(got, started, &clock::now(), scan::new_id)
                     .and_then(|(at, p)| live.publish_firewall(at, p, scan::new_id));
                 let published = match published {
-                    Ok(Some(_)) => Published::Updated,
+                    Ok(Some(r)) => {
+                        // Перепроверка могла ухудшить статус: решение о записи — у журнала.
+                        recheck_journal.offer(&r, Instant::now());
+                        Published::Updated
+                    }
                     Ok(None) => Published::Kept,
                     Err(_) => Published::Rejected,
                 };
@@ -324,6 +318,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     )?;
     ipc_stop.store(true, Ordering::Relaxed);
     let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
+    journal.flush_on_stop(Duration::from_secs(5)); // SCM ждёт: запись не дольше 5 с
     drop(watch); // отписка от NLM и остановка потока перепроверки
     log.line("service: stopped");
     set(

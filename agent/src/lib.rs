@@ -18,6 +18,7 @@ pub mod process;
 pub mod programs;
 pub mod report_state;
 pub mod report_store;
+pub mod report_journal;
 pub mod scan;
 pub mod security_center;
 #[cfg(windows)]
