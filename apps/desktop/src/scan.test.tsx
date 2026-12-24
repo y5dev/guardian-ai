@@ -2,25 +2,12 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { report } from "./fixtures";
 import { Dashboard } from "./pages";
 import { buildView } from "./report";
 import { exchange, INITIAL, MAX_LOST, needsRefresh, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
 
 const svc = { text: "работает", alarm: false };
-const report = (o: Partial<ScanReport> = {}): ScanReport => ({
-  schema_version: "2.0",
-  report_id: "22222222-2222-4222-8222-222222222222",
-  generated_at: "2026-12-20T10:05:00Z",
-  score: 100,
-  status: "ok",
-  events: [],
-  checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process"],
-  incomplete_components: [],
-  incomplete_reasons: [],
-  findings: [],
-  infection_assessment: "not_assessed",
-  ...o,
-});
 const OLD = report();
 
 const run = (s: Screen, state: Reply["state"], action: Action, extra: Partial<Reply> = {}) =>

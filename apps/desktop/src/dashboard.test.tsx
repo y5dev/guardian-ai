@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { report } from "./fixtures";
 import { Dashboard, IDLE } from "./pages";
 import { buildView, safeText } from "./report";
 import { parseReply, type ReportLoad } from "./service";
@@ -8,21 +8,6 @@ import { parseReply, type ReportLoad } from "./service";
 const svc = { text: "работает", alarm: false };
 const html = (load: ReportLoad) => renderToStaticMarkup(<Dashboard service={svc} load={load} />);
 
-const ALL = ["defender", "firewall", "windows_update", "autostart", "program", "process"] as const;
-const report = (o: Partial<ScanReport> = {}): ScanReport => ({
-  schema_version: "2.0",
-  report_id: "22222222-2222-4222-8222-222222222222",
-  generated_at: "2026-12-20T10:05:00Z",
-  score: 100,
-  status: "ok",
-  events: [],
-  checked_components: [...ALL],
-  incomplete_components: [],
-  incomplete_reasons: [],
-  findings: [],
-  infection_assessment: "not_assessed",
-  ...o,
-});
 const finding = (i: number, o = {}) => ({ rule_id: "DEF-003", severity: "medium" as const, points: i, ...o });
 
 describe("состояния загрузки и ошибки", () => {
