@@ -1205,9 +1205,23 @@ mod tests {
         );
     }
 
-    /// Живой снимок и нагрузка (T-0026): время и прирост рабочего набора процесса. Порог — в README агента.
     #[cfg(windows)]
     #[test]
+    fn live_snapshot() {
+        let id = Identity::from_system();
+        let procs = crate::process::collect(&id).expect("процессы");
+        let conns = collect(&procs).expect("соединения");
+        assert!(!conns.is_empty());
+        for c in &conns {
+            let d = format!("{c:?}");
+            assert!(!d.contains("127.0.0.1"), "сырой адрес в Connection");
+        }
+    }
+
+    /// Замер нагрузки (T-0026) — зависит от машины, поэтому не в обычном прогоне. Команда и пороги — в README агента.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "замер: запуск через --ignored"]
     fn live_snapshot_cost() {
         use std::time::Instant;
         use windows_sys::Win32::System::ProcessStatus::{
@@ -1238,13 +1252,8 @@ mod tests {
             conns.len(),
             a.unusual.len()
         );
-        assert!(!conns.is_empty());
-        for c in &conns {
-            let d = format!("{c:?}");
-            assert!(!d.contains("127.0.0.1"), "сырой адрес в Connection");
-        }
         assert!(
-            ms < 500.0 && ms2 < 5000.0 && grow < 20.0,
+            ms < 500.0 && ms2 < SIGNATURE_BUDGET.as_secs_f64() * 1000.0 && grow < 20.0,
             "сбор: {ms} мс, с подписями {ms2} мс, +{grow} МиБ"
         );
     }
