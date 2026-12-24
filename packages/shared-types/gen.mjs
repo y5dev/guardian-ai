@@ -184,6 +184,14 @@ for (const [name, d] of Object.entries(defs)) {
       if (!body) continue;
       rs += req(k) ? `        {\n            let v = &self.${k};\n${body}        }\n` : `        if let Some(v) = &self.${k} {\n${body}        }\n`;
     }
+    // Межполевые проверки, которые схема (JSON Schema) выразить не может; в TS их повторяет test/schema.test.mjs.
+    if (name === "ScanReport") rs += `        for c in &self.incomplete_components {
+            if !self.incomplete_reasons.iter().any(|g| g.component() == *c) { return Err(err("incomplete_reasons", "у неполного компонента нет причины")); }
+        }
+        for g in &self.incomplete_reasons {
+            if !self.incomplete_components.contains(&g.component()) { return Err(err("incomplete_reasons", "причина относится к компоненту, которого нет в incomplete_components")); }
+        }
+`;
     rs += `        Ok(())\n    }\n`;
     for (const [k, p] of props) {
       const kd = kind(p), r = rsType(p);

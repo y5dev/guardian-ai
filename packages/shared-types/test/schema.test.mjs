@@ -13,5 +13,11 @@ const byPrefix = { event: "SecurityEvent", report: "ScanReport", advice: "ModelA
 const validatorFor = (file) => ajv.getSchema(`${schema.$id}#/$defs/${byPrefix[file.replace(/^sem-/, "").split("-")[0]]}`);
 const load = (dir) => readdirSync(join(root, "examples", dir)).map((f) => [f, JSON.parse(readFileSync(join(root, "examples", dir, f), "utf8"))]);
 
-for (const [f, doc] of load("valid")) test(`valid/${f} проходит`, () => assert.ok(validatorFor(f)(doc), JSON.stringify(validatorFor(f).errors)));
-for (const [f, doc] of load("invalid")) test(`invalid/${f} отклоняется`, () => assert.equal(validatorFor(f)(doc), false));
+// Межполевая проверка неполноты: JSON Schema её не выражает; в Rust — ScanReport::validate (gen.mjs).
+const gapsConsistent = ({ incomplete_components: ic = [], incomplete_reasons: ir = [] }) =>
+  ic.every((c) => ir.some((g) => g.component === c)) &&
+  ir.every((g) => ic.includes(g.component));
+const accepts = (f, doc) => validatorFor(f)(doc) && (!/^(sem-)?report-/.test(f) || gapsConsistent(doc));
+
+for (const [f, doc] of load("valid")) test(`valid/${f} принимается`, () => assert.ok(accepts(f, doc)));
+for (const [f, doc] of load("invalid")) test(`invalid/${f} отклоняется`, () => assert.equal(accepts(f, doc), false));
