@@ -2,16 +2,19 @@
 //! то, что служба делает с их результатами: «не удалось» и закрытые процессы чужих сеансов не дают «проверен»,
 //! в отчёт идёт полный анализ соединений, отмена и частота запросов ограничены, ответ по IPC целый и разбирается.
 use guardian_agent::anonymize::Identity;
+use guardian_agent::autostart;
 use guardian_agent::network::{self, Analysis, Label, Unusual};
 use guardian_agent::part::{self, ReportPart};
 use guardian_agent::process::{self, ProcessInfo, RawProcess};
-use guardian_agent::programs::{Inventory, MissingSource};
+use guardian_agent::programs::{self, Inventory, MissingSource};
 use guardian_agent::report_state::{LiveReport, Parts};
 use guardian_agent::scan::{inventory_parts, run_stages, Outcome, Scanner, Steps};
 use guardian_ipc::{report_info, ReportBackend, Session};
+use guardian_rules_engine::report::Weights;
+use guardian_rules_engine::risk::{assess, Category, RiskConfig};
 use guardian_shared_types::{
-    parse_ipc_response, Component, EventKind, IpcCommand, IpcRequest, ReportState, ScanReport,
-    SchemaVersion,
+    parse_ipc_response, Component, EventKind, IpcCommand, IpcRequest, ReportState, ReportStatus,
+    ScanReport, SchemaVersion,
 };
 use std::collections::HashSet;
 use std::io;
@@ -33,6 +36,8 @@ fn base() -> Vec<ReportPart> {
     .into_iter()
     .map(|c| ReportPart {
         checked: Some(c),
+        // Как этап 3 службы: пользовательская автозагрузка не читается (T-0095).
+        incomplete: autostart::incomplete().filter(|a| *a == c),
         ..ReportPart::default()
     })
     .collect()
@@ -142,7 +147,6 @@ fn closed_foreign_sessions_are_incomplete_not_checked() {
     // Видны только свои процессы: у остальных путь закрыт (LocalService не открывает чужие сеансы).
     let s = scanner(|| Ok(inventory(true)), || Ok(proc_list(3, 5)));
     let r = scan_once(&s);
-    assert!(checked(&r, Component::Program));
     for c in [Component::Process, Component::Network] {
         assert!(!checked(&r, c), "{c:?} не может быть «проверен»");
         assert!(r.incomplete_components().contains(&c), "{c:?}");
@@ -471,4 +475,31 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
     let again = scan_once(&s);
     assert!(checked(&again, Component::Autostart));
     assert_ne!(again.report_id(), r.report_id());
+}
+
+/// T-0095: HKLM прочитан целиком, но пользовательские источники не читаются — Autostart и Program неполны
+/// (не «проверены»), пока признаки не включены (T-0080); находки по прочитанному остаются.
+#[test]
+fn unread_user_sources_make_autostart_and_program_incomplete() {
+    let s = scanner(|| Ok(inventory(true)), || Ok(proc_list(3, 0)));
+    let r = scan_once(&s);
+    for (c, read) in [
+        (Component::Autostart, autostart::USER_SOURCES_COLLECTED),
+        (Component::Program, programs::USER_SOURCE_COLLECTED),
+    ] {
+        assert_eq!(r.incomplete_components().contains(&c), !read, "{c:?}");
+        assert_eq!(checked(&r, c), read, "{c:?}");
+    }
+    // Неизвестно ≠ здорово: статус не «Ok», а у движка `complete = false`.
+    assert_ne!(r.status(), ReportStatus::Ok);
+    let a = assess(&r, &[], &Weights::builtin(), &RiskConfig::builtin());
+    assert_eq!(
+        a.complete,
+        autostart::USER_SOURCES_COLLECTED && programs::USER_SOURCE_COLLECTED
+    );
+    // Постоянная неполнота: Autostart обязателен → категория не ниже Medium, Score не 100.
+    if !autostart::USER_SOURCES_COLLECTED {
+        assert!(a.overall >= Category::Medium);
+        assert!(r.score() < 100);
+    }
 }

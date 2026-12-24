@@ -30,6 +30,16 @@ const EXTS: &[&str] = &[
 /// собрано», а не «чисто». Правило как у `programs::USER_SOURCE_COLLECTED`.
 pub const USER_SOURCES_COLLECTED: bool = false;
 
+/// Автозагрузка неполна, пока пользовательские источники не читаются: отметка «проверен» не ставится (её снимает
+/// сборка отчёта), находки по прочитанным источникам остаются. Снимается вместе с [`USER_SOURCES_COLLECTED`].
+pub const fn incomplete() -> Option<Component> {
+    if USER_SOURCES_COLLECTED {
+        None
+    } else {
+        Some(Component::Autostart)
+    }
+}
+
 /// Откуда прочитана запись. Только внутренняя метка (в события не попадает).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -178,13 +188,30 @@ pub const MAX_ADDED_EVENTS: usize = 200;
 /// - Источник, не прочитанный в одном из снимков, в сравнении не участвует (иначе его записи «появились» бы
 ///   после сбоя); сбой в текущем снимке → одно событие `check_failed`.
 /// - Новых записей больше [`MAX_ADDED_EVENTS`] — событий не больше предела, компонент «неполный».
+/// - Пользовательские источники не читаются — компонент «неполный» ([`incomplete`]).
 pub fn diff_events(
     prev: Option<&Snapshot>,
     cur: &Snapshot,
     now: &str,
     ident: &Identity,
-    mut new_id: impl FnMut() -> String,
+    new_id: impl FnMut() -> String,
 ) -> Result<ReportPart, Error> {
+    let (events, over) = diff(prev, cur, now, ident, new_id)?;
+    Ok(ReportPart {
+        events,
+        checked: Some(Component::Autostart),
+        incomplete: over.then_some(Component::Autostart).or(incomplete()),
+    })
+}
+
+/// События сравнения и признак «упёрлись в [`MAX_ADDED_EVENTS`]».
+fn diff(
+    prev: Option<&Snapshot>,
+    cur: &Snapshot,
+    now: &str,
+    ident: &Identity,
+    mut new_id: impl FnMut() -> String,
+) -> Result<(Vec<SecurityEvent>, bool), Error> {
     let mut out = Vec::new();
     let mut over = false;
     if let Some(prev) = prev {
@@ -224,11 +251,7 @@ pub fn diff_events(
             ident,
         )?);
     }
-    Ok(ReportPart {
-        events: out,
-        checked: Some(Component::Autostart),
-        incomplete: over.then_some(Component::Autostart),
-    })
+    Ok((out, over))
 }
 
 /// Пределы обхода источников. Достигнутый предел — сбой источника (не «пусто» и не молчаливая обрезка): иначе
@@ -595,13 +618,31 @@ mod tests {
             )
         };
         let empty = snap(vec![]);
-        let at_limit = part(Some(&empty), &many(MAX_ADDED_EVENTS));
-        assert_eq!(at_limit.events.len(), MAX_ADDED_EVENTS);
-        assert_eq!(at_limit.incomplete, None);
-        let over = part(Some(&empty), &many(MAX_ADDED_EVENTS + 1));
-        assert_eq!(over.events.len(), MAX_ADDED_EVENTS);
-        assert_eq!(over.incomplete, Some(Component::Autostart));
-        assert_eq!(over.checked, Some(Component::Autostart));
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        let (ev, over) = diff(
+            Some(&empty),
+            &many(MAX_ADDED_EVENTS),
+            "2026-12-20T10:00:00Z",
+            &ident(),
+            id,
+        )
+        .unwrap();
+        assert_eq!((ev.len(), over), (MAX_ADDED_EVENTS, false));
+        let (ev, over) = diff(
+            Some(&empty),
+            &many(MAX_ADDED_EVENTS + 1),
+            "2026-12-20T10:00:00Z",
+            &ident(),
+            id,
+        )
+        .unwrap();
+        assert_eq!((ev.len(), over), (MAX_ADDED_EVENTS, true));
+        // Превышение — «неполно» во вкладе (независимо от пользовательских источников).
+        let p = part(Some(&empty), &many(MAX_ADDED_EVENTS + 1));
+        assert_eq!(p.events.len(), MAX_ADDED_EVENTS);
+        assert_eq!(p.incomplete, Some(Component::Autostart));
+        assert_eq!(p.checked, Some(Component::Autostart));
+        assert_eq!(part(Some(&empty), &many(1)).incomplete, incomplete());
     }
 
     #[test]

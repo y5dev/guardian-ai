@@ -573,6 +573,25 @@ mod tests {
         );
     }
 
+    /// T-0095: неполная автозагрузка видна в выводе и не выдана за «проверено».
+    #[test]
+    fn incomplete_autostart_is_shown_in_output() {
+        let i = ReportInput {
+            report_id: uuid_v4(),
+            generated_at: "2026-12-20T10:05:00Z".into(),
+            events: vec![],
+            checked: all(),
+            incomplete: vec![Component::Autostart, Component::Program],
+        };
+        let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
+        let out = render(&r, &Engine::builtin(), "x.json");
+        assert!(
+            out.contains("Автозагрузка: проверено не полностью"),
+            "{out}"
+        );
+        assert!(out.contains("Установленные программы: список получен не полностью"));
+    }
+
     #[test]
     fn list_only_components_are_never_shown_as_checked() {
         let r = build(vec![], all());
