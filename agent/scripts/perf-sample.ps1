@@ -24,8 +24,9 @@ $prevCpu = $null; $prevT = $null
 $end = (Get-Date).AddSeconds($MaxSeconds)
 while ((Get-Date) -lt $end -and -not ($StopFile -and (Test-Path -LiteralPath $StopFile))) {
   # Служба — guardian-agent.exe из каталога установки; одноимённый тестовый exe из target\ не считаем.
-  $p = Get-Process -Name 'guardian-agent' -ErrorAction SilentlyContinue |
-    Where-Object { try { $_.Path -like "$InstallDir\*" } catch { $false } } | Select-Object -First 1
+  # Читаем только счётчики собственной службы (память, CPU) — это замер, а не сбор данных о системе пользователя.
+  $p = [System.Diagnostics.Process]::GetProcessesByName('guardian-agent') |
+    Where-Object { try { $_.MainModule.FileName -like "$InstallDir\*" } catch { $false } } | Select-Object -First 1
   if ($p) {
     try {
       $t = Get-Date; $c = $p.TotalProcessorTime.TotalSeconds
