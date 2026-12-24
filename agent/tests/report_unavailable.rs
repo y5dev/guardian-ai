@@ -24,7 +24,7 @@ fn ids() -> impl FnMut() -> String {
 fn report(
     events: Vec<SecurityEvent>,
     checked: &[Component],
-    incomplete: &[Component],
+    incomplete: &[(Component, IncompleteReason)],
 ) -> ScanReport {
     build_report(
         &Engine::builtin(),
@@ -34,10 +34,7 @@ fn report(
             generated_at: NOW.into(),
             events,
             checked: checked.to_vec(),
-            incomplete: incomplete
-                .iter()
-                .map(|c| (*c, IncompleteReason::SourceUnread))
-                .collect(),
+            incomplete: incomplete.to_vec(),
         },
     )
     .unwrap()
@@ -128,10 +125,10 @@ fn incomplete_inventory_is_reported_as_incomplete() {
         programs: vec![],
         missing: vec![MissingSource::Hklm32],
     };
-    let incomplete: Vec<Component> = if inv.is_complete() {
+    let incomplete = if inv.is_complete() {
         vec![]
     } else {
-        vec![Component::Program]
+        vec![(Component::Program, IncompleteReason::SourceUnread)]
     };
     let r = report(
         vec![],
