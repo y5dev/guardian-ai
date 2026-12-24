@@ -17,7 +17,7 @@
 //! Запрос WMI в перепроверке ограничен по времени ([`crate::scan::RECHECK_TIMEOUT`]) тем же механизмом, что этапы
 //! полной проверки, но с отдельным местом ([`crate::scan::Rechecks`]): зависший запрос не занимает этапы проверки
 //! службы. Зависший поток не убивается; пока он жив, новый не запускается — живых потоков перепроверки не больше
-//! одного. Перепроверка не удалась — в `publish` приходит `None`: прежний результат больше не свежий.
+//! одного. Перепроверка не удалась — в `publish` приходит `Failed`: прежний результат больше не свежий; место занято — `Busy`, то же самое.
 // data-inventory: DI-020 (docs/DATA_INVENTORY.md)
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -85,7 +85,7 @@ pub use win::{start, Watcher};
 mod win {
     use super::*;
     use crate::com::ComSecurity;
-    use crate::scan::{Recheck, Rechecks, RECHECK_TIMEOUT};
+    use crate::scan::{Got, Recheck, Rechecks, RECHECK_TIMEOUT};
     use guardian_shared_types::Error;
     use std::sync::mpsc::{self, Sender};
     use std::sync::Arc;
@@ -160,8 +160,8 @@ mod win {
     }
 
     /// Запускает опрос NLM каждые `interval`; при смене сети (а также раз в `max_age`) вызывает `recheck` (сбор
-    /// брандмауэра) в потоке с пределом [`RECHECK_TIMEOUT`] и передаёт результат в `publish`; `None` — сбор завис,
-    /// упал или поток прежнего сбора ещё жив. Если NLM не создался, перепроверка по таймеру всё равно работает,
+    /// брандмауэра) в потоке с пределом [`RECHECK_TIMEOUT`] и передаёт результат в `publish`; `Failed` — сбор завис
+    /// или упал, `Busy` — поток прежнего сбора ещё жив (публикуется так же, как `Failed`) (`publish` получает и метку начала перепроверки). Если NLM не создался, перепроверка по таймеру всё равно работает,
     /// причина — в `Watcher::nlm_error`. `&ComSecurity` гарантирует, что безопасность COM процесса уже задана
     /// (`com::init`), до первого COM-вызова отсюда.
     pub fn start<T: Send + 'static>(
@@ -170,7 +170,8 @@ mod win {
         debounce: Duration,
         max_age: Duration,
         recheck: impl Fn() -> Result<T, Error> + Send + Sync + 'static,
-        publish: impl FnMut(Option<T>) + Send + 'static,
+        stamp: impl Fn() -> u64 + Send + 'static,
+        mut publish: impl FnMut(u64, Got<T>) + Send + 'static,
     ) -> Watcher {
         let (tx, rx) = mpsc::channel::<()>();
         let keep = tx.clone();
@@ -204,9 +205,16 @@ mod win {
             let (recheck, places) = (Arc::new(recheck), Rechecks::default());
             let bounded = || {
                 let recheck = recheck.clone();
-                places.run(Recheck::Firewall, RECHECK_TIMEOUT, move || recheck())
+                // Метка — начало перепроверки: при отказе свежесть считается от неё, а не от момента отказа.
+                let started = stamp();
+                (
+                    started,
+                    places.run(Recheck::Firewall, RECHECK_TIMEOUT, move || recheck()),
+                )
             };
-            run_loop(&rx, debounce, max_age, bounded, publish)
+            run_loop(&rx, debounce, max_age, bounded, |(at, got)| {
+                publish(at, got)
+            })
         });
         Watcher {
             stop: Some(stop_tx),
@@ -249,7 +257,8 @@ mod win {
                 Duration::from_millis(10),
                 Duration::from_secs(3600),
                 || Ok(()),
-                |_| {},
+                || 0,
+                |_, _| {},
             );
             assert_eq!(w.nlm_error, None, "NLM создан");
             std::thread::sleep(Duration::from_millis(100));

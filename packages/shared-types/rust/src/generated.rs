@@ -813,6 +813,12 @@ if v.len() > 24 { return Err(err("incomplete_reasons", "больше 24 элем
             let v = &self.findings;
 if v.len() > 1000 { return Err(err("findings", "больше 1000 элементов")); }
         }
+        for c in &self.incomplete_components {
+            if !self.incomplete_reasons.iter().any(|g| g.component() == *c) { return Err(err("incomplete_reasons", "у неполного компонента нет причины")); }
+        }
+        for g in &self.incomplete_reasons {
+            if !self.incomplete_components.contains(&g.component()) { return Err(err("incomplete_reasons", "причина относится к компоненту, которого нет в incomplete_components")); }
+        }
         Ok(())
     }
 

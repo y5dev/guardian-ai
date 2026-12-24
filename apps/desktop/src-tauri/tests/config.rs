@@ -23,13 +23,18 @@ fn no_risky_capabilities_plugins_or_devtools() {
         "updater",
         "core:default",
         "remote",
+        "notification:",
     ] {
         assert!(!caps.contains(bad), "capability {bad}");
     }
     let manifest = include_str!("../Cargo.toml");
-    for bad in ["devtools", "tauri-plugin"] {
-        assert!(!manifest.contains(bad), "{bad}");
-    }
+    assert!(!manifest.contains("devtools"));
+    // Единственный плагин — уведомления (T-0035); показывает их ядро, окну прав на плагин не даётся (см. capabilities).
+    let plugins: Vec<&str> = manifest
+        .lines()
+        .filter(|l| l.contains("tauri-plugin"))
+        .collect();
+    assert_eq!(plugins, ["tauri-plugin-notification = \"2\""]);
 }
 
 #[test]
@@ -43,6 +48,6 @@ fn isolation_pattern_is_enabled() {
     let hook = include_str!("../../isolation/index.js");
     assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
     assert!(hook.contains(
-        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan"])"#
+        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_change"])"#
     ));
 }
