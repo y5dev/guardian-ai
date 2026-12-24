@@ -6,6 +6,8 @@ fn main() {
             "latest_report",
             "rescan",
             "cancel_scan",
+            "enable_firewall",
+            "action_log",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }

@@ -73,6 +73,36 @@ fn cancel_scan() -> Answer {
     }
 }
 
+/// Исправление «включить брандмауэр»: просьба службе, без параметров. Идентификатор действия вшит здесь (из
+/// закрытого перечня), объект — какой профиль включить — служба берёт из своего последнего отчёта. Вызывать после
+/// подтверждения пользователя в UI; служба сама проверяет применимость и права (T-0033).
+#[tauri::command(async)]
+fn enable_firewall() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::action_answer(guardian_ipc::pipe::apply_action(
+            guardian_ipc::ActionId::EnableFirewall,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+/// Журнал действий службы, без параметров.
+#[tauri::command(async)]
+fn action_log() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::log_answer(guardian_ipc::pipe::action_log())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
 pub fn run() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
@@ -93,7 +123,9 @@ pub fn run() {
             service_status,
             latest_report,
             rescan,
-            cancel_scan
+            cancel_scan,
+            enable_firewall,
+            action_log
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

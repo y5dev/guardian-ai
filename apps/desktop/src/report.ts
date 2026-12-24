@@ -1,4 +1,7 @@
 import type {
+  ActionId,
+  ActionOutcome,
+  ActionTarget,
   Component,
   ReportFinding,
   ReportStatus,
@@ -7,6 +10,7 @@ import type {
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
+import rules from "../../../packages/rules-engine/rules/v0.json";
 
 // Модель экрана по ScanReport. Тексты — только наши (ru.json, метки); данные из системы (имена) — обезличены,
 // очищены и ограничены по длине, выводятся текстом JSX.
@@ -98,6 +102,70 @@ export function safeText(s: unknown, max = MAX_TEXT): string {
   return chars.length > max ? chars.slice(0, max).join("") + "…" : chars.join("");
 }
 
+/** Исправления, которые десктоп умеет попросить у службы (команда Tauri без параметров на каждое). */
+export type FixId = "enable_firewall";
+
+/**
+ * Что показать до и после исправления. Текст «что изменится» — наш, из описания действия, а не из ответа модели
+ * (УГ-03). Объект действия выбирает служба по своему отчёту, поэтому здесь он описан, а не передаётся.
+ */
+export const FIX_TEXT: Record<FixId, { button: string; change: string; undo: string; confirm: string }> = {
+  enable_firewall: {
+    button: "Исправить: включить брандмауэр…",
+    change:
+      "Служба Guardian включит профиль брандмауэра Windows, который последняя проверка нашла выключенным. Правила брандмауэра, другие профили, программы и файлы не меняются.",
+    undo: "Вернуть как было можно в «Безопасность Windows» → «Брандмауэр и защита сети» (нужны права администратора). Из Guardian выключить брандмауэр нельзя: это ослабило бы защиту.",
+    confirm: "Подтверждаю: включить",
+  },
+};
+
+/** Итог исправления для человека. `unavailable` — служба не ответила: результат неизвестен, это не «готово». */
+export const FIX_RESULT: Record<ActionOutcome | "unavailable" | "foreign", string> = {
+  done: "Готово: брандмауэр включён, результат проверен. Запустите проверку ещё раз, чтобы обновить отчёт.",
+  already_done: "Брандмауэр уже включён — ничего не менялось. Запустите проверку ещё раз, чтобы обновить отчёт.",
+  not_applicable: "Последняя проверка не нашла выключенного брандмауэра, который можно включить отсюда. Ничего не изменено.",
+  not_supported: "Это исправление недоступно в этой версии службы. Ничего не изменено.",
+  managed_by_policy:
+    "Брандмауэром управляет политика организации (групповая политика) — Guardian её не меняет. Обратитесь к администратору.",
+  no_permission:
+    "У службы Guardian нет прав менять брандмауэр. Ничего не изменено: включите его сами в «Безопасность Windows» → «Брандмауэр и защита сети».",
+  failed: "Не удалось включить брандмауэр. Ничего не изменено: включите его сами в «Безопасность Windows».",
+  rolled_back:
+    "Включение не подействовало (настройку перекрывает политика или другая программа), прежнее значение возвращено.",
+  unverified: "Брандмауэр включён, но проверить результат не удалось. Запустите проверку ещё раз.",
+  unavailable: "Служба не ответила — неизвестно, выполнено ли исправление. Посмотрите журнал действий или запустите проверку.",
+  foreign: "Связь со службой заблокирована (см. тревогу выше): результат исправления неизвестен.",
+};
+
+/** Журнал действий: только наши тексты по кодам из перечней схемы. */
+export const ACTION_NAME: Record<ActionId, string> = {
+  enable_defender_realtime: "включить защиту Defender в реальном времени",
+  update_defender_signatures: "обновить базы Defender",
+  enable_firewall: "включить брандмауэр",
+};
+export const TARGET_TEXT: Record<ActionTarget, string> = {
+  firewall_domain: "доменный профиль",
+  firewall_private: "частный профиль",
+  firewall_public: "публичный профиль",
+};
+export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
+  done: "выполнено, результат проверен",
+  already_done: "уже было включено",
+  not_applicable: "неприменимо",
+  not_supported: "не поддерживается",
+  managed_by_policy: "управляется политикой, не менялось",
+  no_permission: "нет прав, не менялось",
+  failed: "не удалось, не менялось",
+  rolled_back: "не подействовало, возвращено как было",
+  unverified: "выполнено, результат не проверен",
+};
+
+/** Действие, которое правило движка рекомендует (rules/v0.json — тот же источник, что у службы). */
+const RULE_ACTION = new Map<string, string | undefined>(
+  (rules as { id: string; action?: string }[]).map((r) => [r.id, r.action]),
+);
+const isFix = (a: unknown): a is FixId => typeof a === "string" && a in FIX_TEXT;
+
 export type Problem = {
   key: string;
   ruleId: string;
@@ -107,6 +175,8 @@ export type Problem = {
   todo: string;
   label?: string;
   object?: string;
+  /** Исправление, которое можно попросить у службы (с подтверждением). */
+  fix?: FixId;
 };
 
 function compName(c?: Component): string {
@@ -122,6 +192,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
   // Имя объекта — данные из системы; нашу метку (subject.name) за объект не выдаём.
   const name = f.event_id && !f.subject_label ? r.events.find((e) => e.event_id === f.event_id)?.subject?.name : undefined;
   const object = name ? safeText(name) : undefined;
+  const action = RULE_ACTION.get(f.rule_id);
   return {
     key: `${i}-${safeText(f.rule_id, 20)}`,
     ruleId: safeText(f.rule_id, 20),
@@ -131,6 +202,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     todo: t.todo,
     label,
     object,
+    fix: isFix(action) ? action : undefined,
   };
 }
 
@@ -150,7 +222,7 @@ export type DashboardView = {
   generatedAt: string;
   /** Служба урезала отчёт по размеру: показано не всё. */
   truncated: boolean;
-  /** Следующий шаг: только совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
+  /** Следующий шаг: совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
   next: { text: string; from?: string };
 };
 
@@ -167,7 +239,7 @@ const NEXT_TRUNCATED =
 const NEXT_STALE =
   "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
 const NEXT_CLEAN =
-  "Срочных действий нет. Проверяйте компьютер время от времени; программа ничего не меняет сама и даёт только советы.";
+  "Срочных действий нет. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения.";
 
 /** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
 export function buildView(r: ScanReport, stale = false): DashboardView {

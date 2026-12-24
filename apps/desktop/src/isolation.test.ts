@@ -30,6 +30,16 @@ describe("isolation pattern: хук пропускает только переч
     }
   });
 
+  it("исправление и журнал действий — только без аргументов: объект действия выбирает служба", () => {
+    for (const c of ["enable_firewall", "action_log"]) {
+      const m = msg(c);
+      expect(hook(m)).toBe(m);
+      for (const p of [{ profile: "Public" }, { action_id: "disable_firewall" }, ["firewall_domain"]])
+        expect(() => hook(msg(c, p))).toThrow();
+    }
+    for (const cmd of ["apply_action", "disable_firewall", "run_command"]) expect(() => hook(msg(cmd))).toThrow();
+  });
+
   it("неизвестные, внутренние и плагинные команды отклоняются", () => {
     for (const cmd of ["run_action", "plugin:shell|execute", "plugin:fs|read_file", "plugin:event|listen", "", undefined, 1]) {
       expect(() => hook(msg(cmd))).toThrow();
@@ -51,7 +61,16 @@ describe("isolation pattern: хук пропускает только переч
   it("перечень совпадает с build.rs и capabilities", () => {
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     const caps = readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8");
-    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan",])');
-    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan"]);
+    expect(build.replace(/\s+/g, "")).toContain(
+      'commands(&["service_status","latest_report","rescan","cancel_scan","enable_firewall","action_log",])',
+    );
+    expect(JSON.parse(caps).permissions).toEqual([
+      "allow-service-status",
+      "allow-latest-report",
+      "allow-rescan",
+      "allow-cancel-scan",
+      "allow-enable-firewall",
+      "allow-action-log",
+    ]);
   });
 });

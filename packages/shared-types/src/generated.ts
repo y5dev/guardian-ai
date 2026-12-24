@@ -88,11 +88,25 @@ export interface ModelAdvice {
   action_id?: ActionId;
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. apply_action просит исполнитель службы выполнить действие action_id из закрытого перечня ActionId; цель действия служба берёт из своего последнего отчёта, а не из запроса. action_log — последние записи журнала действий. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "apply_action" | "action_log";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
+
+/** Объект действия — то, что служба сама наблюдала (профиль брандмауэра из своего отчёта), а не строка от клиента. */
+export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public";
+
+/** Итог apply_action. done — изменено, результат проверен. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — в последнем отчёте службы нет находки для этого действия (или отчёта нет). not_supported — действия нет у исполнителя этой сборки. managed_by_policy — настройкой управляет групповая политика, служба её не меняет. no_permission — у службы нет прав, ничего не изменено. failed — не удалось, изменений нет. rolled_back — изменение не подтвердилось, прежнее значение возвращено. unverified — изменение сделано, проверить результат не удалось (откат не делается: действие только усиливает защиту). */
+export type ActionOutcome = "done" | "already_done" | "not_applicable" | "not_supported" | "managed_by_policy" | "no_permission" | "failed" | "rolled_back" | "unverified";
+
+/** Запись журнала действий службы (DI-012): какое действие из перечня, над каким наблюдённым объектом, когда и чем кончилось. Без путей, имён и текста модели. */
+export interface ActionRecord {
+  action_id: ActionId;
+  target: ActionTarget;
+  at: string;
+  outcome: ActionOutcome;
+}
 
 export type ServiceState = "running";
 
@@ -112,9 +126,10 @@ export interface IpcRequest {
   token: string;
   snapshot_id: string;
   command: IpcCommand;
+  action_id?: ActionId;
 }
 
-/** Ответ службы: результат команды (service_state или report_state) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_outcome или action_log) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -123,4 +138,6 @@ export interface IpcResponse {
   report?: ScanReport;
   scan_progress?: number;
   error?: IpcError;
+  action_outcome?: ActionOutcome;
+  action_log?: ActionRecord[];
 }

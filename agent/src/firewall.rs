@@ -28,8 +28,8 @@ pub enum Profile {
 impl Profile {
     const ALL: [Profile; 3] = [Profile::Domain, Profile::Private, Profile::Public];
 
-    /// Профиль по имени из WMI; незнакомое имя игнорируется.
-    fn parse(name: &str) -> Option<Profile> {
+    /// Профиль по имени из WMI (или по нашей метке профиля в событии); незнакомое имя игнорируется.
+    pub(crate) fn parse(name: &str) -> Option<Profile> {
         Self::ALL
             .into_iter()
             .find(|p| p.label().eq_ignore_ascii_case(name.trim()))

@@ -11,9 +11,20 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
-   `latest_report`, `rescan`, `cancel_scan`). Параметров у команд нет.
+   `latest_report`, `rescan`, `cancel_scan`, `apply_action`, `action_log`). Параметров у команд нет; у
+   `apply_action` (и только у неё) — `action_id` из закрытого перечня `ActionId`, иначе `bad_request`.
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
-   и `scan_progress`) или фиксированный код (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
+   и `scan_progress`; `action_outcome` у `apply_action`; `action_log` у `action_log`) или фиксированный код
+   (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
+
+**Исправления (T-0033).** `apply_action` просит исполнитель службы (`ActionBackend`, в службе —
+`agent/src/actions.rs`) выполнить действие из перечня. Вызвать её может любой процесс под пользователем консоли,
+в том числе вредонос (УГ-01), поэтому объект действия служба берёт из своего последнего отчёта, а в перечне только
+усиливающие действия (подделанное согласие не ослабляет систему, УГ-03). Подтверждение пользователя — в UI десктопа и
+служит человеку, а не защите. Итог — `ActionOutcome` (`done`, `already_done`, `not_applicable`, `not_supported`,
+`managed_by_policy`, `no_permission`, `failed`, `rolled_back`, `unverified`). `action_log` — последние `MAX_LOG` (20)
+записей журнала действий; ответ укладывается в `MAX_MESSAGE` (тест на худший размер записи). Клиент принимает ответ
+только согласованным (`action_outcome`, `action_log`: без чужих полей), иначе — «результат неизвестен».
 
 Состояния отчёта (`ReportState`, без параметров): `no_report` — отчёта нет, проверка не идёт (не «в порядке»);
 `report` — проверка завершена, отчёт приложен; `scan_started` — `rescan` принят; `scan_running` — проверка уже идёт

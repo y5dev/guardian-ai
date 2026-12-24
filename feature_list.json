@@ -61,9 +61,9 @@
       "source": "README.md, разделы «Как это работает» и «Принципы».",
       "verification": ["тест: без подтверждения действие не выполняется", "тест: текст объяснения есть для каждого типа проблемы"],
       "depends_on": ["F003"],
-      "status": "not_started",
+      "status": "in_progress",
       "evidence": "",
-      "notes": "Model: Opus (изменения системы)."
+      "notes": "Model: Opus (изменения системы). T-0033: исполнитель безопасных исправлений (agent/src/actions.rs) с одним действием enable_firewall, подтверждение в десктопе, журнал действий; тесты actions::tests, packages/ipc, apps/desktop/src/fix.test.tsx. Не сделано: остальные действия, подтверждение вне WebView, постоянный журнал."
     },
     {
       "id": "F006",

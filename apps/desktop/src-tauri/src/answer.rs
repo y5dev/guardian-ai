@@ -29,3 +29,43 @@ pub fn report_answer(reply: guardian_ipc::pipe::ReportReply) -> Answer {
         ReportReply::Foreign => only("foreign"),
     }
 }
+
+/// Ответ UI на `enable_firewall`: `{"state": итог}` — код `ActionOutcome` службы (`done`, `no_permission`, …), а
+/// также `unavailable` (результат неизвестен — это не «готово») и `foreign`.
+#[cfg(windows)]
+pub fn action_answer(
+    reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::ActionOutcome>,
+) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| match v {
+        serde_json::Value::String(s) => Some(only(&s)),
+        _ => None,
+    })
+}
+
+/// Ответ UI на `action_log`: `{"state": "log", "log": [ActionRecord…]}` (записи уже прошли схему в клиенте IPC)
+/// либо `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn log_answer(
+    reply: guardian_ipc::pipe::ServiceReply<Vec<guardian_ipc::ActionRecord>>,
+) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| {
+        v.is_array()
+            .then(|| serde_json::json!({ "state": "log", "log": v }))
+    })
+}
+
+#[cfg(windows)]
+fn service_answer(
+    reply: guardian_ipc::pipe::ServiceReply<serde_json::Result<serde_json::Value>>,
+    shape: impl FnOnce(serde_json::Value) -> Option<Answer>,
+) -> Answer {
+    use guardian_ipc::pipe::ServiceReply;
+    match reply {
+        ServiceReply::Answer(v) => v
+            .ok()
+            .and_then(shape)
+            .unwrap_or_else(|| only("unavailable")),
+        ServiceReply::Unavailable => only("unavailable"),
+        ServiceReply::Foreign => only("foreign"),
+    }
+}

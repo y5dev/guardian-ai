@@ -233,6 +233,7 @@ fn ipc_checks() {
         h1.token().into(),
         h1.snapshot_id().into(),
         IpcCommand::ServiceStatus,
+        None,
     )
     .unwrap();
     c2.send(&serde_json::to_vec(&replay).unwrap()).unwrap();
@@ -275,6 +276,21 @@ fn scan_checks() {
     };
     // Отчёта до первой проверки нет — это не «в порядке».
     assert_eq!(answer(latest_report()).state, ReportState::NoReport);
+    // Исполнитель исправлений (T-0033) отвечает по настоящему каналу. Без отчёта объекта у действия нет — системных
+    // вызовов изменения не будет (в CI система не меняется); журнал пуст. Остальные действия — не поддерживаются.
+    {
+        use guardian_ipc::pipe::{action_log, apply_action, ServiceReply};
+        use guardian_shared_types::{ActionId, ActionOutcome};
+        assert_eq!(
+            apply_action(ActionId::EnableFirewall),
+            ServiceReply::Answer(ActionOutcome::NotApplicable)
+        );
+        assert_eq!(
+            apply_action(ActionId::EnableDefenderRealtime),
+            ServiceReply::Answer(ActionOutcome::NotSupported)
+        );
+        assert_eq!(action_log(), ServiceReply::Answer(vec![]));
+    }
     let started = answer(rescan());
     assert!(
         matches!(

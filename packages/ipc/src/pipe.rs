@@ -16,12 +16,12 @@
 //! памяти, для выбора пользователя консоли).
 
 use crate::{
-    report_info, ReportBackend, ReportInfo, Session, IO_TIMEOUT, MAX_MESSAGE, MAX_REPORT_MESSAGE,
-    PIPE_NAME, SERVICE_NAME,
+    report_info, ActionBackend, ReportBackend, ReportInfo, Session, IO_TIMEOUT, MAX_MESSAGE,
+    MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
 };
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, IpcCommand, IpcRequest, IpcResponse, SchemaVersion,
-    ServiceState,
+    parse_ipc_hello, parse_ipc_response, ActionId, ActionOutcome, ActionRecord, IpcCommand,
+    IpcRequest, IpcResponse, SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -596,13 +596,15 @@ impl Server {
     /// Цикл обслуживания до `stop`. `expect` — кого пускать (в службе — [`console_user`]); перечитывается,
     /// пока сервер ждёт клиента, DACL канала меняется вслед за пользователем консоли; не определён — DACL только
     /// SYSTEM, причина пишется в журнал при каждой её смене. `snapshot` — текущий снимок состояния службы. `log`
-    /// получает только фиксированные строки (без данных клиента).
+    /// получает только фиксированные строки (без данных клиента). `actions` — исполнитель исправлений (T-0033).
+    #[allow(clippy::too_many_arguments)]
     pub fn serve(
         &self,
         expect: impl Fn() -> Result<Peer, &'static str>,
         policy: ClientPolicy,
         snapshot: &dyn Fn() -> String,
         reports: &dyn ReportBackend,
+        actions: &dyn ActionBackend,
         stop: &AtomicBool,
         log: &dyn Fn(&'static str),
     ) -> io::Result<()> {
@@ -636,7 +638,7 @@ impl Server {
                 }
             }
             let r = match &peer {
-                Ok(p) => serve_one(h, p, policy, snapshot, reports),
+                Ok(p) => serve_one(h, p, policy, snapshot, reports, actions),
                 Err(_) => Err("ipc: client rejected: no console user"),
             };
             if let Err(reason) = r {
@@ -654,6 +656,7 @@ fn serve_one(
     policy: ClientPolicy,
     snapshot: &dyn Fn() -> String,
     reports: &dyn ReportBackend,
+    actions: &dyn ActionBackend,
 ) -> Result<(), &'static str> {
     // Общий срок на одного клиента: каждая операция — не дольше остатка срока (и не дольше `IO_TIMEOUT`), поэтому
     // медленный клиент не держит сервер дольше `CLIENT_DEADLINE` (плюс проверка клиента, она внутри срока).
@@ -680,7 +683,7 @@ fn serve_one(
     send_within(h, &hello, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io")?;
     let req =
         recv_within(h, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io or oversized")?;
-    let resp = s.answer(&req, &snapshot(), reports);
+    let resp = s.answer_with(&req, &snapshot(), reports, actions);
     let out = serde_json::to_vec(&resp).map_err(|_| "ipc: client rejected: internal")?;
     // Увеличенный предел — только у ответа с отчётом; все остальные сообщения ≤ MAX_MESSAGE.
     let max = if resp.report().is_some() {
@@ -890,6 +893,16 @@ pub fn request(
     command: IpcCommand,
     server_ok: impl Fn(u32) -> bool,
 ) -> io::Result<IpcResponse> {
+    request_with(name, command, None, server_ok)
+}
+
+/// То же с идентификатором действия (только для `apply_action`).
+pub fn request_with(
+    name: &str,
+    command: IpcCommand,
+    action: Option<ActionId>,
+    server_ok: impl Fn(u32) -> bool,
+) -> io::Result<IpcResponse> {
     let c = Conn::open(name, server_ok)?;
     let hello = c.recv()?;
     let hello = parse_ipc_hello(std::str::from_utf8(&hello).map_err(bad)?).map_err(bad)?;
@@ -898,6 +911,7 @@ pub fn request(
         hello.token().to_owned(),
         hello.snapshot_id().to_owned(),
         command,
+        action,
     )
     .map_err(bad)?;
     c.send(&serde_json::to_vec(&req).map_err(bad)?)?;
@@ -1014,6 +1028,54 @@ pub fn cancel_scan() -> ReportReply {
     report_request(IpcCommand::CancelScan)
 }
 
+/// Ответ службы на команду действия для десктопа: как [`ReportReply`], только с итогом действия или журналом.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServiceReply<T> {
+    /// Служба ответила, ответ разобран по схеме и согласован.
+    Answer(T),
+    /// Службы нет, она не ответила или ответила не так — результат неизвестен (это не «готово»).
+    Unavailable,
+    /// Канал держит не служба (тревога).
+    Foreign,
+}
+
+impl<T> ServiceReply<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> ServiceReply<U> {
+        match self {
+            ServiceReply::Answer(v) => ServiceReply::Answer(f(v)),
+            ServiceReply::Unavailable => ServiceReply::Unavailable,
+            ServiceReply::Foreign => ServiceReply::Foreign,
+        }
+    }
+}
+
+fn service_request<T>(
+    command: IpcCommand,
+    action: Option<ActionId>,
+    pick: fn(&IpcResponse) -> Option<T>,
+) -> ServiceReply<T> {
+    match service_link() {
+        Link::Foreign => ServiceReply::Foreign,
+        Link::Unavailable => ServiceReply::Unavailable,
+        Link::Running => match request_with(PIPE_NAME, command, action, |pid| {
+            pid != 0 && service_pid() == Some(pid)
+        }) {
+            Ok(r) => pick(&r).map_or(ServiceReply::Unavailable, ServiceReply::Answer),
+            Err(_) => ServiceReply::Unavailable,
+        },
+    }
+}
+
+/// Просьба службе выполнить действие из перечня (`apply_action`). Объект действия служба выберет сама.
+pub fn apply_action(action: ActionId) -> ServiceReply<ActionOutcome> {
+    service_request(IpcCommand::ApplyAction, Some(action), crate::action_outcome)
+}
+
+/// Журнал действий службы (`action_log`), от старых записей к новым.
+pub fn action_log() -> ServiceReply<Vec<ActionRecord>> {
+    service_request(IpcCommand::ActionLog, None, crate::action_log)
+}
+
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
 fn in_console_session() -> bool {
     let mut s = u32::MAX;
@@ -1113,9 +1175,15 @@ mod tests {
         let snap = crate::new_uuid().unwrap();
         let t = thread::spawn(move || {
             server
-                .serve(expect, policy, &|| snap.clone(), &*reports, &s, &|m| {
-                    l.lock().unwrap().push(m.to_owned())
-                })
+                .serve(
+                    expect,
+                    policy,
+                    &|| snap.clone(),
+                    &*reports,
+                    &crate::NoActions,
+                    &s,
+                    &|m| l.lock().unwrap().push(m.to_owned()),
+                )
                 .unwrap();
         });
         (stop, log, t)
@@ -1484,6 +1552,7 @@ mod tests {
             h1.token().into(),
             h1.snapshot_id().into(),
             IpcCommand::ServiceStatus,
+            None,
         )
         .unwrap();
         c2.send(&serde_json::to_vec(&replay).unwrap()).unwrap();

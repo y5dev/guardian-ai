@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Только команды приложения, без плагинов.",
   "windows": ["main"],
-  "permissions": ["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan"]
+  "permissions": ["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-enable-firewall", "allow-action-log"]
 }

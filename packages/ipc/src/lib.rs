@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 pub mod pipe;
 
+/// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
+pub use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord};
+
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
 pub const SERVICE_NAME: &str = "GuardianAI";
 /// Версия протокола — в имени канала и в `schema_version` каждого сообщения.
@@ -73,6 +76,31 @@ impl ReportBackend for NoReports {
     }
 }
 
+/// Исполнитель исправлений службы (T-0033). Вызывающий по IPC — возможно вредонос под тем же пользователем
+/// (УГ-01): `apply` получает только идентификатор из закрытого перечня, объект действия исполнитель берёт из
+/// своего последнего отчёта, а действия в перечне только усиливают защиту. Вызовы короткие (системные API без
+/// сети), выполняются в потоке обслуживания канала — по одному, как и клиенты.
+pub trait ActionBackend: Sync {
+    fn apply(&self, action: ActionId) -> ActionOutcome;
+    /// Журнал действий, от старых к новым.
+    fn log(&self) -> Vec<ActionRecord>;
+}
+
+/// Без исполнителя: ни одно действие не поддерживается, журнал пуст.
+pub struct NoActions;
+
+impl ActionBackend for NoActions {
+    fn apply(&self, _: ActionId) -> ActionOutcome {
+        ActionOutcome::NotSupported
+    }
+    fn log(&self) -> Vec<ActionRecord> {
+        Vec::new()
+    }
+}
+
+/// Сколько последних записей журнала уходит в ответе `action_log` (предел схемы): ответ не больше `MAX_MESSAGE`.
+pub const MAX_LOG: usize = 20;
+
 /// Серверная сторона одного соединения. Токен одноразовый по построению: [`Session::answer`] поглощает `self`,
 /// а токен действителен только в своём соединении — перехваченный запрос нельзя повторить ни здесь, ни в другом.
 pub struct Session {
@@ -97,15 +125,27 @@ impl Session {
         Ok((s, hello))
     }
 
-    /// Ответ на запрос клиента. `current_snapshot` — снимок службы на момент исполнения: если состояние изменилось
-    /// после `IpcHello`, команда отклоняется. Ошибки — фиксированные коды, без входных данных.
+    /// Ответ без исполнителя действий (`apply_action` — `not_supported`, журнал пуст).
     pub fn answer(
         self,
         request: &[u8],
         current_snapshot: &str,
         reports: &dyn ReportBackend,
     ) -> IpcResponse {
-        let reply = |state, report, error| {
+        self.answer_with(request, current_snapshot, reports, &NoActions)
+    }
+
+    /// Ответ на запрос клиента. `current_snapshot` — снимок службы на момент исполнения: если состояние изменилось
+    /// после `IpcHello`, команда отклоняется. Ошибки — фиксированные коды, без входных данных. `action_id` — только
+    /// у `apply_action` и обязателен у неё; иначе `bad_request`.
+    pub fn answer_with(
+        self,
+        request: &[u8],
+        current_snapshot: &str,
+        reports: &dyn ReportBackend,
+        actions: &dyn ActionBackend,
+    ) -> IpcResponse {
+        let full = |state, report, error, outcome, log| {
             IpcResponse::new(
                 SchemaVersion::V20,
                 current_snapshot.to_owned(),
@@ -114,9 +154,12 @@ impl Session {
                 None,
                 None,
                 error,
+                outcome,
+                log,
             )
-            .expect("снимок службы — валидный UUID")
+            .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
+        let reply = |state, report, error| full(state, report, error, None, None);
         let req = match std::str::from_utf8(request) {
             Ok(s) if s.len() <= MAX_MESSAGE => parse_ipc_request(s),
             _ => return reply(None, None, Some(IpcError::BadRequest)),
@@ -130,18 +173,29 @@ impl Session {
         if req.snapshot_id() != self.snapshot || self.snapshot != current_snapshot {
             return reply(None, None, Some(IpcError::StaleSnapshot));
         }
-        match req.command() {
-            IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
-            IpcCommand::LatestReport => report_response(
+        match (req.command(), req.action_id()) {
+            (IpcCommand::ApplyAction, Some(id)) => {
+                full(None, None, None, Some(actions.apply(id)), None)
+            }
+            (IpcCommand::ApplyAction, None) | (_, Some(_)) => {
+                reply(None, None, Some(IpcError::BadRequest))
+            }
+            (IpcCommand::ActionLog, None) => {
+                let mut log = actions.log();
+                log.drain(..log.len().saturating_sub(MAX_LOG));
+                full(None, None, None, None, Some(log))
+            }
+            (IpcCommand::ServiceStatus, None) => reply(Some(ServiceState::Running), None, None),
+            (IpcCommand::LatestReport, None) => report_response(
                 current_snapshot,
                 reports.latest_report(),
                 MAX_REPORT_MESSAGE,
             ),
             // Ответ без отчёта: код состояния; сама проверка идёт в потоке службы, не здесь.
-            IpcCommand::Rescan => {
+            (IpcCommand::Rescan, None) => {
                 report_response(current_snapshot, reports.rescan(), MAX_REPORT_MESSAGE)
             }
-            IpcCommand::CancelScan => {
+            (IpcCommand::CancelScan, None) => {
                 report_response(current_snapshot, reports.cancel_scan(), MAX_REPORT_MESSAGE)
             }
         }
@@ -160,6 +214,8 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             Some(a.state),
             report,
             a.progress.map(|p| p.min(100)),
+            None,
+            None,
             None,
         )
         .expect("снимок службы — валидный UUID, прогресс не больше 100")
@@ -247,7 +303,11 @@ pub struct ReportInfo {
 /// без отчёта, отчёт там, где его быть не может, прогресс не у идущей проверки. Клиент при `None` говорит «не удалось
 /// получить отчёт» и ничего не показывает частично.
 pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
-    if resp.error().is_some() || resp.service_state().is_some() {
+    if resp.error().is_some()
+        || resp.service_state().is_some()
+        || resp.action_outcome().is_some()
+        || resp.action_log().is_some()
+    {
         return None;
     }
     let state = resp.report_state()?;
@@ -265,6 +325,29 @@ pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
         report,
         progress,
     })
+}
+
+/// Итог `apply_action` (клиент): только `action_outcome`, без отчёта, журнала и прочего. `None` — ответ не про
+/// действие или противоречив: клиент говорит «не удалось узнать результат», а не «готово».
+pub fn action_outcome(resp: &IpcResponse) -> Option<ActionOutcome> {
+    let alone = resp.error().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.action_log().is_none();
+    resp.action_outcome().filter(|_| alone)
+}
+
+/// Журнал из ответа `action_log` (клиент): только `action_log`, без прочего; иначе `None`.
+pub fn action_log(resp: &IpcResponse) -> Option<Vec<ActionRecord>> {
+    let alone = resp.error().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.action_outcome().is_none();
+    resp.action_log().filter(|_| alone).map(<[_]>::to_vec)
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -340,6 +423,7 @@ mod tests {
             hello.token().into(),
             hello.snapshot_id().into(),
             IpcCommand::ServiceStatus,
+            None,
         )
         .unwrap();
         serde_json::to_vec(&r).unwrap()
@@ -384,6 +468,7 @@ mod tests {
                 hello.token().into(),
                 hello.snapshot_id().into(),
                 c,
+                None,
             )
             .unwrap();
             let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &NoReports);
@@ -657,6 +742,8 @@ mod tests {
                 report,
                 progress,
                 None,
+                None,
+                None,
             )
             .unwrap()
         };
@@ -687,9 +774,24 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
+        let action = IpcResponse::new(
+            SchemaVersion::V20,
+            snap.into(),
+            None,
+            Some(ReportState::Report),
+            Some(r.clone()),
+            None,
+            None,
+            Some(ActionOutcome::Done),
+            None,
+        )
+        .unwrap();
+        assert!(report_info(&action).is_none());
         let refused = IpcResponse::new(
             SchemaVersion::V20,
             snap.into(),
@@ -698,6 +800,8 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
+            None,
         )
         .unwrap();
         assert!(report_info(&refused).is_none());
@@ -731,12 +835,129 @@ mod tests {
                 hello.token().into(),
                 hello.snapshot_id().into(),
                 c,
+                None,
             )
             .unwrap();
             let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &Fixed);
             assert_eq!(r.report_state(), Some(want));
             assert_eq!(r.error(), None);
         }
+    }
+
+    /// Исполнитель-шпион: запоминает, что у него попросили.
+    #[derive(Default)]
+    struct Spy(std::sync::Mutex<Vec<ActionId>>);
+    impl ActionBackend for Spy {
+        fn apply(&self, a: ActionId) -> ActionOutcome {
+            self.0.lock().unwrap().push(a);
+            ActionOutcome::NoPermission
+        }
+        fn log(&self) -> Vec<ActionRecord> {
+            (0..MAX_LOG + 5)
+                .map(|i| {
+                    // Худший размер: самые длинные значения перечислений и метка времени длиной 40.
+                    ActionRecord::new(
+                        ActionId::UpdateDefenderSignatures,
+                        guardian_shared_types::ActionTarget::FirewallPrivate,
+                        format!("2026-12-24T10:00:{:02}.{:019}Z", i % 60, i),
+                        ActionOutcome::ManagedByPolicy,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        }
+    }
+
+    fn ask(spy: &Spy, body: &str) -> IpcResponse {
+        let s = snap();
+        let (session, hello) = Session::new(&s).unwrap();
+        let req = format!(
+            r#"{{"schema_version":"2.0","token":"{}","snapshot_id":"{}",{body}}}"#,
+            hello.token(),
+            hello.snapshot_id()
+        );
+        session.answer_with(req.as_bytes(), &s, &NoReports, spy)
+    }
+
+    #[test]
+    fn apply_action_reaches_executor_with_listed_id_only() {
+        let spy = Spy::default();
+        let r = ask(
+            &spy,
+            r#""command":"apply_action","action_id":"enable_firewall""#,
+        );
+        assert_eq!(action_outcome(&r), Some(ActionOutcome::NoPermission));
+        assert_eq!(*spy.0.lock().unwrap(), vec![ActionId::EnableFirewall]);
+        // Ответ проходит разбор клиента и укладывается в обычный лимит сообщения.
+        let wire = serde_json::to_string(&r).unwrap();
+        assert!(wire.len() <= MAX_MESSAGE);
+        assert_eq!(parse_ipc_response(&wire).unwrap(), r);
+        assert!(report_info(&r).is_none());
+    }
+
+    #[test]
+    fn unlisted_or_unknown_or_parameterized_action_never_reaches_executor() {
+        let spy = Spy::default();
+        for body in [
+            // Нет в перечне ActionId / подмена строки.
+            r#""command":"apply_action","action_id":"disable_firewall""#,
+            r#""command":"apply_action","action_id":"Enable_Firewall""#,
+            r#""command":"apply_action","action_id":"enable_firewall; netsh advfirewall set allprofiles state off""#,
+            r#""command":"apply_action","action_id":7"#,
+            // Параметры от клиента — неизвестные поля.
+            r#""command":"apply_action","action_id":"enable_firewall","target":"firewall_domain""#,
+            r#""command":"apply_action","action_id":"enable_firewall","params":{"profile":"Public"}"#,
+            // Без идентификатора, идентификатор у чужой команды, неизвестная команда.
+            r#""command":"apply_action""#,
+            r#""command":"rescan","action_id":"enable_firewall""#,
+            r#""command":"action_log","action_id":"enable_firewall""#,
+            r#""command":"run_action","action_id":"enable_firewall""#,
+        ] {
+            let r = ask(&spy, body);
+            assert_eq!(r.error(), Some(IpcError::BadRequest), "{body}");
+            assert_eq!(r.action_outcome(), None, "{body}");
+        }
+        assert!(spy.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_executor_actions_are_not_supported() {
+        let s = snap();
+        let (session, hello) = Session::new(&s).unwrap();
+        let req = IpcRequest::new(
+            SchemaVersion::V20,
+            hello.token().into(),
+            hello.snapshot_id().into(),
+            IpcCommand::ApplyAction,
+            Some(ActionId::EnableDefenderRealtime),
+        )
+        .unwrap();
+        let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &NoReports);
+        assert_eq!(action_outcome(&r), Some(ActionOutcome::NotSupported));
+    }
+
+    #[test]
+    fn action_log_sends_latest_records_within_message_limit() {
+        let spy = Spy::default();
+        let r = ask(&spy, r#""command":"action_log""#);
+        let log = action_log(&r).unwrap();
+        assert_eq!(log.len(), MAX_LOG);
+        // Последние записи, а не первые.
+        assert_eq!(
+            log.last().unwrap().at(),
+            "2026-12-24T10:00:24.0000000000000000024Z"
+        );
+        assert_eq!(log.last().unwrap().at().len(), 40);
+        let wire = serde_json::to_string(&r).unwrap();
+        assert!(wire.len() <= MAX_MESSAGE, "{}", wire.len());
+        assert!(spy.0.lock().unwrap().is_empty());
+        // Ответ с журналом — не итог действия, и наоборот.
+        assert_eq!(action_outcome(&r), None);
+        let a = ask(
+            &spy,
+            r#""command":"apply_action","action_id":"enable_firewall""#,
+        );
+        assert!(action_log(&a).is_none());
     }
 
     #[test]

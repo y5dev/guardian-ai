@@ -157,14 +157,36 @@
       }
         },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. apply_action просит исполнитель службы выполнить действие action_id из закрытого перечня ActionId; цель действия служба берёт из своего последнего отчёта, а не из запроса. action_log — последние записи журнала действий.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "apply_action", "action_log"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
       "type": "string",
       "enum": ["bad_request", "bad_token", "stale_snapshot"]
+    },
+    "ActionTarget": {
+      "description": "Объект действия — то, что служба сама наблюдала (профиль брандмауэра из своего отчёта), а не строка от клиента.",
+      "type": "string",
+      "enum": ["firewall_domain", "firewall_private", "firewall_public"]
+    },
+    "ActionOutcome": {
+      "description": "Итог apply_action. done — изменено, результат проверен. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — в последнем отчёте службы нет находки для этого действия (или отчёта нет). not_supported — действия нет у исполнителя этой сборки. managed_by_policy — настройкой управляет групповая политика, служба её не меняет. no_permission — у службы нет прав, ничего не изменено. failed — не удалось, изменений нет. rolled_back — изменение не подтвердилось, прежнее значение возвращено. unverified — изменение сделано, проверить результат не удалось (откат не делается: действие только усиливает защиту).",
+      "type": "string",
+      "enum": ["done", "already_done", "not_applicable", "not_supported", "managed_by_policy", "no_permission", "failed", "rolled_back", "unverified"]
+    },
+    "ActionRecord": {
+      "description": "Запись журнала действий службы (DI-012): какое действие из перечня, над каким наблюдённым объектом, когда и чем кончилось. Без путей, имён и текста модели.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action_id", "target", "at", "outcome"],
+      "properties": {
+        "action_id": { "$ref": "#/$defs/ActionId" },
+        "target": { "$ref": "#/$defs/ActionTarget" },
+        "at": { "$ref": "#/$defs/Timestamp" },
+        "outcome": { "$ref": "#/$defs/ActionOutcome" }
+      }
     },
     "ServiceState": {
       "type": "string",
@@ -200,11 +222,12 @@
         "schema_version": { "$ref": "#/$defs/SchemaVersion" },
         "token": { "$ref": "#/$defs/IpcToken" },
         "snapshot_id": { "$ref": "#/$defs/Uuid" },
-        "command": { "$ref": "#/$defs/IpcCommand" }
+        "command": { "$ref": "#/$defs/IpcCommand" },
+        "action_id": { "description": "Только с командой apply_action (у других команд — отказ bad_request; проверяет служба). Параметров у действия нет: объект служба берёт из своего последнего отчёта.", "$ref": "#/$defs/ActionId" }
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state или report_state) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state, action_outcome или action_log) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -215,7 +238,9 @@
         "report_state": { "$ref": "#/$defs/ReportState" },
         "report": { "description": "Полный отчёт, целиком (без передачи по кускам): только вместе с report_state report, scan_running, scan_canceled или scan_failed. Лимит ответа latest_report — MAX_REPORT_MESSAGE крейта ipc; общий лимит сообщения не менялся.", "$ref": "#/$defs/ScanReport" },
         "scan_progress": { "description": "Прогресс идущей проверки, 0–100 (по завершённым этапам). Только при scan_started и scan_running.", "type": "integer", "minimum": 0, "maximum": 100 },
-        "error": { "$ref": "#/$defs/IpcError" }
+        "error": { "$ref": "#/$defs/IpcError" },
+        "action_outcome": { "description": "Итог apply_action; только в ответе на неё.", "$ref": "#/$defs/ActionOutcome" },
+        "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } }
       }
     }
   }
