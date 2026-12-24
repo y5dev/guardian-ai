@@ -20,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// Внеочередных записей за [`MIN_SAVE_GAP`].
 pub const URGENT_MAX: usize = 6;
 
+/// Пауза между попытками взять замок при остановке службы.
+const STOP_RETRY: Duration = Duration::from_millis(50);
+
 type LogFn = dyn Fn(&'static str) + Send + Sync;
 
 #[derive(Default)]
@@ -47,7 +50,8 @@ fn rank(s: ReportStatus) -> u8 {
 }
 
 /// Находки high/critical: правило + компонент + метка субъекта. `event_id` в ключ не входит: он новый в каждой
-/// проверке, и та же находка считалась бы новой каждый раз.
+/// проверке, и та же находка считалась бы новой каждый раз. `subject_label` должен быть устойчив между проверками
+/// (`anonymize` не добавляет соль), по той же причине.
 fn serious(r: &ScanReport) -> HashSet<String> {
     r.findings()
         .iter()
@@ -118,16 +122,24 @@ impl Journal {
         }
     }
 
-    /// При остановке службы: сохраняет последний несохранённый отчёт, ждёт не дольше `limit`. Запись идёт в
-    /// отдельном потоке: если она зависла, остановка не ждёт (поток завершится вместе с процессом).
+    /// При остановке службы: сохраняет последний несохранённый отчёт, ждёт не дольше `limit` в сумме (замок и
+    /// запись). Запись идёт в отдельном потоке: если она зависла, остановка не ждёт (поток завершится вместе с
+    /// процессом).
     pub fn flush_on_stop(&self, limit: Duration) {
-        // try_lock: если поток проверки пишет на диск под замком, остановка его не ждёт (SCM ждёт не дольше `limit`).
-        let taken = match self.state.try_lock() {
-            Ok(mut st) => st.pending.take(),
-            Err(TryLockError::Poisoned(e)) => e.into_inner().pending.take(),
-            Err(TryLockError::WouldBlock) => {
-                (self.log)("report: not saved on stop");
-                return;
+        let start = Instant::now();
+        // try_lock с повторами: короткий участок `offer` переждём, а зависшую под замком запись — не дольше `limit`.
+        let taken = loop {
+            match self.state.try_lock() {
+                Ok(mut st) => break st.pending.take(),
+                Err(TryLockError::Poisoned(e)) => break e.into_inner().pending.take(),
+                Err(TryLockError::WouldBlock) => {
+                    let left = limit.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        (self.log)("report: not saved on stop");
+                        return;
+                    }
+                    std::thread::sleep(left.min(STOP_RETRY));
+                }
             }
         };
         let Some(report) = taken else {
@@ -139,7 +151,7 @@ impl Journal {
         let spawned = std::thread::Builder::new().spawn(move || {
             let _ = tx.send(ReportStore::new(dir).save(&report).is_ok());
         });
-        if spawned.is_err() || rx.recv_timeout(limit) != Ok(true) {
+        if spawned.is_err() || rx.recv_timeout(limit.saturating_sub(start.elapsed())) != Ok(true) {
             (self.log)("report: not saved on stop");
         }
     }
@@ -304,5 +316,50 @@ mod tests {
         fs::remove_dir_all(&d).unwrap(); // каталога нет — запись упадёт
         j.flush_on_stop(Duration::from_secs(5));
         assert_eq!(logs.load(Ordering::SeqCst), 1);
+    }
+
+    /// Поток держит замок состояния `hold`, как `offer`; `flush_on_stop` вызывается, пока замок занят.
+    fn stop_while_locked(j: &Journal, hold: Duration, limit: Duration) -> Duration {
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _guard = j.state.lock().unwrap();
+                tx.send(()).unwrap();
+                std::thread::sleep(hold);
+            });
+            rx.recv().unwrap();
+            let start = Instant::now();
+            j.flush_on_stop(limit);
+            start.elapsed()
+        })
+    }
+
+    #[test]
+    fn stop_during_short_offer_keeps_last_report() {
+        let (d, j, logs) = setup("stop-busy");
+        let t = Instant::now();
+        j.offer(&report(1, ReportStatus::Ok), t);
+        j.offer(&report(2, ReportStatus::Ok), t);
+        stop_while_locked(&j, Duration::from_millis(200), Duration::from_secs(5));
+        assert!(d.join(format!("report-{}.json", id(2))).exists());
+        assert_eq!(logs.load(Ordering::SeqCst), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn stop_gives_up_after_total_limit() {
+        let (d, j, logs) = setup("stop-limit");
+        let t = Instant::now();
+        j.offer(&report(1, ReportStatus::Ok), t);
+        j.offer(&report(2, ReportStatus::Ok), t);
+        let limit = Duration::from_millis(300);
+        let waited = stop_while_locked(&j, Duration::from_secs(3), limit);
+        assert!(
+            waited >= limit && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert_eq!(count(&d), 1);
+        assert_eq!(logs.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(d).unwrap();
     }
 }
