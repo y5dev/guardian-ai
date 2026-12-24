@@ -9,7 +9,7 @@ import type {
   Severity,
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
-import { eventOf, normalKey } from "./normal";
+import { eventOf, isMarked, normalKey } from "./normal";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
 import rules from "../../../packages/rules-engine/rules/v0.json";
 
@@ -302,7 +302,7 @@ export function buildView(
   const all = r.findings
     .map((f, i) => ({ f, i }))
     .sort((a, b) => RANK[b.f.severity] - RANK[a.f.severity] || b.f.points - a.f.points || a.i - b.i);
-  const shown = all.filter(({ f }) => !normal.has(normalKey(r, f) ?? ""));
+  const shown = all.filter(({ f }) => !isMarked(r, f, normal));
   // Та же связь, что в риск-движке: один путь объекта — один инцидент; без пути признак сам по себе.
   const groups = new Map<string | number, typeof shown>();
   for (const x of shown) {

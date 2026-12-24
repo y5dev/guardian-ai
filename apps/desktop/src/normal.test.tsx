@@ -5,7 +5,7 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ReportFinding, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
-import { loadNormal, normalKey, saveNormal } from "./normal";
+import { expire, loadNormal, normalKey, saveNormal, syncNormal } from "./normal";
 import { observe } from "./notify";
 import { Dashboard } from "./pages";
 import { buildView } from "./report";
@@ -155,9 +155,26 @@ describe("«это нормально»", () => {
   it("повреждённое хранилище — отметок нет; лишние поля и записи отбрасываются", () => {
     const get = (v: string) => loadNormal({ getItem: () => v });
     for (const bad of ["", "{", "{}", "[1,null,{}]", '[{"key":1,"title":"t"}]']) expect(get(bad), bad).toEqual([]);
-    expect(get('[{"key":"k","title":"t","x":1}]')).toEqual([{ key: "k", title: "t" }]);
+    const key = (parts: unknown) => JSON.stringify(parts);
+    const good = key(["autostart", "AUT-002", "info", "x", "", "e"]);
+    // Ключи, которые normalKey вернуть не может.
+    for (const k of [
+      "",
+      "k",
+      "{}",
+      key([]),
+      key(["autostart", "AUT-002", "info"]),
+      key(["autostart", "AUT-002", "high", "x", "", ""]),
+      key(["firewall", "FW-002", "medium", "x", "", ""]),
+      key(["defender", "CHK-100", "low", "", "", ""]),
+      key(["nope", "AUT-002", "info", "x", "", ""]),
+      key(["autostart", "AUT-002", "info", "x", "", 1]),
+    ])
+      expect(get(JSON.stringify([{ key: k, title: "t" }])), k).toEqual([]);
+    expect(get(JSON.stringify([{ key: good, title: "t", x: 1 }]))).toEqual([{ key: good, title: "t" }]);
     let saved = "";
-    saveNormal(Array.from({ length: 300 }, (_, i) => ({ key: `${i}`, title: "t" })), { setItem: (_, v) => (saved = v) });
+    const many = Array.from({ length: 300 }, (_, i) => ({ key: key(["autostart", "AUT-002", "info", `${i}`, "", ""]), title: "t" }));
+    saveNormal(many, { setItem: (_, v) => (saved = v) });
     expect(get(saved)).toHaveLength(200);
   });
 
@@ -187,5 +204,54 @@ describe("«это нормально»", () => {
     const marked = new Set([normalKey(r, r.findings[0])!]);
     expect(observe(first, r, on, marked).fire).toEqual([]);
     expect(observe(first, r, on).fire).toEqual(["autostart"]);
+  });
+
+  it("метка с пустым ключом не прячет неотмечаемое: ни из списка, ни из уведомления", () => {
+    const threat = event(2, { kind: "threat_detected", component: "defender", severity: "low" });
+    const r = report([auto(1, "C:\\a.exe"), threat], [finding("AUT-002", "high", 1), finding("THR", "low", 2)]);
+    const empty = new Set([""]);
+    const v = buildView(r, false, false, empty);
+    expect(v.problems.map((p) => p.ruleId)).toEqual(["AUT-002", "THR"]);
+    expect(v.hidden).toBe(0);
+    const on = { defender: true, firewall: true, windows_update: true, autostart: true };
+    expect(observe(observe(null, report([], []), on).mem, r, on, empty).fire).toEqual(["autostart"]);
+  });
+});
+
+describe("отметка снимается, когда находка пропала из проверенного", () => {
+  const tamper = event(7, {
+    kind: "protection_state_changed",
+    component: "defender",
+    severity: "medium",
+    subject: { name: "defender_tamper_off" },
+  });
+  const weak = report([tamper], [finding("DEF-005", "medium", 7)]);
+  const mark = () => {
+    const marks = [{ key: normalKey(weak, weak.findings[0])!, title: "t" }];
+    saveNormal(marks);
+    return marks;
+  };
+
+  it("пропала и появилась снова — снова видна (в окне и в памяти)", () => {
+    mark();
+    expect(syncNormal(weak)).toHaveLength(1);
+    expect(syncNormal(report([], []))).toEqual([]);
+    expect(loadNormal()).toEqual([]);
+    const host = render(<Dashboard service={svc} load={{ kind: "report", report: weak }} />);
+    expect(queryByRole(host, "button", { name: /Это нормально/ })).not.toBeNull();
+  });
+
+  it("окно само не показывает пропавшую метку", () => {
+    mark();
+    const host = render(<Dashboard service={svc} load={{ kind: "report", report: report([], []) }} />);
+    expect(queryByRole(host, "button", { name: /Вернуть в список/ })).toBeNull();
+  });
+
+  it("компонент не проверен полностью или отчёт урезан — отметка остаётся", () => {
+    const marks = mark();
+    const gone = report([], []);
+    expect(expire(marks, { ...gone, checked_components: ["firewall"] })).toEqual(marks);
+    expect(expire(marks, { ...gone, truncated: true })).toEqual(marks);
+    expect(expire(marks, gone)).toEqual([]);
   });
 });

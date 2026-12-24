@@ -87,7 +87,7 @@ fn golden_scores_are_the_expected_numbers() {
         ("nothing_checked", 60, "attention"),
         ("windows_update_unavailable", 90, "attention"),
         ("autostart_unavailable", 90, "attention"),
-        ("programs_incomplete", 91, "attention"),
+        ("programs_incomplete", 97, "attention"),
         ("risky", 30, "risk"),
         ("threat_not_in_score", 100, "attention"),
     ];

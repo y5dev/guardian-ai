@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { loadNormal, saveNormal, type Mark } from "./normal";
+import type { ActionOutcome } from "../../../packages/shared-types/src/generated";
+import { Icon, type IconName } from "./icons";
+import { expire, loadNormal, saveNormal, type Mark } from "./normal";
 import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
 import {
   actionLog,
@@ -135,9 +137,17 @@ function ReportView({
   running: boolean;
   apply?: () => Promise<FixReply>;
 }) {
-  const [marks, setMarks] = useState(loadNormal);
+  const [stored, setStored] = useState(loadNormal);
+  // Снятые отчётом отметки не показываем; из хранилища их убирает App (`syncNormal`) — и когда экран не открыт.
+  const marks = expire(stored, report);
+  useEffect(() => {
+    if (marks.length !== stored.length) {
+      saveNormal(marks);
+      setStored(marks);
+    }
+  });
   const update = (next: Mark[]) => {
-    setMarks(next);
+    setStored(next);
     saveNormal(next);
   };
   const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
@@ -225,7 +235,7 @@ function ReportView({
           <h2 id="normal-h">Отмечено вами как нормальное</h2>
           <p>
             Отмеченное не показывается в списке проблем и не вызывает уведомлений у вашей учётной записи. Оценку и итог
-            проверки отметки не меняют.
+            проверки отметки не меняют. Если находка пропадёт из проверенного, отметка снимется.
           </p>
           <ul>
             {marks.map((m) => (
@@ -375,6 +385,19 @@ const LOG_MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = {
   foreign: "Связь со службой заблокирована (см. тревогу на главной) — журнал получить не удалось.",
 };
 
+// Значок и его цвет по итогу; смысл несёт текст строки.
+const OUTCOME_ICON: Record<ActionOutcome, [IconName, "ok" | "info" | "warn" | "danger"]> = {
+  done: ["check-circle", "ok"],
+  already_done: ["check-circle", "ok"],
+  not_applicable: ["info", "info"],
+  managed_by_policy: ["lock", "info"],
+  not_effective: ["warning", "warn"],
+  rolled_back: ["warning", "warn"],
+  no_permission: ["lock", "warn"],
+  too_often: ["clock", "warn"],
+  failed: ["warning", "danger"],
+};
+
 /** Журнал действий службы: что изменено, когда и чем кончилось. Только наши тексты по кодам из перечней. */
 export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; get?: () => Promise<LogLoad> }) {
   const [load, setLoad] = useState<LogLoad>(initial ?? { kind: "loading" });
@@ -389,24 +412,37 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
   return (
     <section aria-labelledby="log-h">
       <h1 id="log-h">Журнал действий</h1>
-      <p>
-        Здесь — изменения, которые помощник Guardian пытался сделать по вашему подтверждению в окне Windows, и чем
-        это кончилось. Журнал хранится там, куда без прав администратора записать нельзя; удалить записи из программы
-        нельзя.
-      </p>
-      {load.kind !== "log" ? (
-        <p role="status">{LOG_MESSAGES[load.kind]}</p>
-      ) : load.log.length === 0 ? (
-        <p>Изменений не было.</p>
-      ) : (
-        <ol>
-          {load.log.map((r, i) => (
-            <li key={i}>
-              {safeText(r.at, 40)} — {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}): {OUTCOME_SHORT[r.outcome]}
-            </li>
-          ))}
-        </ol>
-      )}
+      <section>
+        <p>
+          Здесь — изменения, которые помощник Guardian пытался сделать по вашему подтверждению в окне Windows, и чем
+          это кончилось. Журнал хранится там, куда без прав администратора записать нельзя; удалить записи из программы
+          нельзя.
+        </p>
+      </section>
+      <section>
+        {load.kind !== "log" ? (
+          <p role="status">{LOG_MESSAGES[load.kind]}</p>
+        ) : load.log.length === 0 ? (
+          <p>Изменений не было.</p>
+        ) : (
+          <ol className="rows">
+            {load.log.map((r, i) => {
+              const [icon, tone] = OUTCOME_ICON[r.outcome];
+              return (
+                <li key={i}>
+                  <span className={`row-icon tone-${tone}`}>
+                    <Icon name={icon} size={20} />
+                  </span>
+                  <span className="row-text">
+                    {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}): {OUTCOME_SHORT[r.outcome]}
+                  </span>
+                  <time dateTime={safeText(r.at, 40)}>{safeText(r.at, 40)}</time>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </section>
     </section>
   );
 }
@@ -421,20 +457,22 @@ export function Settings() {
   return (
     <section>
       <h1>Настройки</h1>
-      <h2>Уведомления</h2>
-      <p>
-        Guardian может напомнить, когда между двумя проверками что-то изменилось. В уведомлении — только тип изменения, без имён
-        файлов и программ. Настройка хранится на этом компьютере.
-      </p>
-      <ul>
-        {CATEGORIES.map((c) => (
-          <li key={c}>
-            <label>
-              <input type="checkbox" checked={prefs[c]} onChange={() => toggle(c)} /> {CATEGORY_LABEL[c]}
-            </label>
-          </li>
-        ))}
-      </ul>
+      <section aria-labelledby="notify-h">
+        <h2 id="notify-h">Уведомления</h2>
+        <p>
+          Guardian может напомнить, когда между двумя проверками что-то изменилось. В уведомлении — только тип изменения, без имён
+          файлов и программ. Настройка хранится на этом компьютере.
+        </p>
+        <ul className="rows">
+          {CATEGORIES.map((c) => (
+            <li key={c}>
+              <label className="switch">
+                <input type="checkbox" checked={prefs[c]} onChange={() => toggle(c)} /> {CATEGORY_LABEL[c]}
+              </label>
+            </li>
+          ))}
+        </ul>
+      </section>
     </section>
   );
 }

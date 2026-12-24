@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { normalKey } from "./normal";
+import { isMarked } from "./normal";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
 
 // Локальные уведомления о значимых изменениях (T-0035). Источник — отчёты службы, которые десктоп уже получает;
@@ -80,7 +80,7 @@ export function observe(
   for (const k of Object.keys(next.src)) if (!(k in OFF_RULES) && !next.seen.includes(k)) delete next.src[k];
   const unmarked = fresh.some((e) => {
     const own = r.findings.filter((f) => f.event_id === e.event_id);
-    return own.length === 0 || !own.every((f) => normal.has(normalKey(r, f) ?? ""));
+    return own.length === 0 || !own.every((f) => isMarked(r, f, normal));
   });
   if (mem && unmarked && enabled.autostart) fire.push("autostart");
   return { mem: next, fire };
