@@ -1028,7 +1028,13 @@ mod tests {
             let Begin::Started(run) = c.begin(t0()) else {
                 panic!("не запустилась")
             };
-            let limit = Duration::from_millis(20);
+            // Короткий предел — только пока этап висит: быстрый этап под нагрузкой параллельных тестов не обязан
+            // уложиться в 20 мс.
+            let limit = if hang.load(Ordering::SeqCst) {
+                Duration::from_millis(20)
+            } else {
+                LONG
+            };
             let out = run_stages(&run, 4, |st| {
                 let mut p = Parts::default();
                 // Центр безопасности: своё место, сбой — сторонние продукты «неизвестно».
@@ -1076,11 +1082,7 @@ mod tests {
                 "проверка {round}: по потоку на зависший этап"
             );
         }
-        assert_eq!(
-            started.load(Ordering::SeqCst),
-            2,
-            "второй поток этапа не запускался"
-        );
+        assert_started(&started, 2, "второй поток этапа не запускался");
         hang.store(false, Ordering::SeqCst);
         release.send(()).unwrap();
         release.send(()).unwrap();
@@ -1095,6 +1097,17 @@ mod tests {
             Some(Component::Defender),
             "зависшие кончились — этап снова работает"
         );
+    }
+
+    /// Запущено ровно `want` зависших потоков. Брошенный поток мог ещё не дойти до счётчика (под нагрузкой его
+    /// запускают с задержкой), поэтому ждём `want`, но не дольше `LONG`; больше `want` быть не может — второй поток
+    /// этапа не запускается, пока жив первый (это отдельно проверяют счётчики мест).
+    fn assert_started(started: &AtomicUsize, want: usize, msg: &str) {
+        let end = Instant::now() + LONG;
+        while started.load(Ordering::SeqCst) < want && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), want, "{msg}");
     }
 
     /// Все проверки одного `Control` делят места этапов: предел — на службу, а не на проверку.
@@ -1141,11 +1154,7 @@ mod tests {
                 "живых потоков перепроверки не больше одного"
             );
         }
-        assert_eq!(
-            started.load(Ordering::SeqCst),
-            1,
-            "второй поток не запускался"
-        );
+        assert_started(&started, 1, "второй поток не запускался");
         assert_eq!(run.stage_threads(), 0, "места этапов проверки не заняты");
         assert_eq!(c.stage_threads(), 0);
         release.send(()).unwrap();
