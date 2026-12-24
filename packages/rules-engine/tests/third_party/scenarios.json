@@ -1,0 +1,90 @@
+[
+  {
+    "name": "av_confirmed",
+    "component": "defender",
+    "severity": "info",
+    "subject": "third_party_av_active",
+    "rules": [
+      "DEF-006"
+    ],
+    "notify": false,
+    "note": "Сторонний антивирус подтверждён: только info, без DEF-001 и без уведомления"
+  },
+  {
+    "name": "av_partial",
+    "component": "defender",
+    "severity": "low",
+    "subject": "third_party_av_unverified",
+    "rules": [
+      "DEF-007"
+    ],
+    "notify": false,
+    "note": "Частично подтверждён: находка low (не «всё хорошо»), уведомления нет"
+  },
+  {
+    "name": "av_none_or_unconfirmed_or_unknown",
+    "component": "defender",
+    "severity": "high",
+    "subject": null,
+    "rules": [
+      "DEF-001"
+    ],
+    "notify": true,
+    "note": "Стороннего нет, не подтверждён или Центр безопасности не прочитан: защита выключена"
+  },
+  {
+    "name": "av_passive_not_confirmed",
+    "component": "defender",
+    "severity": "high",
+    "subject": "defender_passive",
+    "rules": [
+      "DEF-001"
+    ],
+    "notify": true,
+    "note": "Defender пассивен, сторонний не подтверждён: DEF-001 и уведомление"
+  },
+  {
+    "name": "av_server_unknown",
+    "component": "defender",
+    "severity": "medium",
+    "subject": "defender_passive",
+    "rules": [
+      "DEF-002"
+    ],
+    "notify": false,
+    "note": "Серверная Windows без Центра безопасности: DEF-002 medium, уведомления нет (не DEF-001)"
+  },
+  {
+    "name": "fw_confirmed",
+    "component": "firewall",
+    "severity": "info",
+    "subject": "third_party_firewall_active",
+    "rules": [
+      "FW-003"
+    ],
+    "notify": false,
+    "note": "Сторонний брандмауэр подтверждён: только info"
+  },
+  {
+    "name": "fw_partial",
+    "component": "firewall",
+    "severity": "low",
+    "subject": "third_party_firewall_unverified",
+    "rules": [
+      "FW-006"
+    ],
+    "notify": false,
+    "note": "Частично подтверждён: находка low, уведомления нет"
+  },
+  {
+    "name": "fw_none_or_unconfirmed_or_unknown",
+    "component": "firewall",
+    "severity": "high",
+    "subject": null,
+    "rules": [
+      "FW-001"
+    ],
+    "notify": true,
+    "note": "Стороннего нет, не подтверждён или Центр не прочитан: брандмауэр выключен"
+  }
+]
