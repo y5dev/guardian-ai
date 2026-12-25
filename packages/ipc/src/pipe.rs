@@ -20,8 +20,8 @@ use crate::{
     MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
 };
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, ActionRecord, IpcCommand, IpcRequest, IpcResponse,
-    SchemaVersion, ServiceState,
+    parse_ipc_hello, parse_ipc_response, ActionRecord, History, IpcCommand, IpcRequest,
+    IpcResponse, SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -685,13 +685,16 @@ fn serve_one(
         recv_within(h, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io or oversized")?;
     let resp = s.answer_with(&req, &snapshot(), reports, journal);
     let out = serde_json::to_vec(&resp).map_err(|_| "ipc: client rejected: internal")?;
-    // Увеличенный предел — только у ответа с отчётом; все остальные сообщения ≤ MAX_MESSAGE.
-    let max = if resp.report().is_some() {
+    // Увеличенный предел — только у ответа с отчётом или историей; все остальные сообщения ≤ MAX_MESSAGE.
+    let max = if resp.report().is_some() || resp.history().is_some() {
         MAX_REPORT_MESSAGE
     } else {
         MAX_MESSAGE
     };
     send_within(h, &out, max, left()).map_err(|_| "ipc: client rejected: io")?;
+    if let Some(report) = resp.report() {
+        reports.delivered(report);
+    }
     // Дождаться, пока клиент прочитает ответ и закроет канал (DisconnectNamedPipe выбросил бы непрочитанное).
     let mut b = [0u8; 1];
     let _ = overlapped(h, left(), |ov| unsafe {
@@ -904,8 +907,8 @@ pub fn request(
     )
     .map_err(bad)?;
     c.send(&serde_json::to_vec(&req).map_err(bad)?)?;
-    // Увеличенный предел — только для `latest_report`: только он несёт отчёт.
-    let resp = if command == IpcCommand::LatestReport {
+    // Увеличенный предел — только для `latest_report` и `history`: только они несут отчёты.
+    let resp = if matches!(command, IpcCommand::LatestReport | IpcCommand::History) {
         c.recv_report()?
     } else {
         c.recv()?
@@ -1056,6 +1059,11 @@ pub fn action_log() -> ServiceReply<Vec<ActionRecord>> {
     service_request(IpcCommand::ActionLog, crate::action_log)
 }
 
+/// История находок (`history`): служба строит её по своим отчётам.
+pub fn history() -> ServiceReply<History> {
+    service_request(IpcCommand::History, crate::history)
+}
+
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
 fn in_console_session() -> bool {
     let mut s = u32::MAX;
@@ -1110,6 +1118,7 @@ fn link(name: &str, service_pid: impl Fn() -> Option<u32>, console: bool, hold: 
 mod tests {
     use super::*;
     use guardian_shared_types::IpcError;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use std::thread;
 
@@ -1560,8 +1569,12 @@ mod tests {
     /// разбор; остальные ответы остаются малыми.
     #[test]
     fn large_report_travels_whole_over_the_pipe() {
-        struct Big(guardian_shared_types::ScanReport);
+        struct Big(guardian_shared_types::ScanReport, Arc<AtomicUsize>);
         impl ReportBackend for Big {
+            fn delivered(&self, report: &guardian_shared_types::ScanReport) {
+                assert_eq!(report, &self.0);
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
             fn latest_report(&self) -> crate::ReportAnswer {
                 crate::ReportAnswer {
                     state: guardian_shared_types::ReportState::Report,
@@ -1606,11 +1619,12 @@ mod tests {
         let report = guardian_shared_types::parse_scan_report(&doc.to_string()).unwrap();
         assert!(serde_json::to_vec(&report).unwrap().len() > MAX_MESSAGE * 10);
         let n = name();
+        let delivered = Arc::new(AtomicUsize::new(0));
         let srv = spawn_with(
             &n,
             me_peer,
             ClientPolicy::DevAnyPath,
-            Arc::new(Big(report.clone())),
+            Arc::new(Big(report.clone(), delivered.clone())),
         );
         let r = request(&n, IpcCommand::LatestReport, me).unwrap();
         assert_eq!(r.report(), Some(&report));
@@ -1622,6 +1636,50 @@ mod tests {
             Some(guardian_shared_types::ReportState::TooOften)
         );
         assert!(r.report().is_none());
+        stop(srv);
+        // Передачей считается только ответ с отчётом.
+        assert_eq!(delivered.load(Ordering::Relaxed), 1);
+    }
+
+    /// История больше `MAX_MESSAGE` доходит по настоящему каналу: сервер шлёт её с увеличенным пределом.
+    #[test]
+    fn large_history_travels_whole_over_the_pipe() {
+        struct Long(guardian_shared_types::History);
+        impl ReportBackend for Long {
+            fn history(&self) -> guardian_shared_types::History {
+                self.0.clone()
+            }
+            fn latest_report(&self) -> crate::ReportAnswer {
+                crate::ReportAnswer::state(guardian_shared_types::ReportState::NoReport)
+            }
+            fn rescan(&self) -> crate::ReportAnswer {
+                self.latest_report()
+            }
+            fn cancel_scan(&self) -> crate::ReportAnswer {
+                self.latest_report()
+            }
+        }
+        let items = (0..200)
+            .map(|i| {
+                let f = serde_json::from_str(&format!(
+                    r#"{{"rule_id":"R{i}","severity":"low","points":0}}"#
+                ))
+                .unwrap();
+                let at = "2026-12-24T10:00:00Z".to_string();
+                guardian_shared_types::HistoryItem::new(f, None, at.clone(), at, None).unwrap()
+            })
+            .collect();
+        let h = guardian_shared_types::History::new(items, vec![], false).unwrap();
+        assert!(serde_json::to_vec(&h).unwrap().len() > MAX_MESSAGE * 2);
+        let n = name();
+        let srv = spawn_with(
+            &n,
+            me_peer,
+            ClientPolicy::DevAnyPath,
+            Arc::new(Long(h.clone())),
+        );
+        let r = request(&n, IpcCommand::History, me).unwrap();
+        assert_eq!(crate::history(&r), Some(h));
         stop(srv);
     }
 }

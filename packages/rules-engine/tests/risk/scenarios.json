@@ -1,5 +1,5 @@
 {
-  "_note": "Синтетические сценарии: выдуманные события без реальных данных пользователей и без вредоносных образцов. Набор маленький и подобран руками — он проверяет логику и ловит регрессии, но НЕ показывает реальную долю ложных срабатываний. Поля события: k=kind, c=component, s=severity, n=имя объекта (по умолчанию нет), p=есть путь.",
+  "_note": "Синтетические сценарии: выдуманные события без реальных данных пользователей и без вредоносных образцов. Набор маленький и подобран руками — он проверяет логику и ловит регрессии, но НЕ показывает реальную долю ложных срабатываний. Поля события: k=kind, c=component, s=severity, n=имя объекта (по умолчанию нет), p=есть путь (true) или сам путь (строка: одинаковый путь — один объект).",
   "scenarios": [
     { "name": "clean_system", "benign": true, "max": "low", "events": [] },
     { "name": "third_party_av_and_firewall", "benign": true, "max": "low", "events": [
@@ -28,6 +28,20 @@
     { "name": "healthy_under_service_network_incomplete", "benign": true, "max": "low", "incomplete": ["network"], "events": [] },
     { "name": "sixty_programs_without_path", "benign": true, "max": "low",
       "repeat": {"k":"program_installed","c":"program","s":"info","n":"app.exe","times":60}, "events": [] },
+    { "name": "game_autostarts_and_listens", "benign": true, "max": "low", "events": [
+      {"k":"autostart_added","c":"autostart","s":"info","n":"game","p":"D:\\Games\\game.exe"},
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces","p":"D:\\Games\\game.exe"} ] },
+    { "name": "several_unrelated_dev_servers", "benign": true, "max": "low", "events": [
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces","p":"D:\\dev\\a.exe"},
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces","p":"D:\\dev\\b.exe"},
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces","p":"D:\\dev\\c.exe"},
+      {"k":"unusual_connection","c":"network","s":"low","n":"listens_all_interfaces","p":"D:\\dev\\d.exe"} ] },
+    { "name": "new_autostart_of_installed_tools", "benign": true, "max": "low", "events": [
+      {"k":"autostart_added","c":"autostart","s":"info","n":"a","p":"C:\\Program Files\\A\\a.exe"},
+      {"k":"autostart_added","c":"autostart","s":"info","n":"b","p":"C:\\Program Files\\B\\b.exe"} ] },
+    { "name": "new_unsigned_autostart_talks_out", "benign": false, "min": "medium", "events": [
+      {"k":"autostart_added","c":"autostart","s":"info","n":"upd","p":"C:\\Temp\\u.exe"},
+      {"k":"unusual_connection","c":"network","s":"medium","n":"unsigned_unusual_outbound","p":"C:\\Temp\\u.exe"} ] },
     { "name": "defender_realtime_off", "benign": false, "min": "high", "events": [
       {"k":"protection_state_changed","c":"defender","s":"high"} ] },
     { "name": "firewall_off", "benign": false, "min": "high", "events": [

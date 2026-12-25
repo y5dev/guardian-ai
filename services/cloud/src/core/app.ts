@@ -1,8 +1,8 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
-import { checkSecurityEvent } from "./validate.js";
-import { signStatus } from "./access.js";
+import { checkEventBatch } from "./validate.js";
+import { grantUntil, signStatus } from "./access.js";
 import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
@@ -66,21 +66,28 @@ export function createApp(deps: Deps) {
     return c.body(null, 204);
   });
 
-  // Статус доступа (T-0043): решает сервер, подпись Ed25519, привязка к keyId запроса. Ничего не сохраняется.
-  // Без ключа — 500 до проверки подписи: ни базы, ни одноразового значения не трогаем.
+  // Статус доступа (T-0043): пустое тело — базовый, тело с ключом доступа владельца — расширенный до срока ключа.
+  // Подпись Ed25519, привязка к keyId запроса. Ни ключ доступа, ни статус не сохраняются и не логируются.
+  // Без ключа подписи — 500 до проверки подписи запроса: ни базы, ни одноразового значения не трогаем.
   const statusKey = config.statusKey;
   const keyReady: MiddlewareHandler = async (c, next) => (statusKey ? next() : c.json({ error: "config" }, 500));
   app.post("/v1/access", keyReady, limited, noQuery, version, device, async (c) => {
     c.header("cache-control", "no-store");
-    return c.json(await signStatus(statusKey!, c.req.header("x-guardian-key-id")!, now()));
+    const body = await c.req.text();
+    const t = now();
+    const until = body ? await grantUntil(body, config.grantKeys, t) : null;
+    if (body && until === null) return c.json({ error: "invalid_grant" }, 400); // подделан, чужой или истёк
+    return c.json(await signStatus(statusKey!, c.req.header("x-guardian-key-id")!, t, until));
   });
 
-  // Проверка события по общей схеме. Событие живёт только в памяти этого запроса: не сохраняется и не логируется.
-  app.post("/v1/events/check", limited, noQuery, version, device, async (c) => {
+  // Пакет событий (T-0031). Повтор отклоняет одноразовое значение запроса (requireDevice). События обрабатываются в
+  // памяти этого запроса и не сохраняются: ни в D1, ни в кэше, ни в журнале. Размер — bodyLimit и maxItems схемы.
+  app.post("/v1/events/batch", limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
-    const r = checkSecurityEvent(body);
-    return r.ok ? c.json({ ok: true }) : c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
+    const r = checkEventBatch(body);
+    return r.ok ? c.json({ ok: true, received: r.value.events.length }) : c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
   });
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));

@@ -1,7 +1,7 @@
 // Единственный слой привязок платформы: D1, ограничение частоты, переменные и секрет, console как приёмник журнала.
 import { createApp } from "../core/app.js";
 import { parseVersion } from "../core/auth.js";
-import { RFC8032_TEST_SEED } from "../core/access.js";
+import { GRANT_KEYS, RFC8032_TEST_SEEDS } from "../core/access.js";
 import type { LogLine } from "../core/types.js";
 import { d1Store } from "./store.js";
 
@@ -28,9 +28,9 @@ export default {
     if (!parseVersion(env.MIN_AGENT_VERSION)) return new Response("config", { status: 500 });
     // Ключ статуса нужен только /v1/access (core/app.ts): без него или с тестовым seed RFC 8032 остальное работает.
     const sk = env.STATUS_SIGNING_KEY;
-    const statusKey = typeof sk === "string" && /^[0-9a-f]{64}$/.test(sk) && sk !== RFC8032_TEST_SEED ? sk : null;
+    const statusKey = typeof sk === "string" && /^[0-9a-f]{64}$/.test(sk) && !RFC8032_TEST_SEEDS.includes(sk) ? sk : null;
     return createApp({
-      config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION, statusKey },
+      config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION, statusKey, grantKeys: GRANT_KEYS },
       log: sink,
       store: d1Store(env.DB),
       limit: { register: limiter(env.REG_LIMITER), token: limiter(env.TOKEN_LIMITER) },

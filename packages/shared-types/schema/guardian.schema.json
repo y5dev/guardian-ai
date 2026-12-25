@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://guardian-ai.invalid/schema/guardian.schema.json",
   "title": "Guardian shared contracts",
-  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, ScanReport, ModelAdvice; IPC десктоп ↔ служба: IpcHello, IpcRequest, IpcResponse. Любое поле вне схемы — ошибка.",
+  "description": "Единый источник истины: типы Rust и TypeScript генерируются отсюда (node gen.mjs). Корни: SecurityEvent, EventBatch, ScanReport, ModelAdvice; IPC десктоп ↔ служба: IpcHello, IpcRequest, IpcResponse. Любое поле вне схемы — ошибка.",
   "$defs": {
     "SchemaVersion": {
       "description": "Версия схемы; обязательна в каждом документе. Несовместимое изменение — новое значение. 2.0: перечисление ActionId вместо шаблона строки и kind check_failed.",
@@ -101,6 +101,16 @@
         "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" }
       }
     },
+    "EventBatch": {
+      "description": "Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "events"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "events": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "$ref": "#/$defs/SecurityEvent" } }
+      }
+    },
     "SubjectLabel": {
       "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.",
       "type": "string",
@@ -126,9 +136,9 @@
       }
     },
     "IncompleteReason": {
-      "description": "Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей).",
+      "description": "Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей); baseline_reset — база мониторинга пропала и начата заново, прежние изменения неизвестны.",
       "type": "string",
-      "enum": ["user_profile_unread", "source_unread", "limit_reached"]
+      "enum": ["user_profile_unread", "source_unread", "limit_reached", "baseline_reset"]
     },
     "IncompleteGap": {
       "description": "Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей.",
@@ -173,19 +183,48 @@
       }
         },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
       "type": "string",
       "enum": ["bad_request", "bad_token", "stale_snapshot"]
     },
-    "ActionTarget": {
-      "description": "Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего.",
+    "RecordedAction": {
+      "description": "Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость.",
       "type": "string",
-      "enum": ["firewall_domain", "firewall_private", "firewall_public"]
+      "enum": ["enable_defender_realtime", "update_defender_signatures", "enable_firewall", "clear_history"]
+    },
+    "HistoryItem": {
+      "description": "Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["finding", "first_seen", "last_seen"],
+      "properties": {
+        "finding": { "$ref": "#/$defs/ReportFinding" },
+        "event": { "$ref": "#/$defs/SecurityEvent" },
+        "first_seen": { "$ref": "#/$defs/Timestamp" },
+        "last_seen": { "$ref": "#/$defs/Timestamp" },
+        "gone_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "History": {
+      "description": "История находок за срок хранения, новые впереди. unread — время файлов отчётов, которые прочитать не удалось (они не пропадают молча). truncated — показано не всё.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "unread", "truncated"],
+      "properties": {
+        "items": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/HistoryItem" } },
+        "unread": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/Timestamp" } },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "ActionTarget": {
+      "description": "Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра или история проверок), а не строка от вызывающего.",
+      "type": "string",
+      "enum": ["firewall_domain", "firewall_private", "firewall_public", "history"]
     },
     "ActionOutcome": {
       "description": "Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.",
@@ -198,7 +237,7 @@
       "additionalProperties": false,
       "required": ["action_id", "target", "at", "outcome"],
       "properties": {
-        "action_id": { "$ref": "#/$defs/ActionId" },
+        "action_id": { "$ref": "#/$defs/RecordedAction" },
         "target": { "$ref": "#/$defs/ActionTarget" },
         "at": { "$ref": "#/$defs/Timestamp" },
         "outcome": { "$ref": "#/$defs/ActionOutcome" }
@@ -242,7 +281,7 @@
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -254,6 +293,7 @@
         "report": { "description": "Полный отчёт, целиком (без передачи по кускам): только вместе с report_state report, scan_running, scan_canceled или scan_failed. Лимит ответа latest_report — MAX_REPORT_MESSAGE крейта ipc; общий лимит сообщения не менялся.", "$ref": "#/$defs/ScanReport" },
         "scan_progress": { "description": "Прогресс идущей проверки, 0–100 (по завершённым этапам). Только при scan_started и scan_running.", "type": "integer", "minimum": 0, "maximum": 100 },
         "error": { "$ref": "#/$defs/IpcError" },
+        "history": { "description": "Ответ на history. Лимит — MAX_REPORT_MESSAGE крейта ipc.", "$ref": "#/$defs/History" },
         "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } }
       }
     }

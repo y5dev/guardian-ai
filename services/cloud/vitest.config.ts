@@ -12,6 +12,6 @@ export default defineConfig(async () => {
         miniflare: { bindings: { TEST_MIGRATIONS: migrations, TOKEN_HASH_KEY: "test-only-not-a-secret-0123456789abcdef" } },
       }),
     ],
-    server: { fs: { allow: [".", "../../packages/shared-types"] } },
+    server: { fs: { allow: [".", "../../packages/shared-types", "../../docs/data-inventory.json"] } },
   };
 });

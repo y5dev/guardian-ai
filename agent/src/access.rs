@@ -1,11 +1,12 @@
-//! Статус доступа устройства (T-0043). Решает и подписывает облако (`POST /v1/access`,
-//! `services/cloud/src/core/access.ts`), здесь — только проверка и офлайн-политика. Сетевого клиента нет, как и в
-//! `cloud_auth`: транспорт — отдельным тикетом.
+//! Статус доступа устройства (T-0043, вариант А — решение владельца). Ключ доступа владелец подписывает вне облака;
+//! служба предъявляет его в теле `POST /v1/access` ([`request_body`]), облако проверяет его и выдаёт короткоживущий
+//! статус, подписанный своим ключом (`services/cloud/src/core/access.ts`). Здесь — тело запроса, проверка статуса и
+//! офлайн-политика. Сетевого клиента и хранения ключа доступа нет, как и в `cloud_auth`: транспорт — отдельным тикетом.
 //!
 //! Правила:
-//! - статус принимается, только если он подписан вшитым ключом, выдан этим учётным данным (`keyId`) и не истёк;
-//!   подделать или поднять уровень на клиенте нельзя — меняется подпись;
-//! - без сети действует последний принятый статус до его `expiresAt` (облако выдаёт на 14 дней), потом — базовый;
+//! - статус принимается, только если он подписан вшитым ключом, выдан этим учётным данным (`keyId`) и не старше
+//!   срока; подделать или поднять уровень на клиенте нельзя — меняется подпись;
+//! - облако выдаёт статус на 7 дней (`expiresAt`); без сети он действует ещё [`GRACE`] (14 дней), потом — базовый;
 //! - после ротации учётных данных статус надо обновить: старый привязан к прежнему `keyId`, до обновления — базовый;
 //! - всё, что не проверилось, — базовый уровень. Базовый ничего не ограничивает: диагностика, объяснения и безопасные
 //!   исправления от статуса не зависят и работают без облака.
@@ -18,8 +19,10 @@ use serde::Deserialize;
 pub const STATUS_KEYS: &[&str] = &[];
 /// Статус «из будущего» больше чем на это — часы переведены назад: не верим (базовый).
 pub const MAX_SKEW: u64 = 3600;
-/// Срок статуса больше этого не принимается, даже если подпись верна.
-pub const MAX_TTL: u64 = 30 * 86400;
+/// Срок статуса (`expiresAt - issuedAt`) больше этого не принимается, даже если подпись верна: облако выдаёт 7 дней.
+pub const MAX_TTL: u64 = 7 * 86400;
+/// Льгота без сети после `expiresAt`: столько ещё действует последний статус, потом — базовый уровень.
+pub const GRACE: u64 = 14 * 86400;
 const PURPOSE: &str = "guardian-access-status";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,12 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// Тело `POST /v1/access` с ключом доступа владельца: `grant` — строка JSON как выдана, `signature` — её подпись (hex).
+/// Без ключа доступа тело пустое — облако выдаёт базовый статус.
+pub fn request_body(grant: &str, signature: &str) -> String {
+    serde_json::json!({ "grant": grant, "signature": signature }).to_string()
+}
+
 /// Подпись проверяется над точными байтами `status`, разбор — только после неё.
 fn verified(status: &str, signature: &str, keys: &[&str]) -> Option<Status> {
     let sig = Signature::new(unhex::<64>(signature)?);
@@ -67,7 +76,7 @@ pub fn effective(status: &str, signature: &str, keys: &[&str], key_id: &str, now
     };
     // ponytail: перевод часов назад внутри срока статуса не ловится; нужна запись последнего виденного времени.
     let fresh = s.issued_at <= now.saturating_add(MAX_SKEW)
-        && now < s.expires_at
+        && now < s.expires_at.saturating_add(GRACE)
         && s.expires_at.saturating_sub(s.issued_at) <= MAX_TTL;
     if s.purpose == PURPOSE && s.v == 1 && s.key_id == key_id && fresh && s.access == "extended" {
         Access::Extended
@@ -112,8 +121,10 @@ mod tests {
     }
 
     fn ext() -> (String, String) {
-        signed("extended", KEY_ID, T, T + 14 * 86400, PURPOSE)
+        signed("extended", KEY_ID, T, T + 7 * 86400, PURPOSE)
     }
+
+    const LAST: u64 = T + 7 * 86400 + 14 * 86400 - 1; // последняя секунда льготы
 
     #[test]
     fn cloud_vector_verifies() {
@@ -124,22 +135,28 @@ mod tests {
             &[&field("publicKey")],
         )
         .unwrap();
-        assert_eq!((s.key_id.as_str(), s.access.as_str()), (KEY_ID, "basic"));
+        assert_eq!((s.key_id.as_str(), s.access.as_str()), (KEY_ID, "extended"));
+        let v = (field("status"), field("signature"));
+        assert_eq!(eff(&v, KEY_ID, T), Access::Extended);
+        assert_eq!(eff(&v, KEY_ID, LAST), Access::Extended);
+        assert_eq!(eff(&v, KEY_ID, LAST + 1), Access::Basic);
+        assert_eq!(ext(), v); // подпись службы = подпись облака и node:crypto
+    }
+
+    #[test]
+    fn request_body_matches_cloud_vector() {
         assert_eq!(
-            eff(&(field("status"), field("signature")), KEY_ID, T + 1),
-            Access::Basic
-        );
-        assert_eq!(
-            signed("basic", KEY_ID, T, T + 14 * 86400, PURPOSE).1,
-            field("signature")
+            request_body(&field("grant"), &field("grantSignature")),
+            field("request")
         );
     }
 
     #[test]
-    fn signed_extended_status_is_accepted_offline_until_expiry() {
+    fn offline_status_lasts_7_days_plus_14_days_grace() {
         assert_eq!(eff(&ext(), KEY_ID, T), Access::Extended);
-        assert_eq!(eff(&ext(), KEY_ID, T + 14 * 86400 - 1), Access::Extended); // без сети — весь срок
-        assert_eq!(eff(&ext(), KEY_ID, T + 14 * 86400), Access::Basic); // срок вышел — базовый
+        assert_eq!(eff(&ext(), KEY_ID, T + 7 * 86400), Access::Extended); // срок вышел, идёт льгота без сети
+        assert_eq!(eff(&ext(), KEY_ID, LAST), Access::Extended);
+        assert_eq!(eff(&ext(), KEY_ID, LAST + 1), Access::Basic); // 7 + 14 дней прошли — базовый
     }
 
     #[test]
@@ -166,9 +183,11 @@ mod tests {
     #[test]
     fn test_vector_key_is_not_trusted() {
         // Ключ контрольного примера (RFC 8032) — публичный: в боевом списке его быть не должно.
-        assert!(!STATUS_KEYS
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(&field("publicKey"))));
+        for test_key in [field("publicKey"), field("grantPublicKey")] {
+            assert!(!STATUS_KEYS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&test_key)));
+        }
     }
 
     #[test]

@@ -2,25 +2,12 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { report } from "./fixtures";
 import { Dashboard } from "./pages";
-import { buildView } from "./report";
+import { buildView, formatReportTime } from "./report";
 import { exchange, INITIAL, MAX_LOST, needsRefresh, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
 
 const svc = { text: "работает", alarm: false };
-const report = (o: Partial<ScanReport> = {}): ScanReport => ({
-  schema_version: "2.0",
-  report_id: "22222222-2222-4222-8222-222222222222",
-  generated_at: "2026-12-20T10:05:00Z",
-  score: 100,
-  status: "ok",
-  events: [],
-  checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process"],
-  incomplete_components: [],
-  incomplete_reasons: [],
-  findings: [],
-  infection_assessment: "not_assessed",
-  ...o,
-});
 const OLD = report();
 
 const run = (s: Screen, state: Reply["state"], action: Action, extra: Partial<Reply> = {}) =>
@@ -75,7 +62,7 @@ describe("переходы экрана", () => {
     h = view(s);
     expect(h).toContain("Проверка отменена");
     expect(h).toContain("другой пользователь");
-    expect(h).toContain("прежний отчёт от 2026-12-20T10:05:00Z");
+    expect(h).toContain(`прежний отчёт от ${formatReportTime(OLD.generated_at)}`);
   });
 
   it("проверка после отменённой не отменяется: кнопки нет, сказано честно", () => {
@@ -160,6 +147,18 @@ describe("итог", () => {
     const h = view({ ...INITIAL, load: { kind: "report", report: r } });
     expect(h).toContain("Следующий шаг");
     expect(h).toContain("ничего не изменяет");
+  });
+
+  it("T-0144: сбой проверки — первая проблема: следующий шаг советует полную проверку при повторе", () => {
+    const advice = "Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.";
+    const next = (rule_id: string, component: "defender" | "firewall" | "windows_update" | "autostart" | "network" | "program") =>
+      buildView(report({ status: "attention", findings: [{ rule_id, severity: "medium", points: 10, component }] })).next.text;
+    expect(next("CHK-001", "defender")).toContain(advice);
+    expect(next("CHK-002", "firewall")).toContain(advice);
+    expect(next("CHK-003", "autostart")).toContain(advice);
+    expect(next("CHK-004", "windows_update")).toContain(advice);
+    expect(next("NET-003", "network")).not.toContain("Если сбой повторится");
+    expect(next("CHK-101", "program")).not.toContain("Если сбой повторится");
   });
 
   it("проблем нет, но проверено не всё: следующий шаг — перепроверить, а не «всё хорошо»", () => {
@@ -288,7 +287,7 @@ describe("прежний отчёт не выглядит текущим", () =>
     expect(s.load).toEqual({ kind: "report", report: fresh });
     const h = view(s);
     expect(h).toContain("нечего отменять");
-    expect(h).toContain("2026-12-21T09:00:00Z");
+    expect(h).toContain(`Отчёт от ${formatReportTime(fresh.generated_at)}`);
     expect(h).not.toContain(STALE);
   });
 
@@ -299,7 +298,7 @@ describe("прежний отчёт не выглядит текущим", () =>
     expect(s.load).toEqual({ kind: "report", report: fresh });
     const h = view(s);
     expect(h).toContain("примерно через минуту");
-    expect(h).toContain("2026-12-21T09:30:00Z");
+    expect(h).toContain(`Отчёт от ${formatReportTime(fresh.generated_at)}`);
     expect(h).not.toContain(STALE);
   });
 
@@ -362,6 +361,29 @@ describe("прежний отчёт не выглядит текущим", () =>
     const t = buildView(r).next.text;
     expect(t).toContain("пока не проверяются");
     expect(t).toContain("Посмотрите состояние вручную");
+  });
+
+  it("сброс базы мониторинга: сказано, что список начат заново и прежние изменения неизвестны", () => {
+    const text = (reasons: ("baseline_reset" | "user_profile_unread" | "source_unread")[]) =>
+      buildView(
+        report({
+          findings: [{ rule_id: "CHK-101", severity: "info", points: 0, component: "program" }],
+          incomplete_components: ["program"],
+          incomplete_reasons: reasons.map((reason) => ({ component: "program" as const, reason })),
+          checked_components: ["defender"],
+        }),
+      ).next.text;
+    const RESET = "Список изменений начат заново: прежние изменения неизвестны.";
+    const alone = text(["baseline_reset"]);
+    expect(alone).toContain(RESET);
+    expect(alone).not.toContain("ограничение версии");
+    expect(alone).not.toContain("Посмотрите состояние вручную");
+    // Вместе с другими причинами их тексты остаются.
+    expect(text(["user_profile_unread", "baseline_reset"])).toContain("ограничение версии");
+    expect(text(["user_profile_unread", "baseline_reset"])).toContain(RESET);
+    expect(text(["user_profile_unread", "baseline_reset"])).not.toContain("Посмотрите состояние вручную");
+    expect(text(["source_unread", "baseline_reset"])).toContain("Посмотрите состояние вручную");
+    expect(text(["source_unread", "baseline_reset"])).toContain(RESET);
   });
 
   it("пока новая проверка идёт, у прежнего отчёта совет «Дождитесь конца проверки»", () => {

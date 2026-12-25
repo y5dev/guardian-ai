@@ -5,18 +5,20 @@
 
 ## Матрица окружений
 
-Измерения: редакция Windows × права пользователя × сторонний антивирус. Полный перебор не нужен — набор ниже
-покрывает ветвления логики; «базовая» ВМ — первая строка.
+Измерения: редакция Windows × поддержка версии × права пользователя × сторонний антивирус; отсутствие интернета, сон и
+обновление/восстановление приложения — отдельные сценарии (S8–S10). Полный перебор не нужен — набор ниже покрывает
+ветвления логики; «базовая» ВМ — первая строка.
 
 | ID | Windows | Пользователь | Антивирус | Зачем |
 |---|---|---|---|---|
 | L01 | 11 Pro (актуальная) | администратор | только Defender | базовый сценарий |
 | L02 | 11 Pro | обычный (без прав админа) | только Defender | чтение состояния без повышения прав |
-| L03 | 10 Pro (поддерживаемая сборка) | администратор | только Defender | старые API центра безопасности |
+| L03 | 10 Enterprise LTSC 2021 (обычная поддержка до 2027-01-12, дальше — LTSC 2019) | администратор | только Defender | поддерживаемая Windows 10, старые API центра безопасности |
 | L04 | 11 Home | обычный | только Defender | отличия редакции (нет политик домена и т. п.) |
 | L05 | 11 Pro | администратор | сторонний АВ (Defender в пассивном режиме) | защита зарегистрирована не Defender |
 | L06 | 11 Pro | администратор | Defender выключен вручную в ВМ, брандмауэр и SmartScreen выключены | сценарии «защита выключена» |
 | L07 | 11 Enterprise | обычный, под управлением политик | только Defender | состояние задано политикой |
+| L08 | 10 Pro 22H2 (без поддержки с 2025-10-14) | обычный | только Defender | режим диагностики с предупреждением (S11) |
 
 Сторонний АВ для L05 — бесплатная или пробная версия любого крупного вендора; фиксируйте название и версию в
 журнале прогона. Новую строку добавляйте, когда в продукте появляется ветвление по новому признаку.
@@ -151,10 +153,110 @@ powershell -ExecutionPolicy Bypass -File tools\make-lab-iso.ps1 [-Exe <путь\
 
 ## Что проверяется в ВМ
 
-- Чтение состояния Defender/брандмауэра/SmartScreen совпадает с тем, что показывает Windows (L01–L07).
+- Чтение состояния Defender, брандмауэра и обновлений совпадает с тем, что показывает Windows (L01–L08). SmartScreen
+  Guardian пока не читает.
 - Совместимость со сторонним АВ: Guardian не конфликтует и показывает, кто защищает (L05).
 - Реакция на «защита выключена» (L06) — только совет пользователю, без самостоятельного включения.
 - По необходимости — EICAR по правилу 3 политики (строку набирают вручную в ВМ с GuardianLab): Guardian не мешает реакции антивируса.
+
+## Прогон матрицы (T-0047, #52)
+
+Прогоны делает **только владелец**. Пока в таблице нет результата, конфигурация **не проверена**: юнит-тесты и прогон на
+компьютере разработчика её не заменяют. Заполненную таблицу и версии (по «Журналу прогона») владелец публикует
+комментарием в #52; каждое расхождение — отдельный тикет через PM.
+
+| ВМ | S6 состояние | S7 сторонний АВ | S8 без интернета | S9 сон | S10 обновление и восстановление | S11 без поддержки |
+|---|---|---|---|---|---|---|
+| L01 | | — | | | | — |
+| L02 | | — | — | — | — | — |
+| L03 | | — | | — | — | — |
+| L04 | | — | — | — | — | — |
+| L05 | | | — | — | — | — |
+| L06 | | — | — | — | — | — |
+| L07 | | — | — | — | — | — |
+| L08 | | — | — | — | — | |
+
+Пустая клетка — «не выполнялось», «—» — не требуется. S3 (установщик, L01–L04) и S5 (подписанные обновления) — ниже.
+Чтение сборщиков под токеном службы, включая реальный сторонний антивирус, — сценарий S2 из #95; здесь не повторяется.
+
+**Сборка для S6–S11 (хост).** Служба — как в «Среде сборки»; консольная диагностика —
+`cargo build --release --locked -p guardian-cli` (`target\release\guardian.exe`). `make-lab-iso.ps1` кладёт в ISO только
+службу, поэтому каталог с `guardian.exe`, `guardian-agent.exe` и двумя скриптами службы упакуйте вручную:
+`oscdimg -u2 -lGUARDIAN_LAB <каталог> <iso>`.
+
+### S6. Состояние защиты совпадает с Windows (L01–L08)
+
+1. В госте в **обычном** (не повышенном) PowerShell: `guardian.exe --out "$env:USERPROFILE\guardian-lab"; $LASTEXITCODE`.
+   CLI только читает; при повышенном токене отказывается (код 5).
+2. Там же — что видит сама Windows (только чтение; `SecurityCenter2` есть лишь на клиентских редакциях):
+   ```powershell
+   Get-CimInstance Win32_OperatingSystem | Select-Object Caption, BuildNumber
+   Get-MpComputerStatus | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected
+   Get-NetFirewallProfile -PolicyStore ActiveStore | Select-Object Name, Enabled
+   Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | Select-Object displayName, productState
+   ```
+3. **Ожидается:** то, что выключено по Windows, есть в находках CLI, и наоборот; то, что прочитать не удалось, названо
+   «не проверено», а не «в порядке». L02, L04 — без запросов прав. L06 — находки по Defender и публичному профилю
+   брандмауэра, Guardian сам ничего не включает (после прогона состояние то же). L07 — заданное политикой состояние
+   читается так же. Коды возврата — [apps/cli/README.md](../apps/cli/README.md).
+4. Установить службу (`install-service.ps1 -Exe … -Start` из повышенного окна): она `Running`, через несколько минут в
+   `%ProgramData%\GuardianAI\reports` есть отчёт.
+
+### S7. Сторонний антивирус: нет конфликта (L05)
+
+1. До установки Guardian записать название и версию АВ и его состояние (`productState` из S6).
+2. Выполнить S6, затем оставить службу работать не меньше часа (две фоновые проверки); перезагрузить ВМ.
+3. **Ожидается:** находка «работает сторонний антивирус» (DEF-006) или «подтверждён частично» (DEF-007), без высокой
+   находки «защита выключена»; брандмауэр антивируса, если есть, — FW-003/FW-006, кнопки исправления брандмауэра нет.
+4. **Конфликты:** в журнале АВ нет блокировок, карантина и предупреждений о `guardian*.exe`; АВ по-прежнему активен
+   (`productState` не изменился); Guardian не зависает и не падает (служба `Running`). Любое предупреждение АВ — не
+   «пройдено»: записать текст без имён машины и пользователей (установщик и exe пока не подписаны) и завести тикет.
+
+### S8. Без интернета (L01, L03)
+
+Лабораторный коммутатор и так без выхода наружу; здесь сети нет вовсе: на хосте
+`Disconnect-VMNetworkAdapter -VMName $n`, перезагрузить гостя, выполнить S6 и шаг 4. **Ожидается:** те же результаты и
+коды, что с адаптером; служба стартует и пишет отчёт; ничего не ждёт сеть (проверка укладывается в те же минуты).
+После прогона вернуть снимок.
+
+### S9. Сон и пробуждение (L01)
+
+Гость Hyper-V обычно не умеет спать: сначала `powercfg /a`. Если режима сна (S3 или «ожидание») нет, выполнить на
+лабораторной ВМ гипервизора, который его даёт (например, VMware Workstation); `Save-VM`/приостановка с хоста — **не**
+замена: гость не получает событий питания.
+
+1. Служба установлена и `Running`; записать имя последнего отчёта.
+2. Усыпить гостя (меню «Пуск» → «Спящий режим»), через 2–3 минуты разбудить, подождать 3 минуты.
+3. **Ожидается:** в `%ProgramData%\GuardianAI\logs\agent.log` строки `power: suspend` и `power: resume`; служба
+   `Running`; примерно через минуту после пробуждения — новый отчёт. Повторить 3 раза подряд: проверки не накапливаются.
+
+### S10. Обновление и восстановление приложения (L01)
+
+Обновление: S3 (MSI: чистая установка, откат, обновление, удаление) и S5 (подписанное обновление). Восстановление — после
+S3, шаг 2 (служба установлена из MSI), из повышенного окна:
+```powershell
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   $old = (Get-Process guardian-agent).Id
+   Stop-Process -Id $old -Force
+   Start-Sleep 90
+   "служба: $((Get-Service GuardianAI).Status); новый процесс: $((Get-Process guardian-agent).Id -ne $old)"
+}
+```
+**Ожидается:** `Running`, новый процесс (SCM перезапускает через 60 с), отчёты и журнал на месте. Затем перезагрузить
+гостя: служба стартует сама. Откатить на снимок.
+
+### S11. Windows 10 без поддержки: режим диагностики (L08)
+
+1. S6 на L08. **Ожидается:** CLI показывает «Версия Windows больше не поддерживается» (WU-004, высокая) с оговоркой про
+   ESU, статус «под риском», код 4; остальные компоненты проверяются как обычно.
+2. Выключить в госте брандмауэр для общедоступных сетей и повторить: находка FW-001 есть, система не меняется.
+3. Десктоп на неподдерживаемой версии показывает предупреждение «режим диагностики» и не предлагает кнопку исправления.
+   Неподписанную релизную сборку служба по IPC не пускает, поэтому до подписи это проверяется только тестом
+   `apps/desktop/src/unsupported.test.tsx` и стендом `preview.html#unsupported`; в ВМ — когда будет подписанная сборка.
+4. L03 (поддерживаемая LTSC): предупреждения WU-004 нет.
 
 ## Ручные проверки службы
 
@@ -225,8 +327,11 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 исключение прерывает весь блок, а не одну строку.
 
 **Подготовка (хост).**
-1. Соберите два MSI из одного коммита: `pwsh installer\build.ps1 -Version 0.1.0` и `-Version 0.2.0` (файлы
-   `installer\out\GuardianAI-<версия>-unsigned.msi`). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
+1. Соберите два MSI из одного коммита (0.2.0 — с временной правкой номера). Номер версии один — `version` в `agent/Cargo.toml` (README, «Сборка»), сейчас
+   0.1.0: `pwsh installer\build.ps1 -Version 0.1.0`. Для 0.2.0 поменяйте там `version` на `0.2.0`, выполните
+   `cargo update -w --offline`, затем `pwsh installer\build.ps1 -Version 0.2.0` и верните файлы:
+   `git checkout -- agent/Cargo.toml Cargo.lock` (файлы `installer\out\GuardianAI-<версия>-unsigned.msi`; `-Version`
+   здесь — сверка: не совпал с exe — сборка падает). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
    `GuardianAI-0.2.0-fail.msi`).
 2. Запишите SHA-256 каждого (`Get-FileHash <файл> -Algorithm SHA256`) и `git rev-parse HEAD`.
 3. Положите три MSI в пустой каталог и соберите ISO вручную (`tools\make-lab-iso.ps1` кладёт в ISO только службу):
@@ -246,7 +351,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Get-FileHash C:\lab-msi\*.msi -Algorithm SHA256 | Select-Object Hash, @{n='File';e={Split-Path $_.Path -Leaf}}
    }
    ```
-**Перед каждым откатом** (после шагов 1, 3, 4 и 6) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
+**Перед каждым откатом** (после шагов 1, 3, 4, 6 и 7) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
 
 1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока — сохранение журналов и вывода (см. «Перед каждым откатом»), затем откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
    ```powershell
@@ -271,9 +376,12 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       "msiexec: $($p.ExitCode)"
       sc.exe qc GuardianAI
       sc.exe qsidtype GuardianAI
+      sc.exe qprivs GuardianAI
       (Get-Service GuardianAI).Status
       reg query HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI
       icacls C:\ProgramData\GuardianAI
+      icacls C:\ProgramData\GuardianAI\reports C:\ProgramData\GuardianAI\updates
+      Start-Sleep 120; "через 2 мин: $((Get-Service GuardianAI).Status)"
       Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
       Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
       Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
@@ -314,35 +422,67 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    }
    ```
 5. **Обязательный откат на `s3-installed` перед обновлением** (иначе остался бы junction из 5в). Обновление (README, шаг 5): настоящий 0.2.0 поверх 0.1.0. Ожидание: `msiexec` 0, служба `Running`, отчёт на месте.
+   Перед обновлением блок кладёт следы подкоманды `update` (запись HKLM и каталог в `staging`) — после обновления они на месте.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
       $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      reg add HKLM\SOFTWARE\GuardianAI\Update /v lab /d 1 /f | Out-Null
+      New-Item -ItemType Directory 'C:\Program Files\GuardianAI\staging\lab' -Force | Out-Null
       $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\upgrade.log' -Wait -PassThru
       "msiexec: $($p.ExitCode)"
       (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
+      "HKLM Update: $(Test-Path HKLM:\SOFTWARE\GuardianAI\Update); staging: $(Test-Path 'C:\Program Files\GuardianAI\staging\lab')"
    }
    ```
-6. **Удаление** (после шага 5, без отката). Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` и `%ProgramData%\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет. Затем сохранение журналов и вывода и откат на `golden`.
+6. **Удаление** (после шага 5, без отката). Перед удалением блок кладёт в `staging` junction на каталог с файлом и файлы в `updates`. Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` (вместе со `staging`) и `%ProgramData%\GuardianAI` (вместе с `updates`), `HKLM\SOFTWARE\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет; файл `C:\guardian-outside\keep.txt` цел (уборка не прошла по ссылке). Затем сохранение журналов и вывода и откат на `golden`.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
       $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      New-Item -ItemType Directory C:\guardian-outside -Force | Out-Null
+      Set-Content C:\guardian-outside\keep.txt x
+      cmd /c mklink /J 'C:\Program Files\GuardianAI\staging\lab\jct' C:\guardian-outside
+      if ($LASTEXITCODE -ne 0) { throw 'mklink не удался' }
+      Set-Content C:\ProgramData\GuardianAI\updates\release-v1.json '{}'
       $p = Start-Process msiexec -ArgumentList '/x','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\remove.log' -Wait -PassThru
       "msiexec: $($p.ExitCode)"
       Get-Service GuardianAI -ErrorAction SilentlyContinue
       Test-Path 'C:\Program Files\GuardianAI'
       Test-Path C:\ProgramData\GuardianAI
       Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+      Test-Path HKLM:\SOFTWARE\GuardianAI
+      Test-Path C:\guardian-outside\keep.txt
       (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'GuardianAI'
    }
    ```
 
+7. **Откат выключен** (README, шаг 4б; T-0139). Две части, каждая — со своего снимка; после каждой — сохранение журналов и
+   вывода и откат на тот же снимок. Политика `DisableRollback` задаётся только на ВМ и уходит вместе со снимком.
+   а) С `golden-msi`: чистая установка 0.1.0. Ожидание: `msiexec` 1603, в журнале — строка с сообщением «В Windows выключен
+   откат установки… (политика DisableRollback)…», службы и `%ProgramFiles%\GuardianAI` нет.
+   б) С `s3-installed`: обновление до 0.2.0. Ожидание: `msiexec` 1603, то же сообщение, установлена 0.1.0, служба `Running`.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer /v DisableRollback /t REG_DWORD /d 1 /f | Out-Null
+      $msi = if (Get-Service GuardianAI -ErrorAction SilentlyContinue) { 'GuardianAI-0.2.0-unsigned.msi' } else { 'GuardianAI-0.1.0-unsigned.msi' }
+      $p = Start-Process msiexec -ArgumentList '/i',"C:\lab-msi\$msi",'/qn','/l*v','C:\lab-logs\norollback.log' -Wait -PassThru
+      "$msi -> msiexec: $($p.ExitCode)"
+      Select-String -Path C:\lab-logs\norollback.log -Pattern 'DisableRollback' -SimpleMatch | Select-Object -First 3 | ForEach-Object { $_.Line }
+      (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
+      Test-Path 'C:\Program Files\GuardianAI'
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+   }
+   ```
+
 **Что записать** (в комментарий к #170; имя машины и пользователей не писать): ID ВМ и строку матрицы, сборку Windows гостя
-(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б и 5в — «пройдено/не пройдено», код выхода
+(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б, 5в и шага 7 (а, б) — «пройдено/не пройдено», код выхода
 `msiexec` и вывод блоков без имён машины и пользователей. Журналы `C:\lab-logs\*.log` (`/l*v`) содержат имя машины, имя
 пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только код
 выхода и нужные строки журнала, из которых имена вычищены. Каждое расхождение с ожиданием — отдельный тикет через PM со

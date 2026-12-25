@@ -1,10 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import { loadNormal } from "./normal";
 
-// Локальные уведомления о значимых изменениях (T-0035). Источник — отчёты службы, которые десктоп уже получает;
-// новых запросов к службе нет. Уведомление — по СМЕНЕ состояния между отчётами, а не по каждому отчёту.
-// В уведомлении только категория и «откройте Guardian»: имена файлов, пути и программы из отчёта — недоверенные и
-// личные — туда не попадают. Тексты задаёт ядро (src-tauri/src/notify.rs) по коду категории; UI присылает только код.
+// Локальные уведомления о значимых изменениях (T-0035, T-0040). Окно хранит только настройки и отдаёт их ядру:
+// «состояние сменилось», тихие часы, группировку и тексты решает ядро (packages/notify) по отчётам, которые само
+// получает от службы.
 
 export const CATEGORIES = ["defender", "firewall", "windows_update", "autostart"] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -16,89 +15,45 @@ export const CATEGORY_LABEL: Record<Category, string> = {
   autostart: "Появилась новая запись в автозагрузке",
 };
 
-type Protection = Exclude<Category, "autostart">;
-type Known = "ok" | "off";
-
-/** Находки, означающие «выключено»; компонент не проверен — состояние неизвестно, а не «в порядке». */
-const OFF_RULES: Record<Protection, { component: "defender" | "firewall" | "windows_update"; rules: string[] }> = {
-  defender: { component: "defender", rules: ["DEF-001"] },
-  firewall: { component: "firewall", rules: ["FW-001", "FW-002"] },
-  windows_update: { component: "windows_update", rules: ["WU-001"] },
-};
-
-const MAX_SEEN = 500;
-
-/** Что помним между отчётами. Только в памяти: после перезапуска первый отчёт — снова точка отсчёта. */
-export type Memory = {
-  known: Partial<Record<Protection, Known>>;
-  seen: string[];
-  /** Какой отчёт (`report_id`) записал состояние защиты или event_id автозапуска — для отката по источнику. */
-  src: Record<string, string>;
-};
-
-function known(r: ScanReport, p: Protection): Known | undefined {
-  const { component, rules } = OFF_RULES[p];
-  if (!r.checked_components.includes(component)) return undefined;
-  return r.findings.some((f) => rules.includes(f.rule_id)) ? "off" : "ok";
-}
-
-/**
- * Учесть новый отчёт. Возвращает новую память и категории, о которых надо сказать.
- * - Первый отчёт (`mem === null`) — только точка отсчёта, без уведомлений.
- * - «Выключено» сообщаем при переходе в него из «в порядке» или из «неизвестно»; повтор того же состояния — нет.
- * - «Неизвестно» не меняет запомненное: «выключено → не удалось проверить → выключено» не повторяется,
- *   а «не удалось проверить» никогда не читается как «снова включено».
- * - Память обновляется и для отключённых пользователем категорий: включив категорию позже, он не получит старое.
- */
-export function observe(mem: Memory | null, r: ScanReport, enabled: Record<Category, boolean>): { mem: Memory; fire: Category[] } {
-  const next: Memory = { known: { ...mem?.known }, seen: mem ? [...mem.seen] : [], src: { ...mem?.src } };
-  const fire: Category[] = [];
-  for (const p of Object.keys(OFF_RULES) as Protection[]) {
-    const now = known(r, p);
-    if (!now) continue;
-    if (mem && now === "off" && mem.known[p] !== "off" && enabled[p]) fire.push(p);
-    if (next.known[p] !== now) next.src[p] = r.report_id; // источник — отчёт, сменивший значение
-    next.known[p] = now;
-  }
-  const fresh = r.events.filter((e) => e.kind === "autostart_added" && !next.seen.includes(e.event_id));
-  for (const e of fresh) next.src[e.event_id] = r.report_id;
-  next.seen = [...next.seen, ...fresh.map((e) => e.event_id)].slice(-MAX_SEEN);
-  for (const k of Object.keys(next.src)) if (!(k in OFF_RULES) && !next.seen.includes(k)) delete next.src[k];
-  if (mem && fresh.length > 0 && enabled.autostart) fire.push("autostart");
-  return { mem: next, fire };
-}
-
-/**
- * Ядро не показало уведомление (предел частоты, запрет системы): «сказано» не считается. Откатываем только записи,
- * внесённые именно отчётом `r` (по `report_id`), а не по совпадению значений: если позже другой отчёт записал своё
- * (в том числе показанное уведомление), отказ по старому отчёту его не стирает.
- */
-export function retract(mem: Memory, c: Category, r: ScanReport): Memory {
-  const src = { ...mem.src };
-  if (c === "autostart") {
-    const ids = new Set(r.events.filter((e) => e.kind === "autostart_added" && src[e.event_id] === r.report_id).map((e) => e.event_id));
-    ids.forEach((id) => delete src[id]);
-    return { known: mem.known, seen: mem.seen.filter((id) => !ids.has(id)), src };
-  }
-  if (src[c] !== r.report_id) return mem;
-  const known = { ...mem.known };
-  delete known[c];
-  delete src[c];
-  return { known, seen: mem.seen, src };
-}
-
 // Настройки: только на этом компьютере (localStorage окна приложения), без облака и без службы.
+// data-inventory: DI-023
 const KEY = "guardian.notify.v1";
-export type NotifySettings = Record<Category, boolean>;
-const DEFAULTS: NotifySettings = { defender: true, firewall: true, windows_update: true, autostart: true };
+/** Как часто напоминать рекомендациями одной категории, минуты. */
+export const GAPS = [10, 60, 1440] as const;
+export type NotifySettings = Record<Category, boolean> & {
+  quiet: boolean;
+  /** Часы местного времени 0–23; конец меньше начала — через полночь. */
+  quiet_from: number;
+  quiet_to: number;
+  gap_minutes: (typeof GAPS)[number];
+};
+export const DEFAULT_SETTINGS: NotifySettings = {
+  defender: true,
+  firewall: true,
+  windows_update: true,
+  autostart: true,
+  quiet: false,
+  quiet_from: 22,
+  quiet_to: 8,
+  gap_minutes: 10,
+};
+
+const hour = (v: unknown, fallback: number) =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 24 ? v : fallback;
 
 export function loadSettings(storage: Pick<Storage, "getItem"> | undefined = globalThis.localStorage): NotifySettings {
   try {
     const raw: unknown = JSON.parse(storage?.getItem(KEY) ?? "null");
     const o = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-    return Object.fromEntries(CATEGORIES.map((c) => [c, o[c] === false ? false : true])) as NotifySettings;
+    return {
+      ...(Object.fromEntries(CATEGORIES.map((c) => [c, o[c] !== false])) as Record<Category, boolean>),
+      quiet: o.quiet === true,
+      quiet_from: hour(o.quiet_from, DEFAULT_SETTINGS.quiet_from),
+      quiet_to: hour(o.quiet_to, DEFAULT_SETTINGS.quiet_to),
+      gap_minutes: GAPS.find((g) => g === o.gap_minutes) ?? DEFAULT_SETTINGS.gap_minutes,
+    };
   } catch {
-    return { ...DEFAULTS };
+    return { ...DEFAULT_SETTINGS };
   }
 }
 
@@ -110,11 +65,17 @@ export function saveSettings(s: NotifySettings, storage: Pick<Storage, "setItem"
   }
 }
 
-/** Просьба ядру показать уведомление категории. Вне Tauri или при запрете системы — тихо ничего. */
-export async function notify(c: Category): Promise<boolean> {
+/**
+ * Отдать ядру настройки и ключи отметок «это нормально». Возвращает число уведомлений за 30 дней; вне Tauri или при
+ * сбое — `null`.
+ */
+export async function syncPrefs(settings: NotifySettings = loadSettings()): Promise<number | null> {
   try {
-    return await invoke<boolean>("notify_change", { category: c });
+    const count = await invoke<unknown>("notify_prefs", {
+      prefs: { ...settings, normal: loadNormal().map((m) => m.key) },
+    });
+    return typeof count === "number" ? count : null;
   } catch {
-    return false;
+    return null;
   }
 }

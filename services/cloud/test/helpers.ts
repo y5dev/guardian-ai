@@ -3,7 +3,7 @@
 import { env } from "cloudflare:workers";
 import { createApp, type Deps } from "../src/core/app";
 import { d1Store } from "../src/platform/store";
-import type { LogLine } from "../src/core/types";
+import type { LogLine, TokenStore } from "../src/core/types";
 import statusVector from "./vectors/access-status.json";
 
 export const KEY_A = "test-only-hash-key-A-0123456789abcdef";
@@ -21,6 +21,7 @@ export async function sign(secret: string, method: string, path: string, ts: str
 }
 
 export interface Opts {
+  grantKeys?: string[];
   key?: string;
   now?: number | (() => number);
   allowRegister?: boolean;
@@ -29,14 +30,15 @@ export interface Opts {
   limiterKeys?: string[];
   minAgentVersion?: string;
   maxBodyBytes?: number;
+  store?: TokenStore;
 }
 
 /** Ядро с настоящим хранилищем D1 (локальная база тестов) и подставными часами и лимитами. */
 export function makeApp(o: Opts = {}) {
   const deps: Deps = {
-    config: { maxBodyBytes: o.maxBodyBytes ?? 65536, tokenHashKey: o.key ?? KEY_A, minAgentVersion: o.minAgentVersion ?? "1.0.0", statusKey: statusVector.seed },
+    config: { maxBodyBytes: o.maxBodyBytes ?? 65536, tokenHashKey: o.key ?? KEY_A, minAgentVersion: o.minAgentVersion ?? "1.0.0", statusKey: statusVector.seed, grantKeys: o.grantKeys ?? [statusVector.grantPublicKey] },
     log: o.log ?? (() => {}),
-    store: d1Store(env.DB),
+    store: o.store ?? d1Store(env.DB),
     limit: {
       register: async (k) => (o.limiterKeys?.push(k), o.allowRegister ?? true),
       token: async (k) => (o.limiterKeys?.push(k), o.allowToken ?? true),

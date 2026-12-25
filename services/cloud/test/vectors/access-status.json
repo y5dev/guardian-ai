@@ -1,7 +1,12 @@
 {
-  "_comment": "Тестовый ключ RFC 8032 (тест 1), не ключ облака",
+  "_comment": "Контрольный пример T-0043, посчитан независимо (node:crypto). Ключи — публичные тестовые RFC 8032 (seed — тест 1, grantSeed — тест 2), не ключи облака и владельца. request — тело POST /v1/access от устройства keyId в момент issuedAt; status и signature — ответ облака.",
   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
   "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-  "status": "{\"purpose\":\"guardian-access-status\",\"v\":1,\"keyId\":\"0123456789abcdef0123456789abcdef\",\"access\":\"basic\",\"issuedAt\":1798070400,\"expiresAt\":1799280000}",
-  "signature": "e286a27409d6c3d8d50e4560e68b6ce2150eaf161f04b318e0a56957fcdeb4219d6e7fa368b2f568b639877e6d800b96bfed5ee067cc7aa8a3de69afefc69205"
+  "grantSeed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+  "grantPublicKey": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+  "grant": "{\"purpose\":\"guardian-access-grant\",\"v\":1,\"access\":\"extended\",\"expiresAt\":1829606400}",
+  "grantSignature": "1343228be168fad5dff49c564533da4564a43a5f66506207b74e96ed200c06814e06d62d6a6c5b7348e6384dfa75d9ff353a670d97baa28618ac00dc0b3edc07",
+  "request": "{\"grant\":\"{\\\"purpose\\\":\\\"guardian-access-grant\\\",\\\"v\\\":1,\\\"access\\\":\\\"extended\\\",\\\"expiresAt\\\":1829606400}\",\"signature\":\"1343228be168fad5dff49c564533da4564a43a5f66506207b74e96ed200c06814e06d62d6a6c5b7348e6384dfa75d9ff353a670d97baa28618ac00dc0b3edc07\"}",
+  "status": "{\"purpose\":\"guardian-access-status\",\"v\":1,\"keyId\":\"0123456789abcdef0123456789abcdef\",\"access\":\"extended\",\"issuedAt\":1798070400,\"expiresAt\":1798675200}",
+  "signature": "a2f200243de1e3c54c25052e24d90023ff3aeafdb9eacd5e4365d659ad7a8bc5776b9db6a2c559f3adb2a280cb1d957a84411f651ba047575c8f62422ff9a202"
 }

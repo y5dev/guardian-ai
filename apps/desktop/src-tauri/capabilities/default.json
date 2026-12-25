@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Только команды приложения; прав на плагины у окна нет (уведомление показывает ядро).",
   "windows": ["main"],
-  "permissions": ["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-change", "allow-enable-firewall", "allow-action-log"]
+  "permissions": ["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-prefs", "allow-enable-firewall", "allow-action-log", "allow-history", "allow-clear-history"]
 }

@@ -1,0 +1,153 @@
+// Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
+import { useState } from "react";
+import { createRoot } from "react-dom/client";
+import { historyOf, report } from "./fixtures";
+import { ActionLog, Dashboard, HistoryPage, IDLE, type Scan, Settings } from "./pages";
+import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
+import "./styles.css";
+
+type State =
+  | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
+  | { title: string; log: LogLoad }
+  | { title: string; history: HistoryLoad }
+  | { title: string; settings: true };
+
+const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
+const RISK = {
+  score: 45,
+  status: "risk" as const,
+  findings: [
+    { rule_id: "DEF-001", severity: "high" as const, points: 30 },
+    { rule_id: "FW-001", severity: "high" as const, points: 20, component: "firewall" as const },
+    { rule_id: "WU-001", severity: "medium" as const, points: 5, component: "windows_update" as const },
+  ],
+};
+const MANY = [
+  ...RISK.findings,
+  { rule_id: "DEF-003", severity: "low" as const, points: 2 },
+  { rule_id: "AUT-002", severity: "info" as const, points: 0 },
+  { rule_id: "PRG-002", severity: "info" as const, points: 0 },
+  { rule_id: "PRG-002", severity: "info" as const, points: 0 },
+];
+const UNKNOWN = describeService("unavailable");
+
+export const STATES = {
+  first: { title: "Первая проверка", load: { kind: "none" } },
+  loading: { title: "Загрузка", load: { kind: "loading" }, service: { text: "проверка…", alarm: false } },
+  unavailable: { title: "Служба недоступна", load: { kind: "unavailable" }, service: UNKNOWN },
+  foreign: { title: "Тревога связи", load: { kind: "foreign" }, service: describeService("foreign") },
+  error: { title: "Ошибка", load: { kind: "error" }, service: UNKNOWN },
+  ok: { title: "В порядке", load: show() },
+  attention: {
+    title: "Требует внимания",
+    load: show({ score: 75, status: "attention", findings: [RISK.findings[2]] }),
+  },
+  risk: { title: "Риск", load: show(RISK) },
+  five: { title: "5 проблем", load: show({ ...RISK, findings: MANY.slice(0, 5) }) },
+  many: { title: "Больше 5 проблем", load: show({ ...RISK, findings: MANY }) },
+  fixDone: { title: "Исправление: итог «готово»", load: show({ ...RISK, findings: [RISK.findings[1]] }), fix: "done" },
+  fixUnknown: { title: "Исправление: итог неизвестен", load: show({ ...RISK, findings: [RISK.findings[1]] }), fix: "unknown" },
+  infected: { title: "Признаки заражения", load: show({ ...RISK, infection_assessment: "indicators_found" }) },
+  partial: {
+    title: "Неполная проверка",
+    load: show({ checked_components: ["defender"], incomplete_components: ["firewall", "process"] }),
+  },
+  unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
+  truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
+  severity: {
+    title: "Много находок по важности",
+    load: show({
+      ...RISK,
+      findings: (["critical", "high", "medium", "low", "info"] as const).flatMap((severity, i) =>
+        Array.from({ length: [2, 6, 9, 7, 3][i] }, () => ({ rule_id: "DEF-003", severity, points: 5 - i })),
+      ),
+    }),
+  },
+  running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
+  canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
+  logEmpty: { title: "Журнал: пусто", log: { kind: "log", log: [] } },
+  logEntries: {
+    title: "Журнал: записи",
+    log: {
+      kind: "log",
+      log: (["done", "already_done", "managed_by_policy", "rolled_back", "failed"] as const).map((outcome, i) => ({
+        action_id: "enable_firewall",
+        target: i % 2 ? "firewall_private" : "firewall_public",
+        at: `2026-12-2${i}T10:15:00Z`, // как у службы: от старых к новым
+        outcome,
+      })),
+    },
+  },
+  logUnavailable: { title: "Журнал: служба недоступна", log: { kind: "unavailable" } },
+  history: { title: "История: записи", history: { kind: "history", history: historyOf() } },
+  historyEmpty: {
+    title: "История: пусто",
+    history: { kind: "history", history: { items: [], unread: [], truncated: false } },
+  },
+  historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
+  settings: { title: "Настройки", settings: true },
+} satisfies Record<string, State>;
+
+type Id = keyof typeof STATES;
+
+// Журнал в карточке «Последние события» главной — по смыслу состояния; по умолчанию записи.
+const DASH_LOG: Partial<Record<Id, LogLoad>> = {
+  first: { kind: "log", log: [] },
+  loading: { kind: "loading" },
+  unavailable: { kind: "unavailable" },
+  foreign: { kind: "foreign" },
+  error: { kind: "unavailable" },
+};
+const isId = (s: string): s is Id => Object.hasOwn(STATES, s);
+
+export function Preview({ initial = "first" }: { initial?: Id }) {
+  const [id, setId] = useState(initial);
+  const s: State = STATES[id];
+  return (
+    <>
+      <nav aria-label="Стенд">
+        <label>
+          Состояние:{" "}
+          <select
+            value={id}
+            onChange={(e) => {
+              if (!isId(e.target.value)) return;
+              setId(e.target.value);
+              window.location.hash = e.target.value;
+            }}
+          >
+            {Object.entries(STATES).map(([key, v]) => (
+              <option key={key} value={key}>
+                {v.title}
+              </option>
+            ))}
+          </select>
+        </label>
+      </nav>
+      <main>
+        {"log" in s ? (
+          <ActionLog key={id} load={s.log} />
+        ) : "history" in s ? (
+          <HistoryPage key={id} load={s.history} clear={async () => "cancelled"} />
+        ) : "settings" in s ? (
+          <Settings />
+        ) : (
+          <Dashboard
+            key={id}
+            service={s.service ?? describeService("running")}
+            load={s.load}
+            scan={{ ...IDLE, ...s.scan }}
+            onFix={async () => s.fix ?? "cancelled"}
+            log={DASH_LOG[id] ?? STATES.logEntries.log}
+          />
+        )}
+      </main>
+    </>
+  );
+}
+
+// В тестах (node) документа нет — только экспорт.
+if (typeof document !== "undefined") {
+  const hash = window.location.hash.slice(1);
+  createRoot(document.getElementById("root")!).render(<Preview initial={isId(hash) ? hash : "first"} />);
+}
