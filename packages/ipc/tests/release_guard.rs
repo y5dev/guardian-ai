@@ -1,11 +1,12 @@
 //! Release-сборка с `debug_assertions` (а значит, с `DevAnyPath`) падает в build.rs; обычная — собирается.
-//! `cargo check` выполняет build.rs, но не генерирует код — быстро. Отдельный каталог сборки — чтобы не ждать
-//! блокировки каталога, в котором идёт этот тест.
+//! `cargo check` выполняет build.rs, но не генерирует код — быстро. Каталог сборки — `CARGO_TARGET_TMPDIR`
+//! (`target/tmp` своей рабочей копии): отдельный от основного, чтобы не ждать его блокировки, и не общий для
+//! всех worktree на машине, как `%TEMP%`, — иначе тест подхватывает артефакты чужой копии.
 
 use std::process::Command;
 
 fn check_release(debug_assertions: bool) -> (bool, String) {
-    let dir = std::env::temp_dir().join("guardian-ipc-release-guard");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("release-guard");
     let o = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args([
             "check",
