@@ -4,8 +4,8 @@
 //! Облако выдаёт устройству `keyId` и секрет со сроком. Секрет по сети больше не ходит: запросы несут `keyId`,
 //! отметку времени, одноразовое значение и подпись HMAC-SHA256 (контрольный пример —
 //! `services/cloud/test/vectors/signature.json`). Здесь — подпись, разбор выдачи, решение о ротации, поправка часов
-//! по ответу облака и хранилище на диске под DPAPI машинной области. Сетевого клиента пока нет: облако выключено по
-//! умолчанию, транспорт — отдельным тикетом после решения владельца.
+//! по ответу облака и хранилище на диске под DPAPI машинной области. Транспорт — [`crate::cloud_client`] (T-0146);
+//! облако выключено по умолчанию.
 //!
 //! Секрет не попадает в журнал, отчёт и IPC: у [`Credentials`] нет `Serialize` и `Display`, `Debug` скрывает поля,
 //! в IPC и отчёт модуль не подключён.
@@ -162,14 +162,19 @@ pub fn new_nonce() -> std::io::Result<[u8; 16]> {
     Ok(n)
 }
 
-/// Ответ 401 `stale_timestamp` несёт `serverTime`: поправка часов = время облака − локальное.
+/// Предел поправки часов по ответу облака: сутки в любую сторону (T-0146). Больше — ответ отвергается.
+pub const MAX_CLOCK_SKEW_SEC: i64 = 86_400;
+
+/// Ответ 401 `stale_timestamp` несёт `serverTime`: поправка часов = время облака − локальное. Поправка больше
+/// [`MAX_CLOCK_SKEW_SEC`] — `None`. Поправка живёт только в памяти клиента: системные часы служба не меняет.
 pub fn server_offset(json: &[u8], local_now: u64) -> Option<i64> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     if v.get("error")?.as_str()? != "stale_timestamp" {
         return None;
     }
     let server = i64::try_from(v.get("serverTime")?.as_u64()?).ok()?;
-    Some(server - i64::try_from(local_now).ok()?)
+    let offset = server - i64::try_from(local_now).ok()?;
+    (offset.abs() <= MAX_CLOCK_SKEW_SEC).then_some(offset)
 }
 
 /// Хранилище учётных данных службы: один файл в каталоге данных службы под DPAPI машинной области.
@@ -489,6 +494,21 @@ mod tests {
             None
         );
         assert_eq!(server_offset(b"{}", 900), None);
+    }
+
+    #[test]
+    fn clock_offset_is_limited_to_a_day() {
+        let at = |server: u64| {
+            server_offset(
+                format!(r#"{{"error":"stale_timestamp","serverTime":{server}}}"#).as_bytes(),
+                1_000_000,
+            )
+        };
+        assert_eq!(at(1_000_000 + 86_400), Some(86_400));
+        assert_eq!(at(1_000_000 - 86_400), Some(-86_400));
+        assert_eq!(at(1_000_000 + 86_401), None);
+        assert_eq!(at(1_000_000 - 86_401), None);
+        assert_eq!(at(u64::MAX), None);
     }
 
     #[test]

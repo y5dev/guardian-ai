@@ -551,3 +551,65 @@ fn unread_user_sources_make_autostart_and_program_incomplete() {
         assert!(r.score() < 100);
     }
 }
+
+/// T-0146: облако — отдельный поток со своим транспортом; сеть, которая висит и падает, не задерживает локальную
+/// проверку и не меняет её итог.
+#[test]
+fn cloud_network_failure_does_not_affect_local_scan() {
+    use guardian_agent::cloud_auth::Credentials;
+    use guardian_agent::cloud_client::{
+        self, Config, Endpoint, NetError, Response, Transport, Vault,
+    };
+
+    struct Down(Arc<AtomicUsize>);
+    impl Transport for Down {
+        fn post(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200)); // сеть «висит», затем обрыв
+            Err(NetError::Network)
+        }
+    }
+    struct NoVault;
+    impl Vault for NoVault {
+        fn load(&self) -> io::Result<Option<Credentials>> {
+            Ok(None)
+        }
+        fn save(&self, _: &Credentials) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let summary = |r: &ScanReport| {
+        (
+            r.score(),
+            r.status(),
+            r.checked_components().to_vec(),
+            r.incomplete_components().to_vec(),
+            r.incomplete_reasons().to_vec(),
+            r.findings().len(),
+        )
+    };
+    let collect = || scanner(|| Ok(inventory(true)), || Ok(proc_list(3, 0)));
+    let offline = summary(&scan_once(&collect()));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let on = Config {
+        enabled: true,
+        url: "https://cloud.guardian.invalid",
+    };
+    let worker = cloud_client::start(&on, move |_: &Endpoint| Some(Down(c)), NoVault, |_| {})
+        .expect("поток облака запущен");
+    let t = std::time::Instant::now();
+    let with_cloud_down = summary(&scan_once(&collect()));
+    assert!(t.elapsed() < WAIT);
+    assert_eq!(
+        with_cloud_down, offline,
+        "итог проверки не зависит от облака"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "облако действительно пыталось"
+    );
+    drop(worker);
+}
