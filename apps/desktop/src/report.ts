@@ -189,6 +189,8 @@ export type Problem = {
   key: string;
   ruleId: string;
   severity: string;
+  /** Та же важность кодом — для значка и цвета карточки. */
+  level: Severity;
   title: string;
   why: string;
   todo: string;
@@ -252,6 +254,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     key: `${i}-${safeText(f.rule_id, 20)}`,
     ruleId: safeText(f.rule_id, 20),
     severity: SEVERITY_TEXT[f.severity] ?? "неизвестна",
+    level: f.severity,
     title,
     why: t.why,
     todo: t.todo,
