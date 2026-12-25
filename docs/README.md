@@ -11,4 +11,4 @@
 
 Риск-движок: [RISK_ENGINE](RISK_ENGINE.md).
 
-Тестирование: [политика безопасных тестов](TEST_POLICY.md) и [тестовая лаборатория](TEST_LAB.md). Замер ресурсов службы — [PERF_BASELINE](PERF_BASELINE.md).
+Тестирование: [политика безопасных тестов](TEST_POLICY.md) и [тестовая лаборатория](TEST_LAB.md); Windows-задания CI — [ВМ CI со снимком](CI_VM.md). Замер ресурсов службы — [PERF_BASELINE](PERF_BASELINE.md).
