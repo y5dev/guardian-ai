@@ -83,8 +83,8 @@ export interface IncompleteGap {
 /** Открытый источник сведений об уязвимостях (docs/THREAT_SOURCES.md). */
 export type ThreatSourceId = "cisa_kev" | "nvd";
 
-/** fresh — данные действуют; expired — старше срока, не использовались; unavailable — файла нет или он не разобран. */
-export type ThreatSourceState = "fresh" | "expired" | "unavailable";
+/** fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран. */
+export type ThreatSourceState = "fresh" | "partial" | "expired" | "unavailable";
 
 /** Достоверность совпадения: high — версия в уязвимом диапазоне NVD и издатель подтверждён; medium — версия в диапазоне, но издатель не подтверждён или есть доп. условия; low — только совпадение названия, версия не проверялась. */
 export type Confidence = "low" | "medium" | "high";

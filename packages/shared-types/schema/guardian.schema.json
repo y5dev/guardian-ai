@@ -151,7 +151,7 @@
       }
     },
     "ThreatSourceId": { "description": "Открытый источник сведений об уязвимостях (docs/THREAT_SOURCES.md).", "type": "string", "enum": ["cisa_kev", "nvd"] },
-    "ThreatSourceState": { "description": "fresh — данные действуют; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.", "type": "string", "enum": ["fresh", "expired", "unavailable"] },
+    "ThreatSourceState": { "description": "fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.", "type": "string", "enum": ["fresh", "partial", "expired", "unavailable"] },
     "Confidence": { "description": "Достоверность совпадения: high — версия в уязвимом диапазоне NVD и издатель подтверждён; medium — версия в диапазоне, но издатель не подтверждён или есть доп. условия; low — только совпадение названия, версия не проверялась.", "type": "string", "enum": ["low", "medium", "high"] },
     "ThreatSource": {
       "type": "object",

@@ -124,7 +124,7 @@
       ],
       "depends_on": [],
       "status": "passing",
-      "evidence": "2026-12-25, локально на Windows: GUARDIAN_DESKTOP_RUST=1 bash init.sh — exit 0 (11 тестов cargo test -p guardian-rules-engine --test vulns; тест threat_data_dir_is_matched_and_shown_without_claiming_clean в guardian-cli).",
+      "evidence": "2026-12-25, локально на Windows: GUARDIAN_DESKTOP_RUST=1 bash init.sh — exit 0 (13 тестов cargo test -p guardian-rules-engine --test vulns; тест threat_data_dir_is_matched_and_shown_without_claiming_clean в guardian-cli).",
       "notes": "Только CLI. Автоматическая загрузка источников и показ в приложении — после решения владельца."
     }
   ]

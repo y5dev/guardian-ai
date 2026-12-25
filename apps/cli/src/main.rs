@@ -313,6 +313,10 @@ fn vulnerability_text(r: &ScanReport) -> String {
         let date = s.as_of().and_then(|d| d.get(..10)).unwrap_or("?");
         let _ = match s.state() {
             ThreatSourceState::Fresh => writeln!(o, "  - {name}: данные от {date}"),
+            ThreatSourceState::Partial => writeln!(
+                o,
+                "  - {name}: данные от {date}, часть файлов устарела или не разобрана — проверка неполная"
+            ),
             ThreatSourceState::Expired => writeln!(
                 o,
                 "  - {name}: данные от {date} устарели и не использованы — скачайте свежие"
@@ -320,10 +324,12 @@ fn vulnerability_text(r: &ScanReport) -> String {
             ThreatSourceState::Unavailable => writeln!(o, "  - {name}: данных нет"),
         };
     }
-    if v.sources()
-        .iter()
-        .all(|s| s.state() != ThreatSourceState::Fresh)
-    {
+    if v.sources().iter().all(|s| {
+        !matches!(
+            s.state(),
+            ThreatSourceState::Fresh | ThreatSourceState::Partial
+        )
+    }) {
         o.push_str("  Не проверялись: действующих данных нет.\n");
         return o;
     }
@@ -372,14 +378,14 @@ fn load_feeds(dir: &Path) -> std::io::Result<(Option<Feed>, Vec<Feed>)> {
             .and_then(|f| f.take(MAX_FEED_BYTES + 1).read_to_string(&mut s))
             .is_ok_and(|n| n as u64 <= MAX_FEED_BYTES);
         let feed = ok.then(|| parse(&s).ok()).flatten();
-        if feed.is_none() {
+        feed.unwrap_or_else(|| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             eprintln!(
                 "Предупреждение: файл {} не прочитан и не использован.",
                 safe(&name)
             );
-        }
-        feed
+            Feed::unreadable()
+        })
     };
     let (mut kev, mut nvd) = (None, Vec::new());
     for entry in std::fs::read_dir(dir)? {
@@ -389,9 +395,9 @@ fn load_feeds(dir: &Path) -> std::io::Result<(Option<Feed>, Vec<Feed>)> {
             continue;
         }
         if name == "known_exploited_vulnerabilities.json" {
-            kev = read(&path, vulns::parse_kev);
+            kev = Some(read(&path, vulns::parse_kev));
         } else if name.starts_with("nvdcve-2.0-") && name.ends_with(".json") {
-            nvd.extend(read(&path, vulns::parse_nvd));
+            nvd.push(read(&path, vulns::parse_nvd));
         }
     }
     Ok((kev, nvd))
@@ -592,7 +598,13 @@ fn exit_code(r: &ScanReport) -> i32 {
         || r.vulnerabilities().is_some_and(|v| !v.items().is_empty())
     {
         EXIT_RISK
-    } else if is_partial(r) {
+    } else if is_partial(r)
+        || r.vulnerabilities().is_some_and(|v| {
+            v.sources()
+                .iter()
+                .any(|s| s.state() != ThreatSourceState::Fresh)
+        })
+    {
         EXIT_PARTIAL
     } else {
         EXIT_OK
@@ -950,6 +962,10 @@ mod tests {
         let text = vulnerability_text(&r);
         assert!(text.contains("CVE-2024-0001, эксплуатируется"), "{text}");
         assert!(text.contains("NVD: данных нет"), "{text}");
+        // Без совпадений, но с неполными данными код не «всё хорошо».
+        let checked = SHOWN.map(|(c, _)| c).to_vec();
+        let none = with_vulnerabilities(build(vec![], checked), &[], &dir, t).unwrap();
+        assert_eq!(exit_code(&none), EXIT_PARTIAL);
         assert_eq!(exit_code(&r), EXIT_RISK);
         // Через 8 дней те же файлы устарели.
         let old = with_vulnerabilities(build(vec![], vec![]), &[p], &dir, t + 8 * 86_400).unwrap();

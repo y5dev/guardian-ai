@@ -216,3 +216,25 @@ fn matches_go_into_report_and_status_is_not_ok() {
     assert_eq!(out.score(), report.score());
     assert_eq!(out.vulnerabilities().unwrap().items().len(), 1);
 }
+
+#[test]
+fn skipped_nvd_file_makes_source_partial() {
+    let old = serde_json::json!({"timestamp": "2026-12-01T00:00:00", "vulnerabilities": []});
+    for skipped in [parse_nvd(&old.to_string()).unwrap(), Feed::unreadable()] {
+        let r = run(zip("23.01"), None, &[zip_nvd(), skipped], now());
+        assert_eq!(r.sources()[1].state(), ThreatSourceState::Partial);
+        assert_eq!(r.items().len(), 1);
+    }
+    let r = run(zip("23.01"), None, &[Feed::unreadable()], now());
+    assert_eq!(r.sources()[1].state(), ThreatSourceState::Unavailable);
+}
+
+#[test]
+fn nvd_match_of_one_program_does_not_hide_kev_match_of_another() {
+    let k = kev(&[("CVE-2024-0001", "7-Zip", "7-Zip")]);
+    // У второй программы версию по диапазону не оценить: остаётся совпадение KEV по названию.
+    let programs = [zip("23.01"), prog("7-Zip", "Igor Pavlov", "23.01-beta")];
+    let r = check(&programs, Some(&k), &[zip_nvd()], now()).unwrap();
+    assert_eq!(r.items().len(), 2);
+    assert!(r.items().iter().all(|m| m.known_exploited()));
+}

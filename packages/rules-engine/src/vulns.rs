@@ -109,6 +109,17 @@ struct NvdMatch {
     version_end_excluding: Option<String>,
 }
 
+impl Feed {
+    /// Файл источника, который не удалось прочитать или разобрать: записей нет, но пропуск виден в состоянии.
+    pub fn unreadable() -> Self {
+        Feed {
+            as_of: String::new(),
+            secs: 0,
+            records: Vec::new(),
+        }
+    }
+}
+
 fn bad(what: &str) -> String {
     format!("файл источника не разобран: {what}")
 }
@@ -349,13 +360,20 @@ fn usable(f: &Feed, now: u64) -> bool {
     f.secs <= now + FUTURE_SLACK_SECS && now.saturating_sub(f.secs) <= TTL_SECS
 }
 
-/// Состояние источника: по действующим файлам, иначе по самому свежему из устаревших.
+/// Состояние источника: по действующим файлам, иначе по самому свежему из устаревших. Любой неиспользованный файл
+/// рядом с действующим — `partial`.
 fn source(id: ThreatSourceId, feeds: &[&Feed], now: u64) -> Result<ThreatSource, Error> {
     let fresh = feeds
         .iter()
         .filter(|f| usable(f, now))
         .max_by_key(|f| f.secs);
-    let (state, f) = match (fresh, feeds.iter().max_by_key(|f| f.secs)) {
+    let dated = feeds
+        .iter()
+        .filter(|f| !f.as_of.is_empty())
+        .max_by_key(|f| f.secs);
+    let skipped = feeds.iter().any(|f| !usable(f, now));
+    let (state, f) = match (fresh, dated) {
+        (Some(f), _) if skipped => (ThreatSourceState::Partial, Some(f)),
         (Some(f), _) => (ThreatSourceState::Fresh, Some(f)),
         (None, Some(f)) => (ThreatSourceState::Expired, Some(f)),
         (None, None) => (ThreatSourceState::Unavailable, None),
@@ -447,13 +465,8 @@ pub fn check(
     if let Some(f) = kev.filter(|f| usable(f, now)) {
         for r in &f.records {
             // Уже найденное по NVD помечается эксплуатируемым по идентификатору, без сравнения названий.
-            let mut known = false;
             for (_, h) in hits.iter_mut().filter(|((_, cve), _)| *cve == r.cve) {
                 h.exploited = true;
-                known = true;
-            }
-            if known {
-                continue;
             }
             for c in &r.cpes {
                 for i in candidates(&index, c) {

@@ -784,11 +784,13 @@ pub enum ThreatSourceId {
     Nvd,
 }
 
-/// fresh — данные действуют; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.
+/// fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreatSourceState {
     #[serde(rename = "fresh")]
     Fresh,
+    #[serde(rename = "partial")]
+    Partial,
     #[serde(rename = "expired")]
     Expired,
     #[serde(rename = "unavailable")]
