@@ -46,11 +46,11 @@ describe("состояния загрузки и ошибки", () => {
     expect(busy).toMatch(/<button[^>]*disabled/);
   });
 
-  it("тревога Link::Foreign сохраняется", () => {
+  it("тревога Link::Foreign сохраняется (role=alert — в строке состояния, см. shell.test)", () => {
     const h = renderToStaticMarkup(
       <Dashboard service={{ text: "тревога: x", alarm: true }} load={{ kind: "none" }} />,
     );
-    expect(h).toContain('role="alert"');
+    expect(h).toContain('<p class="alarm">Служба: тревога: x</p>');
   });
 });
 
