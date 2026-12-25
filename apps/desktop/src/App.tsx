@@ -143,7 +143,7 @@ export function App() {
             onReport={() => setPage("report")}
           />
         )}
-        {page === "report" && <Report />}
+        {page === "report" && <Report service={status} load={screen.load} scan={screen} />}
         {page === "history" && <HistoryPage />}
         {page === "actions" && <ActionLog />}
         {page === "settings" && <Settings />}
