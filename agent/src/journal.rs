@@ -197,17 +197,18 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn write(&mut self, r: &ActionRecord) {
-        if let Some(l) = line(r) {
-            let _ = writeln!(self.file, "{l}");
-        }
+    /// Дозаписывает и сбрасывает на диск: ошибка возвращается — необратимое действие без записи не выполняется.
+    pub fn write(&mut self, r: &ActionRecord) -> std::io::Result<()> {
+        let l = line(r).ok_or(std::io::ErrorKind::InvalidInput)?;
+        writeln!(self.file, "{l}")?;
+        self.file.sync_data()
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use guardian_shared_types::{ActionId, ActionOutcome, ActionTarget};
+    use guardian_shared_types::{ActionOutcome, ActionTarget, RecordedAction};
 
     fn tmp(name: &str) -> PathBuf {
         let d =
@@ -219,7 +220,7 @@ pub(crate) mod tests {
 
     fn rec(at: &str, o: ActionOutcome) -> ActionRecord {
         ActionRecord::new(
-            ActionId::EnableFirewall,
+            RecordedAction::EnableFirewall,
             ActionTarget::FirewallPublic,
             at.into(),
             o,
@@ -258,7 +259,8 @@ pub(crate) mod tests {
             j.write(&rec(
                 &format!("2026-12-24T10:00:{i:02}Z"),
                 ActionOutcome::Done,
-            ));
+            ))
+            .unwrap();
         }
         drop(j);
         let mut f = fs::OpenOptions::new()
@@ -402,7 +404,8 @@ pub(crate) mod tests {
         assert!(!recent(&dir, now));
         open(&dir)
             .unwrap()
-            .write(&rec("2026-12-24T10:00:00Z", ActionOutcome::Done));
+            .write(&rec("2026-12-24T10:00:00Z", ActionOutcome::Done))
+            .unwrap();
         assert!(recent(&dir, SystemTime::now()));
         assert!(!recent(
             &dir,

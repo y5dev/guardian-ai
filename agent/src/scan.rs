@@ -33,6 +33,7 @@ use crate::anonymize::Identity;
 use crate::baseline::Baseline;
 use crate::clock;
 use crate::firewall::FirewallStatus;
+use crate::history;
 use crate::network::{self, Analysis};
 use crate::part::{self, ReportPart};
 use crate::process::{self, ProcessInfo};
@@ -41,7 +42,7 @@ use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
 use guardian_ipc::{ReportAnswer, ReportBackend};
 use guardian_shared_types::{
-    Component, Error, IncompleteGap, IncompleteReason, ReportState, ScanReport,
+    Component, Error, History, IncompleteGap, IncompleteReason, ReportState, ScanReport,
 };
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -523,6 +524,8 @@ struct Shared {
     on_report: Box<OnReport>,
     /// База мониторинга, чья отметка о сбросе снимается передачей отчёта приложению.
     baseline: OnceLock<Arc<Baseline>>,
+    /// История по сохранённым отчётам (команда `history`).
+    history: OnceLock<history::Reader>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -549,12 +552,18 @@ impl Scanner {
             job,
             on_report,
             baseline: OnceLock::new(),
+            history: OnceLock::new(),
         }))
     }
 
     /// Повторный вызов ничего не меняет.
     pub fn watch_baseline(&self, baseline: Arc<Baseline>) {
         let _ = self.0.baseline.set(baseline);
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_history(&self, reader: history::Reader) {
+        let _ = self.0.history.set(reader);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -605,6 +614,13 @@ impl ReportBackend for Scanner {
                 b.reset_delivered();
             }
             b.events_delivered(report.events(), clock::now_secs());
+        }
+    }
+
+    fn history(&self) -> History {
+        match self.0.history.get() {
+            Some(h) => h.history(),
+            None => History::new(Vec::new(), Vec::new(), false).expect("пустая история"),
         }
     }
 

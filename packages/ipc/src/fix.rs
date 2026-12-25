@@ -48,6 +48,9 @@ pub fn arg(id: ActionId) -> &'static str {
     }
 }
 
+/// Аргумент помощника «удалить историю проверок».
+pub const CLEAR_HISTORY: &str = "clear_history";
+
 /// Разбор аргумента помощника: только точное совпадение с кодом из перечня.
 pub fn parse_arg(s: &str) -> Option<ActionId> {
     [
@@ -134,6 +137,18 @@ pub fn trusted_helper(
 /// `%ProgramFiles%` или без подписи продукта — `NotStarted`, окно UAC не появляется. Параметр — только код действия.
 #[cfg(windows)]
 pub fn launch(id: ActionId) -> Launch {
+    launch_arg(arg(id))
+}
+
+/// Удаление истории проверок по запросу пользователя: тем же помощником и с тем же окном UAC (УГ-05: ослабляет
+/// видимость). Не действие из [`ActionId`]: правило движка и модель его рекомендовать не могут.
+#[cfg(windows)]
+pub fn launch_clear_history() -> Launch {
+    launch_arg(CLEAR_HISTORY)
+}
+
+#[cfg(windows)]
+fn launch_arg(action: &str) -> Launch {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0,
@@ -156,7 +171,7 @@ pub fn launch(id: ActionId) -> Launch {
     let (file, verb, params) = (
         wide(helper.as_os_str()),
         wide("runas".as_ref()),
-        wide(arg(id).as_ref()),
+        wide(action.as_ref()),
     );
     // SAFETY: структура обнулена и заполнена указателями на буферы, живущие до конца функции; nShow 0 — SW_HIDE.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };

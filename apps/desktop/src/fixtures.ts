@@ -1,5 +1,5 @@
 // Тестовые отчёты для тестов и стенда preview.html. Данные выдуманные; в сборку приложения не попадают.
-import type { ScanReport } from "../../../packages/shared-types/src/generated";
+import type { History, ScanReport } from "../../../packages/shared-types/src/generated";
 
 export const ALL_COMPONENTS = ["defender", "firewall", "windows_update", "autostart", "program", "process"] as const;
 
@@ -16,4 +16,27 @@ export const report = (o: Partial<ScanReport> = {}): ScanReport => ({
   findings: [],
   infection_assessment: "not_assessed",
   ...o,
+});
+
+export const historyOf = (): History => ({
+  items: [
+    {
+      finding: { rule_id: "FW-001", severity: "high", component: "firewall", points: 20 },
+      first_seen: "2026-12-18T09:00:00Z",
+      last_seen: "2026-12-20T10:05:00Z",
+    },
+    {
+      finding: { rule_id: "DEF-001", severity: "high", component: "defender", points: 30 },
+      first_seen: "2026-12-10T12:00:00Z",
+      last_seen: "2026-12-11T08:30:00Z",
+      gone_at: "2026-12-11T09:30:00Z",
+    },
+    {
+      finding: { rule_id: "WU-001", severity: "medium", component: "windows_update", points: 5 },
+      first_seen: "2026-12-02T07:15:00Z",
+      last_seen: "2026-12-20T10:05:00Z",
+    },
+  ],
+  unread: ["2026-12-01T06:00:00Z"],
+  truncated: false,
 });

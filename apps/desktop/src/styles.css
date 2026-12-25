@@ -203,6 +203,18 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .row-icon { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--surface-raised); }
 .row-text { flex: 1; }
 .rows time { flex: none; color: var(--text-muted); font-size: var(--font-small); }
+.rows li > .row-icon { align-self: flex-start; }
+.filters { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.filters label { display: flex; flex-direction: column; gap: var(--space-1); color: var(--text-muted); font-size: var(--font-small); }
+input[type="search"], select {
+  font: inherit;
+  font-size: var(--font-body);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+}
 .tone-ok { color: var(--ok); }
 .tone-info { color: var(--info); }
 .tone-warn { color: var(--warn); }

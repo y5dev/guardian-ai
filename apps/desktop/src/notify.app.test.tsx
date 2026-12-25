@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { App } from "./App";
 import { report } from "./fixtures";
+import { loadNormal, normalKey, saveNormal } from "./normal";
 
 beforeAll(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -66,5 +67,36 @@ describe("окно и уведомления", () => {
     expect(host.querySelector("#top-h")?.textContent).toBe("Главные проблемы");
     expect(calls.filter((c) => c === "latest_report").length).toBe(before + 2);
     close();
+  });
+  it("отметка, чья находка пропадала после неё (по истории), уходит из списка для ядра", async () => {
+    const findings = [
+      { rule_id: "WU-001", severity: "medium" as const, points: 5, component: "windows_update" as const },
+      { rule_id: "DEF-009", severity: "low" as const, points: 1, component: "defender" as const },
+    ];
+    // Обе находки есть в текущем отчёте: по нему одному отметки остались бы.
+    const now = report({ findings });
+    const [gone, kept] = findings.map((f) => normalKey(now, f)!);
+    saveNormal([gone, kept].map((key) => ({ key, title: "t", at: "2026-12-10T00:00:00.000Z" })));
+    const seen = { first_seen: "2026-12-01T10:00:00Z", last_seen: "2026-12-20T10:05:00Z" };
+    const items = [{ finding: findings[0], ...seen, gone_at: "2026-12-15T10:00:00Z" }, { finding: findings[1], ...seen }];
+    const sent: string[][] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "service_status") return "running";
+      if (cmd === "history") return { state: "history", history: { items, unread: [], truncated: false } };
+      if (cmd === "notify_prefs") {
+        sent.push((args as { prefs: { normal: string[] } }).prefs.normal);
+        return 0;
+      }
+      return { state: "report", report: now };
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    await act(async () => root.render(<App />));
+    await tick();
+    expect(sent[0]).toEqual([gone, kept]);
+    expect(sent.at(-1)).toEqual([kept]);
+    expect(loadNormal().map((m) => m.key)).toEqual([kept]);
+    act(() => root.unmount());
+    host.remove();
   });
 });

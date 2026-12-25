@@ -70,6 +70,16 @@ pub fn log_answer(
     })
 }
 
+/// Ответ UI на `history`: `{"state": "history", "history": History}` (уже прошла схему в клиенте IPC) либо
+/// `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn history_answer(reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::History>) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| {
+        v.is_object()
+            .then(|| serde_json::json!({ "state": "history", "history": v }))
+    })
+}
+
 #[cfg(windows)]
 fn service_answer(
     reply: guardian_ipc::pipe::ServiceReply<serde_json::Result<serde_json::Value>>,

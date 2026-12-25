@@ -31,6 +31,9 @@ describe("стенд состояний (только dev)", () => {
       logEmpty: "Изменений не было",
       logEntries: "выполнено, результат проверен",
       logUnavailable: "журнал получить не удалось",
+      history: "Пропало по проверке от",
+      historyEmpty: "Находок в сохранённых отчётах нет",
+      historyUnavailable: "историю получить не удалось",
       settings: 'type="checkbox"',
     };
     expect(Object.keys(STATES)).toEqual(Object.keys(expected));
