@@ -1,7 +1,8 @@
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkEventBatch } from "./validate.js";
+import { grantUntil, signStatus } from "./access.js";
 import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
@@ -63,6 +64,20 @@ export function createApp(deps: Deps) {
   app.post("/v1/devices/revoke", limited, noQuery, version, device, async (c) => {
     await store.remove(c.get("tokenHash"));
     return c.body(null, 204);
+  });
+
+  // Статус доступа (T-0043): пустое тело — базовый, тело с ключом доступа владельца — расширенный до срока ключа.
+  // Подпись Ed25519, привязка к keyId запроса. Ни ключ доступа, ни статус не сохраняются и не логируются.
+  // Без ключа подписи — 500 до проверки подписи запроса: ни базы, ни одноразового значения не трогаем.
+  const statusKey = config.statusKey;
+  const keyReady: MiddlewareHandler = async (c, next) => (statusKey ? next() : c.json({ error: "config" }, 500));
+  app.post("/v1/access", keyReady, limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
+    const body = await c.req.text();
+    const t = now();
+    const until = body ? await grantUntil(body, config.grantKeys, t) : null;
+    if (body && until === null) return c.json({ error: "invalid_grant" }, 400); // подделан, чужой или истёк
+    return c.json(await signStatus(statusKey!, c.req.header("x-guardian-key-id")!, t, until));
   });
 
   // Пакет событий (T-0031). Повтор отклоняет одноразовое значение запроса (requireDevice). События обрабатываются в

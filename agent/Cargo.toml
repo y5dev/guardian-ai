@@ -20,6 +20,8 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 # Подпись манифеста выпуска (ADR 0003, update_manifest.rs): только проверка, Ed25519, без зависимостей.
 minisign-verify = "0.3.2"
+# Подпись статуса доступа от облака (T-0043, access.rs): проверка Ed25519; в тестах ею же подписывают.
+ed25519-compact = { version = "2.6.1", default-features = false }
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.8.1"
@@ -30,4 +32,3 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkMana
 [dev-dependencies]
 # Тесты update_manifest.rs создают ключи minisign в памяти и подписывают ими манифест (ключей владельца в репо нет).
 blake2 = "0.11.0"
-ed25519-compact = { version = "2.6.1", default-features = false }
