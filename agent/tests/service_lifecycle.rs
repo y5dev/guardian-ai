@@ -1,7 +1,9 @@
 //! Интеграционный тест жизненного цикла службы на Windows: install → start → stop → uninstall.
-//! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1`
-//! (включено в CI в job agent-windows; локально без этого тест пропускается). В CI пропуск запрещён: без флага на
-//! GitHub-hosted раннере тест падает — проверку restricted sidtype и IPC на настоящей службе не отключить молча.
+//! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1` (задаёт CI в job agent-windows) **и** в
+//! ВМ CI со снимком (docs/TEST_POLICY.md, правило 5; docs/CI_VM.md): self-hosted раннер, Hyper-V, имя `ci-*`, маркер
+//! (не ссылка, владелец и ACL — только администраторы и SYSTEM). С флагом вне этой ВМ тест падает до установки службы; без флага
+//! на машине разработчика пропускается, а в ВМ CI падает — проверку restricted sidtype и IPC на настоящей службе не
+//! отключить молча.
 #![cfg(windows)]
 
 use std::path::Path;
@@ -492,22 +494,185 @@ fn scan_checks() {
     set_image_path("service");
 }
 
+/// Маркер ВМ CI: кладётся в образ до снимка. Каталог и файл — не ссылки, владелец «Администраторы» или SYSTEM; у
+/// каталога нет наследования ACL, доступ только у «Администраторов» и SYSTEM.
+const CI_VM_MARKER: &str = r"C:\ProgramData\GuardianCI\ci-vm.marker";
+const GATE_REFUSED: &str = "не ВМ CI со снимком; службу не ставлю";
+
+/// Что известно о среде прогона. Переменные окружения — лишь часть: одной переменной для допуска мало.
+struct CiVmProbe {
+    ci: String,
+    runner_environment: String,
+    model: String,
+    computer_name: String,
+    marker_ok: bool,
+}
+
+fn probe_ci_vm() -> CiVmProbe {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    // Маркер засчитывается, только если (как Assert-Trusted в install-service.ps1) каталог и файл — не reparse point и
+    // их владелец S-1-5-32-544 (Администраторы) или S-1-5-18 (SYSTEM), а каталог закрыт: наследование выключено, доступ
+    // лишь у этих двух SID. Обычный пользователь каталог не прочитает — для него маркера «нет». Без Get-Acl: модуль
+    // может не загрузиться.
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $c = Get-CimInstance Win32_ComputerSystem; $ok = $false
+$t = 'S-1-5-32-544', 'S-1-5-18'; $sid = [Security.Principal.SecurityIdentifier]
+$f = Get-Item -LiteralPath '{CI_VM_MARKER}' -Force -ErrorAction SilentlyContinue
+if ($f -and -not $f.PSIsContainer) {{
+  $ok = $true
+  foreach ($i in $f.Directory, $f) {{
+    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($t -notcontains $i.GetAccessControl().GetOwner($sid).Value)) {{ $ok = $false }}
+  }}
+  $a = $f.Directory.GetAccessControl()
+  $sids = @($a.GetAccessRules($true, $true, $sid) | ForEach-Object {{ $_.IdentityReference.Value }})
+  $ok = $ok -and $a.AreAccessRulesProtected -and $sids.Count -gt 0 -and -not ($sids | Where-Object {{ $t -notcontains $_ }})
+}}
+$c.Model; $c.Name; $ok"
+    );
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .expect("powershell");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let mut lines = out.lines().map(|l| l.trim().to_string());
+    let mut next = || lines.next().unwrap_or_default();
+    let (model, computer_name, ok) = (next(), next(), next());
+    CiVmProbe {
+        ci: var("CI"),
+        runner_environment: var("RUNNER_ENVIRONMENT"),
+        model,
+        computer_name,
+        marker_ok: o.status.success() && ok == "True",
+    }
+}
+
+/// Допуск к установке службы (TEST_POLICY, правило 5): все условия сразу, иначе — причина отказа.
+fn ci_vm_verdict(p: &CiVmProbe) -> Result<(), String> {
+    if p.ci != "true" || p.runner_environment != "self-hosted" {
+        return Err(format!(
+            "нужен self-hosted раннер CI (CI={:?}, RUNNER_ENVIRONMENT={:?})",
+            p.ci, p.runner_environment
+        ));
+    }
+    ci_vm_machine_verdict(p)
+}
+
+/// Часть допуска без переменных окружения: сама машина — ВМ CI (Hyper-V, имя `ci-*`, маркер).
+fn ci_vm_machine_verdict(p: &CiVmProbe) -> Result<(), String> {
+    if p.model != "Virtual Machine" {
+        return Err(format!("не ВМ Hyper-V (Model={:?})", p.model));
+    }
+    if !p.computer_name.to_ascii_lowercase().starts_with("ci-") {
+        return Err(format!("имя машины не ci-* ({:?})", p.computer_name));
+    }
+    if !p.marker_ok {
+        return Err(format!(
+            "нет доверенного маркера {CI_VM_MARKER} (не ссылка, владелец и ACL — только администраторы и SYSTEM)"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn ci_vm_verdict_needs_every_condition() {
+    let vm = || CiVmProbe {
+        ci: "true".into(),
+        runner_environment: "self-hosted".into(),
+        model: "Virtual Machine".into(),
+        computer_name: "CI-W01".into(),
+        marker_ok: true,
+    };
+    assert_eq!(ci_vm_verdict(&vm()), Ok(()));
+    type Spoil = fn(&mut CiVmProbe);
+    // Переменные окружения: отказ в допуске, но сама машина остаётся ВМ CI — по ней и выходит
+    // service_test_refuses_outside_ci_vm, не подделывая окружение в ВМ.
+    let env_cases: [(&str, Spoil); 2] = [
+        ("машина разработчика", |p| p.ci.clear()),
+        ("GitHub-hosted", |p| {
+            p.runner_environment = "github-hosted".into()
+        }),
+    ];
+    for (what, spoil) in env_cases {
+        let mut p = vm();
+        spoil(&mut p);
+        assert!(ci_vm_verdict(&p).is_err(), "{what}: должен быть отказ");
+        assert_eq!(ci_vm_machine_verdict(&p), Ok(()), "{what}: машина та же");
+    }
+    let cases: [(&str, Spoil); 5] = [
+        ("железо", |p| p.model = "OptiPlex 7090".into()),
+        ("Model с лишним", |p| {
+            p.model = "Virtual Machine 2".into()
+        }),
+        ("лабораторная ВМ", |p| {
+            p.computer_name = "LAB-L01".into()
+        }),
+        ("ci не в начале имени", |p| {
+            p.computer_name = "DEV-CI-1".into()
+        }),
+        ("нет маркера", |p| p.marker_ok = false),
+    ];
+    for (what, spoil) in cases {
+        let mut p = vm();
+        spoil(&mut p);
+        assert!(ci_vm_verdict(&p).is_err(), "{what}: должен быть отказ");
+        assert!(ci_vm_machine_verdict(&p).is_err(), "{what}: машина не та");
+    }
+}
+
+/// Вне ВМ CI тест службы с `GUARDIAN_SERVICE_IT=1` падает на проверке среды, до установки, даже если переменные
+/// окружения изображают self-hosted CI. Запускает сам тест жизненного цикла отдельным процессом.
+#[test]
+fn service_test_refuses_outside_ci_vm() {
+    // Выход по машине, а не по полному допуску: дочерний процесс получает поддельные CI и RUNNER_ENVIRONMENT, и в ВМ CI
+    // (например, при ручном входе в неё) он прошёл бы допуск и поставил службу.
+    if ci_vm_machine_verdict(&probe_ci_vm()).is_ok() {
+        return; // в ВМ CI идёт настоящий тест
+    }
+    let had_service = !sc(&["query", NAME]).contains("1060");
+    let o = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "install_start_stop_uninstall",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GUARDIAN_SERVICE_IT", "1")
+        .env("CI", "true")
+        .env("RUNNER_ENVIRONMENT", "self-hosted")
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success(),
+        "вне ВМ CI тест службы должен упасть:\n{text}"
+    );
+    assert!(
+        text.contains(GATE_REFUSED),
+        "упал не на проверке среды:\n{text}"
+    );
+    if !had_service {
+        assert!(
+            sc(&["query", NAME]).contains("1060"),
+            "служба не должна появиться"
+        );
+    }
+}
+
 #[test]
 fn install_start_stop_uninstall() {
-    let env = |k: &str| std::env::var(k).unwrap_or_default();
-    let ci = env("CI") == "true" && env("RUNNER_ENVIRONMENT") == "github-hosted";
-    if env("GUARDIAN_SERVICE_IT") != "1" {
+    let vm = ci_vm_verdict(&probe_ci_vm());
+    if std::env::var("GUARDIAN_SERVICE_IT").as_deref() != Ok("1") {
         assert!(
-            !ci,
-            "в CI тест службы обязателен: задайте GUARDIAN_SERVICE_IT=1 (см. .github/workflows/ci.yml)"
+            vm.is_err(),
+            "в ВМ CI тест службы обязателен: задайте GUARDIAN_SERVICE_IT=1 (см. .github/workflows/ci.yml)"
         );
         eprintln!("пропуск: GUARDIAN_SERVICE_IT != 1");
         return;
     }
-    assert!(
-        ci,
-        "GUARDIAN_SERVICE_IT=1 допустим только на одноразовом GitHub-hosted раннере; службу не ставлю"
-    );
+    if let Err(why) = vm {
+        panic!("{GATE_REFUSED}: {why}");
+    }
     let _cleanup = Cleanup;
 
     // Откат: сбой после создания каталогов (exe не служба, Start-Service падает) → ни службы, ни источника событий, ни

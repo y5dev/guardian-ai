@@ -140,9 +140,9 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
   `PKT_PRIVACY` (так в `defender` и `firewall`).
 - **Тест:** `agent/tests/service_lifecycle.rs` ставит настоящую службу, проходит install → start → stop → uninstall и
   проверяет конфигурацию (в т. ч. `sc qsidtype` = `RESTRICTED`) и запасной журнал: удаляет собственный каталог
-  журналов и ждёт событий в журнале Application. Идёт только при `GUARDIAN_SERVICE_IT=1` **и** на одноразовом GitHub-hosted раннере (`CI=true`, `RUNNER_ENVIRONMENT=github-hosted`);
-  иначе с этой переменной он падает, не ставя службу; без неё пропускается (исключение в
-  [TEST_POLICY](../docs/TEST_POLICY.md)). Сон/пробуждение на раннере не воспроизвести — покрыто
+  журналов и ждёт событий в журнале Application. Идёт только при `GUARDIAN_SERVICE_IT=1` **и** в ВМ CI со снимком ([CI_VM](../docs/CI_VM.md)): self-hosted
+  раннер, Hyper-V, имя `ci-*`, маркер (не ссылка, владелец и ACL — только администраторы и SYSTEM). Иначе с этой переменной он падает, не
+  ставя службу; без неё пропускается, а в ВМ CI падает (исключение в [TEST_POLICY](../docs/TEST_POLICY.md)). Сон/пробуждение на раннере не воспроизвести — покрыто
   юнит-тестом разбора события и ручной проверкой. Разовая проверка запасного журнала в ВМ —
   [TEST_LAB](../docs/TEST_LAB.md), раздел «Ручные проверки службы».
 
