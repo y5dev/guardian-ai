@@ -775,6 +775,298 @@ pub fn parse_incomplete_gap(s: &str) -> Result<IncompleteGap, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Открытый источник сведений об уязвимостях (docs/THREAT_SOURCES.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreatSourceId {
+    #[serde(rename = "cisa_kev")]
+    CisaKev,
+    #[serde(rename = "nvd")]
+    Nvd,
+}
+
+/// fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreatSourceState {
+    #[serde(rename = "fresh")]
+    Fresh,
+    #[serde(rename = "partial")]
+    Partial,
+    #[serde(rename = "expired")]
+    Expired,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+/// Достоверность совпадения: high — версия в уязвимом диапазоне NVD и издатель подтверждён; medium — версия в диапазоне, но издатель не подтверждён или есть доп. условия; low — только совпадение названия, версия не проверялась.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Confidence {
+    #[serde(rename = "low")]
+    Low,
+    #[serde(rename = "medium")]
+    Medium,
+    #[serde(rename = "high")]
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ThreatSourceRaw")]
+pub struct ThreatSource {
+    source: ThreatSourceId,
+    state: ThreatSourceState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreatSourceRaw {
+    source: ThreatSourceId,
+    state: ThreatSourceState,
+    #[serde(default)]
+    as_of: Option<String>,
+}
+
+impl TryFrom<ThreatSourceRaw> for ThreatSource {
+    type Error = Error;
+
+    fn try_from(r: ThreatSourceRaw) -> Result<Self, Error> {
+        let v = Self {
+            source: r.source,
+            state: r.state,
+            as_of: r.as_of,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ThreatSource {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(source: ThreatSourceId, state: ThreatSourceState, as_of: Option<String>) -> Result<Self, Error> {
+        let v = Self { source, state, as_of };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(v) = &self.as_of {
+if v.chars().count() > 40 { return Err(err("as_of", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("as_of", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn source(&self) -> ThreatSourceId {
+        self.source
+    }
+
+    pub fn state(&self) -> ThreatSourceState {
+        self.state
+    }
+
+    pub fn as_of(&self) -> Option<&str> {
+        self.as_of.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_threat_source(s: &str) -> Result<ThreatSource, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Установленная программа, совпавшая с записью об уязвимости. Это не доказательство, что компьютер уязвим: см. confidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VulnerabilityMatchRaw")]
+pub struct VulnerabilityMatch {
+    cve: String,
+    program: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    source: ThreatSourceId,
+    as_of: String,
+    confidence: Confidence,
+    known_exploited: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VulnerabilityMatchRaw {
+    cve: String,
+    program: String,
+    #[serde(default)]
+    version: Option<String>,
+    source: ThreatSourceId,
+    as_of: String,
+    confidence: Confidence,
+    known_exploited: bool,
+}
+
+impl TryFrom<VulnerabilityMatchRaw> for VulnerabilityMatch {
+    type Error = Error;
+
+    fn try_from(r: VulnerabilityMatchRaw) -> Result<Self, Error> {
+        let v = Self {
+            cve: r.cve,
+            program: r.program,
+            version: r.version,
+            source: r.source,
+            as_of: r.as_of,
+            confidence: r.confidence,
+            known_exploited: r.known_exploited,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl VulnerabilityMatch {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(cve: String, program: String, version: Option<String>, source: ThreatSourceId, as_of: String, confidence: Confidence, known_exploited: bool) -> Result<Self, Error> {
+        let v = Self { cve, program, version, source, as_of, confidence, known_exploited };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.cve;
+if v.chars().count() < 1 { return Err(err("cve", "короче 1 символов")); }
+if v.chars().count() > 32 { return Err(err("cve", "длиннее 32 символов")); }
+if !check_safe_text(v) { return Err(err("cve", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.program;
+if v.chars().count() < 1 { return Err(err("program", "короче 1 символов")); }
+if v.chars().count() > 256 { return Err(err("program", "длиннее 256 символов")); }
+if !check_safe_text(v) { return Err(err("program", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.version {
+if v.chars().count() > 64 { return Err(err("version", "длиннее 64 символов")); }
+if !check_safe_text(v) { return Err(err("version", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.as_of;
+if v.chars().count() > 40 { return Err(err("as_of", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("as_of", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn cve(&self) -> &str {
+        &self.cve
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn source(&self) -> ThreatSourceId {
+        self.source
+    }
+
+    pub fn as_of(&self) -> &str {
+        &self.as_of
+    }
+
+    pub fn confidence(&self) -> Confidence {
+        self.confidence
+    }
+
+    pub fn known_exploited(&self) -> bool {
+        self.known_exploited
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_vulnerability_match(s: &str) -> Result<VulnerabilityMatch, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Результат сопоставления списка программ с открытыми источниками. Пустой items не значит «уязвимостей нет».
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VulnerabilityCheckRaw")]
+pub struct VulnerabilityCheck {
+    sources: Vec<ThreatSource>,
+    items: Vec<VulnerabilityMatch>,
+    omitted: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VulnerabilityCheckRaw {
+    sources: Vec<ThreatSource>,
+    items: Vec<VulnerabilityMatch>,
+    omitted: u32,
+}
+
+impl TryFrom<VulnerabilityCheckRaw> for VulnerabilityCheck {
+    type Error = Error;
+
+    fn try_from(r: VulnerabilityCheckRaw) -> Result<Self, Error> {
+        let v = Self {
+            sources: r.sources,
+            items: r.items,
+            omitted: r.omitted,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl VulnerabilityCheck {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(sources: Vec<ThreatSource>, items: Vec<VulnerabilityMatch>, omitted: u32) -> Result<Self, Error> {
+        let v = Self { sources, items, omitted };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.sources;
+if v.len() > 2 { return Err(err("sources", "больше 2 элементов")); }
+        }
+        {
+            let v = &self.items;
+if v.len() > 200 { return Err(err("items", "больше 200 элементов")); }
+        }
+        Ok(())
+    }
+
+    pub fn sources(&self) -> &[ThreatSource] {
+        &self.sources
+    }
+
+    pub fn items(&self) -> &[VulnerabilityMatch] {
+        &self.items
+    }
+
+    pub fn omitted(&self) -> u32 {
+        self.omitted
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_vulnerability_check(s: &str) -> Result<VulnerabilityCheck, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 /// Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ScanReportRaw")]
@@ -790,6 +1082,8 @@ pub struct ScanReport {
     incomplete_reasons: Vec<IncompleteGap>,
     findings: Vec<ReportFinding>,
     infection_assessment: InfectionAssessment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vulnerabilities: Option<VulnerabilityCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
 }
@@ -808,6 +1102,8 @@ struct ScanReportRaw {
     incomplete_reasons: Vec<IncompleteGap>,
     findings: Vec<ReportFinding>,
     infection_assessment: InfectionAssessment,
+    #[serde(default)]
+    vulnerabilities: Option<VulnerabilityCheck>,
     #[serde(default)]
     truncated: Option<bool>,
 }
@@ -828,6 +1124,7 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             incomplete_reasons: r.incomplete_reasons,
             findings: r.findings,
             infection_assessment: r.infection_assessment,
+            vulnerabilities: r.vulnerabilities,
             truncated: r.truncated,
         };
         v.validate()?;
@@ -837,8 +1134,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, truncated: Option<bool>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, truncated };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, vulnerabilities: Option<VulnerabilityCheck>, truncated: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, vulnerabilities, truncated };
         v.validate()?;
         Ok(v)
     }
@@ -929,6 +1226,10 @@ if v.len() > 1000 { return Err(err("findings", "больше 1000 элемент
 
     pub fn infection_assessment(&self) -> InfectionAssessment {
         self.infection_assessment
+    }
+
+    pub fn vulnerabilities(&self) -> Option<&VulnerabilityCheck> {
+        self.vulnerabilities.as_ref()
     }
 
     pub fn truncated(&self) -> Option<bool> {

@@ -80,6 +80,39 @@ export interface IncompleteGap {
   reason: IncompleteReason;
 }
 
+/** Открытый источник сведений об уязвимостях (docs/THREAT_SOURCES.md). */
+export type ThreatSourceId = "cisa_kev" | "nvd";
+
+/** fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран. */
+export type ThreatSourceState = "fresh" | "partial" | "expired" | "unavailable";
+
+/** Достоверность совпадения: high — версия в уязвимом диапазоне NVD и издатель подтверждён; medium — версия в диапазоне, но издатель не подтверждён или есть доп. условия; low — только совпадение названия, версия не проверялась. */
+export type Confidence = "low" | "medium" | "high";
+
+export interface ThreatSource {
+  source: ThreatSourceId;
+  state: ThreatSourceState;
+  as_of?: string;
+}
+
+/** Установленная программа, совпавшая с записью об уязвимости. Это не доказательство, что компьютер уязвим: см. confidence. */
+export interface VulnerabilityMatch {
+  cve: string;
+  program: string;
+  version?: string;
+  source: ThreatSourceId;
+  as_of: string;
+  confidence: Confidence;
+  known_exploited: boolean;
+}
+
+/** Результат сопоставления списка программ с открытыми источниками. Пустой items не значит «уязвимостей нет». */
+export interface VulnerabilityCheck {
+  sources: ThreatSource[];
+  items: VulnerabilityMatch[];
+  omitted: number;
+}
+
 /** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
@@ -93,6 +126,7 @@ export interface ScanReport {
   incomplete_reasons: IncompleteGap[];
   findings: ReportFinding[];
   infection_assessment: InfectionAssessment;
+  vulnerabilities?: VulnerabilityCheck;
   truncated?: boolean;
 }
 

@@ -296,6 +296,7 @@ fn cut_events(r: &ScanReport, keep: usize) -> ScanReport {
         r.incomplete_reasons().to_vec(),
         r.findings().to_vec(),
         r.infection_assessment(),
+        r.vulnerabilities().cloned(),
         Some(true),
     )
     .expect("части проверенного отчёта проходят схему")

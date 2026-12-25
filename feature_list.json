@@ -166,6 +166,23 @@
       "status": "passing",
       "evidence": "2026-12-25, коммит 7a99ddd, локально на Windows: GUARDIAN_DESKTOP_RUST=1 bash init.sh (окружение vcvars64), exit 0; apps/desktop — 199 тестов pass.",
       "notes": "На установленной службе не проверено: экран с настоящими отчётами, окно UAC при удалении (guardian-fix.exe) и удаление вместе с приложением (uninstall-service.ps1 -PurgeLogs, существовало раньше)."
+    },
+    {
+      "id": "F012",
+      "priority": 12,
+      "area": "core",
+      "title": "Уязвимости установленных программ по открытым источникам (CLI)",
+      "behavior": "guardian --threat-data <каталог> сопоставляет программы с локально скачанными CISA KEV и NVD; в отчёте у каждого совпадения источник, дата актуальности и достоверность; снимки старше 7 дней не используются; сеть не используется.",
+      "source": "Issue #50 (T-0045), docs/THREAT_SOURCES.md.",
+      "verification": [
+        "cargo test -p guardian-rules-engine --test vulns",
+        "cargo test -p guardian-cli",
+        "bash init.sh"
+      ],
+      "depends_on": [],
+      "status": "passing",
+      "evidence": "2026-12-25, локально на Windows: GUARDIAN_DESKTOP_RUST=1 bash init.sh — exit 0 (13 тестов cargo test -p guardian-rules-engine --test vulns; тест threat_data_dir_is_matched_and_shown_without_claiming_clean в guardian-cli).",
+      "notes": "Только CLI. Автоматическая загрузка источников и показ в приложении — после решения владельца."
     }
   ]
 }

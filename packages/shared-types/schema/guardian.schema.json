@@ -150,6 +150,45 @@
         "reason": { "$ref": "#/$defs/IncompleteReason" }
       }
     },
+    "ThreatSourceId": { "description": "Открытый источник сведений об уязвимостях (docs/THREAT_SOURCES.md).", "type": "string", "enum": ["cisa_kev", "nvd"] },
+    "ThreatSourceState": { "description": "fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.", "type": "string", "enum": ["fresh", "partial", "expired", "unavailable"] },
+    "Confidence": { "description": "Достоверность совпадения: high — версия в уязвимом диапазоне NVD и издатель подтверждён; medium — версия в диапазоне, но издатель не подтверждён или есть доп. условия; low — только совпадение названия, версия не проверялась.", "type": "string", "enum": ["low", "medium", "high"] },
+    "ThreatSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "state"],
+      "properties": {
+        "source": { "$ref": "#/$defs/ThreatSourceId" },
+        "state": { "$ref": "#/$defs/ThreatSourceState" },
+        "as_of": { "description": "Дата актуальности снимка источника.", "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "VulnerabilityMatch": {
+      "description": "Установленная программа, совпавшая с записью об уязвимости. Это не доказательство, что компьютер уязвим: см. confidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cve", "program", "source", "as_of", "confidence", "known_exploited"],
+      "properties": {
+        "cve": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 32 },
+        "program": { "type": "string", "description": "Название из реестра (недоверенные данные, обезличено).", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 256 },
+        "version": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 64 },
+        "source": { "$ref": "#/$defs/ThreatSourceId" },
+        "as_of": { "$ref": "#/$defs/Timestamp" },
+        "confidence": { "$ref": "#/$defs/Confidence" },
+        "known_exploited": { "description": "true — CVE есть в действующем каталоге эксплуатируемых уязвимостей (CISA KEV). false не значит, что её не эксплуатируют.", "type": "boolean" }
+      }
+    },
+    "VulnerabilityCheck": {
+      "description": "Результат сопоставления списка программ с открытыми источниками. Пустой items не значит «уязвимостей нет».",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources", "items", "omitted"],
+      "properties": {
+        "sources": { "type": "array", "maxItems": 2, "items": { "$ref": "#/$defs/ThreatSource" } },
+        "items": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/VulnerabilityMatch" } },
+        "omitted": { "description": "Сколько совпадений не вошло из-за предела items.", "type": "integer", "minimum": 0 }
+      }
+    },
     "ScanReport": {
       "description": "Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».",
       "type": "object",
@@ -167,6 +206,7 @@
         "incomplete_reasons": { "description": "Причины неполноты: у каждого компонента из incomplete_components есть хотя бы одна запись; причин у компонента может быть несколько.", "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/IncompleteGap" } },
         "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
         "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" },
+        "vulnerabilities": { "description": "Есть только если пользователь передал данные открытых источников; отсутствие поля — проверка не выполнялась.", "$ref": "#/$defs/VulnerabilityCheck" },
         "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" }
       }
     },
