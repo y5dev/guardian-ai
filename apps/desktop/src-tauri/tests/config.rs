@@ -48,6 +48,6 @@ fn isolation_pattern_is_enabled() {
     let hook = include_str!("../../isolation/index.js");
     assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
     assert!(hook.contains(
-        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_change", "enable_firewall", "action_log", "history", "clear_history"])"#
+        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history"])"#
     ));
 }

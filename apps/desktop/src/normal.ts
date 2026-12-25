@@ -3,6 +3,7 @@
 // уведомлений этого пользователя. data-inventory: DI-022
 import type { Component, HistoryItem, ReportFinding, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
 
+// COMPONENTS, MARKABLE и unmarkableRule повторены в `markable` (packages/notify/src/lib.rs): менять вместе.
 const KEY = "guardian.normal.v1";
 /** Событие окна: отметки в хранилище изменились не из открытого экрана. */
 export const NORMAL_CHANGED = "guardian:normal";
