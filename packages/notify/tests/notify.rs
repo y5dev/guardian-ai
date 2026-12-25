@@ -152,10 +152,6 @@ fn partially_confirmed_third_party_antivirus() {
         [NONE, NONE, NONE]
     );
     assert_eq!(run(&[partial.clone(), partial.clone()]), [NONE, NONE]);
-    assert_eq!(
-        run(&[ok(), bad("DEF-001"), partial.clone()]),
-        [NONE, vec!["defender"], NONE]
-    );
     let unknown = report(&[], &[], &["firewall"]);
     assert_eq!(
         run(&[ok(), partial.clone(), unknown, partial.clone()]),
@@ -171,6 +167,31 @@ fn partially_confirmed_third_party_antivirus() {
         run(&[ok(), bad("DEF-001"), partial, bad("DEF-001")])[3],
         ["defender"]
     );
+}
+
+// T-0154: частичное подтверждение можно подделать — «тревога снята» молча не проходит.
+#[test]
+fn off_to_partially_confirmed_antivirus_notifies_once() {
+    let off = bad("DEF-001");
+    let partial = bad("DEF-007");
+    let p = vec!["third_party_av"];
+    assert_eq!(
+        run(&[ok(), off.clone(), partial.clone(), partial.clone()]),
+        [NONE, vec!["defender"], p.clone(), NONE]
+    );
+    // «Defender выключен» ещё не показан: остаётся только новое.
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&off);
+    s.observe(&partial);
+    assert_eq!(deliver(&mut s, T0, NOON), p);
+    assert_eq!(deliver(&mut s, T0 + DAY, NOON), NONE);
+    assert_eq!(
+        run(&[ok(), off.clone(), bad("DEF-006"), bad("DEF-006")])[2..],
+        [NONE, NONE]
+    );
+    // Без прежнего состояния первый отчёт — точка отсчёта.
+    assert_eq!(run(&[partial]), [NONE]);
 }
 
 #[test]
