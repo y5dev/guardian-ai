@@ -3,13 +3,16 @@ import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkEventBatch } from "./validate.js";
 import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
-import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
+import { buildPrompt, checkModelReply, checkReportRequest } from "./report.js";
+import type { Config, Limiter, LogSink, ModelProvider, TokenStore } from "./types.js";
 
 export interface Deps {
   config: Config;
   log: LogSink;
   store: TokenStore;
-  limit: { register: Limiter; token: Limiter };
+  limit: { register: Limiter; token: Limiter; report: Limiter };
+  /** Поставщик модели; нет — ИИ-отчёт недоступен (503), устройство показывает шаблонные объяснения. */
+  model?: ModelProvider;
   /** Секунды Unix; подменяется в тестах. */
   now: () => number;
 }
@@ -73,6 +76,22 @@ export function createApp(deps: Deps) {
     try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
     const r = checkEventBatch(body);
     return r.ok ? c.json({ ok: true, received: r.value.events.length }) : c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
+  });
+
+  // ИИ-отчёт (T-0032). Находки и ответ модели живут только в памяти запроса: не сохраняются, не кешируются, не
+  // логируются. Лимит на устройство — до разбора тела и до модели. Ответ модели недоверенный: отказ — весь ответ.
+  app.post("/v1/report", limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
+    if (!deps.model) return c.json({ error: "model_unavailable" }, 503);
+    if (!(await limit.report(`rep:${c.get("tokenHash")}`))) return c.json({ error: "rate_limited" }, 429);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
+    const r = checkReportRequest(body);
+    if (!r.ok) return c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
+    let raw: string;
+    try { raw = await deps.model(buildPrompt(r.value)); } catch { return c.json({ error: "model_failed" }, 502); }
+    const out = typeof raw === "string" ? checkModelReply(raw, r.value) : null;
+    return out?.ok ? c.json(out.value) : c.json({ error: "model_rejected" }, 502); // причина отказа наружу не идёт
   });
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));

@@ -17,7 +17,8 @@ describe("маршруты приёма", () => {
   });
   it("события принимает только /v1/events/batch", () => {
     const posts = app().routes.filter((r) => r.method === "POST").map((r) => r.path);
-    expect([...new Set(posts)].sort()).toEqual(["/v1/devices/register", "/v1/devices/revoke", "/v1/devices/rotate", "/v1/events/batch"]);
+    // /v1/report (T-0032) принимает только находки ReportRequest, не события: пакет событий там — 400 (report.test.ts).
+    expect([...new Set(posts)].sort()).toEqual(["/v1/devices/register", "/v1/devices/revoke", "/v1/devices/rotate", "/v1/events/batch", "/v1/report"]);
   });
   it("без подписи устройства → 401", async () => expect((await post(app(), "{}", VERSION)).status).toBe(401));
 });

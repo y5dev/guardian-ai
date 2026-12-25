@@ -1,7 +1,7 @@
 # shared-types — контракты данных
 
 Единый источник истины — [`schema/guardian.schema.json`](schema/guardian.schema.json) (JSON Schema 2020-12):
-`SecurityEvent`, `EventBatch` (пакет событий для облака), `ScanReport`, `ModelAdvice` и сообщения IPC десктоп ↔ служба `IpcHello`, `IpcRequest`, `IpcResponse`
+`SecurityEvent`, `EventBatch` (пакет событий для облака), `ScanReport`, `ModelAdvice`, `ReportRequest` и `AiReport` (запрос и ответ ИИ-отчёта, T-0032) и сообщения IPC десктоп ↔ служба `IpcHello`, `IpcRequest`, `IpcResponse`
 (протокол — [packages/ipc](../ipc/README.md)). Из неё генерируются типы:
 
 - TypeScript — `src/generated.ts`;
@@ -34,6 +34,9 @@
 - `ModelAdvice` — ответ модели, **недоверенный ввод**: только `explanation` и `action_id` из перечня `ActionId`, без параметров и команд. Идентификатор вне перечня
   отклоняется уже при разборе (единый источник — схема; движок правил берёт его оттуда же).
   Принадлежность `event_id` наблюдённым событиям проверяет служба.
+- `ReportRequest` (вход ИИ-отчёта) состоит из `ModelFinding`: только перечни, наши метки, `rule_id` по шаблону
+  (`DEF-006`) и `event_id`. Имён, издателей, путей и другого текста из системы в нём нет, поэтому в модель они не
+  попадают. `AiReport` (ответ) — недоверенный ввод, как `ModelAdvice`.
 - Команды действия в IPC нет: исправления выполняет помощник `guardian-fix.exe` (аргумент — код `ActionId`, итог —
   код выхода, соответствие `ActionOutcome` — крейт ipc, модуль `fix`). Журнал действий (`ActionRecord`: `action_id`,
   `target` из `ActionTarget`, `at`, `outcome` из `ActionOutcome`) состоит из одних перечислений и метки времени —

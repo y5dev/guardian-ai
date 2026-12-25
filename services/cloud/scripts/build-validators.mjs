@@ -12,6 +12,8 @@ const ajv = new Ajv({ strict: true, allErrors: false, code: { source: true, esm:
 ajv.addSchema(schema);
 const code = standaloneCode(ajv, {
   validateEventBatch: `${schema.$id}#/$defs/EventBatch`,
+  validateReportRequest: `${schema.$id}#/$defs/ReportRequest`,
+  validateAiReport: `${schema.$id}#/$defs/AiReport`,
 });
 const out = join(root, "src/generated/validators.js");
 mkdirSync(dirname(out), { recursive: true });

@@ -48,6 +48,13 @@ fn check_timestamp(s: &str) -> bool {
         }
 }
 
+fn check_rule_id(s: &str) -> bool {
+    match s.split_once('-') {
+        Some((a, n)) => (2..=4).contains(&a.len()) && a.bytes().all(|c| c.is_ascii_uppercase()) && n.len() == 3 && n.bytes().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
 fn check_ipc_token(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
@@ -1022,6 +1029,240 @@ if !check_safe_text(v) { return Err(err("explanation", "не соответст�
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
 pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Находка для ИИ-отчёта (T-0032): только закрытые перечни, наши метки и ссылка на событие. Имён, издателей, путей и другого текста из системы здесь нет — в запрос к модели они не попадают.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ModelFindingRaw")]
+pub struct ModelFinding {
+    event_id: String,
+    rule_id: String,
+    kind: EventKind,
+    component: Component,
+    severity: Severity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject_label: Option<SubjectLabel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelFindingRaw {
+    event_id: String,
+    rule_id: String,
+    kind: EventKind,
+    component: Component,
+    severity: Severity,
+    #[serde(default)]
+    subject_label: Option<SubjectLabel>,
+}
+
+impl TryFrom<ModelFindingRaw> for ModelFinding {
+    type Error = Error;
+
+    fn try_from(r: ModelFindingRaw) -> Result<Self, Error> {
+        let v = Self {
+            event_id: r.event_id,
+            rule_id: r.rule_id,
+            kind: r.kind,
+            component: r.component,
+            severity: r.severity,
+            subject_label: r.subject_label,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ModelFinding {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(event_id: String, rule_id: String, kind: EventKind, component: Component, severity: Severity, subject_label: Option<SubjectLabel>) -> Result<Self, Error> {
+        let v = Self { event_id, rule_id, kind, component, severity, subject_label };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.event_id;
+if !check_uuid(v) { return Err(err("event_id", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.rule_id;
+if !check_rule_id(v) { return Err(err("rule_id", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn event_id(&self) -> &str {
+        &self.event_id
+    }
+
+    pub fn rule_id(&self) -> &str {
+        &self.rule_id
+    }
+
+    pub fn kind(&self) -> EventKind {
+        self.kind
+    }
+
+    pub fn component(&self) -> Component {
+        self.component
+    }
+
+    pub fn severity(&self) -> Severity {
+        self.severity
+    }
+
+    pub fn subject_label(&self) -> Option<SubjectLabel> {
+        self.subject_label
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_model_finding(s: &str) -> Result<ModelFinding, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Запрос ИИ-отчёта (T-0032, POST /v1/report): нормализованные находки, не события. Облако сверх схемы требует компонент из каталога данных (on_consent) и уникальные event_id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ReportRequestRaw")]
+pub struct ReportRequest {
+    schema_version: SchemaVersion,
+    findings: Vec<ModelFinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportRequestRaw {
+    schema_version: SchemaVersion,
+    findings: Vec<ModelFinding>,
+}
+
+impl TryFrom<ReportRequestRaw> for ReportRequest {
+    type Error = Error;
+
+    fn try_from(r: ReportRequestRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            findings: r.findings,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ReportRequest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, findings: Vec<ModelFinding>) -> Result<Self, Error> {
+        let v = Self { schema_version, findings };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.findings;
+if v.is_empty() { return Err(err("findings", "меньше 1 элементов")); }
+if v.len() > 50 { return Err(err("findings", "больше 50 элементов")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn findings(&self) -> &[ModelFinding] {
+        &self.findings
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_report_request(s: &str) -> Result<ReportRequest, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// ИИ-отчёт — недоверенный ввод для службы и UI: только текст и выбор действия из перечня. Порядок advice — приоритет, посчитанный облаком по серьёзности находок, а не моделью. Совет ссылается только на event_id из запроса.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AiReportRaw")]
+pub struct AiReport {
+    schema_version: SchemaVersion,
+    summary: String,
+    advice: Vec<ModelAdvice>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiReportRaw {
+    schema_version: SchemaVersion,
+    summary: String,
+    advice: Vec<ModelAdvice>,
+}
+
+impl TryFrom<AiReportRaw> for AiReport {
+    type Error = Error;
+
+    fn try_from(r: AiReportRaw) -> Result<Self, Error> {
+        let v = Self {
+            schema_version: r.schema_version,
+            summary: r.summary,
+            advice: r.advice,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl AiReport {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(schema_version: SchemaVersion, summary: String, advice: Vec<ModelAdvice>) -> Result<Self, Error> {
+        let v = Self { schema_version, summary, advice };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.summary;
+if v.chars().count() < 1 { return Err(err("summary", "короче 1 символов")); }
+if v.chars().count() > 1000 { return Err(err("summary", "длиннее 1000 символов")); }
+if !check_safe_text(v) { return Err(err("summary", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.advice;
+if v.len() > 50 { return Err(err("advice", "больше 50 элементов")); }
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn advice(&self) -> &[ModelAdvice] {
+        &self.advice
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_ai_report(s: &str) -> Result<AiReport, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
