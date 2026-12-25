@@ -6,7 +6,6 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ReportFinding, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
 import { expire, loadNormal, normalKey, saveNormal, syncNormal } from "./normal";
-import { observe } from "./notify";
 import { Dashboard } from "./pages";
 import { buildView } from "./report";
 
@@ -179,7 +178,6 @@ describe("«это нормально»", () => {
   });
 
   it("брандмауэр отметить нельзя: «входящие разрешены», ставшее «профиль выключен», видно и уведомляет", () => {
-    const on = { defender: true, firewall: true, windows_update: true, autostart: true };
     const fw = event(9, {
       kind: "protection_state_changed",
       component: "firewall",
@@ -194,27 +192,21 @@ describe("«это нормально»", () => {
     const r = report([fw], [finding("FW-002", "medium", 9)]);
     const stale = new Set([JSON.stringify(["FW-002", "medium", "Private", "", ""])]);
     expect(buildView(r, false, false, stale).problems).toHaveLength(1);
-    expect(observe(observe(null, report([], []), on).mem, r, on, stale).fire).toEqual(["firewall"]);
   });
 
-  it("уведомление об отмеченной записи автозагрузки не приходит", () => {
-    const on = { defender: true, firewall: true, windows_update: true, autostart: true };
-    const first = observe(null, report([], []), on).mem;
-    const r = report([auto(1, "C:\\a.exe")], [finding("AUT-002", "info", 1)]);
-    const marked = new Set([normalKey(r, r.findings[0])!]);
-    expect(observe(first, r, on, marked).fire).toEqual([]);
-    expect(observe(first, r, on).fire).toEqual(["autostart"]);
+  it("ключ отметки — та же строка, что строит ядро для уведомлений (packages/notify)", () => {
+    const e = event(1, { subject: { name: "Updater", path: "C:\\Apps\\Up.exe" } });
+    const r = report([e], [finding("AUT-002", "info", 1)]);
+    expect(normalKey(r, r.findings[0])).toBe(`["autostart","AUT-002","info","Updater","c:\\\\apps\\\\up.exe","${id(1)}"]`);
   });
 
-  it("метка с пустым ключом не прячет неотмечаемое: ни из списка, ни из уведомления", () => {
+  it("метка с пустым ключом не прячет неотмечаемое: из списка", () => {
     const threat = event(2, { kind: "threat_detected", component: "defender", severity: "low" });
     const r = report([auto(1, "C:\\a.exe"), threat], [finding("AUT-002", "high", 1), finding("THR", "low", 2)]);
     const empty = new Set([""]);
     const v = buildView(r, false, false, empty);
     expect(v.problems.map((p) => p.ruleId)).toEqual(["AUT-002", "THR"]);
     expect(v.hidden).toBe(0);
-    const on = { defender: true, firewall: true, windows_update: true, autostart: true };
-    expect(observe(observe(null, report([], []), on).mem, r, on, empty).fire).toEqual(["autostart"]);
   });
 });
 
