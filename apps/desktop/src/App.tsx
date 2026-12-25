@@ -139,6 +139,8 @@ export function App() {
             scan={screen}
             onRescan={() => void run(rescan, "rescan")}
             onCancel={() => void run(cancelScan, "cancel")}
+            onOpenLog={() => setPage("actions")}
+            onReport={() => setPage("report")}
           />
         )}
         {page === "report" && <Report />}

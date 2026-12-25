@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import type { ActionOutcome, Component, Severity } from "../../../packages/shared-types/src/generated";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
@@ -25,6 +25,7 @@ import {
   compName,
   FIX_RESULT,
   FIX_TEXT,
+  formatReportTime,
   OUTCOME_SHORT,
   safeText,
   SEVERITY_TEXT,
@@ -79,7 +80,7 @@ export function Fix({
   if (step === "idle")
     return (
       <p>
-        <button type="button" onClick={() => setStep("confirm")}>
+        <button type="button" className="primary" onClick={() => setStep("confirm")}>
           {t.button}
         </button>
       </p>
@@ -114,7 +115,7 @@ export function Fix({
       </div>
     );
   return (
-    <p role="status" aria-live="polite">
+    <p role="status" aria-live="polite" className="fix-result">
       {step === "running" ? "Ждём ответа в окне Windows и результата исправления…" : FIX_RESULT[step]}
     </p>
   );
@@ -198,17 +199,30 @@ function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
   );
 }
 
+// Значок важности; саму важность называет текст карточки.
+const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = {
+  critical: ["warning", "danger"],
+  high: ["warning", "danger"],
+  medium: ["warning", "warn"],
+  low: ["info", "info"],
+  info: ["info", "info"],
+};
+
 /** Карточки под итогом и оценкой. Обёртки — места сетки: main (T-0131, T-0132), side (T-0130, T-0133). */
 function ReportView({
   report,
   stale,
   running,
   apply,
+  events,
+  onReport,
 }: {
   report: Parameters<typeof buildView>[0];
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
+  events: ReactNode;
+  onReport?: () => void;
 }) {
   const [stored, setStored] = useState(loadNormal);
   // App снял отметки по истории службы — перечитать, иначе экран записал бы их обратно.
@@ -235,6 +249,13 @@ function ReportView({
   return (
     <>
       <div className="home-main">
+        <section className="next" aria-labelledby="next-h">
+          <h2 id="next-h">Следующий шаг</h2>
+          <p>
+            {v.next.from && <strong>{v.next.from.replace(/\.$/, "")}: </strong>}
+            {v.next.text}
+          </p>
+        </section>
         <section aria-labelledby="top-h">
           <h2 id="top-h">Главные проблемы</h2>
           {v.problems.length === 0 ? (
@@ -244,37 +265,53 @@ function ReportView({
                 : "Проблем в проверенном не найдено."}
             </p>
           ) : (
-            <ol>
-              {v.problems.map((p) => (
-                <li key={p.key}>
-                  <h3>{p.title}</h3>
-                  <p>
-                    Важность: {p.severity} ({p.ruleId})
-                    {p.label ? ` — ${p.label}` : ""}
-                    {p.object ? ` — объект: ${p.object}` : ""}
-                  </p>
-                  <p>Почему: {p.why}</p>
-                  <p>Что сделать вручную: {p.todo}</p>
-                  {p.fix && <Fix fix={p.fix} apply={apply} />}
-                  <MarkNormal p={p} onMark={mark} />
-                  {p.related.length > 0 && (
-                    <>
-                      <p>Связано с тем же объектом:</p>
-                      <ul>
-                        {p.related.map((x) => (
-                          <li key={x.key}>
-                            {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
-                            <MarkNormal p={x} onMark={mark} />
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
-                </li>
-              ))}
+            <ol className="problems">
+              {v.problems.map((p) => {
+                const [icon, tone] = SEVERITY_ICON[p.level] ?? ["warning", "warn"];
+                return (
+                  <li key={p.key}>
+                    <h3>
+                      <span className={`row-icon tone-${tone}`}>
+                        <Icon name={icon} size={20} />
+                      </span>
+                      {p.title}
+                    </h3>
+                    <p>
+                      Важность: <strong className={`tone-${tone}`}>{p.severity}</strong> ({p.ruleId})
+                      {p.label ? ` — ${p.label}` : ""}
+                      {p.object ? ` — объект: ${p.object}` : ""}
+                    </p>
+                    <p>Почему: {p.why}</p>
+                    <p>Что сделать вручную: {p.todo}</p>
+                    {p.related.length > 0 && (
+                      <>
+                        <p>Связано с тем же объектом:</p>
+                        <ul>
+                          {p.related.map((x) => (
+                            <li key={x.key}>
+                              {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
+                              <MarkNormal p={x} onMark={mark} />
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                    <div className="problem-actions">
+                      {p.fix && <Fix fix={p.fix} apply={apply} />}
+                      <MarkNormal p={p} onMark={mark} />
+                    </div>
+                  </li>
+                );
+              })}
             </ol>
           )}
-          {v.more > 0 && <p>…и ещё {v.more}.</p>}
+          {v.more > 0 && (
+            <p>
+              <button type="button" className="link" onClick={onReport}>
+                …и ещё {v.more} — открыть «Отчёт»
+              </button>
+            </p>
+          )}
         </section>
         {marks.length > 0 && (
           <section aria-labelledby="normal-h">
@@ -300,15 +337,9 @@ function ReportView({
             </ul>
           </section>
         )}
-        <section aria-labelledby="next-h">
-          <h2 id="next-h">Следующий шаг</h2>
-          <p>
-            {v.next.from ? `${v.next.from}: ` : ""}
-            {v.next.text}
-          </p>
-        </section>
       </div>
       <div className="home-side">
+        {events}
         <section aria-labelledby="comp-h">
           <h2 id="comp-h">Что проверено</h2>
           <ul className="rows">
@@ -378,13 +409,94 @@ function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
   );
 }
 
+const CHECK_ICON: Record<Verdict | "unknown", [IconName, "ok" | "info" | "warn" | "danger"]> = {
+  ok: ["check-circle", "ok"],
+  attention: ["warning", "warn"],
+  risk: ["warning", "danger"],
+  unknown: ["info", "info"],
+};
+
+/** Время строки события: машинное — в атрибуте (только по форме), человеку — `formatReportTime`. */
+function When({ at }: { at: string }) {
+  return <time dateTime={safeText(at, 40)}>{formatReportTime(at)}</time>;
+}
+
+/**
+ * Последние события (T-0133): последняя проверка, затем до 4 самых новых записей журнала (служба отдаёт их от старых
+ * к новым). Только наши тексты по кодам; прошлых проверок нет — истории отчётов пока нет.
+ */
+function Events({
+  check,
+  log,
+  onOpenLog,
+}: {
+  check: { tone: Verdict | "unknown"; text: string; at?: string };
+  log: LogLoad;
+  onOpenLog?: () => void;
+}) {
+  const [icon, tone] = CHECK_ICON[check.tone];
+  return (
+    <section className="events" aria-labelledby="events-h">
+      <div className="card-head">
+        <h2 id="events-h">Последние события</h2>
+        <button type="button" className="link" onClick={onOpenLog}>
+          Весь журнал
+        </button>
+      </div>
+      <ol className="rows">
+        <li>
+          <span className={`row-icon tone-${tone}`}>
+            <Icon name={icon} size={20} />
+          </span>
+          <span className="row-text">
+            Проверка компьютера<span className="row-note">{check.text}</span>
+          </span>
+          {check.at && <When at={check.at} />}
+        </li>
+        {log.kind === "log" &&
+          log.log
+            .slice(-4)
+            .reverse()
+            .map((r, i) => {
+              const [icon, tone] = OUTCOME_ICON[r.outcome];
+              return (
+                <li key={i}>
+                  <span className={`row-icon tone-${tone}`}>
+                    <Icon name={icon} size={20} />
+                  </span>
+                  <span className="row-text">
+                    {ACTION_NAME[r.action_id]}
+                    <span className="row-note">
+                      {TARGET_TEXT[r.target]}: {OUTCOME_SHORT[r.outcome]}
+                    </span>
+                  </span>
+                  <When at={r.at} />
+                </li>
+              );
+            })}
+      </ol>
+      {log.kind !== "log" ? (
+        <p role="status" className="muted">
+          {LOG_MESSAGES[log.kind]}
+        </p>
+      ) : (
+        log.log.length === 0 && <p className="muted">Изменений не было.</p>
+      )}
+    </section>
+  );
+}
+
 export function Dashboard({
   service,
   load,
   scan = IDLE,
   onRescan,
   onCancel,
-  onFix,
+  onFix = enableFirewall,
+  onOpenLog,
+  log: initialLog,
+  getLog = actionLog,
+  onReport,
 }: {
   service: ServiceView;
   load: ReportLoad;
@@ -392,7 +504,29 @@ export function Dashboard({
   onRescan?: () => void;
   onCancel?: () => void;
   onFix?: () => Promise<FixReply>;
+  onOpenLog?: () => void;
+  /** Готовый журнал (стенд, тесты) — тогда службу не спрашиваем. */
+  log?: LogLoad;
+  getLog?: () => Promise<LogLoad>;
+  onReport?: () => void;
 }) {
+  // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
+  const [log, setLog] = useState<LogLoad>(initialLog ?? { kind: "loading" });
+  const [fixes, setFixes] = useState(0);
+  useEffect(() => {
+    if (initialLog) return;
+    let alive = true;
+    void getLog().then((l) => alive && setLog(l));
+    return () => {
+      alive = false;
+    };
+    // getLog не в зависимостях: новая функция при перерисовке не должна давать новый запрос.
+  }, [initialLog, fixes]);
+  const fix = async () => {
+    const r = await onFix();
+    setFixes((n) => n + 1);
+    return r;
+  };
   const first = load.kind === "none" && !scan.running;
   // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
   // «слишком часто» или «нечего отменять» его не отменяют).
@@ -401,6 +535,17 @@ export function Dashboard({
   const v = load.kind === "report" ? buildView(load.report, stale, scan.running) : null;
   // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
   const tone = !v || (stale && v.verdict === "ok") ? "unknown" : v.verdict;
+  const events = (
+    <Events
+      check={
+        v && load.kind === "report"
+          ? { tone, text: v.verdictText, at: load.report.generated_at }
+          : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
+      }
+      log={log}
+      onOpenLog={onOpenLog}
+    />
+  );
   return (
     <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="dash-h">Dashboard</h1>
@@ -459,8 +604,17 @@ export function Dashboard({
           <Shield tone={tone} />
         </section>
         <ScoreCard v={v} tone={tone} />
-        {load.kind === "report" && (
-          <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} />
+        {load.kind === "report" ? (
+          <ReportView
+            report={load.report}
+            stale={stale}
+            running={scan.running}
+            apply={fix}
+            onReport={onReport}
+            events={events}
+          />
+        ) : (
+          <div className="home-side">{events}</div>
         )}
       </div>
     </section>
