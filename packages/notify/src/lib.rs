@@ -135,7 +135,8 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 /// Ключ, который мог вернуть `normalKey` окна, — те же отказы, что у `parseKey` в `normal.ts`: localStorage не даёт
-/// заглушить важное.
+/// заглушить важное. Перечень компонентов, правила и серьёзности менять вместе с `COMPONENTS`, `MARKABLE` и
+/// `unmarkableRule` там же.
 fn markable(key: &str) -> bool {
     let Ok(parts) = serde_json::from_str::<[String; 6]>(key) else {
         return false;
