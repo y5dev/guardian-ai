@@ -23,6 +23,16 @@ describe("разбор ответа ядра", () => {
     expect(parseReply({ state: "scan_running", progress: "40" })).toBeNull();
     expect(parseReply({ state: "scan_running", progress: -1 })).toBeNull();
   });
+
+  it("сводка Defender необязательна: отчёт без неё (старый) и с ней принимаются как есть (T-0137)", () => {
+    expect(OLD.defender_summary).toBeUndefined();
+    expect(parseReply({ state: "report", report: OLD })?.report).toBe(OLD);
+    const withSummary = report({ defender_summary: { realtime: "on", signature_age_days: 1 } });
+    expect(parseReply({ state: "report", report: withSummary })?.report?.defender_summary).toEqual({
+      realtime: "on",
+      signature_age_days: 1,
+    });
+  });
 });
 
 describe("переходы экрана", () => {

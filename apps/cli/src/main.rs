@@ -361,6 +361,7 @@ fn collect(now: &str) -> Result<ReportInput, String> {
         events,
         checked,
         incomplete,
+        defender_summary: None,
     })
 }
 
@@ -543,6 +544,7 @@ mod tests {
             events,
             checked,
             incomplete: vec![],
+            defender_summary: None,
         };
         build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap()
     }
@@ -562,6 +564,7 @@ mod tests {
                 (Component::Process, IncompleteReason::SourceUnread),
                 (Component::Defender, IncompleteReason::SourceUnread),
             ],
+            defender_summary: None,
         };
         let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
         assert_eq!(
@@ -586,6 +589,7 @@ mod tests {
                 (Component::Autostart, IncompleteReason::UserProfileUnread),
                 (Component::Program, IncompleteReason::UserProfileUnread),
             ],
+            defender_summary: None,
         };
         let r = build_report(&Engine::builtin(), &Weights::builtin(), i).unwrap();
         let out = render(&r, &Engine::builtin(), "x.json");

@@ -297,6 +297,7 @@ fn cut_events(r: &ScanReport, keep: usize) -> ScanReport {
         r.findings().to_vec(),
         r.infection_assessment(),
         Some(true),
+        r.defender_summary().cloned(),
     )
     .expect("части проверенного отчёта проходят схему")
 }
@@ -434,8 +435,8 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guardian_shared_types::HistoryItem;
     use guardian_shared_types::{parse_ipc_response, IpcRequest};
+    use guardian_shared_types::{HistoryItem, RealtimeState};
 
     fn snap() -> String {
         new_uuid().unwrap()
@@ -743,6 +744,51 @@ mod tests {
             report_info(&resp).unwrap().report.unwrap().truncated(),
             Some(true)
         );
+    }
+
+    /// T-0137: сводка Defender необязательна — отчёт без неё (старый) и с ней проходят разбор ответа и `report_info`;
+    /// урезание по размеру сообщения сводку не теряет.
+    #[test]
+    fn defender_summary_is_optional_and_survives_truncation() {
+        let resp = |report: serde_json::Value| {
+            let text = serde_json::json!({
+                "schema_version": "2.0",
+                "snapshot_id": "11111111-1111-4111-8111-111111111111",
+                "report_state": "report",
+                "report": report
+            })
+            .to_string();
+            report_info(&guardian_shared_types::parse_ipc_response(&text).unwrap()).unwrap()
+        };
+        let old = serde_json::to_value(report_from(vec![event_json(1, "a")], vec![])).unwrap();
+        assert!(old.get("defender_summary").is_none());
+        assert_eq!(resp(old.clone()).report.unwrap().defender_summary(), None);
+
+        let mut new = old;
+        new["defender_summary"] = serde_json::json!({"realtime": "on", "signature_age_days": 1});
+        let r = resp(new).report.unwrap();
+        let s = r.defender_summary().expect("сводка на месте");
+        assert_eq!(
+            (s.realtime(), s.signature_age_days()),
+            (RealtimeState::On, Some(1))
+        );
+
+        let mut big = serde_json::to_value(report_from(
+            (0..40).map(|i| event_json(i, &"я".repeat(200))).collect(),
+            vec![],
+        ))
+        .unwrap();
+        big["defender_summary"] = serde_json::json!({"realtime": "unknown"});
+        let big = guardian_shared_types::parse_scan_report(&big.to_string()).unwrap();
+        let full = serde_json::to_vec(&big).unwrap().len();
+        let out = report_response(
+            "11111111-1111-4111-8111-111111111111",
+            answer_with(ReportState::Report, Some(big.clone())),
+            full / 2,
+        );
+        let cut = out.report().unwrap();
+        assert_eq!(cut.truncated(), Some(true));
+        assert_eq!(cut.defender_summary(), big.defender_summary());
     }
 
     #[test]

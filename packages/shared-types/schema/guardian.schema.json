@@ -150,6 +150,21 @@
         "reason": { "$ref": "#/$defs/IncompleteReason" }
       }
     },
+    "RealtimeState": {
+      "description": "Защита Defender в реальном времени для сводки отчёта. on — включена. off — выключена: выключены защита в реальном времени, антивирус или его служба, либо Defender пассивен или отсутствует, а сторонний антивирус не подтверждён. unknown — состояние не удалось прочитать (ошибка, превышение времени, поле не вернулось); это не «выключено» и не «включено». not_applicable — Defender пассивен или отсутствует, основной антивирус — сторонний, подтверждённый Центром безопасности Windows (полностью или частично).",
+      "type": "string",
+      "enum": ["on", "off", "unknown", "not_applicable"]
+    },
+    "DefenderSummary": {
+      "description": "Сводка состояния Microsoft Defender для показа (T-0137): защита в реальном времени и возраст антивирусных баз. Строится службой из того же чтения, что и события Defender (DI-001); версий, путей и имён в ней нет. signature_age_days — возраст баз в днях (AntivirusSignatureAge); нет поля — возраст неизвестен или не применим (realtime not_applicable).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["realtime"],
+      "properties": {
+        "realtime": { "$ref": "#/$defs/RealtimeState" },
+        "signature_age_days": { "type": "integer", "minimum": 0, "maximum": 36500 }
+      }
+    },
     "ScanReport": {
       "description": "Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».",
       "type": "object",
@@ -167,7 +182,8 @@
         "incomplete_reasons": { "description": "Причины неполноты: у каждого компонента из incomplete_components есть хотя бы одна запись; причин у компонента может быть несколько.", "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/IncompleteGap" } },
         "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
         "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" },
-        "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" }
+        "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" },
+        "defender_summary": { "description": "Сводка Defender (T-0137). Необязательна: отчёты без неё (до T-0137) читаются как есть, без миграции — поле не обязательное и перечня в уже существующих полях не меняет. Нет поля — сводки нет (UI её не показывает), а не «выключено».", "$ref": "#/$defs/DefenderSummary" }
       }
     },
     "ModelAdvice": {
