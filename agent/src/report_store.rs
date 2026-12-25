@@ -7,13 +7,13 @@
 //! Запись атомарна: данные пишутся во временный файл рядом (`create_new`, не следует ссылкам), сбрасываются на диск
 //! и переименовываются поверх; читатель видит либо старый файл, либо новый целиком. Сеть не используется:
 //! отчёт с устройства не уходит (отправка — отдельное решение владельца).
-//! Содержимое файлов хранилище не разбирает: отчёт старой версии схемы (1.0) не мешает ни `save`, ни `prune` — он не
+//! `save` и `prune` содержимое файлов не разбирают: отчёт старой версии схемы (1.0) им не мешает — он не
 //! читается (отклоняется `parse_scan_report`) и удаляется по сроку как обычный. Миграции нет: релиза не было.
 //! История: файлы старше [`RETENTION_DAYS`] удаляет [`ReportStore::prune`] (срок — решение владельца, DI-011).
 
-use guardian_shared_types::ScanReport;
+use guardian_shared_types::{parse_scan_report, ScanReport, MAX_DOCUMENT_BYTES};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -158,6 +158,72 @@ impl ReportStore {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// Сохранённые отчёты (`report-<uuid>.json`, только обычные файлы): путь, время изменения, размер.
+    pub fn reports(&self) -> io::Result<Vec<(PathBuf, SystemTime, u64)>> {
+        self.check_dir()?;
+        let mut out = Vec::new();
+        for e in fs::read_dir(&self.dir)? {
+            let e = e?;
+            let name = e.file_name();
+            let ours = name
+                .to_str()
+                .is_some_and(|n| is_ours(n) && n.ends_with(".json"));
+            if ours && e.file_type()?.is_file() {
+                let m = e.metadata()?;
+                out.push((e.path(), m.modified()?, m.len()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Удаляет все отчёты (история по запросу пользователя; `baseline.json` и чужие файлы не трогаются).
+    /// Возвращает `(удалено, не удалось)`.
+    pub fn clear(&self) -> io::Result<(usize, usize)> {
+        self.check_dir()?;
+        let (mut removed, mut failed) = (0, 0);
+        for e in fs::read_dir(&self.dir)? {
+            let e = e?;
+            if e.file_name().to_str().is_some_and(is_ours) && e.file_type()?.is_file() {
+                match fs::remove_file(e.path()) {
+                    Ok(()) => removed += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        Ok((removed, failed))
+    }
+}
+
+/// Читает отчёт с диска. Содержимое — недоверенный вход, несмотря на ACL каталога: только обычный файл (не ссылка),
+/// не больше предела документа, разбор и проверка те же, что у IPC (`parse_scan_report`, в нём `validate()`).
+/// Это единственное место службы, где отчёт (и события в нём) разбирается из строки. `None` — не прочитан.
+pub fn read_report(path: &Path) -> Option<ScanReport> {
+    let f = crate::log::open_checked(path, false)?;
+    let mut text = String::new();
+    let limit = MAX_DOCUMENT_BYTES as u64;
+    f.take(limit + 1).read_to_string(&mut text).ok()?;
+    parse_scan_report(&text)
+        .ok()
+        .or_else(|| parse_scan_report(&with_reasons(&text)?).ok())
+}
+
+/// Отчёт 2.0, записанный до появления `incomplete_reasons`: каждому неполному компоненту — `source_unread`
+/// (не `user_profile_unread`: что именно не прочиталось, неизвестно). Прочее — `None`.
+fn with_reasons(text: &str) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let o = v.as_object_mut()?;
+    if o.get("schema_version")? != "2.0" || o.contains_key("incomplete_reasons") {
+        return None;
+    }
+    let reasons: Vec<_> = o
+        .get("incomplete_components")?
+        .as_array()?
+        .iter()
+        .map(|c| serde_json::json!({ "component": c, "reason": "source_unread" }))
+        .collect();
+    o.insert("incomplete_reasons".into(), reasons.into());
+    serde_json::to_string(&v).ok()
 }
 
 #[cfg(test)]
@@ -375,5 +441,59 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(ReportStore::new(&link).save(&report(ID)).is_err());
         assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    }
+
+    /// Отчёт 2.0 без `incomplete_reasons` читается с `source_unread`; прочий мусор и чужая версия — нет.
+    #[test]
+    fn legacy_report_without_reasons_reads_as_source_unread() {
+        let d = tmp("legacy");
+        let s = ReportStore::new(&d);
+        let p = s.save(&report(ID)).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("incomplete_reasons");
+        o.insert(
+            "incomplete_components".into(),
+            serde_json::json!(["autostart", "program"]),
+        );
+        fs::write(&p, v.to_string()).unwrap();
+        let r = read_report(&p).expect("старый отчёт читается");
+        let got: Vec<_> = r
+            .incomplete_reasons()
+            .iter()
+            .map(|g| (g.component(), g.reason()))
+            .collect();
+        use guardian_shared_types::{Component, IncompleteReason::SourceUnread};
+        assert_eq!(
+            got,
+            [
+                (Component::Autostart, SourceUnread),
+                (Component::Program, SourceUnread)
+            ]
+        );
+        for bad in [
+            "",
+            "{",
+            "[]",
+            r#"{"schema_version":"1.0","incomplete_components":[]}"#,
+        ] {
+            fs::write(&p, bad).unwrap();
+            assert!(read_report(&p).is_none(), "{bad}");
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn clear_removes_only_own_reports() {
+        let d = tmp("clear");
+        let s = ReportStore::new(&d);
+        s.save(&report(ID)).unwrap();
+        fs::write(d.join(format!("report-{ID}.json.tmp")), "x").unwrap();
+        fs::write(d.join("baseline.json"), "x").unwrap();
+        fs::write(d.join("notes.txt"), "x").unwrap();
+        assert_eq!(s.clear().unwrap(), (2, 0));
+        assert_eq!(s.clear().unwrap(), (0, 0));
+        assert!(d.join("baseline.json").exists() && d.join("notes.txt").exists());
+        fs::remove_dir_all(d).unwrap();
     }
 }

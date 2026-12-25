@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName, Logo } from "./icons";
-import { syncNormal } from "./normal";
+import { itemReport } from "./history";
+import { expireByHistory, loadNormal, NORMAL_CHANGED, normalKey, saveNormal, syncNormal } from "./normal";
 import { syncPrefs } from "./notify";
-import { ActionLog, Dashboard, Report, Settings } from "./pages";
+import { ActionLog, Dashboard, HistoryPage, Report, Settings } from "./pages";
 import {
   cancelScan,
   exchange,
+  history,
   INITIAL,
   latestReport,
   rescan,
@@ -19,6 +21,7 @@ import {
 const PAGES = {
   dashboard: ["Dashboard", "home"],
   report: ["Отчёт", "report"],
+  history: ["История", "clock"],
   actions: ["Журнал действий", "journal"],
   settings: ["Настройки", "settings"],
 } as const satisfies Record<string, readonly [string, IconName]>;
@@ -57,6 +60,21 @@ export function App() {
     if (screen.load.kind === "report") syncNormal(screen.load.report);
     void syncPrefs();
   }, [screen.load]);
+
+  // Отметки «это нормально»: находка могла пропасть и вернуться, пока окно было закрыто, — сверяем с историей службы.
+  const reportId = screen.load.kind === "report" ? screen.load.report.report_id : null;
+  useEffect(() => {
+    if (!reportId || !loadNormal().some((m) => m.at)) return;
+    void history().then((h) => {
+      if (h.kind !== "history") return;
+      const marks = loadNormal();
+      const left = expireByHistory(marks, h.history.items, (i) => normalKey(itemReport(i), i.finding));
+      if (left.length === marks.length) return;
+      saveNormal(left);
+      window.dispatchEvent(new Event(NORMAL_CHANGED));
+      void syncPrefs(); // ядро уведомлений должно узнать о снятых отметках
+    });
+  }, [reportId]);
 
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
     await exchange(ask, action, (f) => alive.current && setScreen(f));
@@ -126,6 +144,7 @@ export function App() {
           />
         )}
         {page === "report" && <Report service={status} load={screen.load} scan={screen} />}
+        {page === "history" && <HistoryPage />}
         {page === "actions" && <ActionLog />}
         {page === "settings" && <Settings />}
       </main>

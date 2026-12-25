@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { ReportFinding, Severity } from "../../../packages/shared-types/src/generated";
 import { report } from "./fixtures";
+import { loadNormal, NORMAL_CHANGED, saveNormal } from "./normal";
 import { IDLE, Report } from "./pages";
 import { buildView } from "./report";
 import type { ReportLoad } from "./service";
@@ -77,6 +78,27 @@ describe("экран «Отчёт»", () => {
     const group = host.querySelector('[aria-label="Подтверждение исправления"]')!;
     expect(group.textContent).toContain("Что изменится:");
     expect(group.textContent).toContain("Не менять");
+    close();
+  });
+
+  it("«это нормально»: отметка со временем; снятую App по истории (NORMAL_CHANGED) экран обратно не записывает", async () => {
+    const { host, close } = await open({
+      kind: "report",
+      report: report({ score: 95, status: "attention", findings: [{ rule_id: "WU-001", severity: "medium", points: 5, component: "windows_update" }] }),
+    });
+    const btn = () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Это нормально");
+    await act(() => userEvent.setup().click(btn()!));
+    expect(order(host)).toEqual([]);
+    expect(loadNormal()).toHaveLength(1);
+    expect(loadNormal()[0].at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+
+    // App снимает отметку по истории службы и сообщает экранам.
+    await act(async () => {
+      saveNormal([]);
+      window.dispatchEvent(new Event(NORMAL_CHANGED));
+    });
+    expect(btn()).toBeDefined();
+    expect(loadNormal()).toEqual([]);
     close();
   });
 

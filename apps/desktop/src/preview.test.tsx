@@ -25,6 +25,7 @@ describe("стенд состояний (только dev)", () => {
       partial: "проверено не полностью",
       unsupported: "в режиме диагностики",
       truncated: "Показано не всё",
+      severity: "всего 27; критическая — 2",
       running: "Проверка идёт: 40%",
       canceled: "Ниже прежний отчёт",
       reportAll: "Все проблемы: 7",
@@ -34,6 +35,9 @@ describe("стенд состояний (только dev)", () => {
       logEmpty: "Изменений не было",
       logEntries: "выполнено, результат проверен",
       logUnavailable: "журнал получить не удалось",
+      history: "Пропало по проверке от",
+      historyEmpty: "Находок в сохранённых отчётах нет",
+      historyUnavailable: "историю получить не удалось",
       settings: 'type="checkbox"',
     };
     expect(Object.keys(STATES)).toEqual(Object.keys(expected));

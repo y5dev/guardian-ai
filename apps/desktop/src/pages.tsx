@@ -1,13 +1,17 @@
 import { type ReactNode, useEffect, useState } from "react";
-import type { ActionOutcome, Severity } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Component, ScanReport, Severity } from "../../../packages/shared-types/src/generated";
+import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
-import { expire, loadNormal, saveNormal, type Mark } from "./normal";
+import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
 import { CATEGORIES, CATEGORY_LABEL, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
 import {
   actionLog,
+  clearHistory,
   enableFirewall,
+  history,
   SLOW_TICKS,
   type FixReply,
+  type HistoryLoad,
   type LogLoad,
   type Notice,
   type ReportLoad,
@@ -17,12 +21,17 @@ import {
 import {
   ACTION_NAME,
   buildView,
+  CLEAR_RESULT,
+  compName,
+  countSeverity,
   FIX_RESULT,
   FIX_TEXT,
   formatReportTime,
   OUTCOME_SHORT,
   safeText,
+  SEVERITIES,
   SEVERITY_TEXT,
+  SHOWN,
   TARGET_TEXT,
   type ComponentState,
   type DashboardView,
@@ -193,6 +202,76 @@ function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
   );
 }
 
+const cap = (t: string) => t[0].toUpperCase() + t.slice(1);
+
+/** Проблемы по важности: кольцо из сегментов по всем находкам отчёта. Без отчёта — «нет данных». */
+function SeverityCard({ report, onAll }: { report: ScanReport | null; onAll?: () => void }) {
+  const c = report && countSeverity(report.findings);
+  const total = c ? SEVERITIES.reduce((n, s) => n + c[s], 0) : 0;
+  const cut = report?.truncated === true;
+  let at = 0;
+  return (
+    <section className="home-sev" aria-labelledby="sev-h">
+      <h2 id="sev-h">Проблемы по важности</h2>
+      {!c ? (
+        <p className="muted">нет данных</p>
+      ) : (
+        <>
+          <div className="sev-body">
+            {total === 0 ? (
+              <p>В проверенном проблем не найдено.</p>
+            ) : (
+              <div
+                role="img"
+                aria-label={`Проблемы по важности: всего ${total}; ${SEVERITIES.map((s) => `${SEVERITY_TEXT[s]} — ${c[s]}`).join(", ")}${cut ? "; показано не всё" : ""}`}
+                className="ring"
+              >
+                <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+                  <circle className="ring-track" cx="60" cy="60" r="52" />
+                  {SEVERITIES.filter((s) => c[s] > 0).map((s) => {
+                    const seg = (
+                      <circle
+                        key={s}
+                        className={`sev-seg sev-${s}`}
+                        cx="60"
+                        cy="60"
+                        r="52"
+                        pathLength={total}
+                        strokeDasharray={`${c[s]} ${total}`}
+                        strokeDashoffset={-at}
+                        transform="rotate(-90 60 60)"
+                      />
+                    );
+                    at += c[s];
+                    return seg;
+                  })}
+                </svg>
+                <div className="ring-text">
+                  <strong className="score">{total}</strong>
+                  <span className="muted">всего</span>
+                </div>
+              </div>
+            )}
+            <ul className="sev-legend">
+              {SEVERITIES.map((s) => (
+                <li key={s}>
+                  <span className={`sev-dot sev-${s}`} aria-hidden="true" />
+                  <span>{cap(SEVERITY_TEXT[s])}</span>
+                  <strong>{c[s]}</strong>
+                </li>
+              ))}
+            </ul>
+          </div>
+          {cut && <p role="note">Отчёт урезан по размеру — показано не всё.</p>}
+          <button type="button" className="link" onClick={onAll}>
+            Все проблемы
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
 // Значок важности; саму важность называет текст карточки.
 const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = {
   critical: ["warning", "danger"],
@@ -205,6 +284,12 @@ const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = 
 /** Отметки «это нормально» для отчёта: снятые отчётом не показываем; из хранилища их убирает App (`syncNormal`). */
 function useMarks(report: Parameters<typeof buildView>[0]) {
   const [stored, setStored] = useState(loadNormal);
+  // App снял отметки по истории службы — перечитать, иначе экран записал бы их обратно.
+  useEffect(() => {
+    const reload = () => setStored(loadNormal());
+    window.addEventListener(NORMAL_CHANGED, reload);
+    return () => window.removeEventListener(NORMAL_CHANGED, reload);
+  }, []);
   const marks = expire(stored, report);
   useEffect(() => {
     if (marks.length !== stored.length) {
@@ -217,7 +302,7 @@ function useMarks(report: Parameters<typeof buildView>[0]) {
     saveNormal(next);
     void syncPrefs();
   };
-  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
+  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), { ...m, at: new Date().toISOString() }]);
   return { marks, update, mark, keys: new Set(marks.map((m) => m.key)) };
 }
 
@@ -298,7 +383,7 @@ function ReportView({
   events,
   onReport,
 }: {
-  report: Parameters<typeof buildView>[0];
+  report: ScanReport;
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
@@ -364,6 +449,7 @@ function ReportView({
             </ul>
           </section>
         )}
+        <SeverityCard report={report} onAll={onReport} />
       </div>
       <div className="home-side">
         {events}
@@ -517,6 +603,7 @@ export function Dashboard({
   /** Готовый журнал (стенд, тесты) — тогда службу не спрашиваем. */
   log?: LogLoad;
   getLog?: () => Promise<LogLoad>;
+  /** Переход в раздел «Отчёт». */
   onReport?: () => void;
 }) {
   // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
@@ -621,7 +708,12 @@ export function Dashboard({
             events={events}
           />
         ) : (
-          <div className="home-side">{events}</div>
+          <>
+            <div className="home-main">
+              <SeverityCard report={null} />
+            </div>
+            <div className="home-side">{events}</div>
+          </>
         )}
       </div>
     </section>
@@ -792,7 +884,10 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
                     <Icon name={icon} size={20} />
                   </span>
                   <span className="row-text">
-                    {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}): {OUTCOME_SHORT[r.outcome]}
+                    {ACTION_NAME[r.action_id]} ({TARGET_TEXT[r.target]}):{" "}
+                    {r.action_id === "clear_history" && r.outcome === "failed"
+                      ? "сбой, часть отчётов могла остаться"
+                      : OUTCOME_SHORT[r.outcome]}
                   </span>
                   <time dateTime={safeText(r.at, 40)}>{safeText(r.at, 40)}</time>
                 </li>
@@ -801,6 +896,234 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
           </ol>
         )}
       </section>
+    </section>
+  );
+}
+
+const HISTORY_MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = {
+  loading: "Загрузка истории…",
+  unavailable: "Служба недоступна — историю получить не удалось.",
+  foreign: "Связь со службой заблокирована (см. тревогу на главной) — историю получить не удалось.",
+};
+
+const LEVEL_TONE: Record<Severity, [IconName, "ok" | "info" | "warn" | "danger"]> = {
+  info: ["info", "info"],
+  low: ["info", "info"],
+  medium: ["warning", "warn"],
+  high: ["warning", "danger"],
+  critical: ["warning", "danger"],
+};
+
+function HistoryText({ r }: { r: HistoryRow }) {
+  return (
+    <>
+      <strong>{r.title}</strong>
+      <br />
+      Важность: {r.severity} ({r.ruleId}){r.label ? ` — ${r.label}` : ""}
+      {r.object ? ` — объект: ${r.object}` : ""}
+      <br />
+      Замечено: с {safeText(r.firstSeen, 40)} по {safeText(r.lastSeen, 40)}
+      {r.goneAt ? `. Пропало по проверке от ${safeText(r.goneAt, 40)}.` : ""}
+    </>
+  );
+}
+
+/** Удаление истории: экран «что произойдёт» → окно UAC Windows → итог. */
+function ClearHistory({ apply, onDone }: { apply: () => Promise<FixReply>; onDone: () => void }) {
+  const [step, setStep] = useState<FixStep>("idle");
+  if (step === "confirm")
+    return (
+      <div role="group" aria-label="Подтверждение удаления истории">
+        <p>
+          <strong>Что произойдёт:</strong> все сохранённые отчёты будут удалены без возможности восстановления. Запись о
+          том, что историю удалили, останется в журнале действий. Текущее состояние защиты не изменится.
+        </p>
+        <p>
+          <strong>Окно Windows:</strong> удалять отчёты могут только администраторы, поэтому Windows спросит разрешение.
+        </p>
+        <p>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              setStep("running");
+              void apply().then((reply) => {
+                setStep(reply);
+                onDone();
+              });
+            }}
+          >
+            Удалить историю
+          </button>{" "}
+          <button type="button" onClick={() => setStep("idle")}>
+            Не удалять
+          </button>
+        </p>
+      </div>
+    );
+  return (
+    <>
+      <p>
+        <button type="button" disabled={step === "running"} onClick={() => setStep("confirm")}>
+          Удалить историю…
+        </button>
+      </p>
+      {step !== "idle" && (
+        <p role="status" aria-live="polite">
+          {step === "running" ? "Ждём ответа в окне Windows…" : CLEAR_RESULT[step]}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** История событий и инцидентов: поиск, фильтры, удаление по запросу. */
+export function HistoryPage({
+  load: initial,
+  get = history,
+  clear = clearHistory,
+}: {
+  load?: HistoryLoad;
+  get?: () => Promise<HistoryLoad>;
+  clear?: () => Promise<FixReply>;
+}) {
+  const [load, setLoad] = useState<HistoryLoad>(initial ?? { kind: "loading" });
+  const [filter, setFilter] = useState<Filter>(NO_FILTER);
+  const [round, setRound] = useState(0);
+  useEffect(() => {
+    if (initial) return;
+    let alive = true;
+    void get().then((l) => alive && setLoad(l));
+    return () => {
+      alive = false;
+    };
+  }, [initial, get, round]);
+  const set = (p: Partial<Filter>) => setFilter((f) => ({ ...f, ...p }));
+  const all = load.kind === "history" ? load.history.items.map(toRow) : [];
+  const found = incidents(all.filter((r) => matches(r, filter)));
+  return (
+    <section aria-labelledby="history-h">
+      <h1 id="history-h">История</h1>
+      <section>
+        <p>
+          События и инциденты: находки проверок за последние 90 дней; более старые отчёты удаляются автоматически. История хранится только на
+          этом компьютере и удаляется вместе с приложением. Отчёты сохраняются не чаще раза в час (ухудшения — сразу),
+          поэтому кратковременные изменения могут сюда не попасть.
+        </p>
+      </section>
+      {load.kind !== "history" ? (
+        <p role="status">{HISTORY_MESSAGES[load.kind]}</p>
+      ) : (
+        <>
+          <section aria-label="Поиск и фильтры">
+            <div className="filters">
+              <label>
+                Поиск
+                <input
+                  type="search"
+                  maxLength={100}
+                  value={filter.text}
+                  onChange={(e) => set({ text: e.target.value })}
+                />
+              </label>
+              <label>
+                Компонент
+                <select value={filter.component} onChange={(e) => set({ component: e.target.value as Component | "" })}>
+                  <option value="">все</option>
+                  {SHOWN.map(([id]) => (
+                    <option key={id} value={id}>
+                      {compName(id)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Важность
+                <select value={filter.level} onChange={(e) => set({ level: e.target.value as Severity | "" })}>
+                  <option value="">любая</option>
+                  {(Object.keys(SEVERITY_TEXT) as Severity[]).map((s) => (
+                    <option key={s} value={s}>
+                      {SEVERITY_TEXT[s]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Состояние
+                <select value={filter.state} onChange={(e) => set({ state: e.target.value as Filter["state"] })}>
+                  <option value="">любое</option>
+                  <option value="present">не пропадало</option>
+                  <option value="gone">пропало</option>
+                </select>
+              </label>
+              <label>
+                Период
+                <select value={filter.days} onChange={(e) => set({ days: Number(e.target.value) })}>
+                  <option value={0}>всё время</option>
+                  <option value={1}>сутки</option>
+                  <option value={7}>7 дней</option>
+                  <option value={30}>30 дней</option>
+                </select>
+              </label>
+            </div>
+          </section>
+          <section aria-label="Находки">
+            {load.history.truncated && all.length > 0 && <p role="note">Показана не вся история.</p>}
+            {found.length === 0 ? (
+              <p>
+                {all.length > 0
+                  ? "По этим условиям ничего не найдено."
+                  : load.history.truncated
+                    ? "История ещё готовится — откройте раздел чуть позже."
+                    : "Находок в сохранённых отчётах нет."}
+              </p>
+            ) : (
+              <ol className="rows">
+                {found.map(([head, ...rest]) => {
+                  const [icon, tone] = LEVEL_TONE[head.level];
+                  return (
+                    <li key={head.key}>
+                      <span className={`row-icon tone-${tone}`}>
+                        <Icon name={icon} size={20} />
+                      </span>
+                      <div className="row-text">
+                        <HistoryText r={head} />
+                        {rest.length > 0 && (
+                          <>
+                            <p>Связано с тем же объектом:</p>
+                            <ul>
+                              {rest.map((r) => (
+                                <li key={r.key}>
+                                  <div>
+                                    <HistoryText r={r} />
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </section>
+          {load.history.unread.length > 0 && (
+            <section aria-labelledby="unread-h">
+              <h2 id="unread-h">Не прочитано</h2>
+              <ul>
+                {load.history.unread.map((t, i) => (
+                  <li key={i}>Отчёт от {safeText(t, 40)} — не прочитан (повреждён или другой версии).</li>
+                ))}
+              </ul>
+            </section>
+          )}
+          <section aria-label="Удаление истории">
+            <ClearHistory apply={clear} onDone={() => setRound((n) => n + 1)} />
+          </section>
+        </>
+      )}
     </section>
   );
 }

@@ -98,7 +98,7 @@ describe("isolation pattern: хук пропускает только переч
   it("перечень совпадает с build.rs и capabilities", () => {
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     const caps = readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8");
-    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan","notify_prefs","enable_firewall","action_log",])');
-    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-prefs", "allow-enable-firewall", "allow-action-log"]);
+    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan","notify_prefs","enable_firewall","action_log","history","clear_history",])');
+    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-prefs", "allow-enable-firewall", "allow-action-log", "allow-history", "allow-clear-history"]);
   });
 });

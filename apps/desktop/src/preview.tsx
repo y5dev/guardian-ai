@@ -1,15 +1,16 @@
 // Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { report } from "./fixtures";
-import { ActionLog, Dashboard, IDLE, Report, type Scan, Settings } from "./pages";
-import { describeService, type FixReply, type LogLoad, type ReportLoad, type ServiceView } from "./service";
+import { historyOf, report } from "./fixtures";
+import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
+import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
 
 type State =
   | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
   | { title: string; log: LogLoad }
   | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
+  | { title: string; history: HistoryLoad }
   | { title: string; settings: true };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
@@ -54,6 +55,15 @@ export const STATES = {
   },
   unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
+  severity: {
+    title: "Много находок по важности",
+    load: show({
+      ...RISK,
+      findings: (["critical", "high", "medium", "low", "info"] as const).flatMap((severity, i) =>
+        Array.from({ length: [2, 6, 9, 7, 3][i] }, () => ({ rule_id: "DEF-003", severity, points: 5 - i })),
+      ),
+    }),
+  },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
@@ -74,6 +84,12 @@ export const STATES = {
     },
   },
   logUnavailable: { title: "Журнал: служба недоступна", log: { kind: "unavailable" } },
+  history: { title: "История: записи", history: { kind: "history", history: historyOf() } },
+  historyEmpty: {
+    title: "История: пусто",
+    history: { kind: "history", history: { items: [], unread: [], truncated: false } },
+  },
+  historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
   settings: { title: "Настройки", settings: true },
 } satisfies Record<string, State>;
 
@@ -124,6 +140,8 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
             scan={{ ...IDLE, ...s.scan }}
             onFix={async () => "cancelled"}
           />
+        ) : "history" in s ? (
+          <HistoryPage key={id} load={s.history} clear={async () => "cancelled"} />
         ) : "settings" in s ? (
           <Settings />
         ) : (

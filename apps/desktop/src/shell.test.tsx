@@ -38,7 +38,7 @@ describe("каркас окна (T-0128)", () => {
     await open("running");
     expect(document.querySelector(".brand")?.textContent).toContain("Guardian AI");
     expect(document.querySelector(".brand svg")).not.toBeNull();
-    expect(items().map((b) => b.textContent)).toEqual(["Dashboard", "Отчёт", "Журнал действий", "Настройки"]);
+    expect(items().map((b) => b.textContent)).toEqual(["Dashboard", "Отчёт", "История", "Журнал действий", "Настройки"]);
     for (const b of items()) expect(b.querySelector("svg")).not.toBeNull();
     expect(current()).toEqual(["Dashboard"]);
   });
@@ -90,6 +90,18 @@ describe("тревога на главной (T-0129)", () => {
     expect(alerts).toHaveLength(1);
     expect(bar().contains(alerts[0])).toBe(true);
     expect(document.querySelector("main .alarm")?.textContent).toMatch(/^Служба: тревога/);
+  });
+});
+
+describe("карточка «Проблемы по важности» (T-0132)", () => {
+  it("«Все проблемы» открывает раздел «Отчёт»", async () => {
+    const findings = [{ rule_id: "FW-001", severity: "high" as const, points: 20, component: "firewall" as const }];
+    await open("running", { state: "report", report: report({ score: 80, status: "attention", findings }) });
+    await act(async () => new Promise((r) => setTimeout(r, 0)));
+    const link = [...document.querySelectorAll("main button")].find((b) => b.textContent === "Все проблемы")!;
+    await act(() => userEvent.setup().click(link));
+    expect(current()).toEqual(["Отчёт"]);
+    expect(heading()).toBe("Отчёт");
   });
 });
 
