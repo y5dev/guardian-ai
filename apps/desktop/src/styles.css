@@ -104,6 +104,7 @@ li { margin-bottom: var(--space-1); }
 @media (min-width: 1100px) {
   .home { grid-template-columns: minmax(0, 1fr) 320px; }
   .home-foot { grid-column: 1 / -1; }
+  .home-side { grid-column: 2; }
 }
 
 /* Следующий шаг и карточки проблем (T-0131) — как ряд карточек-действий макета. Пояснения у нас длинные, поэтому колонки
@@ -120,6 +121,10 @@ li { margin-bottom: var(--space-1); }
 .problem-actions [role="group"] button { margin-top: var(--space-2); }
 .problem-actions > [role="group"], .fix-result { flex: 1 1 100%; }
 .fix-result { padding: var(--space-3) var(--space-4); background: var(--surface-raised); border-left: 4px solid var(--accent); border-radius: var(--radius-s); }
+
+/* Последние события (T-0133): заголовок карточки и ссылка «Весь журнал» в одной строке. */
+.card-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+.events .row-text::first-letter { text-transform: uppercase; }
 
 /* Оценка защиты (T-0130): кольцо по score, цвет — класс tone-* (как у щита). Заметки справа, в узкой колонке — ниже. */
 .score-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-4); }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import type { ActionOutcome, ScanReport, Severity } from "../../../packages/shared-types/src/generated";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, saveNormal, type Mark } from "./normal";
@@ -20,6 +20,7 @@ import {
   countSeverity,
   FIX_RESULT,
   FIX_TEXT,
+  formatReportTime,
   OUTCOME_SHORT,
   safeText,
   SEVERITIES,
@@ -278,12 +279,14 @@ function ReportView({
   stale,
   running,
   apply,
+  events,
   onReport,
 }: {
   report: ScanReport;
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
+  events: ReactNode;
   onReport?: () => void;
 }) {
   const [stored, setStored] = useState(loadNormal);
@@ -396,6 +399,7 @@ function ReportView({
         <SeverityCard report={report} onAll={onReport} />
       </div>
       <div className="home-side">
+        {events}
         <section aria-labelledby="comp-h">
           <h2 id="comp-h">Что проверено</h2>
           <ul className="rows">
@@ -465,13 +469,93 @@ function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
   );
 }
 
+const CHECK_ICON: Record<Verdict | "unknown", [IconName, "ok" | "info" | "warn" | "danger"]> = {
+  ok: ["check-circle", "ok"],
+  attention: ["warning", "warn"],
+  risk: ["warning", "danger"],
+  unknown: ["info", "info"],
+};
+
+/** Время строки события: машинное — в атрибуте (только по форме), человеку — `formatReportTime`. */
+function When({ at }: { at: string }) {
+  return <time dateTime={safeText(at, 40)}>{formatReportTime(at)}</time>;
+}
+
+/**
+ * Последние события (T-0133): последняя проверка, затем до 4 самых новых записей журнала (служба отдаёт их от старых
+ * к новым). Только наши тексты по кодам; прошлых проверок нет — истории отчётов пока нет.
+ */
+function Events({
+  check,
+  log,
+  onOpenLog,
+}: {
+  check: { tone: Verdict | "unknown"; text: string; at?: string };
+  log: LogLoad;
+  onOpenLog?: () => void;
+}) {
+  const [icon, tone] = CHECK_ICON[check.tone];
+  return (
+    <section className="events" aria-labelledby="events-h">
+      <div className="card-head">
+        <h2 id="events-h">Последние события</h2>
+        <button type="button" className="link" onClick={onOpenLog}>
+          Весь журнал
+        </button>
+      </div>
+      <ol className="rows">
+        <li>
+          <span className={`row-icon tone-${tone}`}>
+            <Icon name={icon} size={20} />
+          </span>
+          <span className="row-text">
+            Проверка компьютера<span className="row-note">{check.text}</span>
+          </span>
+          {check.at && <When at={check.at} />}
+        </li>
+        {log.kind === "log" &&
+          log.log
+            .slice(-4)
+            .reverse()
+            .map((r, i) => {
+              const [icon, tone] = OUTCOME_ICON[r.outcome];
+              return (
+                <li key={i}>
+                  <span className={`row-icon tone-${tone}`}>
+                    <Icon name={icon} size={20} />
+                  </span>
+                  <span className="row-text">
+                    {ACTION_NAME[r.action_id]}
+                    <span className="row-note">
+                      {TARGET_TEXT[r.target]}: {OUTCOME_SHORT[r.outcome]}
+                    </span>
+                  </span>
+                  <When at={r.at} />
+                </li>
+              );
+            })}
+      </ol>
+      {log.kind !== "log" ? (
+        <p role="status" className="muted">
+          {LOG_MESSAGES[log.kind]}
+        </p>
+      ) : (
+        log.log.length === 0 && <p className="muted">Изменений не было.</p>
+      )}
+    </section>
+  );
+}
+
 export function Dashboard({
   service,
   load,
   scan = IDLE,
   onRescan,
   onCancel,
-  onFix,
+  onFix = enableFirewall,
+  onOpenLog,
+  log: initialLog,
+  getLog = actionLog,
   onReport,
 }: {
   service: ServiceView;
@@ -480,9 +564,30 @@ export function Dashboard({
   onRescan?: () => void;
   onCancel?: () => void;
   onFix?: () => Promise<FixReply>;
+  onOpenLog?: () => void;
+  /** Готовый журнал (стенд, тесты) — тогда службу не спрашиваем. */
+  log?: LogLoad;
+  getLog?: () => Promise<LogLoad>;
   /** Переход в раздел «Отчёт». */
   onReport?: () => void;
 }) {
+  // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
+  const [log, setLog] = useState<LogLoad>(initialLog ?? { kind: "loading" });
+  const [fixes, setFixes] = useState(0);
+  useEffect(() => {
+    if (initialLog) return;
+    let alive = true;
+    void getLog().then((l) => alive && setLog(l));
+    return () => {
+      alive = false;
+    };
+    // getLog не в зависимостях: новая функция при перерисовке не должна давать новый запрос.
+  }, [initialLog, fixes]);
+  const fix = async () => {
+    const r = await onFix();
+    setFixes((n) => n + 1);
+    return r;
+  };
   const first = load.kind === "none" && !scan.running;
   // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
   // «слишком часто» или «нечего отменять» его не отменяют).
@@ -491,6 +596,17 @@ export function Dashboard({
   const v = load.kind === "report" ? buildView(load.report, stale, scan.running) : null;
   // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
   const tone = !v || (stale && v.verdict === "ok") ? "unknown" : v.verdict;
+  const events = (
+    <Events
+      check={
+        v && load.kind === "report"
+          ? { tone, text: v.verdictText, at: load.report.generated_at }
+          : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
+      }
+      log={log}
+      onOpenLog={onOpenLog}
+    />
+  );
   return (
     <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="dash-h">Dashboard</h1>
@@ -550,11 +666,21 @@ export function Dashboard({
         </section>
         <ScoreCard v={v} tone={tone} />
         {load.kind === "report" ? (
-          <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} onReport={onReport} />
+          <ReportView
+            report={load.report}
+            stale={stale}
+            running={scan.running}
+            apply={fix}
+            onReport={onReport}
+            events={events}
+          />
         ) : (
-          <div className="home-main">
-            <SeverityCard report={null} />
-          </div>
+          <>
+            <div className="home-main">
+              <SeverityCard report={null} />
+            </div>
+            <div className="home-side">{events}</div>
+          </>
         )}
       </div>
     </section>

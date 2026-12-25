@@ -72,7 +72,7 @@ export const STATES = {
       log: (["done", "already_done", "managed_by_policy", "rolled_back", "failed"] as const).map((outcome, i) => ({
         action_id: "enable_firewall",
         target: i % 2 ? "firewall_private" : "firewall_public",
-        at: `2026-12-2${4 - i}T10:15:00Z`,
+        at: `2026-12-2${i}T10:15:00Z`, // как у службы: от старых к новым
         outcome,
       })),
     },
@@ -82,6 +82,15 @@ export const STATES = {
 } satisfies Record<string, State>;
 
 type Id = keyof typeof STATES;
+
+// Журнал в карточке «Последние события» главной — по смыслу состояния; по умолчанию записи.
+const DASH_LOG: Partial<Record<Id, LogLoad>> = {
+  first: { kind: "log", log: [] },
+  loading: { kind: "loading" },
+  unavailable: { kind: "unavailable" },
+  foreign: { kind: "foreign" },
+  error: { kind: "unavailable" },
+};
 const isId = (s: string): s is Id => Object.hasOwn(STATES, s);
 
 export function Preview({ initial = "first" }: { initial?: Id }) {
@@ -120,6 +129,7 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
             load={s.load}
             scan={{ ...IDLE, ...s.scan }}
             onFix={async () => s.fix ?? "cancelled"}
+            log={DASH_LOG[id] ?? STATES.logEntries.log}
           />
         )}
       </main>
