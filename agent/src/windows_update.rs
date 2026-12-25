@@ -323,9 +323,11 @@ fn hosts_blocks_updates(bytes: &[u8]) -> Val<bool> {
 /// суженные по протоколу (кроме TCP) и т. п., блокировкой не считаются. Адреса (`RA4`/`RA6`): сужением считаются
 /// только одиночные хосты, частные диапазоны и `LocalSubnet`/`Intranet` ([`ra_scope`]); широкий диапазон, `Internet`,
 /// `DefaultGateway` — блокировка; нечитаемое или неожиданное значение — `Unknown` (если остальное правило блокирует).
+/// Вторым значением — число одиночных публичных адресов, если правило «узкое» (`Set(false)` из-за адресов), иначе 0:
+/// предел [`RA_MAX_SINGLE_PUBLIC`] считается по всем правилам вместе ([`firewall_rules_block_updates`]).
 /// Адреса из правила наружу не выходят (DI-004).
 #[cfg(any(windows, test))]
-fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
+fn firewall_rule_blocks_updates(rule: &str) -> (Val<bool>, usize) {
     let (mut block, mut active, mut out) = (false, false, false);
     let (mut svc, mut app_svchost) = (None::<String>, false);
     let (mut app_seen, mut narrow) = (false, false);
@@ -367,13 +369,33 @@ fn firewall_rule_blocks_updates(rule: &str) -> Val<bool> {
             None => !app_seen || app_svchost,
         };
     if !(block && active && out && scope && (!ports_seen || ports_hit)) {
-        return Val::Set(false);
+        return (Val::Set(false), 0);
     }
     match addr {
-        RaScope::Absent | RaScope::Wide => Val::Set(true),
+        RaScope::Absent | RaScope::Wide => (Val::Set(true), 0),
         // Больше RA_MAX_SINGLE_PUBLIC одиночных публичных адресов — уже не «узко» (на всё правило, RA4 и RA6 вместе).
-        RaScope::Narrow if singles <= RA_MAX_SINGLE_PUBLIC => Val::Set(false),
-        RaScope::Narrow | RaScope::Unknown => Val::Unknown,
+        RaScope::Narrow if singles <= RA_MAX_SINGLE_PUBLIC => (Val::Set(false), singles),
+        RaScope::Narrow | RaScope::Unknown => (Val::Unknown, 0),
+    }
+}
+
+/// Все правила брандмауэра (`None` — нечитаемое или не просмотренное) → есть ли блокирующее для службы обновлений.
+/// Блокирующее важнее всего; иначе нечитаемое правило или больше [`RA_MAX_SINGLE_PUBLIC`] одиночных публичных адресов
+/// во всех «узких» правилах вместе (обход предела дроблением на правила, T-0119) — `Unknown`.
+#[cfg(any(windows, test))]
+fn firewall_rules_block_updates(rules: impl IntoIterator<Item = Option<String>>) -> Val<bool> {
+    let (mut unknown, mut singles) = (false, 0);
+    for rule in rules {
+        match rule.as_deref().map(firewall_rule_blocks_updates) {
+            Some((Val::Set(true), _)) => return Val::Set(true),
+            Some((Val::Set(false), n)) => singles += n,
+            _ => unknown = true,
+        }
+    }
+    if unknown || singles > RA_MAX_SINGLE_PUBLIC {
+        Val::Unknown
+    } else {
+        Val::Set(false)
     }
 }
 
@@ -1279,9 +1301,17 @@ mod win {
             Err(ERROR_FILE_NOT_FOUND_RC) => return Val::Unset,
             Err(_) => return Val::Unknown,
         };
-        let (mut blocked, mut complete, mut unreadable) = (false, false, false);
         let mut data = vec![0u16; RULE_U16];
-        for i in 0..MAX_RULES {
+        let mut i = 0;
+        // Правила по одному; `None` — нечитаемое, а также предел MAX_RULES (не все правила просмотрены).
+        let rules = std::iter::from_fn(|| {
+            if i > MAX_RULES {
+                return None;
+            }
+            i += 1;
+            if i > MAX_RULES {
+                return Some(None);
+            }
             let mut name = [0u16; 512];
             let mut nlen = name.len() as u32;
             let mut dsize = (data.len() * 2) as u32;
@@ -1290,7 +1320,7 @@ mod win {
             let rc = unsafe {
                 RegEnumValueW(
                     k,
-                    i,
+                    i - 1,
                     name.as_mut_ptr(),
                     &mut nlen,
                     null_mut(),
@@ -1300,32 +1330,17 @@ mod win {
                 )
             };
             if rc == ERROR_NO_MORE_ITEMS {
-                complete = true;
-                break;
+                return None;
             }
-            if rc != ERROR_SUCCESS || ty != REG_SZ {
-                unreadable = true;
-                continue;
-            }
-            let rule = from_wide(&data[..(dsize as usize / 2).min(data.len())]);
-            match firewall_rule_blocks_updates(&rule) {
-                Val::Set(true) => {
-                    blocked = true;
-                    break;
-                }
-                Val::Unknown => unreadable = true,
-                _ => {}
-            }
-        }
+            Some(
+                (rc == ERROR_SUCCESS && ty == REG_SZ)
+                    .then(|| from_wide(&data[..(dsize as usize / 2).min(data.len())])),
+            )
+        });
+        let v = firewall_rules_block_updates(rules);
         // SAFETY: k открыт выше.
         unsafe { RegCloseKey(k) };
-        if blocked {
-            Val::Set(true)
-        } else if complete && !unreadable {
-            Val::Set(false)
-        } else {
-            Val::Unknown
-        }
+        v
     }
 
     /// Есть ли раздел: `Some(false)` — его нет (штатно), `None` — не удалось определить (например, нет доступа).
@@ -1998,7 +2013,7 @@ mod tests {
 
     #[test]
     fn firewall_only_active_outbound_block_for_update_service_counts() {
-        let fw = |r: &str| firewall_rule_blocks_updates(r) == Val::Set(true);
+        let fw = |r: &str| firewall_rule_blocks_updates(r).0 == Val::Set(true);
         let base = "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|Name=x|";
         assert!(fw(base));
         assert!(fw(
@@ -2077,6 +2092,7 @@ mod tests {
             firewall_rule_blocks_updates(&format!(
                 "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|{ra}|"
             ))
+            .0
         };
         // Корпоративное правило против одного адреса, частные диапазоны, LocalSubnet — не находка.
         for ok in [
@@ -2149,9 +2165,53 @@ mod tests {
         assert_eq!(
             firewall_rule_blocks_updates(
                 "v2.31|Action=Allow|Active=TRUE|Dir=Out|Svc=wuauserv|RA4=мусор|"
-            ),
+            )
+            .0,
             Val::Set(false)
         );
+    }
+
+    #[test]
+    fn firewall_single_public_limit_counts_across_rules() {
+        let rule = |ra: &str| {
+            Some(format!(
+                "v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|RA4={ra}|"
+            ))
+        };
+        let all = |rules: Vec<Option<String>>| firewall_rules_block_updates(rules);
+        // T-0119: предел не обходится дроблением адресов на несколько правил.
+        assert_eq!(
+            all(vec![
+                rule("203.0.113.1,203.0.113.2,203.0.113.3"),
+                rule("203.0.113.4,203.0.113.5")
+            ]),
+            Val::Unknown
+        );
+        assert_eq!(
+            all(vec![
+                rule("203.0.113.1,203.0.113.2"),
+                rule("203.0.113.3,203.0.113.4")
+            ]),
+            Val::Set(false)
+        );
+        // Адреса неблокирующих правил в сумму не идут.
+        let allow =
+            "v2.31|Action=Allow|Active=TRUE|Dir=Out|Svc=wuauserv|RA4=203.0.113.1,203.0.113.2|";
+        assert_eq!(
+            all(vec![
+                Some(allow.into()),
+                rule("203.0.113.3,203.0.113.4,203.0.113.5,203.0.113.6")
+            ]),
+            Val::Set(false)
+        );
+        // Блокирующее правило важнее неизвестного; нечитаемое правило — «неизвестно»; правил нет — чисто.
+        let five = "203.0.113.1,203.0.113.2,203.0.113.3,203.0.113.4,203.0.113.5";
+        assert_eq!(
+            all(vec![rule(five), None, rule("Internet")]),
+            Val::Set(true)
+        );
+        assert_eq!(all(vec![None]), Val::Unknown);
+        assert_eq!(all(vec![]), Val::Set(false));
     }
 
     #[test]
@@ -2170,7 +2230,7 @@ mod tests {
         ] {
             let rule =
                 format!("v2.31|Action=Block|Active=TRUE|Dir=Out|Svc=wuauserv|RA4={v}|RA6={v}|");
-            assert_eq!(firewall_rule_blocks_updates(&rule), Val::Unknown);
+            assert_eq!(firewall_rule_blocks_updates(&rule).0, Val::Unknown);
         }
     }
 
