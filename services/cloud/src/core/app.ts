@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkEventBatch } from "./validate.js";
-import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
+import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, NONCE_KEEP_SEC, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
 
 export interface Deps {
@@ -13,6 +13,16 @@ export interface Deps {
   /** Секунды Unix; подменяется в тестах. */
   now: () => number;
 }
+
+/**
+ * Плановая очистка (cron `triggers` в wrangler.jsonc, раз в 15 минут; T-0044): истёкшие хеши токенов и одноразовые
+ * значения старше NONCE_KEEP_SEC. Без неё строки удалялись бы только при следующих запросах — срок удаления данных
+ * устройства зависел бы от чужого трафика. Сроки — в README («Срок удаления данных устройства»).
+ */
+export const purge = async (store: TokenStore, now: number) => {
+  await store.purgeExpired(now);
+  await store.purgeNonces(now - NONCE_KEEP_SEC);
+};
 
 export function createApp(deps: Deps) {
   const { config, log, store, limit, now } = deps;

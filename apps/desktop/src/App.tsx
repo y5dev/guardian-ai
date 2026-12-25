@@ -4,6 +4,7 @@ import { itemReport } from "./history";
 import { expireByHistory, loadNormal, NORMAL_CHANGED, normalKey, saveNormal, syncNormal } from "./normal";
 import { syncPrefs } from "./notify";
 import { ActionLog, Dashboard, HistoryPage, Report, Settings } from "./pages";
+import { Privacy } from "./privacy";
 import {
   cancelScan,
   exchange,
@@ -23,6 +24,7 @@ const PAGES = {
   report: ["Отчёт", "report"],
   history: ["История", "clock"],
   actions: ["Журнал действий", "journal"],
+  privacy: ["Приватность", "lock"],
   settings: ["Настройки", "settings"],
 } as const satisfies Record<string, readonly [string, IconName]>;
 type PageId = keyof typeof PAGES;
@@ -146,6 +148,7 @@ export function App() {
         {page === "report" && <Report />}
         {page === "history" && <HistoryPage />}
         {page === "actions" && <ActionLog />}
+        {page === "privacy" && <Privacy />}
         {page === "settings" && <Settings />}
       </main>
       <footer>

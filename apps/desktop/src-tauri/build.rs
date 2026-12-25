@@ -11,6 +11,8 @@ fn main() {
             "action_log",
             "history",
             "clear_history",
+            "export_data",
+            "forget_device",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }

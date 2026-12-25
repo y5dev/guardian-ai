@@ -104,11 +104,14 @@ export interface ModelAdvice {
   action_id?: ActionId;
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети). */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
+
+/** Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось. */
+export type CloudDevice = "forgotten" | "none" | "failed";
 
 /** Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость. */
 export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history";
@@ -161,9 +164,10 @@ export interface IpcRequest {
   token: string;
   snapshot_id: string;
   command: IpcCommand;
+  offset?: number;
 }
 
-/** Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports или cloud_device) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -174,4 +178,8 @@ export interface IpcResponse {
   error?: IpcError;
   history?: History;
   action_log?: ActionRecord[];
+  export_reports?: ScanReport[];
+  export_total?: number;
+  export_next?: number;
+  cloud_device?: CloudDevice;
 }

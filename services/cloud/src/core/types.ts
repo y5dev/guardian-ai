@@ -15,6 +15,8 @@ export interface TokenStore {
   replace(oldHash: string, newHash: string, expiresAt: number, now: number): Promise<boolean>;
   remove(hash: string): Promise<void>;
   purgeExpired(now: number): Promise<void>;
+  /** Удаляет одноразовые значения с отметкой старше `oldest`. */
+  purgeNonces(oldest: number): Promise<void>;
   /** false — значение уже было (повтор). Заодно удаляет значения с отметкой старше `oldest`. */
   useNonce(nonce: string, ts: number, oldest: number): Promise<boolean>;
 }

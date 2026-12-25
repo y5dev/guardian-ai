@@ -176,6 +176,11 @@ fn mark_key(finding: &Value, event: &Value) -> String {
 }
 
 impl State {
+    /// Текущие настройки (для файла экспорта на экране «Приватность», T-0044).
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
     pub fn set_prefs(&mut self, mut prefs: Prefs) {
         prefs.quiet_from = prefs.quiet_from.min(23);
         prefs.quiet_to = prefs.quiet_to.min(23);

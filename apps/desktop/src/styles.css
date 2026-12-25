@@ -153,6 +153,20 @@ li { margin-bottom: var(--space-1); }
 .sev-info { color: var(--info); }
 .home-sev > .link { display: block; margin-top: var(--space-3); }
 .row-note { display: block; color: var(--text-muted); font-size: var(--font-small); }
+
+/* Строки «название — значение справа», как в карточке «Privacy Summary» макета. */
+ul.rows { list-style: none; margin: 0; padding: 0; }
+ul.rows li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin: 0;
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border);
+}
+ul.rows li:last-child { border-bottom: 0; }
+ul.rows li > :first-child { display: flex; align-items: center; gap: var(--space-2); }
 [role="note"] { color: var(--text-muted); font-size: var(--font-small); }
 
 nav { display: flex; flex-direction: column; gap: var(--space-1); padding: 0 var(--space-3) var(--space-3); }

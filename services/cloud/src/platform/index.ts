@@ -1,5 +1,5 @@
 // Единственный слой привязок платформы: D1, ограничение частоты, переменные и секрет, console как приёмник журнала.
-import { createApp } from "../core/app.js";
+import { createApp, purge } from "../core/app.js";
 import { parseVersion } from "../core/auth.js";
 import type { LogLine } from "../core/types.js";
 import { d1Store } from "./store.js";
@@ -30,5 +30,8 @@ export default {
       limit: { register: limiter(env.REG_LIMITER), token: limiter(env.TOKEN_LIMITER) },
       now: () => Math.floor(Date.now() / 1000),
     }).fetch(request);
+  },
+  scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(purge(d1Store(env.DB), Math.floor(Date.now() / 1000)));
   },
 } satisfies ExportedHandler<Env>;

@@ -259,11 +259,14 @@ pub mod store {
                 .ok_or_else(|| bad("учётные данные"))
         }
 
-        /// Удаляет учётные данные (отзыв, смена ключа облака, удаление приложения).
-        pub fn delete(&self) -> io::Result<()> {
+        /// Удаляет учётные данные и остаток прерванной записи (отзыв, смена ключа облака, удаление приложения,
+        /// «удалить устройство» на экране «Приватность» — T-0044). `true` — файл учётных данных был.
+        pub fn delete(&self) -> io::Result<bool> {
+            let _ = fs::remove_file(self.dir.join(format!("{FILE}.tmp")));
             match fs::remove_file(self.path()) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
             }
         }
 
@@ -577,9 +580,11 @@ mod tests {
             assert!(!raw.windows(32).any(|w| w == "a".repeat(32).as_bytes()));
             assert_eq!(s.load().unwrap(), Some(c));
             assert!(!d.join(format!("{FILE}.tmp")).exists());
-            s.delete().unwrap();
+            fs::write(d.join(format!("{FILE}.tmp")), b"x").unwrap();
+            assert!(s.delete().unwrap());
             assert_eq!(s.load().unwrap(), None);
-            s.delete().unwrap();
+            assert!(!d.join(format!("{FILE}.tmp")).exists());
+            assert!(!s.delete().unwrap());
             fs::remove_dir_all(&d).unwrap();
         }
 

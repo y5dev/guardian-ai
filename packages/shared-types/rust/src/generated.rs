@@ -1028,7 +1028,7 @@ pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1043,6 +1043,10 @@ pub enum IpcCommand {
     ActionLog,
     #[serde(rename = "history")]
     History,
+    #[serde(rename = "export_history")]
+    ExportHistory,
+    #[serde(rename = "forget_device")]
+    ForgetDevice,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -1054,6 +1058,17 @@ pub enum IpcError {
     BadToken,
     #[serde(rename = "stale_snapshot")]
     StaleSnapshot,
+}
+
+/// Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloudDevice {
+    #[serde(rename = "forgotten")]
+    Forgotten,
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "failed")]
+    Failed,
 }
 
 /// Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость.
@@ -1460,6 +1475,8 @@ pub struct IpcRequest {
     token: String,
     snapshot_id: String,
     command: IpcCommand,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1469,6 +1486,8 @@ struct IpcRequestRaw {
     token: String,
     snapshot_id: String,
     command: IpcCommand,
+    #[serde(default)]
+    offset: Option<u32>,
 }
 
 impl TryFrom<IpcRequestRaw> for IpcRequest {
@@ -1480,6 +1499,7 @@ impl TryFrom<IpcRequestRaw> for IpcRequest {
             token: r.token,
             snapshot_id: r.snapshot_id,
             command: r.command,
+            offset: r.offset,
         };
         v.validate()?;
         Ok(v)
@@ -1488,8 +1508,8 @@ impl TryFrom<IpcRequestRaw> for IpcRequest {
 
 impl IpcRequest {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, token: String, snapshot_id: String, command: IpcCommand) -> Result<Self, Error> {
-        let v = Self { schema_version, token, snapshot_id, command };
+    pub fn new(schema_version: SchemaVersion, token: String, snapshot_id: String, command: IpcCommand, offset: Option<u32>) -> Result<Self, Error> {
+        let v = Self { schema_version, token, snapshot_id, command, offset };
         v.validate()?;
         Ok(v)
     }
@@ -1503,6 +1523,9 @@ if !check_ipc_token(v) { return Err(err("token", "не соответствуе�
         {
             let v = &self.snapshot_id;
 if !check_uuid(v) { return Err(err("snapshot_id", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.offset {
+if *v > 5000 { return Err(err("offset", "больше 5000")); }
         }
         Ok(())
     }
@@ -1522,6 +1545,10 @@ if !check_uuid(v) { return Err(err("snapshot_id", "не соответствуе
     pub fn command(&self) -> IpcCommand {
         self.command
     }
+
+    pub fn offset(&self) -> Option<u32> {
+        self.offset
+    }
 }
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
@@ -1532,7 +1559,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports или cloud_device) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -1552,6 +1579,14 @@ pub struct IpcResponse {
     history: Option<History>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action_log: Option<Vec<ActionRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_reports: Option<Vec<ScanReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_next: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cloud_device: Option<CloudDevice>,
 }
 
 #[derive(Deserialize)]
@@ -1573,6 +1608,14 @@ struct IpcResponseRaw {
     history: Option<History>,
     #[serde(default)]
     action_log: Option<Vec<ActionRecord>>,
+    #[serde(default)]
+    export_reports: Option<Vec<ScanReport>>,
+    #[serde(default)]
+    export_total: Option<u32>,
+    #[serde(default)]
+    export_next: Option<u32>,
+    #[serde(default)]
+    cloud_device: Option<CloudDevice>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -1589,6 +1632,10 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             error: r.error,
             history: r.history,
             action_log: r.action_log,
+            export_reports: r.export_reports,
+            export_total: r.export_total,
+            export_next: r.export_next,
+            cloud_device: r.cloud_device,
         };
         v.validate()?;
         Ok(v)
@@ -1597,8 +1644,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device };
         v.validate()?;
         Ok(v)
     }
@@ -1614,6 +1661,16 @@ if *v > 100 { return Err(err("scan_progress", "больше 100")); }
         }
         if let Some(v) = &self.action_log {
 if v.len() > 20 { return Err(err("action_log", "больше 20 элементов")); }
+        }
+        if let Some(v) = &self.export_reports {
+if v.len() > 5000 { return Err(err("export_reports", "больше 5000 элементов")); }
+        }
+        if let Some(v) = &self.export_total {
+if *v > 5000 { return Err(err("export_total", "больше 5000")); }
+        }
+        if let Some(v) = &self.export_next {
+if *v < 1 { return Err(err("export_next", "меньше 1")); }
+if *v > 5000 { return Err(err("export_next", "больше 5000")); }
         }
         Ok(())
     }
@@ -1652,6 +1709,22 @@ if v.len() > 20 { return Err(err("action_log", "больше 20 элементо
 
     pub fn action_log(&self) -> Option<&[ActionRecord]> {
         self.action_log.as_deref()
+    }
+
+    pub fn export_reports(&self) -> Option<&[ScanReport]> {
+        self.export_reports.as_deref()
+    }
+
+    pub fn export_total(&self) -> Option<u32> {
+        self.export_total
+    }
+
+    pub fn export_next(&self) -> Option<u32> {
+        self.export_next
+    }
+
+    pub fn cloud_device(&self) -> Option<CloudDevice> {
+        self.cloud_device
     }
 }
 
