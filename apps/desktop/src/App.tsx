@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon, type IconName, Logo } from "./icons";
 import { syncNormal } from "./normal";
-import { loadSeen, loadSettings, notify, observe, retract, saveSeen, type Memory } from "./notify";
+import { syncPrefs } from "./notify";
 import { ActionLog, Dashboard, Report, Settings } from "./pages";
 import {
   cancelScan,
@@ -42,24 +42,20 @@ export function App() {
     };
   }, []);
 
-  // Уведомления: по смене состояния между отчётами (см. notify.ts). Настройки читаем в момент отчёта — они всегда свежие.
-  const memory = useRef<Memory | null>(null);
+  // Список объявленного переехал в ядро (T-0040): старый ключ окна больше не нужен.
   useEffect(() => {
-    if (screen.load.kind !== "report") return;
-    const normal = new Set(syncNormal(screen.load.report).map((m) => m.key));
-    const r = observe(memory.current, screen.load.report, loadSettings(), normal, loadSeen());
-    memory.current = r.mem;
-    saveSeen(r.mem.seen);
-    const report = screen.load.report;
-    r.fire.forEach((c) =>
-      void notify(c).then((shown) => {
-        // Ядро отказало (предел частоты): не считаем сказанным, следующий отчёт попробует снова.
-        if (!shown && memory.current) {
-          memory.current = retract(memory.current, c, report);
-          saveSeen(memory.current.seen);
-        }
-      }),
-    );
+    try {
+      window.localStorage.removeItem("guardian.notified.v1");
+    } catch {
+      // Хранилище недоступно: ключ никто не читает.
+    }
+  }, []);
+
+  // Уведомления решает ядро (packages/notify); окно отдаёт ему настройки — при запуске и после каждого отчёта
+  // (отчёт мог снять отметку «это нормально»). Эффект стоит раньше первого запроса отчёта.
+  useEffect(() => {
+    if (screen.load.kind === "report") syncNormal(screen.load.report);
+    void syncPrefs();
   }, [screen.load]);
 
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
@@ -71,6 +67,23 @@ export function App() {
     serviceStatus().then(setStatus);
     void run(latestReport, "poll");
   }, [run]);
+
+  // Нажатие на уведомление: ядро ставит `#problems` — открываем главные проблемы со свежим отчётом.
+  const [jump, setJump] = useState(0);
+  useEffect(() => {
+    const open = () => {
+      if (window.location.hash !== "#problems") return;
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      setPage("dashboard");
+      setJump((n) => n + 1);
+      void run(latestReport, "poll");
+    };
+    window.addEventListener("hashchange", open);
+    return () => window.removeEventListener("hashchange", open);
+  }, [run]);
+  useEffect(() => {
+    if (jump) document.getElementById("top-h")?.scrollIntoView?.();
+  }, [jump]);
 
   // Опрос идущей проверки (в том числе запущенной другим пользователем или после отмены, пока этап дорабатывает).
   useEffect(() => {
@@ -108,6 +121,7 @@ export function App() {
             scan={screen}
             onRescan={() => void run(rescan, "rescan")}
             onCancel={() => void run(cancelScan, "cancel")}
+            onReport={() => setPage("report")}
           />
         )}
         {page === "report" && <Report />}
