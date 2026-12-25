@@ -233,6 +233,30 @@ fn entry_marked_normal_is_not_announced() {
 }
 
 #[test]
+fn unmarkable_keys_do_not_mute() {
+    // Те же отказы, что у parseKey в apps/desktop/src/normal.ts: чужое в localStorage не глушит уведомление.
+    for (rule, severity, component) in [
+        ("AUT-002", "high", "autostart"),
+        ("AUT-002", "critical", "autostart"),
+        ("CHK-003", "medium", "autostart"),
+        ("FW-002", "medium", "autostart"),
+        ("AUT-002", "info", "nonsense"),
+    ] {
+        let mut r = added(&["a"]);
+        r["findings"] = json!([{ "rule_id": rule, "severity": severity, "points": 0, "event_id": "a", "component": component }]);
+        let prefs = Prefs {
+            normal: vec![json!([component, rule, severity, "", "", "a"]).to_string()],
+            ..Prefs::default()
+        };
+        assert_eq!(
+            run_with(prefs, &[r]),
+            [["autostart"]],
+            "{rule} {severity} {component}"
+        );
+    }
+}
+
+#[test]
 fn priority_follows_finding_severity() {
     let toast = |rule: &str, sev: &str| -> Toast {
         let mut s = State::default();

@@ -43,6 +43,13 @@ describe("окно и уведомления", () => {
     close();
   });
 
+  it("старый список объявленного (guardian.notified.v1) удаляется при запуске", async () => {
+    localStorage.setItem("guardian.notified.v1", '["a"]');
+    const { close } = await launch();
+    expect(localStorage.getItem("guardian.notified.v1")).toBeNull();
+    close();
+  });
+
   it("нажатие на уведомление открывает главные проблемы и берёт свежий отчёт", async () => {
     const { calls, host, close } = await launch();
     const settings = [...host.querySelectorAll("nav button")].find((b) => b.textContent === "Настройки")!;

@@ -134,6 +134,29 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
 
+/// Ключ, который мог вернуть `normalKey` окна, — те же отказы, что у `parseKey` в `normal.ts`: localStorage не даёт
+/// заглушить важное.
+fn markable(key: &str) -> bool {
+    let Ok(parts) = serde_json::from_str::<[String; 6]>(key) else {
+        return false;
+    };
+    let [component, rule, severity, ..] = &parts;
+    [
+        "defender",
+        "firewall",
+        "smartscreen",
+        "windows_update",
+        "autostart",
+        "program",
+        "process",
+        "network",
+    ]
+    .contains(&component.as_str())
+        && !rule.starts_with("CHK-")
+        && !rule.starts_with("FW-")
+        && ["info", "low", "medium"].contains(&severity.as_str())
+}
+
 /// Ключ отметки «это нормально» — та же строка, что `normalKey` в окне (JSON из шести строк).
 fn mark_key(finding: &Value, event: &Value) -> String {
     let component = finding["component"]
@@ -156,6 +179,7 @@ impl State {
         prefs.quiet_from = prefs.quiet_from.min(23);
         prefs.quiet_to = prefs.quiet_to.min(23);
         prefs.gap_minutes = prefs.gap_minutes.clamp(10, 24 * 60);
+        prefs.normal.retain(|k| markable(k));
         prefs.normal.truncate(MAX_MARKS);
         self.prefs = prefs;
         self.prune();
