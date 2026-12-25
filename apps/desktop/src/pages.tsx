@@ -22,9 +22,11 @@ import {
   OUTCOME_SHORT,
   safeText,
   TARGET_TEXT,
+  type ComponentState,
   type DashboardView,
   type FixId,
   type Problem,
+  type Verdict,
 } from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
@@ -126,7 +128,69 @@ function MarkNormal({ p, onMark }: { p: Problem; onMark: (m: Mark) => void }) {
   );
 }
 
-/** Карточки под итогом. Обёртки — места сетки: score (T-0130), main (T-0131, T-0132), side (T-0130, T-0133). */
+const SCORE_WORD: Record<Verdict, string> = { ok: "проблем не найдено", attention: "требует внимания", risk: "под риском" };
+
+// Значок состояния компонента; смысл несёт текст рядом.
+const STATE_ICON: Record<ComponentState, [IconName, "ok" | "info" | "warn"]> = {
+  checked: ["check-circle", "ok"],
+  list_only: ["info", "info"],
+  incomplete: ["warning", "warn"],
+  list_incomplete: ["warning", "warn"],
+  not_checked: ["warning", "warn"],
+};
+
+/** Оценка защиты: кольцо по `score`, цвет — как у щита итога. Без отчёта — «нет данных», а не 0 или 100. */
+function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
+  const label = v
+    ? `Оценка ${v.score} из 100, ${SCORE_WORD[v.verdict]}${v.partial ? ", только по проверенному" : ""}`
+    : "Оценка защиты: нет данных";
+  return (
+    <section className="home-score" aria-labelledby="score-h">
+      <h2 id="score-h">Оценка защиты</h2>
+      <div className="score-body">
+        <div role="img" aria-label={label} className={`ring tone-${tone}`}>
+          <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+            <circle className="ring-track" cx="60" cy="60" r="52" />
+            {v && (
+              <circle
+                className="ring-fill"
+                cx="60"
+                cy="60"
+                r="52"
+                pathLength={100}
+                strokeDasharray={`${v.score} 100`}
+                transform="rotate(-90 60 60)"
+              />
+            )}
+          </svg>
+          <div className="ring-text">
+            {v ? (
+              <>
+                <strong className="score">{v.score}</strong>
+                <span className="muted">из 100</span>
+                <span className="ring-word">{SCORE_WORD[v.verdict]}</span>
+              </>
+            ) : (
+              <span className="muted">нет данных</span>
+            )}
+          </div>
+        </div>
+        <div className="score-notes">
+          {v ? (
+            <>
+              <p className="muted">Начальная версия оценки{v.partial ? ", только по проверенному" : ""}.</p>
+              <p>{v.infectionText}</p>
+            </>
+          ) : (
+            <p className="muted">Оценка появится, когда будет отчёт проверки. Без него оценки нет — это не 0 и не 100.</p>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** Карточки под итогом и оценкой. Обёртки — места сетки: main (T-0131, T-0132), side (T-0130, T-0133). */
 function ReportView({
   report,
   stale,
@@ -155,14 +219,6 @@ function ReportView({
   const v: DashboardView = buildView(report, stale, running, new Set(marks.map((m) => m.key)));
   return (
     <>
-      <section className="home-score" aria-labelledby="score-h">
-        <h2 id="score-h">Состояние защиты</h2>
-        <p>
-          Оценка: <strong className="score">{v.score}</strong> из 100 (начальная версия оценки
-          {v.partial ? ", только по проверенному" : ""}).
-        </p>
-        <p>{v.infectionText}</p>
-      </section>
       <div className="home-main">
         <section aria-labelledby="top-h">
           <h2 id="top-h">Главные проблемы</h2>
@@ -240,13 +296,21 @@ function ReportView({
       <div className="home-side">
         <section aria-labelledby="comp-h">
           <h2 id="comp-h">Что проверено</h2>
-          <ul>
-            {v.components.map((c) => (
-              <li key={c.id}>
-                {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
-                {c.note ? ` — ${c.note}` : ""}
-              </li>
-            ))}
+          <ul className="rows">
+            {v.components.map((c) => {
+              const [icon, tone] = STATE_ICON[c.state];
+              return (
+                <li key={c.id}>
+                  <span className={`row-icon tone-${tone}`}>
+                    <Icon name={icon} size={20} />
+                  </span>
+                  <span className="row-text">
+                    {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
+                    {c.note && <span className="row-note">{c.note}</span>}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
           <p>
             Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
@@ -379,6 +443,7 @@ export function Dashboard({
           </div>
           <Shield tone={tone} />
         </section>
+        <ScoreCard v={v} tone={tone} />
         {load.kind === "report" && (
           <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} />
         )}
