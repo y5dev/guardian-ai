@@ -209,6 +209,26 @@ describe("отчёт", () => {
   });
 });
 
+describe("карточки проблем (T-0131)", () => {
+  it("важность каждой карточки передана текстом, не только цветом и значком", () => {
+    const words = { critical: "критическая", high: "высокая", medium: "средняя", low: "низкая", info: "к сведению" } as const;
+    const levels = Object.keys(words) as (keyof typeof words)[];
+    const h = html({ kind: "report", report: report({ findings: levels.map((severity) => finding(1, { severity })) }) });
+    const cards = h.match(/<li><h3>.*?<\/li>/g) ?? [];
+    expect(cards).toHaveLength(levels.length);
+    cards.forEach((c, i) => {
+      expect(c).toMatch(/<h3><span class="row-icon tone-\w+"><svg/);
+      expect(c.replace(/<[^>]*>/g, "")).toContain(`Важность: ${words[levels[i]]} (DEF-003)`);
+    });
+  });
+
+  it("«Следующий шаг» — перед списком проблем", () => {
+    const h = html({ kind: "report", report: report({ findings: [finding(1)] }) });
+    expect(h.indexOf("Следующий шаг</h2>")).toBeGreaterThan(-1);
+    expect(h.indexOf("Следующий шаг</h2>")).toBeLessThan(h.indexOf("Главные проблемы</h2>"));
+  });
+});
+
 describe("карточка «Оценка защиты» (T-0130)", () => {
   const ring = (h: string) => h.match(/<div[^>]*role="img"[^>]*>.*?<\/div><\/div>/)?.[0] ?? "";
   const label = (h: string) => ring(h).match(/aria-label="([^"]*)"/)?.[1];

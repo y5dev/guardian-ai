@@ -3,11 +3,11 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { report } from "./fixtures";
 import { ActionLog, Dashboard, IDLE, type Scan, Settings } from "./pages";
-import { describeService, type LogLoad, type ReportLoad, type ServiceView } from "./service";
+import { describeService, type FixReply, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
 
 type State =
-  | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
+  | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
   | { title: string; log: LogLoad }
   | { title: string; settings: true };
 
@@ -21,6 +21,13 @@ const RISK = {
     { rule_id: "WU-001", severity: "medium" as const, points: 5, component: "windows_update" as const },
   ],
 };
+const MANY = [
+  ...RISK.findings,
+  { rule_id: "DEF-003", severity: "low" as const, points: 2 },
+  { rule_id: "AUT-002", severity: "info" as const, points: 0 },
+  { rule_id: "PRG-002", severity: "info" as const, points: 0 },
+  { rule_id: "PRG-002", severity: "info" as const, points: 0 },
+];
 const UNKNOWN = describeService("unavailable");
 
 export const STATES = {
@@ -35,6 +42,10 @@ export const STATES = {
     load: show({ score: 75, status: "attention", findings: [RISK.findings[2]] }),
   },
   risk: { title: "Риск", load: show(RISK) },
+  five: { title: "5 проблем", load: show({ ...RISK, findings: MANY.slice(0, 5) }) },
+  many: { title: "Больше 5 проблем", load: show({ ...RISK, findings: MANY }) },
+  fixDone: { title: "Исправление: итог «готово»", load: show({ ...RISK, findings: [RISK.findings[1]] }), fix: "done" },
+  fixUnknown: { title: "Исправление: итог неизвестен", load: show({ ...RISK, findings: [RISK.findings[1]] }), fix: "unknown" },
   infected: { title: "Признаки заражения", load: show({ ...RISK, infection_assessment: "indicators_found" }) },
   partial: {
     title: "Неполная проверка",
@@ -99,7 +110,7 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
             service={s.service ?? describeService("running")}
             load={s.load}
             scan={{ ...IDLE, ...s.scan }}
-            onFix={async () => "cancelled"}
+            onFix={async () => s.fix ?? "cancelled"}
           />
         )}
       </main>

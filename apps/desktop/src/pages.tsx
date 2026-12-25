@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ActionOutcome } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Severity } from "../../../packages/shared-types/src/generated";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, saveNormal, type Mark } from "./normal";
 import { CATEGORIES, CATEGORY_LABEL, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
@@ -71,7 +71,7 @@ export function Fix({
   if (step === "idle")
     return (
       <p>
-        <button type="button" onClick={() => setStep("confirm")}>
+        <button type="button" className="primary" onClick={() => setStep("confirm")}>
           {t.button}
         </button>
       </p>
@@ -106,7 +106,7 @@ export function Fix({
       </div>
     );
   return (
-    <p role="status" aria-live="polite">
+    <p role="status" aria-live="polite" className="fix-result">
       {step === "running" ? "Ждём ответа в окне Windows и результата исправления…" : FIX_RESULT[step]}
     </p>
   );
@@ -190,17 +190,28 @@ function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
   );
 }
 
+// Значок важности; саму важность называет текст карточки.
+const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = {
+  critical: ["warning", "danger"],
+  high: ["warning", "danger"],
+  medium: ["warning", "warn"],
+  low: ["info", "info"],
+  info: ["info", "info"],
+};
+
 /** Карточки под итогом и оценкой. Обёртки — места сетки: main (T-0131, T-0132), side (T-0130, T-0133). */
 function ReportView({
   report,
   stale,
   running,
   apply,
+  onReport,
 }: {
   report: Parameters<typeof buildView>[0];
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
+  onReport?: () => void;
 }) {
   const [stored, setStored] = useState(loadNormal);
   // Снятые отчётом отметки не показываем; из хранилища их убирает App (`syncNormal`) — и когда экран не открыт.
@@ -221,6 +232,13 @@ function ReportView({
   return (
     <>
       <div className="home-main">
+        <section className="next" aria-labelledby="next-h">
+          <h2 id="next-h">Следующий шаг</h2>
+          <p>
+            {v.next.from && <strong>{v.next.from.replace(/\.$/, "")}: </strong>}
+            {v.next.text}
+          </p>
+        </section>
         <section aria-labelledby="top-h">
           <h2 id="top-h">Главные проблемы</h2>
           {v.problems.length === 0 ? (
@@ -230,37 +248,53 @@ function ReportView({
                 : "Проблем в проверенном не найдено."}
             </p>
           ) : (
-            <ol>
-              {v.problems.map((p) => (
-                <li key={p.key}>
-                  <h3>{p.title}</h3>
-                  <p>
-                    Важность: {p.severity} ({p.ruleId})
-                    {p.label ? ` — ${p.label}` : ""}
-                    {p.object ? ` — объект: ${p.object}` : ""}
-                  </p>
-                  <p>Почему: {p.why}</p>
-                  <p>Что сделать вручную: {p.todo}</p>
-                  {p.fix && <Fix fix={p.fix} apply={apply} />}
-                  <MarkNormal p={p} onMark={mark} />
-                  {p.related.length > 0 && (
-                    <>
-                      <p>Связано с тем же объектом:</p>
-                      <ul>
-                        {p.related.map((x) => (
-                          <li key={x.key}>
-                            {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
-                            <MarkNormal p={x} onMark={mark} />
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
-                </li>
-              ))}
+            <ol className="problems">
+              {v.problems.map((p) => {
+                const [icon, tone] = SEVERITY_ICON[p.level] ?? ["warning", "warn"];
+                return (
+                  <li key={p.key}>
+                    <h3>
+                      <span className={`row-icon tone-${tone}`}>
+                        <Icon name={icon} size={20} />
+                      </span>
+                      {p.title}
+                    </h3>
+                    <p>
+                      Важность: <strong className={`tone-${tone}`}>{p.severity}</strong> ({p.ruleId})
+                      {p.label ? ` — ${p.label}` : ""}
+                      {p.object ? ` — объект: ${p.object}` : ""}
+                    </p>
+                    <p>Почему: {p.why}</p>
+                    <p>Что сделать вручную: {p.todo}</p>
+                    {p.related.length > 0 && (
+                      <>
+                        <p>Связано с тем же объектом:</p>
+                        <ul>
+                          {p.related.map((x) => (
+                            <li key={x.key}>
+                              {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
+                              <MarkNormal p={x} onMark={mark} />
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                    <div className="problem-actions">
+                      {p.fix && <Fix fix={p.fix} apply={apply} />}
+                      <MarkNormal p={p} onMark={mark} />
+                    </div>
+                  </li>
+                );
+              })}
             </ol>
           )}
-          {v.more > 0 && <p>…и ещё {v.more}.</p>}
+          {v.more > 0 && (
+            <p>
+              <button type="button" className="link" onClick={onReport}>
+                …и ещё {v.more} — открыть «Отчёт»
+              </button>
+            </p>
+          )}
         </section>
         {marks.length > 0 && (
           <section aria-labelledby="normal-h">
@@ -286,13 +320,6 @@ function ReportView({
             </ul>
           </section>
         )}
-        <section aria-labelledby="next-h">
-          <h2 id="next-h">Следующий шаг</h2>
-          <p>
-            {v.next.from ? `${v.next.from}: ` : ""}
-            {v.next.text}
-          </p>
-        </section>
       </div>
       <div className="home-side">
         <section aria-labelledby="comp-h">
@@ -371,6 +398,7 @@ export function Dashboard({
   onRescan,
   onCancel,
   onFix,
+  onReport,
 }: {
   service: ServiceView;
   load: ReportLoad;
@@ -378,6 +406,7 @@ export function Dashboard({
   onRescan?: () => void;
   onCancel?: () => void;
   onFix?: () => Promise<FixReply>;
+  onReport?: () => void;
 }) {
   const first = load.kind === "none" && !scan.running;
   // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
@@ -446,7 +475,7 @@ export function Dashboard({
         </section>
         <ScoreCard v={v} tone={tone} />
         {load.kind === "report" && (
-          <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} />
+          <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} onReport={onReport} />
         )}
       </div>
     </section>
