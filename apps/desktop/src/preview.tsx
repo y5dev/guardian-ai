@@ -1,14 +1,15 @@
 // Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { report } from "./fixtures";
-import { ActionLog, Dashboard, IDLE, type Scan, Settings } from "./pages";
-import { describeService, type FixReply, type LogLoad, type ReportLoad, type ServiceView } from "./service";
+import { historyOf, report } from "./fixtures";
+import { ActionLog, Dashboard, HistoryPage, IDLE, type Scan, Settings } from "./pages";
+import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
 
 type State =
   | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
   | { title: string; log: LogLoad }
+  | { title: string; history: HistoryLoad }
   | { title: string; settings: true };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
@@ -78,6 +79,12 @@ export const STATES = {
     },
   },
   logUnavailable: { title: "Журнал: служба недоступна", log: { kind: "unavailable" } },
+  history: { title: "История: записи", history: { kind: "history", history: historyOf() } },
+  historyEmpty: {
+    title: "История: пусто",
+    history: { kind: "history", history: { items: [], unread: [], truncated: false } },
+  },
+  historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
   settings: { title: "Настройки", settings: true },
 } satisfies Record<string, State>;
 
@@ -120,6 +127,8 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
       <main>
         {"log" in s ? (
           <ActionLog key={id} load={s.log} />
+        ) : "history" in s ? (
+          <HistoryPage key={id} load={s.history} clear={async () => "cancelled"} />
         ) : "settings" in s ? (
           <Settings />
         ) : (

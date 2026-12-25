@@ -18,7 +18,7 @@ pub mod fix;
 pub mod pipe;
 
 /// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
-pub use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord};
+pub use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, History};
 
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
 pub const SERVICE_NAME: &str = "GuardianAI";
@@ -42,6 +42,10 @@ pub trait ReportBackend: Sync {
     fn latest_report(&self) -> ReportAnswer;
     fn rescan(&self) -> ReportAnswer;
     fn cancel_scan(&self) -> ReportAnswer;
+    /// История находок по сохранённым отчётам (T-0039). Без хранилища — пустая.
+    fn history(&self) -> History {
+        History::new(Vec::new(), Vec::new(), false).expect("пустая история проходит схему")
+    }
     /// Отчёт записан в канал клиенту.
     fn delivered(&self, _report: &ScanReport) {}
 }
@@ -150,6 +154,7 @@ impl Session {
                 None,
                 None,
                 error,
+                None,
                 log,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
@@ -169,6 +174,9 @@ impl Session {
             return reply(None, None, Some(IpcError::StaleSnapshot));
         }
         match req.command() {
+            IpcCommand::History => {
+                history_response(current_snapshot, reports.history(), MAX_REPORT_MESSAGE)
+            }
             IpcCommand::ActionLog => {
                 let mut log = journal.log();
                 log.drain(..log.len().saturating_sub(MAX_LOG));
@@ -205,6 +213,7 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             a.progress.map(|p| p.min(100)),
             None,
             None,
+            None,
         )
         .expect("снимок службы — валидный UUID, прогресс не больше 100")
     };
@@ -225,6 +234,35 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
         }
     }
     make(None)
+}
+
+/// История целиком; не помещается в `limit` — остаются самые новые пункты и выставлен `truncated`.
+fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
+    let mut keep = h.items().len();
+    loop {
+        let cut = History::new(
+            h.items()[..keep].to_vec(),
+            h.unread().to_vec(),
+            h.truncated() || keep < h.items().len(),
+        )
+        .expect("части проверенной истории проходят схему");
+        let r = IpcResponse::new(
+            SchemaVersion::V20,
+            snapshot.to_owned(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(cut),
+            None,
+        )
+        .expect("снимок службы — валидный UUID");
+        if keep == 0 || serde_json::to_vec(&r).is_ok_and(|v| v.len() <= limit) {
+            return r;
+        }
+        keep /= 2;
+    }
 }
 
 /// Отчёт с первыми `keep` событиями (сначала те, на которые ссылаются находки, затем более серьёзные) и признаком
@@ -293,7 +331,11 @@ pub struct ReportInfo {
 /// без отчёта, отчёт там, где его быть не может, прогресс не у идущей проверки. Клиент при `None` говорит «не удалось
 /// получить отчёт» и ничего не показывает частично.
 pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
-    if resp.error().is_some() || resp.service_state().is_some() || resp.action_log().is_some() {
+    if resp.error().is_some()
+        || resp.service_state().is_some()
+        || resp.action_log().is_some()
+        || resp.history().is_some()
+    {
         return None;
     }
     let state = resp.report_state()?;
@@ -319,8 +361,20 @@ pub fn action_log(resp: &IpcResponse) -> Option<Vec<ActionRecord>> {
         && resp.service_state().is_none()
         && resp.report_state().is_none()
         && resp.report().is_none()
-        && resp.scan_progress().is_none();
+        && resp.scan_progress().is_none()
+        && resp.history().is_none();
     resp.action_log().filter(|_| alone).map(<[_]>::to_vec)
+}
+
+/// История из ответа `history` (клиент): только `history`, без прочего; иначе `None`.
+pub fn history(resp: &IpcResponse) -> Option<History> {
+    let alone = resp.error().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.action_log().is_none();
+    resp.history().filter(|_| alone).cloned()
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -381,6 +435,7 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guardian_shared_types::HistoryItem;
     use guardian_shared_types::{parse_ipc_response, IpcRequest};
 
     fn snap() -> String {
@@ -718,6 +773,7 @@ mod tests {
                 progress,
                 None,
                 None,
+                None,
             )
             .unwrap()
         };
@@ -749,6 +805,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -758,6 +815,7 @@ mod tests {
             None,
             Some(ReportState::Report),
             Some(r.clone()),
+            None,
             None,
             None,
             Some(vec![]),
@@ -772,6 +830,7 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
             None,
         )
         .unwrap();
@@ -814,6 +873,30 @@ mod tests {
         }
     }
 
+    /// Команда `history`: ответ только с историей; не поместилась — остаются самые новые и `truncated`.
+    #[test]
+    fn history_is_answered_alone_and_cut_to_the_limit() {
+        let r = ask(&NoJournal, r#""command":"history""#);
+        assert!(history(&r).is_some_and(|h| h.items().is_empty() && !h.truncated()));
+        assert!(report_info(&r).is_none() && action_log(&r).is_none());
+
+        let item = |n: u32| {
+            let f = serde_json::from_str(&format!(
+                r#"{{"rule_id":"R{n}","severity":"low","points":0}}"#
+            ))
+            .unwrap();
+            let at = "2026-12-24T10:00:00Z".to_string();
+            HistoryItem::new(f, None, at.clone(), at, None).unwrap()
+        };
+        let h = History::new((0..8).map(item).collect(), vec![], false).unwrap();
+        let cut = history_response(&snap(), h.clone(), 600);
+        let got = history(&cut).unwrap();
+        assert!(got.truncated() && !got.items().is_empty() && got.items().len() < 8);
+        assert_eq!(got.items()[0], h.items()[0]);
+        let full = history_response(&snap(), h.clone(), MAX_REPORT_MESSAGE);
+        assert_eq!(history(&full), Some(h));
+    }
+
     /// Журнал худшего размера: самые длинные значения перечислений и метка времени длиной 40.
     struct Long;
     impl ActionJournal for Long {
@@ -821,7 +904,7 @@ mod tests {
             (0..MAX_LOG + 5)
                 .map(|i| {
                     ActionRecord::new(
-                        ActionId::UpdateDefenderSignatures,
+                        guardian_shared_types::RecordedAction::UpdateDefenderSignatures,
                         guardian_shared_types::ActionTarget::FirewallPrivate,
                         format!("2026-12-24T10:00:{:02}.{:019}Z", i % 60, i),
                         ActionOutcome::ManagedByPolicy,

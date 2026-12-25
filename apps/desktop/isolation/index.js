@@ -4,7 +4,7 @@
 // у неё ровно один: prefs, настройки уведомлений заданной формы. Остальное отклоняется до ядра.
 // Перечень совпадает с build.rs и capabilities/default.json — новая команда добавляется во все три места.
 (function () {
-  const ALLOWED = Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log"]);
+  const ALLOWED = Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history"]);
   const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
   const flag = (v) => typeof v === "boolean";
   const count = (v) => Number.isInteger(v) && v >= 0 && v <= 1440;

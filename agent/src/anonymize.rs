@@ -922,6 +922,15 @@ mod tests {
         let mut files = vec![];
         rs_files(&src, &mut files);
         assert!(files.len() > 5, "не нашли исходники агента");
+        // Отчёт с диска несёт события: его разбирает только модуль локального хранилища (issue T-0039).
+        for p in &files {
+            let code = std::fs::read_to_string(p).unwrap();
+            let product = code.split("#[cfg(test)]").next().unwrap_or_default();
+            assert!(
+                p.ends_with("report_store.rs") || !product.contains("parse_scan_report("),
+                "отчёт разбирается вне report_store.rs: {p:?}"
+            );
+        }
         let bad: Vec<_> = files
             .iter()
             .filter(|p| **p != src.join("anonymize.rs"))

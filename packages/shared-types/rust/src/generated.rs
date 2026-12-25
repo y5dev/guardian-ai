@@ -1329,7 +1329,7 @@ pub fn parse_model_advice(s: &str) -> Result<ModelAdvice, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1342,6 +1342,8 @@ pub enum IpcCommand {
     CancelScan,
     #[serde(rename = "action_log")]
     ActionLog,
+    #[serde(rename = "history")]
+    History,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -1355,7 +1357,190 @@ pub enum IpcError {
     StaleSnapshot,
 }
 
-/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего.
+/// Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordedAction {
+    #[serde(rename = "enable_defender_realtime")]
+    EnableDefenderRealtime,
+    #[serde(rename = "update_defender_signatures")]
+    UpdateDefenderSignatures,
+    #[serde(rename = "enable_firewall")]
+    EnableFirewall,
+    #[serde(rename = "clear_history")]
+    ClearHistory,
+}
+
+/// Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "HistoryItemRaw")]
+pub struct HistoryItem {
+    finding: ReportFinding,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<SecurityEvent>,
+    first_seen: String,
+    last_seen: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gone_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryItemRaw {
+    finding: ReportFinding,
+    #[serde(default)]
+    event: Option<SecurityEvent>,
+    first_seen: String,
+    last_seen: String,
+    #[serde(default)]
+    gone_at: Option<String>,
+}
+
+impl TryFrom<HistoryItemRaw> for HistoryItem {
+    type Error = Error;
+
+    fn try_from(r: HistoryItemRaw) -> Result<Self, Error> {
+        let v = Self {
+            finding: r.finding,
+            event: r.event,
+            first_seen: r.first_seen,
+            last_seen: r.last_seen,
+            gone_at: r.gone_at,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl HistoryItem {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(finding: ReportFinding, event: Option<SecurityEvent>, first_seen: String, last_seen: String, gone_at: Option<String>) -> Result<Self, Error> {
+        let v = Self { finding, event, first_seen, last_seen, gone_at };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.first_seen;
+if v.chars().count() > 40 { return Err(err("first_seen", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("first_seen", "не соответствует шаблону")); }
+        }
+        {
+            let v = &self.last_seen;
+if v.chars().count() > 40 { return Err(err("last_seen", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("last_seen", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.gone_at {
+if v.chars().count() > 40 { return Err(err("gone_at", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("gone_at", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn finding(&self) -> &ReportFinding {
+        &self.finding
+    }
+
+    pub fn event(&self) -> Option<&SecurityEvent> {
+        self.event.as_ref()
+    }
+
+    pub fn first_seen(&self) -> &str {
+        &self.first_seen
+    }
+
+    pub fn last_seen(&self) -> &str {
+        &self.last_seen
+    }
+
+    pub fn gone_at(&self) -> Option<&str> {
+        self.gone_at.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_history_item(s: &str) -> Result<HistoryItem, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// История находок за срок хранения, новые впереди. unread — время файлов отчётов, которые прочитать не удалось (они не пропадают молча). truncated — показано не всё.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "HistoryRaw")]
+pub struct History {
+    items: Vec<HistoryItem>,
+    unread: Vec<String>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRaw {
+    items: Vec<HistoryItem>,
+    unread: Vec<String>,
+    truncated: bool,
+}
+
+impl TryFrom<HistoryRaw> for History {
+    type Error = Error;
+
+    fn try_from(r: HistoryRaw) -> Result<Self, Error> {
+        let v = Self {
+            items: r.items,
+            unread: r.unread,
+            truncated: r.truncated,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl History {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool) -> Result<Self, Error> {
+        let v = Self { items, unread, truncated };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.items;
+if v.len() > 500 { return Err(err("items", "больше 500 элементов")); }
+        }
+        {
+            let v = &self.unread;
+if v.len() > 100 { return Err(err("unread", "больше 100 элементов")); }
+        }
+        Ok(())
+    }
+
+    pub fn items(&self) -> &[HistoryItem] {
+        &self.items
+    }
+
+    pub fn unread(&self) -> &[String] {
+        &self.unread
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_history(s: &str) -> Result<History, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра или история проверок), а не строка от вызывающего.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionTarget {
     #[serde(rename = "firewall_domain")]
@@ -1364,6 +1549,8 @@ pub enum ActionTarget {
     FirewallPrivate,
     #[serde(rename = "firewall_public")]
     FirewallPublic,
+    #[serde(rename = "history")]
+    History,
 }
 
 /// Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.
@@ -1393,7 +1580,7 @@ pub enum ActionOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ActionRecordRaw")]
 pub struct ActionRecord {
-    action_id: ActionId,
+    action_id: RecordedAction,
     target: ActionTarget,
     at: String,
     outcome: ActionOutcome,
@@ -1402,7 +1589,7 @@ pub struct ActionRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActionRecordRaw {
-    action_id: ActionId,
+    action_id: RecordedAction,
     target: ActionTarget,
     at: String,
     outcome: ActionOutcome,
@@ -1425,7 +1612,7 @@ impl TryFrom<ActionRecordRaw> for ActionRecord {
 
 impl ActionRecord {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(action_id: ActionId, target: ActionTarget, at: String, outcome: ActionOutcome) -> Result<Self, Error> {
+    pub fn new(action_id: RecordedAction, target: ActionTarget, at: String, outcome: ActionOutcome) -> Result<Self, Error> {
         let v = Self { action_id, target, at, outcome };
         v.validate()?;
         Ok(v)
@@ -1441,7 +1628,7 @@ if !check_timestamp(v) { return Err(err("at", "не соответствует �
         Ok(())
     }
 
-    pub fn action_id(&self) -> ActionId {
+    pub fn action_id(&self) -> RecordedAction {
         self.action_id
     }
 
@@ -1646,7 +1833,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -1662,6 +1849,8 @@ pub struct IpcResponse {
     scan_progress: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<IpcError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<History>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action_log: Option<Vec<ActionRecord>>,
 }
@@ -1682,6 +1871,8 @@ struct IpcResponseRaw {
     #[serde(default)]
     error: Option<IpcError>,
     #[serde(default)]
+    history: Option<History>,
+    #[serde(default)]
     action_log: Option<Vec<ActionRecord>>,
 }
 
@@ -1697,6 +1888,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             report: r.report,
             scan_progress: r.scan_progress,
             error: r.error,
+            history: r.history,
             action_log: r.action_log,
         };
         v.validate()?;
@@ -1706,8 +1898,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, action_log: Option<Vec<ActionRecord>>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, action_log };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log };
         v.validate()?;
         Ok(v)
     }
@@ -1753,6 +1945,10 @@ if v.len() > 20 { return Err(err("action_log", "больше 20 элементо
 
     pub fn error(&self) -> Option<IpcError> {
         self.error
+    }
+
+    pub fn history(&self) -> Option<&History> {
+        self.history.as_ref()
     }
 
     pub fn action_log(&self) -> Option<&[ActionRecord]> {
