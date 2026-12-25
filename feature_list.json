@@ -177,7 +177,7 @@
       "verification": ["bash init.sh", "cargo test -p guardian-ipc --lib export_history", "cargo test -p guardian-agent --lib report_store", "npx vitest run src/privacy.test.tsx", "npm test (services/cloud)"],
       "depends_on": ["F006"],
       "status": "passing",
-      "evidence": "2026-12-25 @293c11b (после ребейза на develop): локально на Windows bash init.sh с GUARDIAN_DESKTOP_RUST=1 (окружение vcvars64) — exit 0: Rust 507 pass (агент, ipc, shared-types, десктоп Tauri), node 691 + shared-types 122 pass, облако 132 pass, десктоп 199 pass. Прошлый CI на PR #289 (run 51665816511, коммит 95a8e0e, до ребейза): check pass, agent-linux pass; agent-windows и installer пропущены (нет Windows-раннера) — Windows-проверка выполнена локально.",
+      "evidence": "2026-12-25 @ca3269b (слияние develop с T-0039, T-0040, T-0065): локально на Windows bash init.sh с GUARDIAN_DESKTOP_RUST=1 (окружение vcvars64) — exit 0: Rust 555 pass (агент, ipc, shared-types, notify, десктоп Tauri), node 691 + shared-types 122 pass, облако 132 pass, десктоп 214 pass. CI на PR #289 до слияния (run 51690564200, коммит 0d8d498): check pass, agent-linux pass; agent-windows и installer пропущены (нет Windows-раннера) — Windows-проверка выполнена локально.",
       "notes": "Сетевого клиента облака нет: удаление устройства сейчас только локальное. Журнал в выгрузке — последние 20 записей, как в приложении."
     }
   ]
