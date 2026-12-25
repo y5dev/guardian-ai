@@ -57,6 +57,37 @@ export function Icon({ name, size = 24 }: { name: IconName; size?: number }) {
 }
 
 // Временный логотип Guardian: щит с «G». Заменить, если у владельца есть свой.
+const SHIELD_MARK = {
+  ok: "M44 60l11 11 22-24",
+  attention: "M60 40v24M60 77v1",
+  risk: "M47 47l26 26M73 47l-26 26",
+  unknown: "M50 50c0-13 20-13 20 0 0 8-10 8-10 17M60 79v1",
+};
+
+/** Иллюстрация блока итога. Декоративная: смысл — в заголовке рядом; цвет задаёт класс tone-* (styles.css). */
+export function Shield({ tone }: { tone: keyof typeof SHIELD_MARK }) {
+  return (
+    <svg
+      className={`shield tone-${tone}`}
+      viewBox="0 0 120 140"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <g strokeWidth="1">
+        <ellipse cx="60" cy="122" rx="56" ry="14" opacity="0.25" />
+        <ellipse cx="60" cy="122" rx="40" ry="9" opacity="0.45" />
+        <ellipse cx="60" cy="122" rx="24" ry="5" opacity="0.7" />
+      </g>
+      <path d="M60 8l42 15v34c0 30-18 49-42 59C36 106 18 87 18 57V23z" fill="currentColor" fillOpacity="0.16" strokeWidth="4" />
+      <path d={SHIELD_MARK[tone]} strokeWidth="8" />
+    </svg>
+  );
+}
+
 export function Logo({ size = 32 }: { size?: number }) {
   return (
     <Svg size={size}>

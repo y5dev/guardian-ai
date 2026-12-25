@@ -81,3 +81,13 @@ describe("каркас окна (T-0128)", () => {
     expect(alert?.className).toContain("alarm");
   });
 });
+
+describe("тревога на главной (T-0129)", () => {
+  it("чужой канал объявляется один раз — в строке состояния; на экране текст остаётся", async () => {
+    await open("foreign");
+    const alerts = [...document.querySelectorAll('[role="alert"]')];
+    expect(alerts).toHaveLength(1);
+    expect(bar().contains(alerts[0])).toBe(true);
+    expect(document.querySelector("main .alarm")?.textContent).toMatch(/^Служба: тревога/);
+  });
+});

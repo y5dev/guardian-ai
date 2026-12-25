@@ -272,6 +272,18 @@ export function describeItem(r: ScanReport, f: ReportFinding, i: number): Proble
   };
 }
 
+/** Время отчёта для человека, по местным часам: сегодня/вчера + время, иначе дата. Саму строку не цитируем. */
+export function formatReportTime(raw: string, now = new Date()): string {
+  const d = new Date(/^\d{4}-\d{2}-\d{2}T/.test(raw) ? raw : NaN);
+  if (Number.isNaN(d.getTime())) return "неизвестной даты";
+  const two = (n: number) => String(n).padStart(2, "0");
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  const sameDay = (x: Date) => d.toDateString() === x.toDateString();
+  if (sameDay(now)) return `сегодня, ${time}`;
+  if (sameDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return `вчера, ${time}`;
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`;
+}
+
 export type Verdict = "ok" | "attention" | "risk";
 
 export type DashboardView = {
@@ -380,7 +392,7 @@ export function buildView(
     problems,
     more: Math.max(0, incidents.length - TOP),
     hidden: all.length - shown.length,
-    generatedAt: safeText(r.generated_at, 30),
+    generatedAt: formatReportTime(r.generated_at),
     truncated: r.truncated === true,
     next,
   };
