@@ -2,13 +2,14 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { report } from "./fixtures";
-import { ActionLog, Dashboard, IDLE, type Scan, Settings } from "./pages";
+import { ActionLog, Dashboard, IDLE, Report, type Scan, Settings } from "./pages";
 import { describeService, type FixReply, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
 
 type State =
   | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
   | { title: string; log: LogLoad }
+  | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
   | { title: string; settings: true };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
@@ -55,6 +56,10 @@ export const STATES = {
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
+  reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
+  reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
+  reportNone: { title: "Отчёт: проверки не было", report: { kind: "none" } },
+  reportForeign: { title: "Отчёт: тревога связи", report: { kind: "foreign" }, service: describeService("foreign") },
   logEmpty: { title: "Журнал: пусто", log: { kind: "log", log: [] } },
   logEntries: {
     title: "Журнал: записи",
@@ -102,6 +107,14 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
       <main>
         {"log" in s ? (
           <ActionLog key={id} load={s.log} />
+        ) : "report" in s ? (
+          <Report
+            key={id}
+            service={s.service ?? describeService("running")}
+            load={s.report}
+            scan={{ ...IDLE, ...s.scan }}
+            onFix={async () => "cancelled"}
+          />
         ) : "settings" in s ? (
           <Settings />
         ) : (

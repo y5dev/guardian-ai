@@ -120,6 +120,11 @@ li { margin-bottom: var(--space-1); }
 .problem-actions > [role="group"], .fix-result { flex: 1 1 100%; }
 .fix-result { padding: var(--space-3) var(--space-4); background: var(--surface-raised); border-left: 4px solid var(--accent); border-radius: var(--radius-s); }
 
+/* Экран «Отчёт» (T-0134): фильтр по важности — кнопки-переключатели (aria-pressed), как легенда «Issue Severity» макета. */
+.report > .hero { grid-column: 1 / -1; }
+.filters { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-4); }
+button[aria-pressed="true"] { color: var(--on-accent); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+
 /* Оценка защиты (T-0130): кольцо по score, цвет — класс tone-* (как у щита). Заметки справа, в узкой колонке — ниже. */
 .score-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-4); }
 .score-notes { flex: 1 1 180px; }

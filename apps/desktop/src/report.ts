@@ -53,7 +53,7 @@ export function componentState(r: ScanReport, c: Component): ComponentState {
   return "not_checked";
 }
 
-const SEVERITY_TEXT: Record<Severity, string> = {
+export const SEVERITY_TEXT: Record<Severity, string> = {
   info: "к сведению",
   low: "низкая",
   medium: "средняя",
@@ -315,12 +315,16 @@ const NEXT_CLEAN =
 const unsupportedOs = (r: ScanReport): boolean =>
   r.events.some((e) => e.component === "windows_update" && e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
 
-/** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
+/**
+ * `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим.
+ * `limit` — сколько инцидентов показать: на главной TOP, на экране «Отчёт» — все (`Infinity`).
+ */
 export function buildView(
   r: ScanReport,
   stale = false,
   running = false,
   normal: ReadonlySet<string> = new Set(),
+  limit = TOP,
 ): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
@@ -344,7 +348,7 @@ export function buildView(
     groups.set(object, [...(groups.get(object) ?? []), x]);
   }
   const incidents = [...groups.values()];
-  const problems = incidents.slice(0, TOP).map(([head, ...rest]) => ({
+  const problems = incidents.slice(0, limit).map(([head, ...rest]) => ({
     ...problem(r, head.f, head.i),
     related: rest.map(({ f, i }) => problem(r, f, i)),
   }));
@@ -375,7 +379,7 @@ export function buildView(
     partial,
     components,
     problems,
-    more: Math.max(0, incidents.length - TOP),
+    more: Math.max(0, incidents.length - limit),
     hidden: all.length - shown.length,
     generatedAt: formatReportTime(r.generated_at),
     truncated: r.truncated === true,

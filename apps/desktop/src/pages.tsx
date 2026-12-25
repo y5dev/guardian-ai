@@ -21,10 +21,12 @@ import {
   FIX_TEXT,
   OUTCOME_SHORT,
   safeText,
+  SEVERITY_TEXT,
   TARGET_TEXT,
   type ComponentState,
   type DashboardView,
   type FixId,
+  type Incident,
   type Problem,
   type Verdict,
 } from "./report";
@@ -199,6 +201,93 @@ const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = 
   info: ["info", "info"],
 };
 
+/** Отметки «это нормально» для отчёта: снятые отчётом не показываем; из хранилища их убирает App (`syncNormal`). */
+function useMarks(report: Parameters<typeof buildView>[0]) {
+  const [stored, setStored] = useState(loadNormal);
+  const marks = expire(stored, report);
+  useEffect(() => {
+    if (marks.length !== stored.length) {
+      saveNormal(marks);
+      setStored(marks);
+    }
+  });
+  const update = (next: Mark[]) => {
+    setStored(next);
+    saveNormal(next);
+    void syncPrefs();
+  };
+  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
+  return { marks, update, mark, keys: new Set(marks.map((m) => m.key)) };
+}
+
+/** Карточка проблемы (T-0131) — одна и та же на главной и в «Отчёте»; исправление — через тот же `Fix`. */
+function ProblemCard({ p, apply, onMark }: { p: Incident; apply?: () => Promise<FixReply>; onMark: (m: Mark) => void }) {
+  const [icon, tone] = SEVERITY_ICON[p.level] ?? ["warning", "warn"];
+  return (
+    <li>
+      <h3>
+        <span className={`row-icon tone-${tone}`}>
+          <Icon name={icon} size={20} />
+        </span>
+        {p.title}
+      </h3>
+      <p>
+        Важность: <strong className={`tone-${tone}`}>{p.severity}</strong> ({p.ruleId})
+        {p.label ? ` — ${p.label}` : ""}
+        {p.object ? ` — объект: ${p.object}` : ""}
+      </p>
+      <p>Почему: {p.why}</p>
+      <p>Что сделать вручную: {p.todo}</p>
+      {p.related.length > 0 && (
+        <>
+          <p>Связано с тем же объектом:</p>
+          <ul>
+            {p.related.map((x) => (
+              <li key={x.key}>
+                {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
+                <MarkNormal p={x} onMark={onMark} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <div className="problem-actions">
+        {p.fix && <Fix fix={p.fix} apply={apply} />}
+        <MarkNormal p={p} onMark={onMark} />
+      </div>
+    </li>
+  );
+}
+
+/** Что проверено: компоненты и примечания. */
+function Checked({ v }: { v: DashboardView }) {
+  return (
+    <section aria-labelledby="comp-h">
+      <h2 id="comp-h">Что проверено</h2>
+      <ul className="rows">
+        {v.components.map((c) => {
+          const [icon, tone] = STATE_ICON[c.state];
+          return (
+            <li key={c.id}>
+              <span className={`row-icon tone-${tone}`}>
+                <Icon name={icon} size={20} />
+              </span>
+              <span className="row-text">
+                {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
+                {c.note && <span className="row-note">{c.note}</span>}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+      <p>
+        Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
+        не «в порядке».
+      </p>
+    </section>
+  );
+}
+
 /** Карточки под итогом и оценкой. Обёртки — места сетки: main (T-0131, T-0132), side (T-0130, T-0133). */
 function ReportView({
   report,
@@ -213,22 +302,8 @@ function ReportView({
   apply?: () => Promise<FixReply>;
   onReport?: () => void;
 }) {
-  const [stored, setStored] = useState(loadNormal);
-  // Снятые отчётом отметки не показываем; из хранилища их убирает App (`syncNormal`) — и когда экран не открыт.
-  const marks = expire(stored, report);
-  useEffect(() => {
-    if (marks.length !== stored.length) {
-      saveNormal(marks);
-      setStored(marks);
-    }
-  });
-  const update = (next: Mark[]) => {
-    setStored(next);
-    saveNormal(next);
-    void syncPrefs();
-  };
-  const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
-  const v: DashboardView = buildView(report, stale, running, new Set(marks.map((m) => m.key)));
+  const { marks, update, mark, keys } = useMarks(report);
+  const v: DashboardView = buildView(report, stale, running, keys);
   return (
     <>
       <div className="home-main">
@@ -249,43 +324,9 @@ function ReportView({
             </p>
           ) : (
             <ol className="problems">
-              {v.problems.map((p) => {
-                const [icon, tone] = SEVERITY_ICON[p.level] ?? ["warning", "warn"];
-                return (
-                  <li key={p.key}>
-                    <h3>
-                      <span className={`row-icon tone-${tone}`}>
-                        <Icon name={icon} size={20} />
-                      </span>
-                      {p.title}
-                    </h3>
-                    <p>
-                      Важность: <strong className={`tone-${tone}`}>{p.severity}</strong> ({p.ruleId})
-                      {p.label ? ` — ${p.label}` : ""}
-                      {p.object ? ` — объект: ${p.object}` : ""}
-                    </p>
-                    <p>Почему: {p.why}</p>
-                    <p>Что сделать вручную: {p.todo}</p>
-                    {p.related.length > 0 && (
-                      <>
-                        <p>Связано с тем же объектом:</p>
-                        <ul>
-                          {p.related.map((x) => (
-                            <li key={x.key}>
-                              {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
-                              <MarkNormal p={x} onMark={mark} />
-                            </li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
-                    <div className="problem-actions">
-                      {p.fix && <Fix fix={p.fix} apply={apply} />}
-                      <MarkNormal p={p} onMark={mark} />
-                    </div>
-                  </li>
-                );
-              })}
+              {v.problems.map((p) => (
+                <ProblemCard key={p.key} p={p} apply={apply} onMark={mark} />
+              ))}
             </ol>
           )}
           {v.more > 0 && (
@@ -322,29 +363,7 @@ function ReportView({
         )}
       </div>
       <div className="home-side">
-        <section aria-labelledby="comp-h">
-          <h2 id="comp-h">Что проверено</h2>
-          <ul className="rows">
-            {v.components.map((c) => {
-              const [icon, tone] = STATE_ICON[c.state];
-              return (
-                <li key={c.id}>
-                  <span className={`row-icon tone-${tone}`}>
-                    <Icon name={icon} size={20} />
-                  </span>
-                  <span className="row-text">
-                    {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
-                    {c.note && <span className="row-note">{c.note}</span>}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-          <p>
-            Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
-            не «в порядке».
-          </p>
-        </section>
+        <Checked v={v} />
       </div>
       <p className="home-foot">Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
     </>
@@ -391,6 +410,10 @@ function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
   );
 }
 
+// Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
+// «слишком часто» или «нечего отменять» его не отменяют).
+const endedBadly = (scan: Scan) => !scan.running && (scan.lastEnd === "canceled" || scan.lastEnd === "failed");
+
 export function Dashboard({
   service,
   load,
@@ -409,9 +432,7 @@ export function Dashboard({
   onReport?: () => void;
 }) {
   const first = load.kind === "none" && !scan.running;
-  // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
-  // «слишком часто» или «нечего отменять» его не отменяют).
-  const ended = !scan.running && (scan.lastEnd === "canceled" || scan.lastEnd === "failed");
+  const ended = endedBadly(scan);
   const stale = load.kind === "report" && (scan.running || ended);
   const v = load.kind === "report" ? buildView(load.report, stale, scan.running) : null;
   // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
@@ -482,12 +503,112 @@ export function Dashboard({
   );
 }
 
-export function Report() {
+const LEVELS: Severity[] = ["critical", "high", "medium", "low", "info"];
+
+/** Экран «Отчёт»: тот же отчёт, что на главной (из App, без нового запроса), — все находки, фильтр и что проверено. */
+export function Report({
+  service,
+  load,
+  scan = IDLE,
+  onFix,
+}: {
+  service: ServiceView;
+  load: ReportLoad;
+  scan?: Scan;
+  onFix?: () => Promise<FixReply>;
+}) {
+  const stale = load.kind === "report" && (scan.running || endedBadly(scan));
   return (
-    <section>
-      <h1>Отчёт</h1>
-      <p>Отчёт о состоянии системы появится здесь. Заглушка.</p>
+    <section aria-labelledby="report-h" aria-busy={scan.running || load.kind === "loading"}>
+      <h1 id="report-h">Отчёт</h1>
+      {load.kind === "report" ? (
+        <FullReport report={load.report} stale={stale} running={scan.running} apply={onFix} />
+      ) : (
+        <section>
+          {/* Тревогу объявляет строка состояния (App): здесь только текст. */}
+          <p className={service.alarm ? "alarm" : undefined}>Служба: {service.text}</p>
+          <p role="status">{load.kind === "loading" ? "Загрузка отчёта…" : MESSAGES[load.kind]}</p>
+        </section>
+      )}
     </section>
+  );
+}
+
+function FullReport({
+  report,
+  stale,
+  running,
+  apply,
+}: {
+  report: Parameters<typeof buildView>[0];
+  stale: boolean;
+  running: boolean;
+  apply?: () => Promise<FixReply>;
+}) {
+  const [level, setLevel] = useState<Severity | null>(null);
+  const { mark, keys } = useMarks(report);
+  const v = buildView(report, stale, running, keys, Infinity);
+  const count = (l: Severity) => v.problems.filter((p) => p.level === l).length;
+  const shown = level ? v.problems.filter((p) => p.level === level) : v.problems;
+  return (
+    <div className="home report">
+      <section className="hero" aria-labelledby="rep-verdict-h">
+        <div>
+          {stale && <p role="status">Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</p>}
+          {v.infected && (
+            <p role="alert" className="alarm">
+              Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
+            </p>
+          )}
+          <h2 id="rep-verdict-h" className={`verdict verdict-${v.verdict}`}>
+            {v.verdictText}
+          </h2>
+          <p className="muted">
+            Отчёт от {v.generatedAt} · оценка {v.score} из 100{v.partial ? ", только по проверенному" : ""}
+          </p>
+          {v.truncated && (
+            <p role="note">
+              Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные оставлены).
+            </p>
+          )}
+        </div>
+      </section>
+      <div className="home-main">
+        <section aria-labelledby="all-h">
+          <h2 id="all-h">Все проблемы: {v.problems.length}</h2>
+          {v.problems.length > 0 && (
+            <div className="filters" aria-label="Важность">
+              <button type="button" aria-pressed={level === null} onClick={() => setLevel(null)}>
+                Все ({v.problems.length})
+              </button>
+              {LEVELS.filter((l) => count(l) > 0).map((l) => (
+                <button type="button" key={l} aria-pressed={level === l} onClick={() => setLevel(l)}>
+                  {SEVERITY_TEXT[l][0].toUpperCase() + SEVERITY_TEXT[l].slice(1)} ({count(l)})
+                </button>
+              ))}
+            </div>
+          )}
+          {v.problems.length === 0 ? (
+            <p>
+              {v.hidden > 0
+                ? "Кроме отмеченного вами как нормальное, проблем в проверенном не найдено."
+                : "Проблем в проверенном не найдено."}
+            </p>
+          ) : (
+            <ol className="problems">
+              {shown.map((p) => (
+                <ProblemCard key={p.key} p={p} apply={apply} onMark={mark} />
+              ))}
+            </ol>
+          )}
+          {v.hidden > 0 && <p className="muted">Отмеченное вами как нормальное не показано: вернуть его можно на главной.</p>}
+        </section>
+      </div>
+      <div className="home-side">
+        <Checked v={v} />
+      </div>
+      <p className="home-foot">Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
+    </div>
   );
 }
 
