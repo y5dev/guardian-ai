@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
 import { App } from "./App";
+import { report } from "./fixtures";
 
 let root: Root;
 
@@ -18,8 +19,8 @@ afterEach(() => {
   clearMocks();
 });
 
-async function open(service: string) {
-  mockIPC((cmd) => (cmd === "service_status" ? service : { state: "no_report" }));
+async function open(service: string, reply: unknown = { state: "no_report" }) {
+  mockIPC((cmd) => (cmd === "service_status" ? service : reply));
   const host = document.body.appendChild(document.createElement("div"));
   await act(async () => {
     root = createRoot(host);
@@ -89,5 +90,17 @@ describe("тревога на главной (T-0129)", () => {
     expect(alerts).toHaveLength(1);
     expect(bar().contains(alerts[0])).toBe(true);
     expect(document.querySelector("main .alarm")?.textContent).toMatch(/^Служба: тревога/);
+  });
+});
+
+describe("карточка «Проблемы по важности» (T-0132)", () => {
+  it("«Все проблемы» открывает раздел «Отчёт»", async () => {
+    const findings = [{ rule_id: "FW-001", severity: "high" as const, points: 20, component: "firewall" as const }];
+    await open("running", { state: "report", report: report({ score: 80, status: "attention", findings }) });
+    await act(async () => new Promise((r) => setTimeout(r, 0)));
+    const link = [...document.querySelectorAll("main button")].find((b) => b.textContent === "Все проблемы")!;
+    await act(() => userEvent.setup().click(link));
+    expect(current()).toEqual(["Отчёт"]);
+    expect(heading()).toBe("Отчёт");
   });
 });
