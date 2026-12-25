@@ -53,7 +53,7 @@ export function componentState(r: ScanReport, c: Component): ComponentState {
   return "not_checked";
 }
 
-const SEVERITY_TEXT: Record<Severity, string> = {
+export const SEVERITY_TEXT: Record<Severity, string> = {
   info: "к сведению",
   low: "низкая",
   medium: "средняя",
@@ -61,6 +61,15 @@ const SEVERITY_TEXT: Record<Severity, string> = {
   critical: "критическая",
 };
 const RANK: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+/** Уровни от серьёзного к лёгкому — порядок легенды и сегментов кольца. */
+export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
+
+/** Число находок по важности — по всему отчёту, а не по топ-5; отметки «это нормально» не учитываются, как и в оценке. */
+export function countSeverity(findings: readonly ReportFinding[]): Record<Severity, number> {
+  const c: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const f of findings) if (Object.hasOwn(c, f.severity)) c[f.severity]++;
+  return c;
+}
 
 const LABEL_TEXT: Record<SubjectLabel, string> = {
   defender_passive: "Defender в пассивном режиме",

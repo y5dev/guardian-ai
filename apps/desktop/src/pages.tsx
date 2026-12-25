@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useState } from "react";
-import type { ActionOutcome, Severity } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, ScanReport, Severity } from "../../../packages/shared-types/src/generated";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, saveNormal, type Mark } from "./normal";
 import { CATEGORIES, CATEGORY_LABEL, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
@@ -17,11 +17,14 @@ import {
 import {
   ACTION_NAME,
   buildView,
+  countSeverity,
   FIX_RESULT,
   FIX_TEXT,
   formatReportTime,
   OUTCOME_SHORT,
   safeText,
+  SEVERITIES,
+  SEVERITY_TEXT,
   TARGET_TEXT,
   type ComponentState,
   type DashboardView,
@@ -191,6 +194,76 @@ function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
   );
 }
 
+const cap = (t: string) => t[0].toUpperCase() + t.slice(1);
+
+/** Проблемы по важности: кольцо из сегментов по всем находкам отчёта. Без отчёта — «нет данных». */
+function SeverityCard({ report, onAll }: { report: ScanReport | null; onAll?: () => void }) {
+  const c = report && countSeverity(report.findings);
+  const total = c ? SEVERITIES.reduce((n, s) => n + c[s], 0) : 0;
+  const cut = report?.truncated === true;
+  let at = 0;
+  return (
+    <section className="home-sev" aria-labelledby="sev-h">
+      <h2 id="sev-h">Проблемы по важности</h2>
+      {!c ? (
+        <p className="muted">нет данных</p>
+      ) : (
+        <>
+          <div className="sev-body">
+            {total === 0 ? (
+              <p>В проверенном проблем не найдено.</p>
+            ) : (
+              <div
+                role="img"
+                aria-label={`Проблемы по важности: всего ${total}; ${SEVERITIES.map((s) => `${SEVERITY_TEXT[s]} — ${c[s]}`).join(", ")}${cut ? "; показано не всё" : ""}`}
+                className="ring"
+              >
+                <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+                  <circle className="ring-track" cx="60" cy="60" r="52" />
+                  {SEVERITIES.filter((s) => c[s] > 0).map((s) => {
+                    const seg = (
+                      <circle
+                        key={s}
+                        className={`sev-seg sev-${s}`}
+                        cx="60"
+                        cy="60"
+                        r="52"
+                        pathLength={total}
+                        strokeDasharray={`${c[s]} ${total}`}
+                        strokeDashoffset={-at}
+                        transform="rotate(-90 60 60)"
+                      />
+                    );
+                    at += c[s];
+                    return seg;
+                  })}
+                </svg>
+                <div className="ring-text">
+                  <strong className="score">{total}</strong>
+                  <span className="muted">всего</span>
+                </div>
+              </div>
+            )}
+            <ul className="sev-legend">
+              {SEVERITIES.map((s) => (
+                <li key={s}>
+                  <span className={`sev-dot sev-${s}`} aria-hidden="true" />
+                  <span>{cap(SEVERITY_TEXT[s])}</span>
+                  <strong>{c[s]}</strong>
+                </li>
+              ))}
+            </ul>
+          </div>
+          {cut && <p role="note">Отчёт урезан по размеру — показано не всё.</p>}
+          <button type="button" className="link" onClick={onAll}>
+            Все проблемы
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
 // Значок важности; саму важность называет текст карточки.
 const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = {
   critical: ["warning", "danger"],
@@ -209,7 +282,7 @@ function ReportView({
   events,
   onReport,
 }: {
-  report: Parameters<typeof buildView>[0];
+  report: ScanReport;
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
@@ -323,6 +396,7 @@ function ReportView({
             </ul>
           </section>
         )}
+        <SeverityCard report={report} onAll={onReport} />
       </div>
       <div className="home-side">
         {events}
@@ -494,6 +568,7 @@ export function Dashboard({
   /** Готовый журнал (стенд, тесты) — тогда службу не спрашиваем. */
   log?: LogLoad;
   getLog?: () => Promise<LogLoad>;
+  /** Переход в раздел «Отчёт». */
   onReport?: () => void;
 }) {
   // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
@@ -600,7 +675,12 @@ export function Dashboard({
             events={events}
           />
         ) : (
-          <div className="home-side">{events}</div>
+          <>
+            <div className="home-main">
+              <SeverityCard report={null} />
+            </div>
+            <div className="home-side">{events}</div>
+          </>
         )}
       </div>
     </section>
