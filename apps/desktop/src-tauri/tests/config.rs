@@ -1,6 +1,7 @@
 // Проверки УГ-18 по конфигу без линковки tauri (на Windows тестовый exe с tauri требует manifest).
 // JSON разбирается serde_json и сверяются значения полей: другое форматирование или порядок ключей проверку не обходят.
 use serde_json::{json, Value};
+use std::path::Path;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const PERMISSIONS: [&str; 7] = [
@@ -8,9 +9,18 @@ const PERMISSIONS: [&str; 7] = [
     "allow-latest-report",
     "allow-rescan",
     "allow-cancel-scan",
-    "allow-notify-change",
+    "allow-notify-prefs",
     "allow-enable-firewall",
     "allow-action-log",
+];
+// Полный набор ключей: новое поле (devCsp, assetProtocol, capabilities, remote, webviews…) роняет проверку.
+const SECURITY_KEYS: [&str; 3] = ["csp", "freezePrototype", "pattern"];
+const CAPABILITY_KEYS: [&str; 5] = [
+    "$schema",
+    "description",
+    "identifier",
+    "permissions",
+    "windows",
 ];
 
 fn parse(text: &str) -> Value {
@@ -25,26 +35,51 @@ fn caps() -> Value {
     parse(include_str!("../capabilities/default.json"))
 }
 
+fn keys(v: &Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v
+        .as_object()
+        .map_or(vec![], |m| m.keys().map(String::as_str).collect());
+    k.sort_unstable();
+    k
+}
+
+fn names(dir: &str) -> Vec<String> {
+    let mut n: Vec<String> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    n.sort();
+    n
+}
+
+// Tauri подхватывает все файлы capabilities/ (и подкаталоги): кроме default.json там ничего нет.
+fn check_caps_dir(names: &[String]) -> Result<(), String> {
+    ensure(names == ["default.json"], "capabilities/")
+}
+
+// Tauri накладывает поверх tauri.conf.json tauri.<платформа>.conf.json(5), Tauri.<платформа>.toml и т.п.
+fn check_config_files(names: &[String]) -> Result<(), String> {
+    let tauri: Vec<&String> = names
+        .iter()
+        .filter(|n| n.to_lowercase().starts_with("tauri."))
+        .collect();
+    ensure(tauri == ["tauri.conf.json"], "файлы конфигурации Tauri")
+}
+
 fn ensure(ok: bool, what: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| what.to_string())
 }
 
 fn check_conf(c: &Value) -> Result<(), String> {
     let s = &c["app"]["security"];
+    // Права окна — только из capabilities/default.json: встроенных capabilities в конфиге нет (SECURITY_KEYS).
+    ensure(keys(s) == SECURITY_KEYS, "ключи app.security")?;
     ensure(s["csp"] == CSP, "csp")?;
-    ensure(s["devCsp"].is_null(), "devCsp")?;
-    ensure(
-        s["dangerousDisableAssetCspModification"].is_null(),
-        "dangerousDisableAssetCspModification",
-    )?;
     ensure(
         s["pattern"] == json!({ "use": "isolation", "options": { "dir": "../isolation" } }),
         "pattern",
     )?;
     ensure(s["freezePrototype"] == true, "freezePrototype")?;
-    // Права окна — только из capabilities/default.json, без встроенных в конфиг.
-    ensure(s["capabilities"].is_null(), "capabilities")?;
-    ensure(s["assetProtocol"].is_null(), "assetProtocol")?;
     ensure(c["app"]["withGlobalTauri"] == false, "withGlobalTauri")?;
     // Окно создаётся в коде (lib.rs) с блокировкой внешней навигации; в конфиге окон и URL нет.
     ensure(c["app"]["windows"] == json!([]), "windows")?;
@@ -58,10 +93,9 @@ fn check_conf(c: &Value) -> Result<(), String> {
 }
 
 fn check_caps(c: &Value) -> Result<(), String> {
+    // Удалённым URL доступ к IPC не даётся: ключа remote нет (CAPABILITY_KEYS).
+    ensure(keys(c) == CAPABILITY_KEYS, "ключи capability")?;
     ensure(c["windows"] == json!(["main"]), "windows")?;
-    ensure(c["webviews"].is_null(), "webviews")?;
-    // Удалённым URL доступ к IPC не даётся.
-    ensure(c["remote"].is_null(), "remote")?;
     // Белый список: только команды приложения, без core:*, плагинов и уведомлений для окна.
     ensure(c["permissions"] == json!(PERMISSIONS), "permissions")
 }
@@ -90,6 +124,33 @@ fn set(mut v: Value, pointer: &str, value: Value) -> Value {
 fn config_is_locked_down() {
     check_conf(&conf()).unwrap();
     check_caps(&caps()).unwrap();
+    check_caps_dir(&names("capabilities")).unwrap();
+    check_config_files(&names(".")).unwrap();
+}
+
+#[test]
+fn extra_capability_or_config_files_fail() {
+    let with = |extra: &str| vec!["default.json".to_string(), extra.to_string()];
+    for extra in ["extra.json", "remote.toml", "sub"] {
+        assert!(check_caps_dir(&with(extra)).is_err(), "{extra}");
+    }
+    assert!(check_caps_dir(&[]).is_err());
+    for extra in [
+        "tauri.windows.conf.json",
+        "tauri.windows.conf.json5",
+        "tauri.linux.conf.json",
+        "tauri.macos.conf.json",
+        "tauri.conf.json5",
+        "Tauri.toml",
+        "Tauri.windows.toml",
+    ] {
+        let files = vec![
+            "Cargo.toml".to_string(),
+            "tauri.conf.json".to_string(),
+            extra.to_string(),
+        ];
+        assert!(check_config_files(&files).is_err(), "{extra}");
+    }
 }
 
 #[test]
@@ -130,6 +191,7 @@ fn weakened_config_fails() {
         ),
         ("/build/frontendDist", json!("https://example.com")),
         ("/build/devUrl", json!("https://example.com")),
+        ("/app/security/newField", json!(true)),
         (
             "/bundle/windows/webviewInstallMode",
             json!({ "type": "downloadBootstrapper" }),
@@ -151,6 +213,8 @@ fn weakened_config_fails() {
         ("/permissions", Value::Array(extra)),
         ("/permissions", json!(["notification:default"])),
         ("/permissions", Value::Null),
+        ("/platforms", json!(["windows"])),
+        ("/newField", json!(true)),
     ] {
         assert!(
             check_caps(&set(caps(), pointer, value)).is_err(),
