@@ -6,7 +6,7 @@ mod answer;
 
 use guardian_ipc::pipe::ReportReply;
 use guardian_ipc::ReportInfo;
-use guardian_shared_types::ReportState;
+use guardian_shared_types::{History, ReportState};
 
 const REPORT: &str =
     include_str!("../../../../packages/shared-types/examples/valid/report-basic.json");
@@ -50,7 +50,7 @@ fn missing_or_foreign_service_carries_nothing_else() {
 fn action_outcome_and_log_reach_the_ui_as_codes() {
     use guardian_ipc::fix::Launch;
     use guardian_ipc::pipe::ServiceReply;
-    use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, ActionTarget};
+    use guardian_shared_types::{ActionOutcome, ActionRecord, ActionTarget, RecordedAction};
     for (l, code) in [
         (Launch::Finished(ActionOutcome::Done), "done"),
         (
@@ -69,7 +69,7 @@ fn action_outcome_and_log_reach_the_ui_as_codes() {
         );
     }
     let rec = ActionRecord::new(
-        ActionId::EnableFirewall,
+        RecordedAction::EnableFirewall,
         ActionTarget::FirewallPublic,
         "2026-12-24T10:00:00Z".into(),
         ActionOutcome::Done,
@@ -85,6 +85,22 @@ fn action_outcome_and_log_reach_the_ui_as_codes() {
     assert_eq!(
         answer::log_answer(ServiceReply::Unavailable),
         serde_json::json!({ "state": "unavailable" })
+    );
+}
+
+#[test]
+fn history_goes_to_ui_as_is_or_not_at_all() {
+    use guardian_ipc::pipe::ServiceReply;
+    let h = History::new(vec![], vec!["2026-12-24T10:00:00Z".into()], false).unwrap();
+    assert_eq!(
+        answer::history_answer(ServiceReply::Answer(h)),
+        serde_json::json!({ "state": "history", "history": {
+            "items": [], "unread": ["2026-12-24T10:00:00Z"], "truncated": false
+        } })
+    );
+    assert_eq!(
+        answer::history_answer(ServiceReply::Foreign),
+        serde_json::json!({ "state": "foreign" })
     );
 }
 

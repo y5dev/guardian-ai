@@ -124,22 +124,12 @@ fn write_error_is_failed() {
 }
 
 #[test]
-fn settings_accept_only_the_four_notification_flags() {
-    let n =
-        json!({ "defender": true, "firewall": false, "windows_update": true, "autostart": true });
-    assert_eq!(
-        export::settings(&n),
-        Some(json!({ "notifications": n, "cloud_analytics": false }))
-    );
-    for bad in [
-        json!({ "defender": true, "firewall": false, "windows_update": true }),
-        json!({ "defender": true, "firewall": false, "windows_update": true, "autostart": "yes" }),
-        json!({ "defender": true, "firewall": false, "windows_update": true, "autostart": true, "path": "C:\\x" }),
-        json!([true, true, true, true]),
-        json!(null),
-    ] {
-        assert_eq!(export::settings(&bad), None, "{bad}");
-    }
+fn settings_are_the_core_notification_prefs_and_cloud_analytics_off() {
+    let p = serde_json::to_value(guardian_notify::Prefs::default()).unwrap();
+    let s = export::settings(p.clone());
+    assert_eq!(s["notifications"], p);
+    assert_eq!(s["notifications"]["quiet_from"], 22);
+    assert_eq!(s["cloud_analytics"], false);
 }
 
 #[test]

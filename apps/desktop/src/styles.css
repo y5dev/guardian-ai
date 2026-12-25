@@ -16,6 +16,7 @@
   --focus: #8ac6ff;
   --ok: #3fd07f;
   --warn: #ffa53d;
+  --caution: #f5d547;
   --danger: #ff7272;
   --info: #3fd0e0;
 
@@ -84,8 +85,75 @@ section section, [role="group"] {
   border-radius: var(--radius-m);
   box-shadow: var(--shadow);
 }
-[role="group"] { background: var(--surface-raised); }
+[role="group"] { background: var(--surface-raised); border-color: var(--accent); }
 li { margin-bottom: var(--space-1); }
+
+/* Главный экран (T-0129): итог и оценка сверху, ниже — две колонки карточек; в узком окне всё в один столбец. */
+.home { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); align-items: start; }
+.home > *, .home > * > section { margin: 0; min-width: 0; }
+.home-main, .home-side { display: grid; gap: var(--space-4); }
+.hero { display: flex; align-items: center; gap: var(--space-4); align-self: stretch; }
+.home > .hero { background: linear-gradient(110deg, var(--surface) 45%, color-mix(in srgb, var(--accent) 14%, var(--surface))); }
+.hero > div { flex: 1; min-width: 0; }
+.hero .verdict { font-size: var(--font-screen); line-height: 1.25; margin-bottom: var(--space-2); }
+.muted { color: var(--text-muted); }
+.shield { flex: none; width: 160px; }
+.tone-attention { color: var(--warn); }
+.tone-risk { color: var(--danger); }
+.tone-unknown { color: var(--text-muted); }
+@media (min-width: 1100px) {
+  .home { grid-template-columns: minmax(0, 1fr) 320px; }
+  .home-foot { grid-column: 1 / -1; }
+  .home-side { grid-column: 2; }
+}
+
+/* Следующий шаг и карточки проблем (T-0131) — как ряд карточек-действий макета. Пояснения у нас длинные, поэтому колонки
+   шире; карточка с открытым подтверждением занимает весь ряд, чтобы текст согласия читался целиком. */
+.home-main > .next { border-color: var(--accent); background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 16%, var(--surface)), var(--surface) 70%); }
+.next p { margin: 0; }
+.problems { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: var(--space-4); list-style: none; margin: 0; padding: 0; }
+.problems > li { display: flex; flex-direction: column; min-width: 0; margin: 0; padding: var(--space-4); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); }
+.problems > li:has([role="group"]) { grid-column: 1 / -1; }
+.problems h3 .row-icon { margin-bottom: var(--space-2); }
+.problems p { margin: 0 0 var(--space-2); }
+.problem-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: auto; }
+.problems .problem-actions > * { margin: 0; }
+.problem-actions [role="group"] button { margin-top: var(--space-2); }
+.problem-actions > [role="group"], .fix-result { flex: 1 1 100%; }
+.fix-result { padding: var(--space-3) var(--space-4); background: var(--surface-raised); border-left: 4px solid var(--accent); border-radius: var(--radius-s); }
+
+/* Последние события (T-0133): заголовок карточки и ссылка «Весь журнал» в одной строке. */
+.card-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+.events .row-text::first-letter { text-transform: uppercase; }
+
+/* Оценка защиты (T-0130): кольцо по score, цвет — класс tone-* (как у щита). Заметки справа, в узкой колонке — ниже. */
+.score-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-4); }
+.score-notes { flex: 1 1 180px; }
+.score-notes p { margin: 0 0 var(--space-2); }
+.ring { position: relative; flex: none; width: 160px; height: 160px; }
+.ring svg { display: block; width: 100%; height: 100%; fill: none; stroke-width: 10; }
+.ring-track { stroke: var(--border); }
+.ring-fill { stroke: currentColor; stroke-linecap: round; filter: drop-shadow(0 0 4px currentColor); }
+.ring-text { position: absolute; inset: 28px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; line-height: 1.2; }
+.ring-text .score { color: var(--text); }
+.ring-text .muted { font-size: var(--font-small); }
+.ring-word { max-width: 100%; margin-top: var(--space-1); font-size: var(--font-small); font-weight: 600; }
+/* Проблемы по важности (T-0132): кольцо из сегментов (общие .ring*), легенда — уровень текстом и число. */
+.sev-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-5); }
+.sev-body > p { flex: none; width: 160px; margin: 0; text-align: center; }
+.sev-seg { stroke: currentColor; }
+.sev-legend { flex: 1 1 160px; max-width: 240px; list-style: none; margin: 0; padding: 0; }
+.sev-legend li { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) 0; }
+.sev-legend strong { margin-left: auto; }
+.sev-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+.sev-critical { color: var(--danger); }
+.sev-high { color: var(--warn); }
+.sev-medium { color: var(--caution); }
+.sev-low { color: var(--accent); }
+.sev-info { color: var(--info); }
+.home-sev > .link { display: block; margin-top: var(--space-3); }
+.row-note { display: block; color: var(--text-muted); font-size: var(--font-small); }
+
 /* Строки «название — значение справа», как в карточке «Privacy Summary» макета. */
 ul.rows { list-style: none; margin: 0; padding: 0; }
 ul.rows li {
@@ -149,6 +217,18 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .row-icon { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--surface-raised); }
 .row-text { flex: 1; }
 .rows time { flex: none; color: var(--text-muted); font-size: var(--font-small); }
+.rows li > .row-icon { align-self: flex-start; }
+.filters { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.filters label { display: flex; flex-direction: column; gap: var(--space-1); color: var(--text-muted); font-size: var(--font-small); }
+input[type="search"], select {
+  font: inherit;
+  font-size: var(--font-body);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+}
 .tone-ok { color: var(--ok); }
 .tone-info { color: var(--info); }
 .tone-warn { color: var(--warn); }
@@ -156,6 +236,10 @@ input[type="checkbox"] { accent-color: var(--accent); }
 
 /* Переключатель — нативный чекбокс: подпись слева, дорожка справа; кликается вся строка. */
 .switch { display: flex; flex: 1; flex-direction: row-reverse; justify-content: space-between; align-items: center; gap: var(--space-3); cursor: pointer; }
+.switch small { display: block; color: var(--text-muted); font-size: var(--font-small); }
+.field { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: var(--space-3); }
+select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: var(--space-2) var(--space-3); }
+select:disabled { color: var(--text-muted); }
 .switch input {
   appearance: none;
   flex: none;
@@ -182,7 +266,8 @@ progress { display: block; width: 100%; height: var(--space-2); margin-top: var(
 .score { font-size: var(--font-metric); line-height: 1; }
 /* Состояние не передаётся одним цветом: у каждого есть текст. */
 .state-checked { color: var(--ok); }
-.state-not_checked, .state-incomplete, .state-list_incomplete, .state-list_only { color: var(--warn); }
+.state-not_checked, .state-incomplete, .state-list_incomplete { color: var(--warn); }
+.state-list_only { color: var(--info); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }

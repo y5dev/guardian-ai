@@ -6,9 +6,11 @@ fn main() {
             "latest_report",
             "rescan",
             "cancel_scan",
-            "notify_change",
+            "notify_prefs",
             "enable_firewall",
             "action_log",
+            "history",
+            "clear_history",
             "export_data",
             "forget_device",
         ]));

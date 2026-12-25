@@ -1,8 +1,8 @@
 import type {
-  ActionId,
   ActionOutcome,
   ActionTarget,
   Component,
+  RecordedAction,
   ReportFinding,
   ReportStatus,
   ScanReport,
@@ -53,7 +53,7 @@ export function componentState(r: ScanReport, c: Component): ComponentState {
   return "not_checked";
 }
 
-const SEVERITY_TEXT: Record<Severity, string> = {
+export const SEVERITY_TEXT: Record<Severity, string> = {
   info: "к сведению",
   low: "низкая",
   medium: "средняя",
@@ -61,6 +61,15 @@ const SEVERITY_TEXT: Record<Severity, string> = {
   critical: "критическая",
 };
 const RANK: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+/** Уровни от серьёзного к лёгкому — порядок легенды и сегментов кольца. */
+export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
+
+/** Число находок по важности — по всему отчёту, а не по топ-5; отметки «это нормально» не учитываются, как и в оценке. */
+export function countSeverity(findings: readonly ReportFinding[]): Record<Severity, number> {
+  const c: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const f of findings) if (Object.hasOwn(c, f.severity)) c[f.severity]++;
+  return c;
+}
 
 const LABEL_TEXT: Record<SubjectLabel, string> = {
   defender_passive: "Defender в пассивном режиме",
@@ -147,16 +156,34 @@ export const FIX_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "u
   unknown: "Неизвестно, выполнено ли исправление. Посмотрите журнал действий или запустите проверку ещё раз.",
 };
 
+/** Итог удаления истории (коды помощника и ядра). */
+export const CLEAR_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "unknown", string> = {
+  done: "История удалена. Новые проверки начнут её заново (сохранение — не чаще раза в час).",
+  already_done: "Удалять было нечего.",
+  not_applicable: "Удалять было нечего: сохранённых отчётов нет.",
+  managed_by_policy: "Удаление запрещено политикой. Ничего не изменено.",
+  not_effective: "Историю удалить не удалось.",
+  rolled_back: "Историю удалить не удалось.",
+  no_permission: "Не хватило прав администратора. Ничего не удалено.",
+  too_often: "Не чаще раза в минуту после другого действия помощника. Ничего не удалено — попробуйте чуть позже.",
+  failed: "Удалить удалось не всё или не удалось совсем. Обновите список и попробуйте ещё раз.",
+  cancelled: "Вы отказали в окне Windows — история не удалена.",
+  not_started: "Помощник Guardian не запустился (возможно, установка повреждена). История не удалена.",
+  unknown: "Неизвестно, удалена ли история. Обновите список.",
+};
+
 /** Журнал действий: только наши тексты по кодам из перечней схемы. */
-export const ACTION_NAME: Record<ActionId, string> = {
+export const ACTION_NAME: Record<RecordedAction, string> = {
   enable_defender_realtime: "включить защиту Defender в реальном времени",
   update_defender_signatures: "обновить базы Defender",
   enable_firewall: "включить брандмауэр",
+  clear_history: "удалить историю проверок",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
   firewall_private: "частный профиль",
   firewall_public: "публичный профиль",
+  history: "сохранённые отчёты",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",
@@ -180,6 +207,8 @@ export type Problem = {
   key: string;
   ruleId: string;
   severity: string;
+  /** Та же важность кодом — для значка и цвета карточки. */
+  level: Severity;
   title: string;
   why: string;
   todo: string;
@@ -194,7 +223,7 @@ export type Problem = {
 /** Инцидент: главный признак и остальные признаки того же объекта (обезличенный путь). */
 export type Incident = Problem & { related: Problem[] };
 
-function compName(c?: Component): string {
+export function compName(c?: Component): string {
   return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
 }
 
@@ -213,7 +242,7 @@ const THIRD_PARTY_FW = ["third_party_firewall_active", "third_party_firewall_unv
 const thirdPartyFirewall = (r: ScanReport) =>
   r.events.some((e) => e.component === "firewall" && THIRD_PARTY_FW.includes(e.subject?.name ?? ""));
 
-function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
+export function describeItem(r: ScanReport, f: ReportFinding, i: number): Problem {
   const base = TEXTS[f.rule_id] ?? FALLBACK;
   const all = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
   const reset = all.includes("baseline_reset");
@@ -243,6 +272,7 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     key: `${i}-${safeText(f.rule_id, 20)}`,
     ruleId: safeText(f.rule_id, 20),
     severity: SEVERITY_TEXT[f.severity] ?? "неизвестна",
+    level: f.severity,
     title,
     why: t.why,
     todo: t.todo,
@@ -252,6 +282,18 @@ function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
     fix: isFix(action) && !unsupportedOs(r) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
     normalKey: normalKey(r, f),
   };
+}
+
+/** Время отчёта для человека, по местным часам: сегодня/вчера + время, иначе дата. Саму строку не цитируем. */
+export function formatReportTime(raw: string, now = new Date()): string {
+  const d = new Date(/^\d{4}-\d{2}-\d{2}T/.test(raw) ? raw : NaN);
+  if (Number.isNaN(d.getTime())) return "неизвестной даты";
+  const two = (n: number) => String(n).padStart(2, "0");
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  const sameDay = (x: Date) => d.toDateString() === x.toDateString();
+  if (sameDay(now)) return `сегодня, ${time}`;
+  if (sameDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return `вчера, ${time}`;
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`;
 }
 
 export type Verdict = "ok" | "attention" | "risk";
@@ -330,8 +372,8 @@ export function buildView(
   }
   const incidents = [...groups.values()];
   const problems = incidents.slice(0, TOP).map(([head, ...rest]) => ({
-    ...problem(r, head.f, head.i),
-    related: rest.map(({ f, i }) => problem(r, f, i)),
+    ...describeItem(r, head.f, head.i),
+    related: rest.map(({ f, i }) => describeItem(r, f, i)),
   }));
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
@@ -362,7 +404,7 @@ export function buildView(
     problems,
     more: Math.max(0, incidents.length - TOP),
     hidden: all.length - shown.length,
-    generatedAt: safeText(r.generated_at, 30),
+    generatedAt: formatReportTime(r.generated_at),
     truncated: r.truncated === true,
     next,
   };

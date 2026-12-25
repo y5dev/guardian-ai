@@ -75,7 +75,7 @@ fn ipc_policy() -> ClientPolicy {
 struct LocalFiles;
 
 impl LocalData for LocalFiles {
-    fn history(&self, offset: usize, budget: usize) -> Option<HistoryPage> {
+    fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage> {
         ReportStore::new(ReportStore::default_dir())
             .page(offset, budget)
             .ok()
@@ -299,6 +299,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
     scanner.watch_baseline(delivery_base);
+    scanner.watch_history(crate::history::Reader::new(ReportStore::default_dir()));
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
     let background = monitor_thread(wake_rx, scanner);

@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ActionRecord, ScanReport } from "../../../packages/shared-types/src/generated";
+import type { ActionRecord, History, ScanReport } from "../../../packages/shared-types/src/generated";
 import { ACTION_NAME, FIX_RESULT, OUTCOME_SHORT, TARGET_TEXT } from "./report";
-import type { NotifySettings } from "./notify";
 
 /** Что показать о службе. `alarm` — тревожное состояние (выделяется и объявляется экранным диктором). */
 export type ServiceView = { text: string; alarm: boolean };
@@ -293,6 +292,49 @@ export async function actionLog(): Promise<LogLoad> {
   }
 }
 
+export type HistoryLoad =
+  | { kind: "loading" }
+  | { kind: "history"; history: History }
+  | { kind: "unavailable" }
+  | { kind: "foreign" };
+
+/** Ответ уже проверен в Rust по схеме; здесь — защита формы, чтобы экран не упал. Не по форме — не принят целиком. */
+export function parseHistory(raw: unknown): HistoryLoad {
+  const x = raw as { state?: unknown; history?: unknown } | null;
+  if (x?.state === "foreign") return { kind: "foreign" };
+  const h = x?.history;
+  if (
+    x?.state === "history" &&
+    isObj(h) &&
+    typeof h.truncated === "boolean" &&
+    Array.isArray(h.unread) &&
+    h.unread.every((t) => typeof t === "string") &&
+    Array.isArray(h.items) &&
+    h.items.every(
+      (i) => isObj(i) && isObj(i.finding) && typeof i.first_seen === "string" && typeof i.last_seen === "string",
+    )
+  )
+    return { kind: "history", history: h as unknown as History };
+  return { kind: "unavailable" };
+}
+
+export async function history(): Promise<HistoryLoad> {
+  try {
+    return parseHistory(await invoke<unknown>("history"));
+  } catch {
+    return { kind: "unavailable" };
+  }
+}
+
+/** Удалить историю: после подтверждения в UI Windows спрашивает разрешение (UAC). Параметров нет. */
+export async function clearHistory(): Promise<FixReply> {
+  try {
+    return parseFix(await invoke<unknown>("clear_history"));
+  } catch {
+    return "unknown";
+  }
+}
+
 /**
  * Один обмен со службой: ответ на `action` и, если нужно, ровно один повторный `latest_report` (без цикла:
  * служба могла успеть закончить или начать проверку). `apply` вызывается только пока экран жив.
@@ -342,10 +384,10 @@ export function parseExport(raw: unknown): ExportReply {
   return { state: EXPORT_FAIL.find((c) => c === x?.state) ?? "failed" };
 }
 
-/** Путь файла выбирает пользователь в окне ядра; отсюда уходят только флаги уведомлений. */
-export async function exportData(notifications: NotifySettings): Promise<ExportReply> {
+/** Без аргументов: путь файла выбирает пользователь в окне ядра, настройки уведомлений ядро берёт у себя. */
+export async function exportData(): Promise<ExportReply> {
   try {
-    return parseExport(await invoke<unknown>("export_data", { notifications }));
+    return parseExport(await invoke<unknown>("export_data"));
   } catch {
     return { state: "failed" };
   }

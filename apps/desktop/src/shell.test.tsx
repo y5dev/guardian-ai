@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
 import { App } from "./App";
+import { report } from "./fixtures";
 
 let root: Root;
 
@@ -18,8 +19,8 @@ afterEach(() => {
   clearMocks();
 });
 
-async function open(service: string) {
-  mockIPC((cmd) => (cmd === "service_status" ? service : { state: "no_report" }));
+async function open(service: string, latest: unknown = { state: "no_report" }) {
+  mockIPC((cmd) => (cmd === "service_status" ? service : latest));
   const host = document.body.appendChild(document.createElement("div"));
   await act(async () => {
     root = createRoot(host);
@@ -37,7 +38,7 @@ describe("каркас окна (T-0128)", () => {
     await open("running");
     expect(document.querySelector(".brand")?.textContent).toContain("Guardian AI");
     expect(document.querySelector(".brand svg")).not.toBeNull();
-    expect(items().map((b) => b.textContent)).toEqual(["Dashboard", "Отчёт", "Журнал действий", "Приватность", "Настройки"]);
+    expect(items().map((b) => b.textContent)).toEqual(["Dashboard", "Отчёт", "История", "Журнал действий", "Приватность", "Настройки"]);
     for (const b of items()) expect(b.querySelector("svg")).not.toBeNull();
     expect(current()).toEqual(["Dashboard"]);
   });
@@ -79,5 +80,47 @@ describe("каркас окна (T-0128)", () => {
     const alert = bar().querySelector('[role="alert"]');
     expect(alert?.textContent).toMatch(/^Служба: тревога/);
     expect(alert?.className).toContain("alarm");
+  });
+});
+
+describe("тревога на главной (T-0129)", () => {
+  it("чужой канал объявляется один раз — в строке состояния; на экране текст остаётся", async () => {
+    await open("foreign");
+    const alerts = [...document.querySelectorAll('[role="alert"]')];
+    expect(alerts).toHaveLength(1);
+    expect(bar().contains(alerts[0])).toBe(true);
+    expect(document.querySelector("main .alarm")?.textContent).toMatch(/^Служба: тревога/);
+  });
+});
+
+describe("карточка «Проблемы по важности» (T-0132)", () => {
+  it("«Все проблемы» открывает раздел «Отчёт»", async () => {
+    const findings = [{ rule_id: "FW-001", severity: "high" as const, points: 20, component: "firewall" as const }];
+    await open("running", { state: "report", report: report({ score: 80, status: "attention", findings }) });
+    await act(async () => new Promise((r) => setTimeout(r, 0)));
+    const link = [...document.querySelectorAll("main button")].find((b) => b.textContent === "Все проблемы")!;
+    await act(() => userEvent.setup().click(link));
+    expect(current()).toEqual(["Отчёт"]);
+    expect(heading()).toBe("Отчёт");
+  });
+});
+
+describe("главные проблемы (T-0131)", () => {
+  const findings = (n: number) =>
+    Array.from({ length: n }, () => ({ rule_id: "DEF-003", severity: "medium" as const, points: 1 }));
+  const more = () => [...document.querySelectorAll<HTMLButtonElement>("main button")].find((b) => b.textContent?.startsWith("…и ещё"));
+
+  it("«…и ещё N» переключает на раздел «Отчёт»", async () => {
+    await open("running", { state: "report", report: report({ findings: findings(7) }) });
+    expect(more()?.textContent).toContain("…и ещё 2");
+    await act(() => userEvent.setup().click(more()!));
+    expect(current()).toEqual(["Отчёт"]);
+    expect(heading()).toBe("Отчёт");
+  });
+
+  it("пять проблем — все на экране, ссылки нет", async () => {
+    await open("running", { state: "report", report: report({ findings: findings(5) }) });
+    expect(document.querySelectorAll(".problems > li")).toHaveLength(5);
+    expect(more()).toBeUndefined();
   });
 });

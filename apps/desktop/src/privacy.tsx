@@ -1,7 +1,6 @@
 import { useState, type ReactNode } from "react";
 import inventory from "../../../docs/data-inventory.json";
 import { Icon } from "./icons";
-import { loadSettings } from "./notify";
 import { exportData, forgetDevice, type ExportReply, type ForgetReply } from "./service";
 
 // Экран «Приватность» (T-0044). Перечень данных строится по каталогу docs/data-inventory.json (тот же, что проверяет
@@ -109,7 +108,7 @@ function Confirmed<R>({
 }
 
 export function Privacy({
-  save = () => exportData(loadSettings()),
+  save = exportData,
   forget = forgetDevice,
 }: {
   save?: () => Promise<ExportReply>;

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { ScanReport } from "../../../packages/shared-types/src/generated";
 import { report } from "./fixtures";
 import { Dashboard } from "./pages";
-import { buildView } from "./report";
+import { buildView, formatReportTime } from "./report";
 import { exchange, INITIAL, MAX_LOST, needsRefresh, SLOW_TICKS, parseReply, step, type Action, type Reply, type Screen } from "./service";
 
 const svc = { text: "работает", alarm: false };
@@ -62,7 +62,7 @@ describe("переходы экрана", () => {
     h = view(s);
     expect(h).toContain("Проверка отменена");
     expect(h).toContain("другой пользователь");
-    expect(h).toContain("прежний отчёт от 2026-12-20T10:05:00Z");
+    expect(h).toContain(`прежний отчёт от ${formatReportTime(OLD.generated_at)}`);
   });
 
   it("проверка после отменённой не отменяется: кнопки нет, сказано честно", () => {
@@ -287,7 +287,7 @@ describe("прежний отчёт не выглядит текущим", () =>
     expect(s.load).toEqual({ kind: "report", report: fresh });
     const h = view(s);
     expect(h).toContain("нечего отменять");
-    expect(h).toContain("2026-12-21T09:00:00Z");
+    expect(h).toContain(`Отчёт от ${formatReportTime(fresh.generated_at)}`);
     expect(h).not.toContain(STALE);
   });
 
@@ -298,7 +298,7 @@ describe("прежний отчёт не выглядит текущим", () =>
     expect(s.load).toEqual({ kind: "report", report: fresh });
     const h = view(s);
     expect(h).toContain("примерно через минуту");
-    expect(h).toContain("2026-12-21T09:30:00Z");
+    expect(h).toContain(`Отчёт от ${formatReportTime(fresh.generated_at)}`);
     expect(h).not.toContain(STALE);
   });
 

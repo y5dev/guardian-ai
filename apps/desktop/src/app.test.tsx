@@ -29,7 +29,7 @@ describe("состояние службы", () => {
     expect(foreign.text).toContain("посторонней программой");
     expect(foreign.text).toContain("не распознала вашу учётную запись");
     const html = renderToStaticMarkup(<Dashboard service={foreign} load={{ kind: "none" }} />);
-    expect(html).toContain('role="alert"');
+    // role="alert" теперь один — в строке состояния (shell.test.tsx, T-0129).
     expect(html).toContain('class="alarm"');
   });
 

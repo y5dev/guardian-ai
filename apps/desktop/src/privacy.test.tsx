@@ -100,16 +100,15 @@ describe("ответы ядра на экспорт и удаление", () => 
     expect(parseExport({ state: "cancelled" })).toEqual({ state: "cancelled" });
   });
 
-  it("в ядро уходят только флаги уведомлений; сбой вызова — «failed»/«unavailable»", async () => {
+  it("экспорт уходит в ядро без аргументов; сбой вызова — «failed»/«unavailable»", async () => {
     const calls: [string, unknown][] = [];
     mockIPC((cmd, args) => {
       calls.push([cmd, args]);
       if (cmd === "forget_device") throw new Error("x");
       return { state: "cancelled" };
     });
-    const n = { defender: true, firewall: false, windows_update: true, autostart: true };
-    expect(await exportData(n)).toEqual({ state: "cancelled" });
-    expect(calls).toEqual([["export_data", { notifications: n }]]);
+    expect(await exportData()).toEqual({ state: "cancelled" });
+    expect(calls).toEqual([["export_data", {}]]);
     expect(await forgetDevice()).toBe("unavailable");
   });
 });

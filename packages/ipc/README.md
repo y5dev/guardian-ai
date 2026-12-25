@@ -11,10 +11,11 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
-   `latest_report`, `rescan`, `cancel_scan`, `action_log`, `export_history`, `forget_device`). Параметров у команд
+   `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `export_history`, `forget_device`). Параметров у команд
    нет, кроме `offset` у `export_history` (целое 0–5000, номер файла истории; у других команд — `bad_request`).
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
-   и `scan_progress`; `action_log` у `action_log`; `history` + `history_total` и `history_next` у `export_history`;
+   и `scan_progress`; `action_log` у `action_log`; `history` у `history`; `export_reports` + `export_total` и `export_next` у
+   `export_history`;
    `cloud_device` у `forget_device`) или фиксированный код
    (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
 

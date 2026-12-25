@@ -21,9 +21,10 @@
 
 use crate::firewall::{FirewallStatus, Profile, Unavailable};
 use crate::journal;
+use crate::report_store::ReportStore;
 use guardian_ipc::fix::{self, UNKNOWN_ACTION};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, ActionTarget};
+use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, ActionTarget, RecordedAction};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
@@ -256,11 +257,58 @@ pub fn run(
             .map_or(0, |d| d.as_secs()),
     );
     let o = Fixer::new(fw, limit).enable_firewall(&at, &mut |p, o| {
-        if let Ok(r) = ActionRecord::new(ActionId::EnableFirewall, target(p), at.clone(), o) {
-            j.write(&r);
+        if let Ok(r) = ActionRecord::new(RecordedAction::EnableFirewall, target(p), at.clone(), o) {
+            let _ = j.write(&r);
         }
     });
     code(o)
+}
+
+/// Удаление истории проверок (T-0039): все отчёты в каталоге службы, после записи в журнал действий (без журнала —
+/// не удаляем). `baseline.json` остаётся: это не история, а то, что есть на компьютере сейчас.
+pub fn run_clear(log_dir: Option<&Path>, reports: &Path, now: SystemTime) -> u32 {
+    let code = fix::exit_code;
+    let Some(dir) = log_dir.filter(|d| d.is_dir()) else {
+        return code(ActionOutcome::Failed);
+    };
+    if journal::recent(dir, now) {
+        return code(ActionOutcome::TooOften);
+    }
+    let Some(mut j) = journal::open(dir) else {
+        return code(ActionOutcome::Failed);
+    };
+    let at = crate::clock::utc(
+        now.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    let mut note = |o| {
+        ActionRecord::new(
+            RecordedAction::ClearHistory,
+            ActionTarget::History,
+            at.clone(),
+            o,
+        )
+        .is_ok_and(|r| j.write(&r).is_ok())
+    };
+    let intent = if crate::report_store::has_reports(reports) {
+        ActionOutcome::Done
+    } else {
+        ActionOutcome::NotApplicable
+    };
+    // Запись — до удаления (УГ-05): не записалась — не удаляем. Сбой удаления дописывается следом.
+    if !note(intent) {
+        return code(ActionOutcome::Failed);
+    }
+    if intent == ActionOutcome::NotApplicable {
+        return code(intent);
+    }
+    match ReportStore::new(reports).clear() {
+        Ok((_, 0)) => code(intent),
+        _ => {
+            note(ActionOutcome::Failed);
+            code(ActionOutcome::Failed)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -384,6 +432,14 @@ mod win {
             return fix::exit_code(ActionOutcome::Failed);
         }
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        // Удаление истории — не действие над системой: COM и брандмауэр не нужны.
+        if matches!(args.as_slice(), [a] if a == fix::CLEAR_HISTORY) {
+            let logs = log_dir();
+            let Some(reports) = logs.as_deref().and_then(Path::parent) else {
+                return fix::exit_code(ActionOutcome::Failed);
+            };
+            return run_clear(logs.as_deref(), &reports.join("reports"), SystemTime::now());
+        }
         run(
             &args,
             log_dir().as_deref(),
@@ -704,7 +760,7 @@ mod tests {
         assert_eq!(
             (log[0].action_id(), log[0].target(), log[0].outcome()),
             (
-                ActionId::EnableFirewall,
+                RecordedAction::EnableFirewall,
                 ActionTarget::FirewallPublic,
                 ActionOutcome::Done
             )
@@ -735,8 +791,51 @@ mod tests {
     }
 
     #[test]
+    fn helper_fails_when_log_dir_is_a_link() {
+        let base = tmp("run-link");
+        let (victim, logs) = (base.join("victim"), base.join("logs"));
+        std::fs::create_dir_all(&victim).unwrap();
+        journal::tests::link_dir(&victim, &logs);
+        let fake = || Some(Arc::new(off()) as Arc<dyn Firewall>);
+        assert_eq!(
+            run(
+                &args(&["enable_firewall"]),
+                Some(&logs),
+                SystemTime::now(),
+                fake,
+                FAST
+            ),
+            fix::exit_code(ActionOutcome::Failed)
+        );
+        assert!(!journal::path(&victim).exists());
+        let _ = std::fs::remove_dir(&logs).or_else(|_| std::fs::remove_file(&logs));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn rank_prefers_the_alarming_outcome() {
         assert!(rank(ActionOutcome::Failed) > rank(ActionOutcome::Done));
         assert!(rank(ActionOutcome::RolledBack) > rank(ActionOutcome::NotEffective));
+    }
+
+    #[test]
+    fn clear_history_deletes_reports_and_journals_it() {
+        let d = std::env::temp_dir().join(format!("guardian-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (logs, reports) = (d.join("logs"), d.join("reports"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&reports).unwrap();
+        let file = reports.join("report-22222222-2222-4222-8222-222222222222.json");
+        std::fs::write(&file, "x").unwrap();
+        // Без каталога журнала ничего не удаляется.
+        let done = fix::exit_code(ActionOutcome::Done);
+        assert_ne!(run_clear(None, &reports, SystemTime::now()), done);
+        assert!(file.exists());
+        assert_eq!(run_clear(Some(&logs), &reports, SystemTime::now()), done);
+        assert!(!file.exists());
+        let log = journal::read(&logs);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].action_id(), RecordedAction::ClearHistory);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

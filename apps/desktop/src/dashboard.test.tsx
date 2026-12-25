@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { report } from "./fixtures";
 import { Dashboard, IDLE } from "./pages";
-import { buildView, safeText } from "./report";
+import { buildView, countSeverity, safeText } from "./report";
 import { parseReply, type ReportLoad } from "./service";
 
 const svc = { text: "работает", alarm: false };
@@ -19,7 +19,7 @@ describe("состояния загрузки и ошибки", () => {
   it("«отчёта нет» — не «в порядке»", () => {
     const h = html({ kind: "none" });
     expect(h).toContain("Проверка ещё не выполнялась");
-    expect(h).not.toMatch(/из 100|проблем не найдено|Оценка/);
+    expect(h).not.toMatch(/из 100|проблем не найдено|Оценка:|Оценка \d/);
   });
 
   it("служба недоступна и ошибка — состояние неизвестно, без технических подробностей", () => {
@@ -46,11 +46,11 @@ describe("состояния загрузки и ошибки", () => {
     expect(busy).toMatch(/<button[^>]*disabled/);
   });
 
-  it("тревога Link::Foreign сохраняется", () => {
+  it("тревога Link::Foreign сохраняется (role=alert — в строке состояния, см. shell.test)", () => {
     const h = renderToStaticMarkup(
       <Dashboard service={{ text: "тревога: x", alarm: true }} load={{ kind: "none" }} />,
     );
-    expect(h).toContain('role="alert"');
+    expect(h).toContain('<p class="alarm">Служба: тревога: x</p>');
   });
 });
 
@@ -206,5 +206,101 @@ describe("отчёт", () => {
     const h = html({ kind: "report", report: report({ checked_components: [] }) });
     expect(h).not.toMatch(/всё в порядке|защищён/);
     expect(h).toContain("не проверено");
+  });
+});
+
+describe("карточки проблем (T-0131)", () => {
+  it("важность каждой карточки передана текстом, не только цветом и значком", () => {
+    const words = { critical: "критическая", high: "высокая", medium: "средняя", low: "низкая", info: "к сведению" } as const;
+    const levels = Object.keys(words) as (keyof typeof words)[];
+    const h = html({ kind: "report", report: report({ findings: levels.map((severity) => finding(1, { severity })) }) });
+    const cards = h.match(/<li><h3>.*?<\/li>/g) ?? [];
+    expect(cards).toHaveLength(levels.length);
+    cards.forEach((c, i) => {
+      expect(c).toMatch(/<h3><span class="row-icon tone-\w+"><svg/);
+      expect(c.replace(/<[^>]*>/g, "")).toContain(`Важность: ${words[levels[i]]} (DEF-003)`);
+    });
+  });
+
+  it("«Следующий шаг» — перед списком проблем", () => {
+    const h = html({ kind: "report", report: report({ findings: [finding(1)] }) });
+    expect(h.indexOf("Следующий шаг</h2>")).toBeGreaterThan(-1);
+    expect(h.indexOf("Следующий шаг</h2>")).toBeLessThan(h.indexOf("Главные проблемы</h2>"));
+  });
+});
+
+describe("карточка «Оценка защиты» (T-0130)", () => {
+  const ring = (h: string) => h.match(/<div[^>]*role="img"[^>]*>.*?<\/div><\/div>/)?.[0] ?? "";
+  const label = (h: string) => ring(h).match(/aria-label="([^"]*)"/)?.[1];
+
+  it("aria-label кольца — число и вердикт словом", () => {
+    const h = html({ kind: "report", report: report({ score: 72, status: "attention" }) });
+    expect(label(h)).toMatch(/^Оценка 72 из 100, требует внимания/);
+    expect(label(html({ kind: "report", report: report({ score: 45, status: "risk" }) }))).toMatch(/45 из 100, под риском/);
+    expect(label(html({ kind: "report", report: report() }))).toMatch(/100 из 100, проблем не найдено/);
+  });
+
+  it("неполная проверка — пометка «только по проверенному» и в aria-label", () => {
+    const h = html({ kind: "report", report: report({ checked_components: ["defender"] }) });
+    expect(label(h)).toContain("только по проверенному");
+  });
+
+  it("без отчёта и без службы — «нет данных», кольцо без числа", () => {
+    for (const k of ["none", "loading", "unavailable", "error", "foreign"] as const) {
+      const h = html({ kind: k });
+      expect(ring(h).replace(/<[^>]*>/g, "")).toBe("нет данных");
+      expect(label(h)).toBe("Оценка защиты: нет данных");
+    }
+  });
+
+  it("у каждого компонента — текст состояния и значок, не только цвет", () => {
+    const r = report({ checked_components: ["defender", "program"], incomplete_components: ["firewall", "process"] });
+    const h = html({ kind: "report", report: r });
+    const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    for (const c of buildView(r).components) {
+      const row = `<li><span class="row-icon tone-\\w+"><svg[^]*?</span><span class="row-text">${esc(c.name)}: `;
+      expect(h).toMatch(new RegExp(`${row}<span class="state state-${c.state}">${esc(c.text)}</span>`));
+    }
+    expect(h).toContain("служба не видит, какая программа");
+    expect(h).toMatch(/HKCU[^<]*не проверено/);
+  });
+});
+
+describe("карточка «Проблемы по важности» (T-0132)", () => {
+  const card = (h: string) => h.match(/<section[^>]*aria-labelledby="sev-h"[^>]*>.*?<\/section>/)?.[0] ?? "";
+  const label = (h: string) => card(h).match(/role="img" aria-label="([^"]*)"/)?.[1] ?? card(h).match(/aria-label="([^"]*)" role="img"/)?.[1];
+  const sev = (severity: "critical" | "high" | "medium" | "low" | "info", n = 1) =>
+    Array.from({ length: n }, (_, i) => finding(i, { severity }));
+
+  it("подсчёт по всем находкам, а не по топ-5; пустой список — нули", () => {
+    const f = [...sev("critical", 2), ...sev("high", 6), ...sev("medium", 9), ...sev("low", 7)];
+    expect(countSeverity(f)).toEqual({ critical: 2, high: 6, medium: 9, low: 7, info: 0 });
+    expect(countSeverity([])).toEqual({ critical: 0, high: 0, medium: 0, low: 0, info: 0 });
+  });
+
+  it("кольцо: всего в центре, aria-label — числа по всем уровням, в легенде и нули", () => {
+    const h = html({ kind: "report", report: report({ findings: [...sev("critical", 2), ...sev("medium", 9), ...sev("info")] }) });
+    expect(label(h)).toBe("Проблемы по важности: всего 12; критическая — 2, высокая — 0, средняя — 9, низкая — 0, к сведению — 1");
+    expect(card(h)).toContain('<strong class="score">12</strong>');
+    expect(card(h)).toMatch(/Высокая<\/span><strong>0<\/strong>/);
+    expect(card(h)).toContain("Все проблемы");
+    expect(card(h)).not.toContain("показано не всё");
+  });
+
+  it("урезанный отчёт — пометка «показано не всё»", () => {
+    const h = html({ kind: "report", report: report({ findings: sev("high", 3), truncated: true }) });
+    expect(card(h)).toContain("показано не всё");
+    expect(label(h)).toContain("показано не всё");
+  });
+
+  it("находок нет — текст вместо кольца; отчёта нет — «нет данных»", () => {
+    const empty = card(html({ kind: "report", report: report() }));
+    expect(empty).toContain("В проверенном проблем не найдено");
+    expect(empty).not.toContain('role="img"');
+    for (const k of ["none", "loading", "unavailable", "error", "foreign"] as const) {
+      const c = card(html({ kind: k }));
+      expect(c).toContain("нет данных");
+      expect(c).not.toMatch(/role="img"|Все проблемы/);
+    }
   });
 });

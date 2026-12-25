@@ -30,14 +30,41 @@ describe("isolation pattern: хук пропускает только переч
     }
   });
 
-  it("notify_change проходит только с одним category из перечня", () => {
-    for (const c of ["defender", "firewall", "windows_update", "autostart"]) {
-      const m = msg("notify_change", { category: c });
-      expect(hook(m)).toBe(m);
-    }
-    for (const p of [undefined, {}, { category: "program" }, { category: "<b>x</b>" }, { category: 1 }, { category: "defender", title: "x" }, { title: "x" }, "defender", null, ["defender"]]) {
-      expect(() => hook(msg("notify_change", p))).toThrow();
-    }
+  it("notify_prefs проходит только с настройками по форме", () => {
+    const prefs = {
+      defender: true,
+      firewall: false,
+      windows_update: true,
+      autostart: true,
+      quiet: true,
+      quiet_from: 22,
+      quiet_to: 8,
+      gap_minutes: 60,
+      normal: ['["autostart"]'],
+    };
+    const m = msg("notify_prefs", { prefs });
+    expect(hook(m)).toBe(m);
+    const bad = [
+      undefined,
+      {},
+      { prefs: null },
+      { prefs: [] },
+      { prefs, title: "x" },
+      { category: "defender" },
+      ...[
+        { title: "x" },
+        { defender: "yes" },
+        { quiet_from: "22" },
+        { quiet_to: 1.5 },
+        { gap_minutes: -1 },
+        { normal: [1] },
+        { normal: "x" },
+        { normal: Array(201).fill("x") },
+        { normal: ["x".repeat(2001)] },
+      ].map((o) => ({ prefs: { ...prefs, ...o } })),
+    ];
+    for (const p of bad) expect(() => hook(msg("notify_prefs", p)), JSON.stringify(p)).toThrow();
+    expect(() => hook(msg("notify_change", { category: "defender" }))).toThrow();
   });
 
   it("исправление и журнал действий — только без аргументов: объект действия определяет помощник", () => {
@@ -50,25 +77,19 @@ describe("isolation pattern: хук пропускает только переч
     for (const cmd of ["apply_action", "disable_firewall", "run_command"]) expect(() => hook(msg(cmd))).toThrow();
   });
 
-  it("удаление устройства — без аргументов; экспорт — только с настройками уведомлений из перечня (T-0044)", () => {
-    const m = msg("forget_device");
-    expect(hook(m)).toBe(m);
-    expect(() => hook(msg("forget_device", { cloud: true }))).toThrow();
-    const n = { defender: true, firewall: false, windows_update: true, autostart: false };
-    const e = msg("export_data", { notifications: n });
-    expect(hook(e)).toBe(e);
-    for (const p of [
-      undefined,
-      {},
-      { notifications: { ...n, program: true } },
-      { notifications: { defender: true, firewall: true, windows_update: true } },
-      { notifications: { ...n, defender: "yes" } },
-      { notifications: n, path: "C:\\x.json" },
-      { path: "C:\\x.json" },
-      { notifications: [true, true, true, true] },
-      { notifications: null },
-    ])
-      expect(() => hook(msg("export_data", p))).toThrow();
+  it("удаление устройства и экспорт — без аргументов: путь и настройки берёт ядро (T-0044)", () => {
+    for (const cmd of ["forget_device", "export_data"]) {
+      const m = msg(cmd);
+      expect(hook(m)).toBe(m);
+      for (const p of [
+        { cloud: true },
+        { path: "C:\\x.json" },
+        { notifications: { defender: true, firewall: true, windows_update: true, autostart: true } },
+        [],
+        null,
+      ])
+        expect(() => hook(msg(cmd, p))).toThrow();
+    }
   });
 
   it("неизвестные, внутренние и плагинные команды отклоняются", () => {
@@ -92,7 +113,7 @@ describe("isolation pattern: хук пропускает только переч
   it("перечень совпадает с build.rs и capabilities", () => {
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     const caps = readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8");
-    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan","notify_change","enable_firewall","action_log","export_data","forget_device",])');
-    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-change", "allow-enable-firewall", "allow-action-log", "allow-export-data", "allow-forget-device"]);
+    expect(build.replace(/\s+/g, "")).toContain('commands(&["service_status","latest_report","rescan","cancel_scan","notify_prefs","enable_firewall","action_log","history","clear_history","export_data","forget_device",])');
+    expect(JSON.parse(caps).permissions).toEqual(["allow-service-status", "allow-latest-report", "allow-rescan", "allow-cancel-scan", "allow-notify-prefs", "allow-enable-firewall", "allow-action-log", "allow-history", "allow-clear-history", "allow-export-data", "allow-forget-device"]);
   });
 });

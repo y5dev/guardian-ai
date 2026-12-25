@@ -80,16 +80,10 @@ pub fn write(
     Ok(s)
 }
 
-/// Настройки для файла экспорта: флаги уведомлений ровно четырёх категорий (как `notify.ts` и хук изоляции) и
-/// облачная аналитика — выключена: облачная часть не подключена, переключатель недоступен. Иное — `None`.
-pub fn settings(notifications: &Value) -> Option<Value> {
-    const CATEGORIES: [&str; 4] = ["defender", "firewall", "windows_update", "autostart"];
-    let o = notifications.as_object()?;
-    let ok = o.len() == CATEGORIES.len()
-        && CATEGORIES
-            .iter()
-            .all(|c| o.get(*c).is_some_and(Value::is_boolean));
-    ok.then(|| serde_json::json!({ "notifications": notifications, "cloud_analytics": false }))
+/// Настройки для файла экспорта: настройки уведомлений, которые хранит ядро (`notify.json`; окно их не присылает), и
+/// облачная аналитика — выключена: облачная часть не подключена, переключатель недоступен.
+pub fn settings(notifications: Value) -> Value {
+    serde_json::json!({ "notifications": notifications, "cloud_analytics": false })
 }
 
 /// Пишет выгрузку во временный файл рядом с выбранным и только после полной записи и `sync_all` переименовывает
