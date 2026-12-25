@@ -129,9 +129,18 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
 **Номер версии один** — `version` в `agent/Cargo.toml`. `build.ps1` берёт его из собранного `guardian-agent.exe` (exe без
 параметров печатает `guardian-agent <версия>`; с этим же номером подкоманда `update` сравнивает манифест) и передаёт в MSI.
 Сборка падает, если `-Version` задан и не равен версии exe, если номер не вида `x.y.z` и если `ProductVersion` готового MSI
-не равен версии exe (MSI при этом удаляется). Сменить номер: правка `version` в `agent/Cargo.toml`, затем
-`cargo update -w --offline` (иначе `cargo build --locked` откажет: номер записан и в `Cargo.lock`). Версия десктопа
-(`apps/desktop`) пока не сверяется.
+не равен версии exe (MSI при этом удаляется). С `-WithDesktop` сборка падает и тогда, когда `ProductVersion` собранного
+`guardian-desktop.exe` (Tauri берёт его из `version` в `tauri.conf.json`) не равен версии MSI.
+
+Сменить номер — одним PR во всех местах сразу:
+
+1. `version` в `agent/Cargo.toml`, затем `cargo update -w --offline` в корне (иначе `cargo build --locked` откажет: номер
+   записан и в `Cargo.lock`).
+2. Тот же номер в `apps/desktop/package.json`, `apps/desktop/src-tauri/Cargo.toml` и `apps/desktop/src-tauri/tauri.conf.json`.
+3. `npm install --package-lock-only --ignore-scripts` в `apps/desktop` и `cargo update -w --offline` в
+   `apps/desktop/src-tauri` — номер записан в их `package-lock.json` и `Cargo.lock`.
+
+Расхождение любого из этих номеров с `agent/Cargo.toml` ловит тест `apps/desktop/src/version.test.ts` (входит в `init.sh`).
 
 Нужны Rust (MSVC) и .NET SDK 8+. Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
 сливаются после явного «да» владельца.

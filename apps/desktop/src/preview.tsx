@@ -54,6 +54,15 @@ export const STATES = {
   },
   unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
+  severity: {
+    title: "Много находок по важности",
+    load: show({
+      ...RISK,
+      findings: (["critical", "high", "medium", "low", "info"] as const).flatMap((severity, i) =>
+        Array.from({ length: [2, 6, 9, 7, 3][i] }, () => ({ rule_id: "DEF-003", severity, points: 5 - i })),
+      ),
+    }),
+  },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
   logEmpty: { title: "Журнал: пусто", log: { kind: "log", log: [] } },

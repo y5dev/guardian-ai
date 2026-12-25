@@ -16,6 +16,7 @@
   --focus: #8ac6ff;
   --ok: #3fd07f;
   --warn: #ffa53d;
+  --caution: #f5d547;
   --danger: #ff7272;
   --info: #3fd0e0;
 
@@ -137,6 +138,20 @@ li { margin-bottom: var(--space-1); }
 .ring-text .score { color: var(--text); }
 .ring-text .muted { font-size: var(--font-small); }
 .ring-word { max-width: 100%; margin-top: var(--space-1); font-size: var(--font-small); font-weight: 600; }
+/* Проблемы по важности (T-0132): кольцо из сегментов (общие .ring*), легенда — уровень текстом и число. */
+.sev-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-5); }
+.sev-body > p { flex: none; width: 160px; margin: 0; text-align: center; }
+.sev-seg { stroke: currentColor; }
+.sev-legend { flex: 1 1 160px; max-width: 240px; list-style: none; margin: 0; padding: 0; }
+.sev-legend li { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-1) 0; }
+.sev-legend strong { margin-left: auto; }
+.sev-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+.sev-critical { color: var(--danger); }
+.sev-high { color: var(--warn); }
+.sev-medium { color: var(--caution); }
+.sev-low { color: var(--accent); }
+.sev-info { color: var(--info); }
+.home-sev > .link { display: block; margin-top: var(--space-3); }
 .row-note { display: block; color: var(--text-muted); font-size: var(--font-small); }
 [role="note"] { color: var(--text-muted); font-size: var(--font-small); }
 
