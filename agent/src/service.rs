@@ -336,6 +336,17 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         }
         w
     };
+    // Облако (T-0146): выключено по умолчанию — тогда ни потока, ни транспорта, ни запроса. Иначе — свой поток,
+    // не связанный с проверкой: сбой сети её не задерживает и итог не меняет. В журнал — фиксированные строки.
+    let cloud = crate::cloud_auth::store::CredentialStore::default_dir().and_then(|dir| {
+        let cloud_log = Log::new(&log_dir());
+        crate::cloud_client::start(
+            &crate::cloud_client::CONFIG,
+            crate::winhttp::WinHttp::new,
+            crate::cloud_auth::store::CredentialStore::new(dir),
+            move |m| cloud_log.line(m),
+        )
+    });
     log.line("service: started");
     set(
         ServiceState::Running,
@@ -355,6 +366,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
     journal.flush_on_stop(Duration::from_secs(5)); // SCM ждёт: запись не дольше 5 с
     drop(watch); // отписка от NLM и остановка потока перепроверки
+    drop(cloud); // поток облака выходит на ближайшем ожидании
     log.line("service: stopped");
     set(
         ServiceState::Stopped,
