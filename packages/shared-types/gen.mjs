@@ -105,7 +105,7 @@ const RUST_CHECKS = {
 const checkFn = { Uuid: "check_uuid", Timestamp: "check_timestamp", IpcToken: "check_ipc_token", SafeText: "check_safe_text", Path: "check_path" };
 for (const [n, d] of Object.entries(defs)) if (d.pattern && !RUST_CHECKS[n]) throw new Error(`для шаблона ${n} нет ручной проверки в RUST_CHECKS`);
 
-const CONSTRAINT_KEYS = new Set(["type", "$ref", "description", "pattern", "minLength", "maxLength", "minimum", "maximum", "maxItems", "items", "enum"]);
+const CONSTRAINT_KEYS = new Set(["type", "$ref", "description", "pattern", "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "items", "enum"]);
 function propChecks(k, p, def) {
   const c = { ...(p.$ref ? defs[refName(p)] : {}), ...p };
   for (const key of Object.keys(p)) if (!CONSTRAINT_KEYS.has(key)) throw new Error(`${def}.${k}: неподдерживаемое ключевое слово ${key}`);
@@ -119,6 +119,7 @@ function propChecks(k, p, def) {
     if (c.minimum > 0) out += `if *v < ${c.minimum} { ${e(`меньше ${c.minimum}`)} }\n`;
     if (c.maximum != null) out += `if *v > ${c.maximum} { ${e(`больше ${c.maximum}`)} }\n`;
   }
+  if (c.minItems != null) out += `if ${c.minItems === 1 ? "v.is_empty()" : `v.len() < ${c.minItems}`} { ${e(`меньше ${c.minItems} элементов`)} }\n`;
   if (c.maxItems != null) out += `if v.len() > ${c.maxItems} { ${e(`больше ${c.maxItems} элементов`)} }\n`;
   return out;
 }

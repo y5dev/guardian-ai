@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { loadSettings, notify, observe, retract, type Memory } from "./notify";
-import { ActionLog, Dashboard, Report, Settings } from "./pages";
+import { Icon, type IconName, Logo } from "./icons";
+import { itemReport } from "./history";
+import { expireByHistory, loadNormal, NORMAL_CHANGED, normalKey, saveNormal, syncNormal } from "./normal";
+import { syncPrefs } from "./notify";
+import { ActionLog, Dashboard, HistoryPage, Report, Settings } from "./pages";
 import {
   cancelScan,
   exchange,
+  history,
   INITIAL,
   latestReport,
   rescan,
@@ -14,8 +18,17 @@ import {
   type ServiceView,
 } from "./service";
 
-const PAGES = { dashboard: "Dashboard", report: "Отчёт", actions: "Журнал действий", settings: "Настройки" } as const;
+const PAGES = {
+  dashboard: ["Dashboard", "home"],
+  report: ["Отчёт", "report"],
+  history: ["История", "clock"],
+  actions: ["Журнал действий", "journal"],
+  settings: ["Настройки", "settings"],
+} as const satisfies Record<string, readonly [string, IconName]>;
 type PageId = keyof typeof PAGES;
+
+/** Версия из package.json — константа сборки (vite.config.ts). */
+declare const __APP_VERSION__: string;
 
 /** Пока идёт проверка, спрашиваем у службы её состояние раз в секунду. */
 const POLL_MS = 1000;
@@ -32,20 +45,36 @@ export function App() {
     };
   }, []);
 
-  // Уведомления: по смене состояния между отчётами (см. notify.ts). Настройки читаем в момент отчёта — они всегда свежие.
-  const memory = useRef<Memory | null>(null);
+  // Список объявленного переехал в ядро (T-0040): старый ключ окна больше не нужен.
   useEffect(() => {
-    if (screen.load.kind !== "report") return;
-    const r = observe(memory.current, screen.load.report, loadSettings());
-    memory.current = r.mem;
-    const report = screen.load.report;
-    r.fire.forEach((c) =>
-      void notify(c).then((shown) => {
-        // Ядро отказало (предел частоты): не считаем сказанным, следующий отчёт попробует снова.
-        if (!shown && memory.current) memory.current = retract(memory.current, c, report);
-      }),
-    );
+    try {
+      window.localStorage.removeItem("guardian.notified.v1");
+    } catch {
+      // Хранилище недоступно: ключ никто не читает.
+    }
+  }, []);
+
+  // Уведомления решает ядро (packages/notify); окно отдаёт ему настройки — при запуске и после каждого отчёта
+  // (отчёт мог снять отметку «это нормально»). Эффект стоит раньше первого запроса отчёта.
+  useEffect(() => {
+    if (screen.load.kind === "report") syncNormal(screen.load.report);
+    void syncPrefs();
   }, [screen.load]);
+
+  // Отметки «это нормально»: находка могла пропасть и вернуться, пока окно было закрыто, — сверяем с историей службы.
+  const reportId = screen.load.kind === "report" ? screen.load.report.report_id : null;
+  useEffect(() => {
+    if (!reportId || !loadNormal().some((m) => m.at)) return;
+    void history().then((h) => {
+      if (h.kind !== "history") return;
+      const marks = loadNormal();
+      const left = expireByHistory(marks, h.history.items, (i) => normalKey(itemReport(i), i.finding));
+      if (left.length === marks.length) return;
+      saveNormal(left);
+      window.dispatchEvent(new Event(NORMAL_CHANGED));
+      void syncPrefs(); // ядро уведомлений должно узнать о снятых отметках
+    });
+  }, [reportId]);
 
   const run = useCallback(async (ask: () => Promise<Reply | null>, action: Action) => {
     await exchange(ask, action, (f) => alive.current && setScreen(f));
@@ -57,6 +86,23 @@ export function App() {
     void run(latestReport, "poll");
   }, [run]);
 
+  // Нажатие на уведомление: ядро ставит `#problems` — открываем главные проблемы со свежим отчётом.
+  const [jump, setJump] = useState(0);
+  useEffect(() => {
+    const open = () => {
+      if (window.location.hash !== "#problems") return;
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      setPage("dashboard");
+      setJump((n) => n + 1);
+      void run(latestReport, "poll");
+    };
+    window.addEventListener("hashchange", open);
+    return () => window.removeEventListener("hashchange", open);
+  }, [run]);
+  useEffect(() => {
+    if (jump) document.getElementById("top-h")?.scrollIntoView?.();
+  }, [jump]);
+
   // Опрос идущей проверки (в том числе запущенной другим пользователем или после отмены, пока этап дорабатывает).
   useEffect(() => {
     if (!screen.running) return;
@@ -66,15 +112,26 @@ export function App() {
   }, [screen, run]);
 
   return (
-    <>
-      <nav aria-label="Разделы">
-        {(Object.keys(PAGES) as PageId[]).map((id) => (
-          <button key={id} aria-current={id === page ? "page" : undefined} onClick={() => setPage(id)}>
-            {PAGES[id]}
-          </button>
-        ))}
-      </nav>
-      <main>
+    <div className="shell">
+      <div className="sidebar">
+        <div className="brand">
+          <Logo size={40} />
+          <div>
+            <strong>Guardian AI</strong>
+            <span>Помощник по безопасности Windows</span>
+          </div>
+        </div>
+        <nav aria-label="Разделы">
+          {(Object.keys(PAGES) as PageId[]).map((id) => (
+            <button type="button" key={id} aria-current={id === page ? "page" : undefined} onClick={() => setPage(id)}>
+              <Icon name={PAGES[id][1]} />
+              {PAGES[id][0]}
+            </button>
+          ))}
+        </nav>
+      </div>
+      {/* key: новый раздел открывается сверху, а не с прокруткой прежнего. */}
+      <main key={page}>
         {page === "dashboard" && (
           <Dashboard
             service={status}
@@ -82,12 +139,22 @@ export function App() {
             scan={screen}
             onRescan={() => void run(rescan, "rescan")}
             onCancel={() => void run(cancelScan, "cancel")}
+            onOpenLog={() => setPage("actions")}
+            onReport={() => setPage("report")}
           />
         )}
         {page === "report" && <Report />}
+        {page === "history" && <HistoryPage />}
         {page === "actions" && <ActionLog />}
         {page === "settings" && <Settings />}
       </main>
-    </>
+      <footer>
+        <p role={status.alarm ? "alert" : undefined} className={status.alarm ? "alarm" : undefined}>
+          <Icon name={status.alarm ? "warning" : "shield"} size={20} />
+          <span>Служба: {status.text}</span>
+        </p>
+        <p>Версия: {__APP_VERSION__}</p>
+      </footer>
+    </div>
   );
 }

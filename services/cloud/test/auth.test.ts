@@ -7,11 +7,12 @@ import { KEY_A, KEY_B, VERSION, makeApp, randHex, register, send, sign, signed, 
 
 beforeAll(() => applyD1Migrations(env.DB, env.TEST_MIGRATIONS));
 
-const EVENT = JSON.stringify(JSON.parse(Object.values(import.meta.glob("../../../packages/shared-types/examples/valid/event-minimal.json", { eager: true, query: "?raw", import: "default" }))[0] as string));
+const example = Object.values(import.meta.glob("../../../packages/shared-types/examples/valid/event-minimal.json", { eager: true, query: "?raw", import: "default" }))[0] as string;
+const EVENT = JSON.stringify({ schema_version: "2.0", events: [{ ...JSON.parse(example), anonymized: true }] });
 const row = (hash: string) => env.DB.prepare("SELECT * FROM device_tokens WHERE token_hash = ?").bind(hash).first<Record<string, unknown>>();
 const err = async (r: Response) => ((await r.json()) as { error: string }).error;
 const dump = async () => JSON.stringify([await env.DB.prepare("SELECT * FROM device_tokens").all(), await env.DB.prepare("SELECT * FROM request_nonces").all()]);
-const check = (cred: Cred, ts?: number) => signed(cred, "/v1/events/check", EVENT, ts);
+const check = (cred: Cred, ts?: number) => signed(cred, "/v1/events/batch", EVENT, ts);
 
 describe("протокол совпадает с независимым вектором (для клиента в службе)", () => {
   it("секрет и подпись = вектор node:crypto", async () => {
@@ -87,7 +88,7 @@ describe("аутентифицированный запрос", () => {
   });
   it("без учётных данных, с выдуманным keyId, с неверным форматом → 401", async () => {
     const app = makeApp();
-    expect((await app.request("/v1/events/check", { method: "POST", headers: VERSION, body: EVENT })).status).toBe(401);
+    expect((await app.request("/v1/events/batch", { method: "POST", headers: VERSION, body: EVENT })).status).toBe(401);
     expect((await send(app, await check({ keyId: randHex(16), secret: randHex(32) }))).status).toBe(401);
     expect((await send(app, await check({ keyId: "not-an-id", secret: randHex(32) }))).status).toBe(401);
   });

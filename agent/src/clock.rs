@@ -22,10 +22,14 @@ pub fn utc(secs: u64) -> String {
     )
 }
 
-pub fn now() -> String {
-    utc(SystemTime::now()
+pub fn now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()))
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn now() -> String {
+    utc(now_secs())
 }
 
 #[cfg(test)]

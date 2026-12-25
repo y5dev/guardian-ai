@@ -30,8 +30,10 @@
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::Identity;
+use crate::baseline::Baseline;
 use crate::clock;
 use crate::firewall::FirewallStatus;
+use crate::history;
 use crate::network::{self, Analysis};
 use crate::part::{self, ReportPart};
 use crate::process::{self, ProcessInfo};
@@ -39,14 +41,16 @@ use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
 use guardian_ipc::{ReportAnswer, ReportBackend};
-use guardian_shared_types::{Component, Error, ReportState, ScanReport};
+use guardian_shared_types::{
+    Component, Error, History, IncompleteGap, IncompleteReason, ReportState, ScanReport,
+};
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -518,6 +522,10 @@ struct Shared {
     live: Arc<LiveReport>,
     job: Box<Job>,
     on_report: Box<OnReport>,
+    /// База мониторинга, чья отметка о сбросе снимается передачей отчёта приложению.
+    baseline: OnceLock<Arc<Baseline>>,
+    /// История по сохранённым отчётам (команда `history`).
+    history: OnceLock<history::Reader>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -543,7 +551,19 @@ impl Scanner {
             live,
             job,
             on_report,
+            baseline: OnceLock::new(),
+            history: OnceLock::new(),
         }))
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_baseline(&self, baseline: Arc<Baseline>) {
+        let _ = self.0.baseline.set(baseline);
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_history(&self, reader: history::Reader) {
+        let _ = self.0.history.set(reader);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -587,6 +607,23 @@ impl Scanner {
 }
 
 impl ReportBackend for Scanner {
+    fn delivered(&self, report: &ScanReport) {
+        let reset = |g: &IncompleteGap| g.reason() == IncompleteReason::BaselineReset;
+        if let Some(b) = self.0.baseline.get() {
+            if report.incomplete_reasons().iter().any(reset) {
+                b.reset_delivered();
+            }
+            b.events_delivered(report.events(), clock::now_secs());
+        }
+    }
+
+    fn history(&self) -> History {
+        match self.0.history.get() {
+            Some(h) => h.history(),
+            None => History::new(Vec::new(), Vec::new(), false).expect("пустая история"),
+        }
+    }
+
     fn latest_report(&self) -> ReportAnswer {
         let sh = &self.0;
         // Сначала состояние проверки, потом отчёт: `complete()` всегда раньше `end()`. Если проверка кончится между
@@ -656,9 +693,11 @@ pub use win::full_scan;
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::baseline::Baseline;
     use crate::com::ComSecurity;
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
+    use guardian_shared_types::IncompleteReason;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
     /// изменился с прошлой проверки (журнал не растёт от повторов).
@@ -679,8 +718,14 @@ mod win {
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
     /// `&ComSecurity` — доказательство, что безопасность COM процесса уже задана (`com::init`); потоки этапов входят
     /// в MTA процесса неявно (счётчик MTA держит `com::init`).
-    pub fn full_scan(com: &'static ComSecurity, live: &LiveReport, run: &Run) -> Outcome {
+    pub fn full_scan(
+        com: &'static ComSecurity,
+        live: &LiveReport,
+        baseline: &Arc<Baseline>,
+        run: &Run,
+    ) -> Outcome {
         let now = clock::now();
+        let secs = clock::now_secs();
         let ident = Arc::new(Identity::from_system());
         run_stages(run, STAGES, |st| {
             let mut parts = Parts::default();
@@ -743,26 +788,41 @@ mod win {
                 },
             )?);
 
-            // ponytail: каждая проверка — базовая линия (`prev = None`): «появилось» между проверками
-            // не сообщается, только сбой источника. Сравнение со снимком — когда появится хранилище снимков (F004).
-            let (t, id) = (now.clone(), ident.clone());
+            let (id, base) = (ident.clone(), baseline.clone());
             parts.other.push(st.part(
                 Stage::Autostart,
                 Component::Autostart,
                 STAGE_TIMEOUT,
                 &now,
-                move || autostart::diff_events(None, &autostart::collect(), &t, &id, new_id),
+                move || autostart::report_part(&base, &autostart::collect(), secs, &id, new_id),
             )?);
 
+            // Перечень нужен и после этапа — для событий о новом ПО. Этап не уложился в предел — событий нет.
+            let seen = Arc::new(Mutex::new(None));
+            let keep = seen.clone();
             let id = ident.clone();
-            parts.other.extend(inventory_parts(
+            let mut inventory = inventory_parts(
                 st,
-                programs::collect,
+                move || {
+                    let r = programs::collect();
+                    *lock(&keep) = r.as_ref().ok().cloned();
+                    r
+                },
                 move || process::collect(&id),
                 network::scan,
                 &now,
                 ident.clone(),
-            )?);
+            )?;
+            if let (Some(inv), Some(part)) = (lock(&seen).take(), inventory.first_mut()) {
+                let (events, over) = programs::changes(baseline, &inv, secs, &ident, new_id)?;
+                part.events.extend(events);
+                if over {
+                    part.incomplete
+                        .push((Component::Program, IncompleteReason::LimitReached));
+                }
+            }
+            parts.other.extend(inventory);
+            parts.other.push(baseline.reset_part());
             Ok(parts)
         })
     }

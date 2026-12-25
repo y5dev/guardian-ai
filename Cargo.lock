@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "guardian-agent"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake2",
  "ed25519-compact",
@@ -213,6 +213,14 @@ dependencies = [
  "guardian-shared-types",
  "serde_json",
  "windows-sys",
+]
+
+[[package]]
+name = "guardian-notify"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

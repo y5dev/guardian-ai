@@ -1,0 +1,52 @@
+import { fileURLToPath } from "node:url";
+import { renderToStaticMarkup } from "react-dom/server";
+import { build } from "vite";
+import { describe, expect, it } from "vitest";
+import { Preview, STATES } from "./preview";
+
+const view = (id: keyof typeof STATES) => renderToStaticMarkup(<Preview initial={id} />);
+
+describe("стенд состояний (только dev)", () => {
+  it("каждое состояние показывает своё", () => {
+    const expected: Record<keyof typeof STATES, string> = {
+      first: "Первая проверка",
+      loading: "Загрузка отчёта",
+      unavailable: "Служба недоступна",
+      foreign: "тревога: связь со службой",
+      error: "Не удалось получить отчёт",
+      ok: "verdict-ok",
+      attention: "verdict-attention",
+      risk: "verdict-risk",
+      five: "AUT-002",
+      many: "…и ещё 2",
+      fixDone: "Исправить: включить брандмауэр",
+      fixUnknown: "Исправить: включить брандмауэр",
+      infected: "Найдены признаки заражения",
+      partial: "проверено не полностью",
+      unsupported: "в режиме диагностики",
+      truncated: "Показано не всё",
+      severity: "всего 27; критическая — 2",
+      running: "Проверка идёт: 40%",
+      canceled: "Ниже прежний отчёт",
+      logEmpty: "Изменений не было",
+      logEntries: "выполнено, результат проверен",
+      logUnavailable: "журнал получить не удалось",
+      history: "Пропало по проверке от",
+      historyEmpty: "Находок в сохранённых отчётах нет",
+      historyUnavailable: "историю получить не удалось",
+      settings: 'type="checkbox"',
+    };
+    expect(Object.keys(STATES)).toEqual(Object.keys(expected));
+    for (const [id, text] of Object.entries(expected)) expect(view(id as keyof typeof STATES)).toContain(text);
+  });
+
+  // write: false — та же сборка, что `vite build`, но без записи в dist.
+  it("в сборку приложения не попадает", { timeout: 60_000 }, async () => {
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    const result = await build({ root, logLevel: "silent", build: { write: false } });
+    const output = [result].flat().flatMap((r) => ("output" in r ? r.output : []));
+    const names = output.flatMap((o) => [o.fileName, ...(o.type === "chunk" ? o.moduleIds : [])]);
+    expect(names.some((n) => n.endsWith("main.tsx"))).toBe(true);
+    expect(names.filter((n) => /preview|fixtures/.test(n))).toEqual([]);
+  });
+});

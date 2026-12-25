@@ -6,15 +6,20 @@
 pub mod actions;
 pub mod anonymize;
 pub mod autostart;
+pub mod baseline;
 pub mod clock;
+pub mod cloud_auth;
+pub mod cloud_events;
 #[cfg(windows)]
 pub mod com;
 pub mod defender;
 pub mod firewall;
+pub mod history;
 #[cfg(windows)]
 pub mod identity;
 pub mod journal;
 pub mod log;
+pub mod monitor;
 pub mod network;
 pub mod network_watch;
 pub mod part;

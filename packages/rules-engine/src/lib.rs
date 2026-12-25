@@ -321,19 +321,22 @@ mod tests {
     #[test]
     fn healthy_or_unrelated_events_give_nothing() {
         assert!(ids(&[ev("protection_state_changed", "defender", "info", "")]).is_empty());
-        // Имя из чужих данных под метки нашего кода не подходит (компонент program, не defender).
-        assert!(ids(&[ev(
-            "program_installed",
-            "program",
-            "info",
-            r#""subject":{"name":"check_failed","path":"C:\\a.exe"},"#
-        )])
-        .is_empty());
+        // Имя из чужих данных под метки нашего кода не подходит (компонент program, не defender): только
+        // обычное «новая программа», а не сбой проверки.
+        assert_eq!(
+            ids(&[ev(
+                "program_installed",
+                "program",
+                "info",
+                r#""subject":{"name":"check_failed","path":"C:\\a.exe"},"#
+            )]),
+            ["PRG-002"]
+        );
         assert!(ids(&[ev("protection_state_changed", "smartscreen", "high", "")]).is_empty());
     }
 
     #[test]
-    fn missing_path_is_flagged_and_publisher_does_not_help() {
+    fn new_program_is_info_and_missing_autostart_path_is_flagged() {
         let plain = ev(
             "program_installed",
             "program",
@@ -352,9 +355,16 @@ mod tests {
             "info",
             r#""subject":{"name":"app.exe","path":"C:\\Program Files\\App\\app.exe"},"#,
         );
-        assert_eq!(ids(&[plain]), ["PRG-001"]);
-        assert_eq!(ids(&[signed]), ["PRG-001"]);
-        assert!(ids(&[with_path]).is_empty());
+        // Пути программ не собираются (DI-006): его отсутствие ничего не значит.
+        for e in [plain, signed, with_path] {
+            let f = Engine::builtin().evaluate_events(&[e]);
+            assert_eq!(f.len(), 1);
+            assert_eq!(
+                (f[0].rule_id.as_str(), f[0].severity),
+                ("PRG-002", Severity::Info)
+            );
+            assert!(f[0].action_id.is_none());
+        }
         // Новая запись без пути: «нестандартно» (low) плюс обычное «появилась новая» (info).
         assert_eq!(
             ids(&[ev(

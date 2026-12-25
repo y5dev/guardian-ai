@@ -49,6 +49,12 @@ export interface SecurityEvent {
   anonymized: boolean;
 }
 
+/** Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004). */
+export interface EventBatch {
+  schema_version: SchemaVersion;
+  events: SecurityEvent[];
+}
+
 /** Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. */
 export type SubjectLabel = "defender_passive" | "defender_absent" | "defender_tamper_off" | "updates_disabled" | "reboot_pending" | "os_unsupported" | "updates_redirected" | "updates_access_disabled" | "update_service_disabled" | "updates_paused" | "updates_internet_blocked" | "updates_server_missing" | "updates_servers_blocked" | "third_party_av_active" | "third_party_firewall_active" | "fw_profile_inactive" | "fw_public_inactive" | "listens_all_interfaces" | "unsigned_unusual_outbound" | "third_party_av_unverified" | "third_party_firewall_unverified";
 
@@ -65,8 +71,8 @@ export interface ReportFinding {
   points: number;
 }
 
-/** Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей). */
-export type IncompleteReason = "user_profile_unread" | "source_unread" | "limit_reached";
+/** Почему результат по компоненту неполный (закрытый перечень; новую причину добавляет только агент). user_profile_unread — профиль пользователя не читается (HKCU, папки пользователя), служба работает под своей учётной записью; source_unread — раздел или источник системы не прочитан (нет доступа, сбой чтения, не видны пути процессов); limit_reached — урезано по пределу (слишком много записей); baseline_reset — база мониторинга пропала и начата заново, прежние изменения неизвестны. */
+export type IncompleteReason = "user_profile_unread" | "source_unread" | "limit_reached" | "baseline_reset";
 
 /** Одна причина неполноты компонента. У компонента их может быть несколько (например, профиль и раздел HKLM): тогда в отчёте несколько записей. */
 export interface IncompleteGap {
@@ -98,21 +104,40 @@ export interface ModelAdvice {
   action_id?: ActionId;
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
 
-/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра), а не строка от вызывающего. */
-export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public";
+/** Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость. */
+export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history";
+
+/** Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова. */
+export interface HistoryItem {
+  finding: ReportFinding;
+  event?: SecurityEvent;
+  first_seen: string;
+  last_seen: string;
+  gone_at?: string;
+}
+
+/** История находок за срок хранения, новые впереди. unread — время файлов отчётов, которые прочитать не удалось (они не пропадают молча). truncated — показано не всё. */
+export interface History {
+  items: HistoryItem[];
+  unread: string[];
+  truncated: boolean;
+}
+
+/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра или история проверок), а не строка от вызывающего. */
+export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public" | "history";
 
 /** Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен. */
 export type ActionOutcome = "done" | "already_done" | "not_applicable" | "managed_by_policy" | "not_effective" | "rolled_back" | "no_permission" | "too_often" | "failed";
 
 /** Запись журнала действий (DI-012): какое действие из перечня, над каким объектом, когда и чем кончилось. Пишет помощник исправлений в каталог журналов службы (у пользователя нет записи), служба только читает. Без путей, имён и текста модели. */
 export interface ActionRecord {
-  action_id: ActionId;
+  action_id: RecordedAction;
   target: ActionTarget;
   at: string;
   outcome: ActionOutcome;
@@ -138,7 +163,7 @@ export interface IpcRequest {
   command: IpcCommand;
 }
 
-/** Ответ службы: результат команды (service_state, report_state или action_log) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -147,5 +172,6 @@ export interface IpcResponse {
   report?: ScanReport;
   scan_progress?: number;
   error?: IpcError;
+  history?: History;
   action_log?: ActionRecord[];
 }

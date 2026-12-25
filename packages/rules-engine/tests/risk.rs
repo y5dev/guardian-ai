@@ -68,10 +68,11 @@ fn load() -> Vec<Scenario> {
 fn event(i: usize, e: &Value) -> SecurityEvent {
     let subject = match (e.get("n"), e["p"].as_bool().unwrap_or(false)) {
         (Some(n), p) => {
-            let path = if p {
-                r#","path":"C:\\Program Files\\A\\a.exe""#
-            } else {
-                ""
+            // `p`: true — путь по умолчанию, строка — свой путь (признаки с одним путём — один объект).
+            let path = match e["p"].as_str() {
+                Some(own) => format!(r#","path":{}"#, Value::from(own)),
+                None if p => r#","path":"C:\\Program Files\\A\\a.exe""#.to_owned(),
+                None => String::new(),
             };
             format!(r#""subject":{{"name":{n}{path}}},"#)
         }
@@ -143,7 +144,11 @@ fn scenarios_match_labels() {
     }
 }
 
-/// Метрика ложных срабатываний на безобидных сценариях. Порог для критических — ноль; предупреждений (High и выше) — тоже ноль.
+/// Порог для релиза (docs/RISK_ENGINE.md): доля безобидных сценариев с рекомендацией (Medium и выше), в процентах.
+/// Предупреждений и критических на безобидных — ноль; тревожные обязаны достичь своей категории (`scenarios_match_labels`).
+const RELEASE_MAX_FALSE_RECOMMEND_PERCENT: usize = 20;
+
+/// Метрика ложных срабатываний на размеченных безобидных сценариях и порог для релиза (гейт CI).
 #[test]
 fn false_positive_metrics() {
     let benign: Vec<_> = load().into_iter().filter(|s| s.benign).collect();
@@ -157,7 +162,59 @@ fn false_positive_metrics() {
     );
     assert_eq!(critical, 0);
     assert_eq!(warn, 0);
-    assert!(benign.len() >= 9);
+    assert!(
+        recommend * 100 <= benign.len() * RELEASE_MAX_FALSE_RECOMMEND_PERCENT,
+        "рекомендаций на безобидных: {recommend} из {}",
+        benign.len()
+    );
+    assert!(benign.len() >= 12);
+}
+
+fn listen(path: &str, sev: &str) -> Value {
+    serde_json::json!({"k":"unusual_connection","c":"network","s":sev,"n":"listens_all_interfaces","p":path})
+}
+
+fn autostart(path: &str) -> Value {
+    serde_json::json!({"k":"autostart_added","c":"autostart","s":"info","n":"x","p":path})
+}
+
+/// T-0038: признаки с одним путём объекта из разных компонентов — один инцидент (регистр пути не важен).
+#[test]
+fn events_of_one_object_form_one_incident() {
+    let a = run(
+        &[
+            autostart("C:\\Tools\\x.exe"),
+            listen("c:\\tools\\X.exe", "low"),
+        ],
+        &REQUIRED,
+        &[],
+    );
+    assert_eq!(a.incidents.len(), 1, "{}", show(&a));
+    let i = &a.incidents[0];
+    assert_eq!(i.object.as_deref(), Some("c:\\tools\\x.exe"));
+    assert_eq!(i.component, Some(Component::Autostart));
+    assert_eq!(i.rule_ids, ["AUT-002", "NET-001"]);
+}
+
+/// Разные объекты не связываются, даже в одном компоненте; без пути группа — по компоненту, как в v1.
+#[test]
+fn different_objects_are_different_incidents() {
+    let a = run(
+        &[
+            listen("C:\\Tools\\a.exe", "low"),
+            listen("C:\\Tools\\b.exe", "medium"),
+            serde_json::json!({"k":"protection_state_changed","c":"firewall","s":"high"}),
+            serde_json::json!({"k":"protection_state_changed","c":"firewall","s":"low","n":"fw_profile_inactive"}),
+        ],
+        &REQUIRED,
+        &[],
+    );
+    assert_eq!(a.incidents.len(), 3, "{}", show(&a));
+    let firewall = &a.incidents[0];
+    assert_eq!(
+        (firewall.object.as_deref(), firewall.rule_ids.len()),
+        (None, 2)
+    );
 }
 
 #[test]
@@ -192,7 +249,9 @@ fn adding_events_never_lowers_risk() {
                 let f = full
                     .incidents
                     .iter()
-                    .find(|i| i.component == p.component)
+                    .find(|i| {
+                        i.object == p.object && (p.object.is_some() || i.component == p.component)
+                    })
                     .unwrap();
                 assert!(
                     f.risk >= p.risk && f.category >= p.category,
@@ -313,11 +372,10 @@ fn check_failed_of_optional_component_is_not_complete() {
     let a = run(&evs, &REQUIRED, &[]);
     assert!(!a.complete);
     assert!(a.overall <= Category::Low, "{}", show(&a));
-    assert!(
-        a.text_ru().contains("Не всё удалось проверить"),
-        "{}",
-        a.text_ru()
-    );
+    // T-0105: сбой проверки — та же неполнота, что `CHK-101`, а не «признаки».
+    let t = a.text_ru();
+    assert!(t.contains("Проверено не всё"), "{t}");
+    assert!(!t.contains("незначительные"), "{t}");
 }
 
 /// Урезанный отчёт: complete = false; угроза, выпавшая вместе с событием, всё равно даёт Critical и считается один раз.
@@ -478,6 +536,35 @@ fn medium_from_incompleteness_and_other_signs_keeps_signs_text() {
     assert!(!t.contains("Проверено не всё"), "{t}");
 }
 
+/// T-0105: Medium только из-за сбоев проверки (`CHK-001`, `NET-003` по событиям `check_failed`) — та же неполнота.
+#[test]
+fn medium_only_from_check_failed_says_not_everything_checked() {
+    let evs = [
+        serde_json::json!({"k":"check_failed","c":"defender","s":"info"}),
+        serde_json::json!({"k":"check_failed","c":"network","s":"info"}),
+    ];
+    let a = run(&evs, &REQUIRED, &[]);
+    assert_eq!(a.overall, Category::Medium, "{}", show(&a));
+    let t = a.text_ru();
+    assert!(t.contains("Проверено не всё"), "{t}");
+    assert!(!t.contains("обратить внимание"), "{t}");
+}
+
+/// T-0105: сбой проверки плюс другой признак — текст про признаки остаётся, в том числе внутри одного компонента.
+#[test]
+fn medium_from_check_failed_and_other_signs_keeps_signs_text() {
+    for other in ["windows_update", "defender"] {
+        let evs = [
+            serde_json::json!({"k":"check_failed","c":"defender","s":"info"}),
+            serde_json::json!({"k":"update_missing","c":other,"s":"medium"}),
+        ];
+        let a = run(&evs, &REQUIRED, &[]);
+        let t = a.text_ru();
+        assert!(t.contains("обратить внимание"), "{other}: {t} {}", show(&a));
+        assert!(!t.contains("Проверено не всё"), "{other}: {t}");
+    }
+}
+
 /// T-0098: не проверен обязательный компонент (CHK-100) — оценка неполная, «проблемы нет» и «не заражён» не говорим.
 #[test]
 fn unchecked_required_component_text_is_neutral() {
@@ -497,4 +584,70 @@ fn unchecked_required_component_text_is_neutral() {
     {
         assert!(!t.to_lowercase().contains(bad), "{t}");
     }
+}
+
+const ADVICE: &str = "Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.";
+
+/// T-0144 (УГ-11): сбой или отсутствие проверки обязательного компонента — в тексте есть совет о повторном сбое.
+#[test]
+fn required_component_failure_advises_full_scan() {
+    let w = Weights::builtin();
+    for (i, c) in REQUIRED.iter().enumerate() {
+        let name = serde_json::to_value(c).unwrap();
+        let ev = serde_json::json!({"k":"check_failed","c":name,"s":"info"});
+        let a = run(std::slice::from_ref(&ev), &REQUIRED, &[]);
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        // Не проверен без события сбоя.
+        let mut checked = REQUIRED.to_vec();
+        checked.remove(i);
+        let a = run(&[], &checked, &[]);
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        // Сбой рядом с другим признаком.
+        let other = serde_json::json!({"k":"update_missing","c":"windows_update","s":"medium"});
+        let a = run(&[ev.clone(), other], &REQUIRED, &[]);
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        // Сбой и ограничение версии у того же компонента: сбой всё равно виден.
+        let a = run(&[ev], &REQUIRED, std::slice::from_ref(c));
+        assert!(a.text_ru().contains(ADVICE), "{name}: {}", a.text_ru());
+        assert!(w.required_components.contains(c));
+    }
+}
+
+/// T-0144: необязательный компонент (NET-003) и только неполнота (CHK-101) — совета нет.
+#[test]
+fn optional_failure_and_incomplete_give_no_advice() {
+    let net = serde_json::json!({"k":"check_failed","c":"network","s":"info"});
+    let cases = [
+        run(&[net], &REQUIRED, &[]),
+        run(&[], &REQUIRED, &[Component::Autostart]),
+        run(&[], &REQUIRED, &[Component::Program]),
+        run(&[], &REQUIRED, &[]),
+    ];
+    for a in cases {
+        assert!(
+            !a.text_ru().contains("Если сбой повторится"),
+            "{}",
+            a.text_ru()
+        );
+    }
+}
+
+/// T-0144 + T-0038: признаки связаны в инцидент объекта — совет о повторном сбое остаётся.
+#[test]
+fn advice_survives_object_incidents() {
+    let a = run(
+        &[
+            autostart("C:\\Tools\\x.exe"),
+            listen("c:\\tools\\X.exe", "low"),
+            serde_json::json!({"k":"check_failed","c":"autostart","s":"info"}),
+        ],
+        &REQUIRED,
+        &[],
+    );
+    assert!(
+        a.incidents.iter().any(|i| i.object.is_some()),
+        "{}",
+        show(&a)
+    );
+    assert!(a.text_ru().contains(ADVICE), "{}", a.text_ru());
 }
