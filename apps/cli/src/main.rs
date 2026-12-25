@@ -403,6 +403,17 @@ fn load_feeds(dir: &Path) -> std::io::Result<(Option<Feed>, Vec<Feed>)> {
     Ok((kev, nvd))
 }
 
+#[cfg(windows)]
+fn identity() -> Identity {
+    Identity::from_system()
+}
+
+/// Вне Windows CLI не работает (`collect`); сопоставление остаётся собираемым и проверяемым тестами.
+#[cfg(not(windows))]
+fn identity() -> Identity {
+    Identity::default()
+}
+
 /// Сопоставляет программы с источниками из `dir` и добавляет результат в отчёт. Имена обезличиваются до сравнения.
 fn with_vulnerabilities(
     report: ScanReport,
@@ -411,7 +422,7 @@ fn with_vulnerabilities(
     now: u64,
 ) -> Result<ScanReport, String> {
     let (kev, nvd) = load_feeds(dir).map_err(|_| "каталог --threat-data не читается".to_owned())?;
-    let ident = Identity::from_system();
+    let ident = identity();
     let clean: Vec<_> = programs
         .iter()
         .filter_map(|p| {
