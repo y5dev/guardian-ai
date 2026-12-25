@@ -8,10 +8,12 @@
 //! никогда не становятся `subject` правил — для правил есть только константы shared-types (`SUBJECT_*`).
 //! Неизвестная запись не вредоносная: новая запись даёт событие `info`; сбой чтения источника — событие
 //! `check_failed`, а не «чисто». Сравнение двух снимков — чистая функция [`diff_events`].
-//! Библиотека не подключена к хранилищу, IPC и модели (по условию ревью). События — только через `anonymize::event`.
+//! Служба сравнивает снимок с сохранённой базой ([`report_part`], T-0037). События — только через `anonymize::event`.
 // data-inventory: DI-005 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
+use crate::baseline::Baseline;
+use crate::clock;
 use crate::part::ReportPart;
 use guardian_shared_types::{
     Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
@@ -51,6 +53,17 @@ pub enum Source {
     RunOnceHklm32,
     StartupCommon,
     Tasks,
+}
+
+impl Source {
+    const ALL: [Source; 6] = [
+        Source::RunHklm,
+        Source::RunOnceHklm,
+        Source::RunHklm32,
+        Source::RunOnceHklm32,
+        Source::StartupCommon,
+        Source::Tasks,
+    ];
 }
 
 /// Сырая запись источника (недоверенная).
@@ -198,8 +211,45 @@ pub fn diff_events(
     ident: &Identity,
     new_id: impl FnMut() -> String,
 ) -> Result<ReportPart, Error> {
-    let (events, over) = diff(prev, cur, now, ident, new_id)?;
-    Ok(ReportPart {
+    Ok(part_of(diff(prev, cur, now, ident, new_id)?))
+}
+
+/// Вклад автозагрузки относительно сохранённой базы (фоновый мониторинг, T-0037): события о записях, ещё новых
+/// по базе ([`crate::baseline`]), в том числе появившихся, пока служба не работала. Остальные правила — как у
+/// [`diff_events`]; событие о той же записи повторяется с тем же id и временем.
+pub fn report_part(
+    baseline: &Baseline,
+    cur: &Snapshot,
+    now: u64,
+    ident: &Identity,
+    mut new_id: impl FnMut() -> String,
+) -> Result<ReportPart, Error> {
+    let mut fresh = Vec::new();
+    for source in Source::ALL {
+        let entries: Vec<&Entry> = cur.entries.iter().filter(|e| e.source == source).collect();
+        let keys: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
+        let added = baseline.observe(
+            &format!("autostart:{source:?}"),
+            &keys,
+            !cur.failed.contains(&source),
+            now,
+            &mut new_id,
+        );
+        fresh.extend(entries.into_iter().zip(added).filter_map(|(e, a)| {
+            a.map(|a| (e.source, e.key.clone(), (clock::utc(a.at), a.event_id)))
+        }));
+    }
+    let added = |e: &Entry| {
+        fresh
+            .iter()
+            .find(|(s, k, _)| *s == e.source && *k == e.key)
+            .map(|(_, _, seen)| Some(seen.clone()))
+    };
+    Ok(part_of(emit(cur, added, &clock::utc(now), ident, new_id)?))
+}
+
+fn part_of((events, over): (Vec<SecurityEvent>, bool)) -> ReportPart {
+    ReportPart {
         events,
         checked: Some(Component::Autostart),
         incomplete: over
@@ -208,7 +258,7 @@ pub fn diff_events(
             .chain(incomplete())
             .map(|r| (Component::Autostart, r))
             .collect(),
-    })
+    }
 }
 
 /// События сравнения и признак «упёрлись в [`MAX_ADDED_EVENTS`]».
@@ -217,35 +267,49 @@ fn diff(
     cur: &Snapshot,
     now: &str,
     ident: &Identity,
+    new_id: impl FnMut() -> String,
+) -> Result<(Vec<SecurityEvent>, bool), Error> {
+    let added = |e: &Entry| {
+        let prev = prev?;
+        let skipped = |s: &Snapshot| s.failed.contains(&e.source);
+        let known = prev
+            .entries
+            .iter()
+            .any(|p| p.source == e.source && p.key == e.key);
+        (!known && !skipped(prev) && !skipped(cur)).then_some(None)
+    };
+    emit(cur, added, now, ident, new_id)
+}
+
+/// `added`: `None` — запись не новая; `Some(None)` — новая сейчас; `Some(Some((когда, id)))` — замеченная раньше.
+fn emit(
+    cur: &Snapshot,
+    added: impl Fn(&Entry) -> Option<Option<(String, String)>>,
+    now: &str,
+    ident: &Identity,
     mut new_id: impl FnMut() -> String,
 ) -> Result<(Vec<SecurityEvent>, bool), Error> {
     let mut out = Vec::new();
     let mut over = false;
-    if let Some(prev) = prev {
-        for e in &cur.entries {
-            let skipped = |s: &Snapshot| s.failed.contains(&e.source);
-            let known = prev
-                .entries
-                .iter()
-                .any(|p| p.source == e.source && p.key == e.key);
-            if known || skipped(prev) || skipped(cur) {
-                continue;
-            }
-            if out.len() == MAX_ADDED_EVENTS {
-                over = true;
-                break;
-            }
-            let subject = |path: Option<String>| RawSubject {
-                name: e.name.clone(),
-                publisher: None,
-                path,
-            };
-            let (k, s) = (EventKind::AutostartAdded, Severity::Info);
-            // Путь не прошёл схему (управляющие символы и т. п.) — событие без пути, запись не теряется.
-            let ev = event(k, s, subject(e.path.clone()), now, new_id(), ident)
-                .or_else(|_| event(k, s, subject(None), now, new_id(), ident))?;
-            out.push(ev);
+    for e in &cur.entries {
+        let Some(seen) = added(e) else {
+            continue;
+        };
+        if out.len() == MAX_ADDED_EVENTS {
+            over = true;
+            break;
         }
+        let (at, id) = seen.unwrap_or_else(|| (now.to_owned(), new_id()));
+        let subject = |path: Option<String>| RawSubject {
+            name: e.name.clone(),
+            publisher: None,
+            path,
+        };
+        let (k, s) = (EventKind::AutostartAdded, Severity::Info);
+        // Путь не прошёл схему (управляющие символы и т. п.) — событие без пути, запись не теряется.
+        let ev = event(k, s, subject(e.path.clone()), &at, id.clone(), ident)
+            .or_else(|_| event(k, s, subject(None), &at, id, ident))?;
+        out.push(ev);
     }
     if !cur.failed.is_empty() {
         out.push(anonymize::event(

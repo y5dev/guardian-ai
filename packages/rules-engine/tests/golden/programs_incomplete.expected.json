@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "report_id": "22222222-2222-4222-8222-222222222222",
   "generated_at": "2026-12-20T10:05:00Z",
-  "score": 91,
+  "score": 97,
   "status": "attention",
   "events": [
     {
@@ -47,18 +47,18 @@
   ],
   "findings": [
     {
-      "rule_id": "PRG-001",
-      "severity": "low",
+      "rule_id": "PRG-002",
+      "severity": "info",
       "component": "program",
       "event_id": "00000000-0000-4000-8000-000000000003",
-      "points": 3
+      "points": 0
     },
     {
-      "rule_id": "PRG-001",
-      "severity": "low",
+      "rule_id": "PRG-002",
+      "severity": "info",
       "component": "program",
       "event_id": "00000000-0000-4000-8000-000000000004",
-      "points": 3
+      "points": 0
     },
     {
       "rule_id": "CHK-101",

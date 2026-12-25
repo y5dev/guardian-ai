@@ -1,14 +1,15 @@
 import type {
-  ActionId,
   ActionOutcome,
   ActionTarget,
   Component,
+  RecordedAction,
   ReportFinding,
   ReportStatus,
   ScanReport,
   Severity,
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
+import { eventOf, isMarked, normalKey } from "./normal";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
 import rules from "../../../packages/rules-engine/rules/v0.json";
 
@@ -52,7 +53,7 @@ export function componentState(r: ScanReport, c: Component): ComponentState {
   return "not_checked";
 }
 
-const SEVERITY_TEXT: Record<Severity, string> = {
+export const SEVERITY_TEXT: Record<Severity, string> = {
   info: "к сведению",
   low: "низкая",
   medium: "средняя",
@@ -60,6 +61,15 @@ const SEVERITY_TEXT: Record<Severity, string> = {
   critical: "критическая",
 };
 const RANK: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+/** Уровни от серьёзного к лёгкому — порядок легенды и сегментов кольца. */
+export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low", "info"];
+
+/** Число находок по важности — по всему отчёту, а не по топ-5; отметки «это нормально» не учитываются, как и в оценке. */
+export function countSeverity(findings: readonly ReportFinding[]): Record<Severity, number> {
+  const c: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const f of findings) if (Object.hasOwn(c, f.severity)) c[f.severity]++;
+  return c;
+}
 
 const LABEL_TEXT: Record<SubjectLabel, string> = {
   defender_passive: "Defender в пассивном режиме",
@@ -146,16 +156,34 @@ export const FIX_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "u
   unknown: "Неизвестно, выполнено ли исправление. Посмотрите журнал действий или запустите проверку ещё раз.",
 };
 
+/** Итог удаления истории (коды помощника и ядра). */
+export const CLEAR_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | "unknown", string> = {
+  done: "История удалена. Новые проверки начнут её заново (сохранение — не чаще раза в час).",
+  already_done: "Удалять было нечего.",
+  not_applicable: "Удалять было нечего: сохранённых отчётов нет.",
+  managed_by_policy: "Удаление запрещено политикой. Ничего не изменено.",
+  not_effective: "Историю удалить не удалось.",
+  rolled_back: "Историю удалить не удалось.",
+  no_permission: "Не хватило прав администратора. Ничего не удалено.",
+  too_often: "Не чаще раза в минуту после другого действия помощника. Ничего не удалено — попробуйте чуть позже.",
+  failed: "Удалить удалось не всё или не удалось совсем. Обновите список и попробуйте ещё раз.",
+  cancelled: "Вы отказали в окне Windows — история не удалена.",
+  not_started: "Помощник Guardian не запустился (возможно, установка повреждена). История не удалена.",
+  unknown: "Неизвестно, удалена ли история. Обновите список.",
+};
+
 /** Журнал действий: только наши тексты по кодам из перечней схемы. */
-export const ACTION_NAME: Record<ActionId, string> = {
+export const ACTION_NAME: Record<RecordedAction, string> = {
   enable_defender_realtime: "включить защиту Defender в реальном времени",
   update_defender_signatures: "обновить базы Defender",
   enable_firewall: "включить брандмауэр",
+  clear_history: "удалить историю проверок",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
   firewall_private: "частный профиль",
   firewall_public: "публичный профиль",
+  history: "сохранённые отчёты",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",
@@ -179,6 +207,8 @@ export type Problem = {
   key: string;
   ruleId: string;
   severity: string;
+  /** Та же важность кодом — для значка и цвета карточки. */
+  level: Severity;
   title: string;
   why: string;
   todo: string;
@@ -186,9 +216,14 @@ export type Problem = {
   object?: string;
   /** Исправление, которое можно запустить (с подтверждением в программе и в окне Windows). */
   fix?: FixId;
+  /** Ключ отметки «это нормально»; `null` — отметить нельзя. */
+  normalKey: string | null;
 };
 
-function compName(c?: Component): string {
+/** Инцидент: главный признак и остальные признаки того же объекта (обезличенный путь). */
+export type Incident = Problem & { related: Problem[] };
+
+export function compName(c?: Component): string {
   return SHOWN.find(([x]) => x === c)?.[1] ?? "компонент";
 }
 
@@ -199,41 +234,66 @@ const PROFILE_GAP: Text = {
   todo: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
 };
 
+/** База мониторинга пропала и начата заново (T-0148). Это не ограничение версии: текст о профиле сюда не годится. */
+const RESET_GAP = "Список изменений начат заново: прежние изменения неизвестны.";
+const RESET_TODO = "Посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах»: нет ли незнакомого.";
+
 const THIRD_PARTY_FW = ["third_party_firewall_active", "third_party_firewall_unverified"];
 const thirdPartyFirewall = (r: ScanReport) =>
   r.events.some((e) => e.component === "firewall" && THIRD_PARTY_FW.includes(e.subject?.name ?? ""));
 
-function problem(r: ScanReport, f: ReportFinding, i: number): Problem {
+export function describeItem(r: ScanReport, f: ReportFinding, i: number): Problem {
   const base = TEXTS[f.rule_id] ?? FALLBACK;
-  const reasons = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const all = f.rule_id === CHK_INCOMPLETE ? r.incomplete_reasons.filter((g) => g.component === f.component).map((g) => g.reason) : [];
+  const reset = all.includes("baseline_reset");
+  const reasons = all.filter((x) => x !== "baseline_reset");
   const profile = reasons.includes("user_profile_unread");
   // Есть и другая причина (раздел не прочитан, упёрлись в предел): общий текст остаётся, профиль — лишь добавка к нему.
   const other = reasons.some((x) => x !== "user_profile_unread");
-  const t = !profile
+  const gap = !profile
     ? base
     : other
       ? { what: base.what, why: `${PROFILE_GAP.why} ${base.why}`, todo: `${PROFILE_GAP.why} ${base.todo}` }
       : { ...PROFILE_GAP, what: base.what };
+  const t = !reset
+    ? gap
+    : reasons.length
+      ? { what: gap.what, why: `${RESET_GAP} ${gap.why}`, todo: `${RESET_GAP} ${gap.todo}` }
+      : { what: gap.what, why: RESET_GAP, todo: `${RESET_GAP} ${RESET_TODO}` };
   let title = t.what;
   if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
   if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;
   const label = f.subject_label ? LABEL_TEXT[f.subject_label] : undefined;
   // Имя объекта — данные из системы; нашу метку (subject.name) за объект не выдаём.
-  const name = f.event_id && !f.subject_label ? r.events.find((e) => e.event_id === f.event_id)?.subject?.name : undefined;
+  const name = f.subject_label ? undefined : eventOf(r, f)?.subject?.name;
   const object = name ? safeText(name) : undefined;
   const action = RULE_ACTION.get(f.rule_id);
   return {
     key: `${i}-${safeText(f.rule_id, 20)}`,
     ruleId: safeText(f.rule_id, 20),
     severity: SEVERITY_TEXT[f.severity] ?? "неизвестна",
+    level: f.severity,
     title,
     why: t.why,
     todo: t.todo,
     label,
     object,
     // При стороннем брандмауэре (подтверждённом, в том числе частично) Windows-брандмауэр не включаем.
-    fix: isFix(action) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
+    fix: isFix(action) && !unsupportedOs(r) && !(action === "enable_firewall" && thirdPartyFirewall(r)) ? action : undefined,
+    normalKey: normalKey(r, f),
   };
+}
+
+/** Время отчёта для человека, по местным часам: сегодня/вчера + время, иначе дата. Саму строку не цитируем. */
+export function formatReportTime(raw: string, now = new Date()): string {
+  const d = new Date(/^\d{4}-\d{2}-\d{2}T/.test(raw) ? raw : NaN);
+  if (Number.isNaN(d.getTime())) return "неизвестной даты";
+  const two = (n: number) => String(n).padStart(2, "0");
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  const sameDay = (x: Date) => d.toDateString() === x.toDateString();
+  if (sameDay(now)) return `сегодня, ${time}`;
+  if (sameDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return `вчера, ${time}`;
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`;
 }
 
 export type Verdict = "ok" | "attention" | "risk";
@@ -243,12 +303,15 @@ export type DashboardView = {
   verdict: Verdict;
   verdictText: string;
   infected: boolean;
+  diagnosticOnly: boolean;
   infectionText: string;
   /** Не всё проверено: «в порядке» про итог утверждать нельзя. */
   partial: boolean;
   components: { id: Component; name: string; state: ComponentState; text: string; note?: string }[];
-  problems: Problem[];
+  problems: Incident[];
   more: number;
+  /** Сколько признаков скрыто отметками «это нормально». */
+  hidden: number;
   generatedAt: string;
   /** Служба урезала отчёт по размеру: показано не всё. */
   truncated: boolean;
@@ -272,8 +335,20 @@ const NEXT_WAIT = "Это прежний отчёт, а новая провер�
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 
+/**
+ * Windows без поддержки — режим диагностики: предупреждаем и не предлагаем изменений. WU-004 — на случай урезанного
+ * отчёта, где событие выпало, а находка осталась.
+ */
+const unsupportedOs = (r: ScanReport): boolean =>
+  r.events.some((e) => e.component === "windows_update" && e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
+
 /** `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим. */
-export function buildView(r: ScanReport, stale = false, running = false): DashboardView {
+export function buildView(
+  r: ScanReport,
+  stale = false,
+  running = false,
+  normal: ReadonlySet<string> = new Set(),
+): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
@@ -288,7 +363,18 @@ export function buildView(r: ScanReport, stale = false, running = false): Dashbo
   const all = r.findings
     .map((f, i) => ({ f, i }))
     .sort((a, b) => RANK[b.f.severity] - RANK[a.f.severity] || b.f.points - a.f.points || a.i - b.i);
-  const problems = all.slice(0, TOP).map(({ f, i }) => problem(r, f, i));
+  const shown = all.filter(({ f }) => !isMarked(r, f, normal));
+  // Та же связь, что в риск-движке: один путь объекта — один инцидент; без пути признак сам по себе.
+  const groups = new Map<string | number, typeof shown>();
+  for (const x of shown) {
+    const object = eventOf(r, x.f)?.subject?.path?.toLowerCase() ?? x.i;
+    groups.set(object, [...(groups.get(object) ?? []), x]);
+  }
+  const incidents = [...groups.values()];
+  const problems = incidents.slice(0, TOP).map(([head, ...rest]) => ({
+    ...describeItem(r, head.f, head.i),
+    related: rest.map(({ f, i }) => describeItem(r, f, i)),
+  }));
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
     : problems.length > 0
@@ -309,14 +395,16 @@ export function buildView(r: ScanReport, stale = false, running = false): Dashbo
     verdict,
     verdictText: VERDICT_TEXT[verdict],
     infected,
+    diagnosticOnly: unsupportedOs(r),
     infectionText: infected
       ? "Найдены признаки заражения (оценивается отдельно от баллов)."
       : "Проверка на заражение не выполнялась — это не «чисто».",
     partial,
     components,
     problems,
-    more: Math.max(0, all.length - TOP),
-    generatedAt: safeText(r.generated_at, 30),
+    more: Math.max(0, incidents.length - TOP),
+    hidden: all.length - shown.length,
+    generatedAt: formatReportTime(r.generated_at),
     truncated: r.truncated === true,
     next,
   };

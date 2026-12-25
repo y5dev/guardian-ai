@@ -11,7 +11,6 @@ const schema = JSON.parse(readFileSync(join(root, "../../packages/shared-types/s
 const ajv = new Ajv({ strict: true, allErrors: false, code: { source: true, esm: true } });
 ajv.addSchema(schema);
 const code = standaloneCode(ajv, {
-  validateSecurityEvent: `${schema.$id}#/$defs/SecurityEvent`,
   validateEventBatch: `${schema.$id}#/$defs/EventBatch`,
   validateReportRequest: `${schema.$id}#/$defs/ReportRequest`,
   validateAiReport: `${schema.$id}#/$defs/AiReport`,

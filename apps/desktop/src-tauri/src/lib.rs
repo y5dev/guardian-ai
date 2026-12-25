@@ -1,11 +1,16 @@
 mod answer;
 mod nav;
-mod notify;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use answer::{only, Answer};
+use guardian_notify::{Prefs, State};
 
 use tauri::webview::NewWindowResponse;
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_notification::NotificationExt;
 
 /// Состояние службы по защищённому каналу (`guardian_ipc`): сервер проверяется по SCM, ответ — по схеме.
 /// Параметров нет; в UI уходит только код из фиксированного набора (текст — в `src/service.ts`):
@@ -33,7 +38,15 @@ fn link_code() -> &'static str {
 
 /// Последний отчёт службы по тому же каналу и состояние проверки (прогресс идущей).
 #[tauri::command(async)]
-fn latest_report() -> Answer {
+fn latest_report(app: AppHandle) -> Answer {
+    fetch_latest(&app)
+}
+
+fn fetch_latest(app: &AppHandle) -> Answer {
+    observed(app, ask_latest())
+}
+
+fn ask_latest() -> Answer {
     #[cfg(windows)]
     {
         answer::report_answer(guardian_ipc::pipe::latest_report())
@@ -47,54 +60,127 @@ fn latest_report() -> Answer {
 /// Повторная проверка: просьба службе, без параметров. Служба сама ограничивает частоту (`too_often`) и не
 /// дублирует идущую проверку (`scan_running`).
 #[tauri::command(async)]
-fn rescan() -> Answer {
+fn rescan(app: AppHandle) -> Answer {
     #[cfg(windows)]
     {
-        answer::report_answer(guardian_ipc::pipe::rescan())
+        observed(&app, answer::report_answer(guardian_ipc::pipe::rescan()))
     }
     #[cfg(not(windows))]
     {
-        only("unavailable")
+        observed(&app, only("unavailable"))
     }
 }
 
 /// Отмена идущей проверки, без параметров. `scan_canceled` в ответе — просьба принята: идущий этап дорабатывает,
 /// проверка закончится позже (её состояние — `latest_report`). Проверку после отменённой отменить нельзя.
 #[tauri::command(async)]
-fn cancel_scan() -> Answer {
+fn cancel_scan(app: AppHandle) -> Answer {
     #[cfg(windows)]
     {
-        answer::report_answer(guardian_ipc::pipe::cancel_scan())
+        observed(
+            &app,
+            answer::report_answer(guardian_ipc::pipe::cancel_scan()),
+        )
     }
     #[cfg(not(windows))]
     {
-        only("unavailable")
+        observed(&app, only("unavailable"))
     }
 }
 
-static LIMITER: std::sync::Mutex<notify::Limiter> = std::sync::Mutex::new(notify::Limiter::new());
+/// Уведомления (T-0040): решение «состояние сменилось» принимает ядро по отчётам, которые само получает от службы
+/// (см. `guardian_notify`). Окно присылает только настройки. Плагин вызывается из ядра: у окна прав на плагин нет.
+struct Notices {
+    state: Mutex<State>,
+    path: PathBuf,
+}
 
-/// Показать уведомление категории (`defender`, `firewall`, `windows_update`, `autostart`). Текст задаётся здесь
-/// по коду, UI текст не присылает; неизвестный код — `false`. Не чаще одного уведомления на категорию за 10 минут, сверх — `false` без показа. Плагин вызывается из ядра: у окна прав на плагин нет.
-#[tauri::command(async)]
-fn notify_change(app: tauri::AppHandle, category: String) -> bool {
-    use tauri_plugin_notification::NotificationExt;
-    let Some((title, body)) = notify::text(&category) else {
-        return false;
-    };
-    let allowed = LIMITER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allow(&category, std::time::Instant::now());
-    if !allowed {
-        return false;
+/// Как часто ядро само спрашивает отчёт, пока приложение открыто (в минутах). Ожидающее (тихие часы, частота)
+/// проверяется раз в минуту.
+const POLL_MINUTES: u32 = 15;
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Минута местных суток — для тихих часов.
+#[cfg(windows)]
+fn local_minute() -> Option<u16> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // Безопасность: функция только заполняет переданную структуру.
+    unsafe { GetLocalTime(&mut t) };
+    Some(t.wHour * 60 + t.wMinute)
+}
+
+#[cfg(not(windows))]
+fn local_minute() -> Option<u16> {
+    None
+}
+
+/// Изменить состояние уведомлений, показать готовое и сохранить.
+fn with_notices<T>(app: &AppHandle, change: impl FnOnce(&mut State) -> T) -> T {
+    let notices = app.state::<Notices>();
+    let mut state = notices.state.lock().unwrap_or_else(|e| e.into_inner());
+    let result = change(&mut state);
+    let now = unix_now();
+    if let Some(toast) = state.due(now, local_minute()) {
+        let shown = app
+            .notification()
+            .builder()
+            .title(toast.title)
+            .body(&toast.body)
+            .show()
+            .is_ok();
+        if shown {
+            state.shown(&toast, now);
+        }
     }
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .is_ok()
+    // Не записалось (диск, права): после перезапуска уведомление может повториться.
+    let _ = state.save(&notices.path);
+    result
+}
+
+/// Отчёт из ответа службы учитывается до того, как уйти в окно.
+fn observed(app: &AppHandle, answer: Answer) -> Answer {
+    if let Some(report) = answer.get("report") {
+        with_notices(app, |s| s.observe(report));
+    }
+    answer
+}
+
+/// Настройки уведомлений из окна. Возвращает число уведомлений, показанных за 30 дней (локальная метрика).
+#[tauri::command(async)]
+fn notify_prefs(app: AppHandle, prefs: Prefs) -> u32 {
+    with_notices(&app, |s| {
+        s.set_prefs(prefs);
+    });
+    with_notices(&app, |s| s.shown_30d(unix_now()))
+}
+
+/// Фон: раз в минуту — показать отложенное, раз в [`POLL_MINUTES`] — взять свежий отчёт службы.
+fn watch(app: AppHandle) {
+    for minute in 1u32..=u32::MAX {
+        std::thread::sleep(Duration::from_secs(60));
+        if minute % POLL_MINUTES == 0 {
+            fetch_latest(&app);
+        } else {
+            with_notices(&app, |_| ());
+        }
+    }
+}
+
+/// Нажатие на уведомление открывает окно на «Главных проблемах» (инцидент и рекомендация). Ссылок наружу и действий
+/// в уведомлении нет (УГ-17).
+fn open_problems(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = window.eval("location.hash = 'problems'");
+    }
 }
 
 static FIX_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -136,11 +222,59 @@ fn action_log() -> Answer {
     }
 }
 
+/// История находок за срок хранения (служба строит по своим отчётам), без параметров.
+#[tauri::command(async)]
+fn history() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::history_answer(guardian_ipc::pipe::history())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+static CLEAR_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Удаление истории по запросу пользователя: тот же помощник `guardian-fix.exe` и окно UAC (УГ-05), без параметров.
+#[tauri::command(async)]
+fn clear_history() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut CLEAR_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
+    #[cfg(windows)]
+    {
+        answer::action_answer(guardian_ipc::fix::launch_clear_history())
+    }
+    #[cfg(not(windows))]
+    {
+        only("not_started")
+    }
+}
+
 pub fn run() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            let path = app.path().app_local_data_dir()?.join("notify.json");
+            app.manage(Notices {
+                state: Mutex::new(State::load(&path)),
+                path,
+            });
+            let handle = app.handle().clone();
+            app.notification().on_action(move |a| {
+                if a.action_id() == "tap" {
+                    open_problems(&handle);
+                }
+            })?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || watch(handle));
             // Окно создаётся в коде, чтобы заблокировать внешнюю навигацию и window.open в ядре.
             // WebviewUrl::default() — frontendDist; devUrl берётся без фичи tauri/custom-protocol (её включает сборка релиза, см. installer/build.ps1).
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -158,9 +292,11 @@ pub fn run() {
             latest_report,
             rescan,
             cancel_scan,
-            notify_change,
+            notify_prefs,
             enable_firewall,
-            action_log
+            action_log,
+            history,
+            clear_history
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

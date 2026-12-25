@@ -485,6 +485,53 @@ mod tests {
         assert!(r.findings().iter().all(|f| f.subject_label().is_none()));
     }
 
+    /// T-0147: новая программа, с путём и без, не снижает оценку и статус, а несколько сразу — категорию риска.
+    #[test]
+    fn new_programs_do_not_change_score_status_or_risk() {
+        let mut events = vec![ev(1, "program_installed", "program", "info", Some("x"))];
+        events.push(quiet(2));
+        let clean = build(&Engine::builtin(), vec![], &DF);
+        for n in [1, 2] {
+            let r = build(&Engine::builtin(), events[..n].to_vec(), &DF);
+            assert_eq!((r.score(), r.status()), (clean.score(), clean.status()));
+            let prg: Vec<_> = r
+                .findings()
+                .iter()
+                .filter(|f| f.component() == Some(Component::Program))
+                .map(|f| (f.rule_id(), f.severity(), f.points()))
+                .collect();
+            assert_eq!(prg, vec![("PRG-002", Severity::Info, 0); n]);
+        }
+        let many: Vec<_> = (1..=200).map(quiet).collect();
+        let r = build(&Engine::builtin(), many, &DF);
+        let a = crate::risk::assess(
+            &r,
+            &[],
+            &Weights::builtin(),
+            &crate::risk::RiskConfig::builtin(),
+        );
+        let program = a
+            .incidents
+            .iter()
+            .find(|i| i.component == Some(Component::Program))
+            .unwrap();
+        assert_eq!(
+            (program.risk, program.category),
+            (0, crate::risk::Category::Low)
+        );
+    }
+
+    /// Отчёт из истории с удалённым правилом разбирается: id правила — не закрытый перечень.
+    #[test]
+    fn report_with_removed_rule_still_parses() {
+        let r = build(&Engine::builtin(), vec![quiet(1)], &DF);
+        let old = serde_json::to_string(&r)
+            .unwrap()
+            .replace("PRG-002", "PRG-001");
+        let back = guardian_shared_types::parse_scan_report(&old).unwrap();
+        assert!(back.findings().iter().any(|f| f.rule_id() == "PRG-001"));
+    }
+
     #[test]
     fn threat_findings_do_not_change_score() {
         let e = Engine::from_json(
@@ -552,7 +599,7 @@ mod tests {
         }
     }
 
-    /// Событие программы с путём: правил на него нет (PRG-001 — только без пути), находок оно не даёт.
+    /// Событие «новая программа»: даёт только info-находку PRG-002 без вычета баллов.
     fn quiet(id: u32) -> SecurityEvent {
         parse_security_event(&format!(
             r#"{{"schema_version":"2.0","event_id":"00000000-0000-4000-8000-{id:012}","occurred_at":"2026-12-20T10:00:00Z","kind":"program_installed","component":"program","severity":"info","subject":{{"name":"x","path":"%USERPROFILE%\\x.exe"}},"anonymized":true}}"#

@@ -1,4 +1,4 @@
-//! Риск-движок v1 (T-0027): оценка инцидента и категория поверх отчёта `ScanReport`.
+//! Риск-движок v2 (T-0027, корреляция — T-0038): оценка инцидента и категория поверх отчёта `ScanReport`.
 //!
 //! **Связь с Score v0 (одна шкала, не две).** Баллы риска — те же `severity_points` из `score-v0.json`
 //! (`Weights::points`): info 0, low 3, medium 10, high 25, critical 40. Score v0 отвечает «сколько защиты потеряно в
@@ -9,9 +9,12 @@
 //!    считает по серьёзности находки — это как раз признаки, на которые нужно обратить внимание.
 //! 2. Score суммирует всё по компьютеру (много слабых мест растут в сумме); общая категория риска — худший инцидент.
 //!
-//! **Инцидент** — все находки одного компонента (`Component`; у находки без компонента — отдельная группа). Правило
-//! намеренно простое: надёжного идентификатора «того же объекта» у нас нет, а имена программ и файлов — недоверенный
-//! ввод и на оценку не влияют. Связывание признаков между компонентами в v1 не делается.
+//! **Инцидент** — все признаки одного объекта (обезличенный путь `subject.path`, без учёта регистра), в том числе из
+//! разных компонентов (новая запись автозапуска + соединение той же программы). Признаки без пути — по компоненту
+//! (`Component`; без компонента — отдельная группа). Путь — только ключ равенства: на баллы ни он, ни имя не влияют.
+//! Разные объекты не складываются: три несвязанные программы — три инцидента, а не один «серьёзный».
+//! ponytail: связь только по точному пути; у программ из реестра пути нет — сопоставление по каталогу/издателю, если
+//! понадобится, отдельно.
 //!
 //! **Расчёт** (целые числа, без времени и случайности; порядок событий не важен):
 //! `риск = Σ баллов различных правил + min(повторов, repeat_cap) × repeat_points + контекст`. Повторы одного правила
@@ -35,9 +38,11 @@
 //! Веса и пороги — `rules/risk-v1.json`, встроены в сборку; файла пользователя и переменных окружения нет.
 
 use crate::report::Weights;
-use guardian_shared_types::{Component, EventKind, InfectionAssessment, ScanReport, Severity};
+use guardian_shared_types::{
+    Component, EventKind, InfectionAssessment, ScanReport, SecurityEvent, Severity,
+};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const BUILTIN: &str = include_str!("../rules/risk-v1.json");
 
@@ -117,11 +122,16 @@ pub struct Signal {
     pub component: Option<Component>,
     pub rule_id: String,
     pub severity: Severity,
+    /// Путь объекта в нижнем регистре — только ключ корреляции, на баллы не влияет.
+    pub object: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Incident {
+    /// Компонент группы; у инцидента объекта из нескольких компонентов — первый из них по порядку перечня.
     pub component: Option<Component>,
+    /// Объект, по которому связаны признаки; `None` — группа компонента.
+    pub object: Option<String>,
     pub risk: u32,
     pub category: Category,
     /// Различные правила инцидента, по возрастанию.
@@ -130,7 +140,7 @@ pub struct Incident {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
-    /// По убыванию риска, при равенстве — по компоненту.
+    /// По убыванию риска, при равенстве — по компоненту и объекту.
     pub incidents: Vec<Incident>,
     pub overall: Category,
     /// Проверено целиком: отчёт не урезан (`truncated`), нет неполных компонентов и событий `check_failed` (у любого
@@ -138,6 +148,10 @@ pub struct Assessment {
     pub complete: bool,
     /// Defender сообщил об угрозе (событие `threat_detected` или `infection_assessment = IndicatorsFound`).
     pub threat_reported: bool,
+    /// Признаки есть, и все они — неполнота проверки, угрозы нет (для [`Assessment::text_ru`]).
+    only_incompleteness: bool,
+    /// Обязательный компонент не проверен из-за сбоя (не из-за ограничения версии) — нужен совет о повторном сбое.
+    required_failed: bool,
 }
 
 impl Assessment {
@@ -145,24 +159,21 @@ impl Assessment {
         self.overall.notice()
     }
 
-    /// Только неполнота проверки (T-0098): есть инциденты, все они — служебные находки неполноты `CHK-100`/`CHK-101`,
-    /// угрозы Defender нет. Определяется по признакам, а не по тексту. Если есть хоть один другой признак или угроза,
-    /// текст про признаки остаётся.
-    fn only_incompleteness(&self) -> bool {
-        !self.threat_reported
-            && !self.incidents.is_empty()
-            && self.incidents.iter().all(|i| {
-                i.rule_ids.iter().all(|r| {
-                    r == crate::report::RULE_NOT_CHECKED || r == crate::report::RULE_INCOMPLETE
-                })
-            })
-    }
-
     /// Общий текст с учётом `complete` и сообщения Defender об угрозе: «всё в порядке» не выводится никогда; без признаков, но с неполной проверкой —
     /// честно «не всё удалось проверить». Если все признаки — только неполнота проверки (любая категория), говорим, что проверено не всё, а не
-    /// про «признаки, на которые стоит обратить внимание». Выводящая оценку задача показывает этот текст без изменений.
+    /// про «признаки, на которые стоит обратить внимание». При сбое проверки обязательного компонента (УГ-11) добавляется
+    /// совет на случай повторения. Выводящая оценку задача показывает этот текст без изменений.
     pub fn text_ru(&self) -> String {
-        if !self.complete && self.only_incompleteness() {
+        let text = self.summary_ru();
+        if self.required_failed {
+            format!("{text} Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.")
+        } else {
+            text
+        }
+    }
+
+    fn summary_ru(&self) -> String {
+        if !self.complete && self.only_incompleteness {
             return "Проверено не всё, поэтому оценка неполная: по непроверенному нельзя сказать, защищён ли компьютер. В проверенном других признаков не найдено — что не удалось проверить, указано в отчёте.".to_owned();
         }
         let base = if self.threat_reported {
@@ -249,6 +260,8 @@ fn key(c: Option<Component>) -> u8 {
 #[derive(Default)]
 struct Acc {
     component: Option<Component>,
+    /// Ключи всех компонентов группы — чей контекст к ней относится.
+    components: BTreeSet<u8>,
     /// rule_id -> (число, худшая серьёзность)
     rules: BTreeMap<String, (u64, Option<Severity>)>,
 }
@@ -270,10 +283,16 @@ pub fn assess_signals(
     weights: &Weights,
     cfg: &RiskConfig,
 ) -> Vec<Incident> {
-    let mut groups: BTreeMap<u8, Acc> = BTreeMap::new();
+    // Ключ — (объект, компонент): у группы объекта компонент в ключ не входит.
+    let mut groups: BTreeMap<(Option<&str>, u8), Acc> = BTreeMap::new();
     for s in signals {
-        let acc = groups.entry(key(s.component)).or_default();
-        acc.component = s.component;
+        let object = s.object.as_deref();
+        let group = (object, object.map_or(key(s.component), |_| 0));
+        let acc = groups.entry(group).or_default();
+        if acc.components.iter().all(|c| key(s.component) < *c) {
+            acc.component = s.component;
+        }
+        acc.components.insert(key(s.component));
         let r = acc.rules.entry(s.rule_id.clone()).or_default();
         r.0 += 1;
         if r.1.is_none_or(|old| sev_rank(s.severity) > sev_rank(old)) {
@@ -281,8 +300,8 @@ pub fn assess_signals(
         }
     }
     let mut out: Vec<Incident> = groups
-        .into_values()
-        .map(|acc| {
+        .into_iter()
+        .map(|((object, _), acc)| {
             let mut risk: u64 = 0;
             let mut worst = Severity::Info;
             for (count, sev) in acc.rules.values() {
@@ -300,7 +319,7 @@ pub fn assess_signals(
             // Несколько записей контекста одного компонента — берём сильнейшее: порядок записей не важен.
             let (poor, elevated) = contexts
                 .iter()
-                .filter(|(c, _)| key(*c) == key(acc.component))
+                .filter(|(c, _)| acc.components.contains(&key(*c)))
                 .fold((false, false), |(p, e), (_, ctx)| {
                     (
                         p || ctx.reputation == Reputation::Poor,
@@ -316,12 +335,14 @@ pub fn assess_signals(
             let risk = u32::try_from(risk).unwrap_or(u32::MAX);
             Incident {
                 component: acc.component,
+                object: object.map(str::to_owned),
                 risk,
                 category: cfg.category_of(risk).max(Category::floor_of(worst)),
                 rule_ids: acc.rules.into_keys().collect(),
             }
         })
         .collect();
+    // Стабильно: при равных риске и компоненте порядок по объекту уже задан `BTreeMap`.
     out.sort_by_key(|i| (std::cmp::Reverse(i.risk), key(i.component)));
     out
 }
@@ -333,6 +354,7 @@ pub fn assess(
     weights: &Weights,
     cfg: &RiskConfig,
 ) -> Assessment {
+    let object = |e: &SecurityEvent| e.subject().and_then(|s| s.path()).map(str::to_lowercase);
     let mut signals: Vec<Signal> = report
         .findings()
         .iter()
@@ -340,6 +362,11 @@ pub fn assess(
             component: f.component(),
             rule_id: f.rule_id().to_owned(),
             severity: f.severity(),
+            object: report
+                .events()
+                .iter()
+                .find(|e| f.event_id() == Some(e.event_id()))
+                .and_then(object),
         })
         .collect();
     for e in report.events() {
@@ -352,6 +379,7 @@ pub fn assess(
                 component: Some(e.component()),
                 rule_id: "THREAT".into(),
                 severity: e.severity(),
+                object: object(e),
             });
         }
     }
@@ -368,9 +396,21 @@ pub fn assess(
             component: Some(Component::Defender),
             rule_id: "THREAT".into(),
             severity: Severity::Critical,
+            object: None,
         });
     }
     let incidents = assess_signals(&signals, contexts, weights, cfg);
+    // Только неполнота (T-0098, T-0105): каждый признак — служебная находка `CHK-100`/`CHK-101` или находка по событию
+    // `check_failed`. Определяется по признакам, а не по тексту; признак `THREAT` появляется только вместе с угрозой.
+    let only_incompleteness = !threat_reported
+        && !signals.is_empty()
+        && report.findings().iter().all(|f| {
+            f.rule_id() == crate::report::RULE_NOT_CHECKED
+                || f.rule_id() == crate::report::RULE_INCOMPLETE
+                || report.events().iter().any(|e| {
+                    e.kind() == EventKind::CheckFailed && f.event_id() == Some(e.event_id())
+                })
+        });
     // Проверено целиком: отчёт не урезан, нет неполных компонентов и сбоев проверки (у любого компонента, в том числе
     // необязательного) и проверены все обязательные. Необязательный компонент, которого в отчёте нет совсем, не
     // считается: списка ожидаемых компонентов у движка нет.
@@ -390,6 +430,15 @@ pub fn assess(
         .required_components
         .iter()
         .any(|c| !report.checked_components().contains(c));
+    // T-0144: сбой события или обязательный компонент без отметки; только неполнота (`CHK-101`) — не сбой.
+    let required_failed = weights.required_components.iter().any(|c| {
+        report
+            .events()
+            .iter()
+            .any(|e| e.kind() == EventKind::CheckFailed && e.component() == *c)
+            || (!report.checked_components().contains(c)
+                && !report.incomplete_components().contains(c))
+    });
     let mut overall = incidents
         .iter()
         .map(|i| i.category)
@@ -408,6 +457,8 @@ pub fn assess(
         overall,
         complete,
         threat_reported,
+        only_incompleteness,
+        required_failed,
     }
 }
 
@@ -420,6 +471,7 @@ mod tests {
             component: Some(c),
             rule_id: rule.into(),
             severity: sev,
+            object: None,
         }
     }
 
@@ -481,7 +533,7 @@ mod tests {
         // 25 + 10 + 5 повторов (cap) = 40; info-повторы не добавляют.
         assert_eq!((i.risk, i.category), (40, Category::High));
         let low_only: Vec<_> = (0..300_000)
-            .map(|_| sig(Component::Program, "PRG-001", Severity::Low))
+            .map(|_| sig(Component::Autostart, "AUT-001", Severity::Low))
             .collect();
         let i = run(&low_only).remove(0);
         assert_eq!((i.risk, i.category), (3 + 5, Category::Low));
@@ -498,7 +550,7 @@ mod tests {
             sig(Component::Firewall, "FW-003", Severity::Info),
             sig(Component::Firewall, "FW-004", Severity::Low),
             sig(Component::Firewall, "FW-004", Severity::Info),
-            sig(Component::Program, "PRG-001", Severity::Low),
+            sig(Component::Autostart, "AUT-001", Severity::Low),
         ] {
             let mut v = base.clone();
             v.push(extra);
@@ -514,11 +566,11 @@ mod tests {
     fn unknown_context_does_not_lower_and_poor_raises() {
         let w = Weights::builtin();
         let c = RiskConfig::builtin();
-        let s = [sig(Component::Program, "PRG-001", Severity::Low)];
+        let s = [sig(Component::Autostart, "AUT-001", Severity::Low)];
         let none = assess_signals(&s, &[], &w, &c)[0].risk;
         let unknown = assess_signals(
             &s,
-            &[(Some(Component::Program), Context::default())],
+            &[(Some(Component::Autostart), Context::default())],
             &w,
             &c,
         )[0]
@@ -527,7 +579,7 @@ mod tests {
             reputation: Reputation::Poor,
             data: DataCriticality::Unknown,
         };
-        let raised = assess_signals(&s, &[(Some(Component::Program), poor)], &w, &c)[0].risk;
+        let raised = assess_signals(&s, &[(Some(Component::Autostart), poor)], &w, &c)[0].risk;
         assert_eq!(none, unknown);
         assert!(raised > none);
         // Контекст чужого компонента не действует; дубль записи не удваивает.
@@ -536,14 +588,36 @@ mod tests {
         let twice = assess_signals(
             &s,
             &[
-                (Some(Component::Program), poor),
-                (Some(Component::Program), poor),
+                (Some(Component::Autostart), poor),
+                (Some(Component::Autostart), poor),
             ],
             &w,
             &c,
         )[0]
         .risk;
         assert_eq!(twice, raised);
+    }
+
+    #[test]
+    fn context_of_any_component_applies_to_object_incident() {
+        let w = Weights::builtin();
+        let c = RiskConfig::builtin();
+        let s = [
+            (Component::Autostart, "AUT-002", Severity::Info),
+            (Component::Network, "NET-001", Severity::Low),
+        ]
+        .map(|(comp, rule, sev)| Signal {
+            object: Some("c:\\x.exe".into()),
+            ..sig(comp, rule, sev)
+        });
+        let poor = Context {
+            reputation: Reputation::Poor,
+            data: DataCriticality::Unknown,
+        };
+        let base = assess_signals(&s, &[], &w, &c);
+        assert_eq!(base.len(), 1);
+        let raised = assess_signals(&s, &[(Some(Component::Network), poor)], &w, &c);
+        assert!(raised[0].risk > base[0].risk);
     }
 
     #[test]

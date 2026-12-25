@@ -118,3 +118,22 @@ fn engine_todo_is_ru_json_todo_for_rules_only() {
         assert_eq!(e.todo(id), None, "{id}");
     }
 }
+
+/// T-0144 (УГ-11): совет о повторном сбое — только у сбоев обязательных компонентов.
+#[test]
+fn required_check_failures_advise_full_scan_on_repeat() {
+    let texts: Value = serde_json::from_str(include_str!("../explanations/ru.json")).unwrap();
+    let advice = "Если сбой повторится, запустите полную проверку Microsoft Defender или установленного антивируса.";
+    for id in ["CHK-001", "CHK-002", "CHK-003", "CHK-004"] {
+        assert!(
+            texts[id]["todo"].as_str().unwrap().ends_with(advice),
+            "{id}"
+        );
+    }
+    for id in ["NET-003", "CHK-100", "CHK-101"] {
+        assert!(
+            !texts[id]["todo"].as_str().unwrap().contains(advice),
+            "{id}"
+        );
+    }
+}

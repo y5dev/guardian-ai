@@ -1407,14 +1407,16 @@ dependencies = [
 
 [[package]]
 name = "guardian-desktop"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "guardian-ipc",
+ "guardian-notify",
  "guardian-shared-types",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1424,6 +1426,14 @@ dependencies = [
  "guardian-shared-types",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "guardian-notify"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

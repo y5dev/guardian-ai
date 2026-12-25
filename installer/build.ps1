@@ -51,7 +51,13 @@ try {
         Push-Location (Join-Path $root 'apps\desktop\src-tauri')
         # Режим «релиз» у Tauri задаёт фича custom-protocol, а не профиль cargo: без неё окно грузит devUrl (localhost:1420).
         try { Invoke-Native cargo @('build', '--release', '--locked', '--features', 'tauri/custom-protocol') } finally { Pop-Location }
-        $defs += "-dDesktopExe=$root\apps\desktop\src-tauri\target\release\guardian-desktop.exe"
+        $desktopExe = "$root\apps\desktop\src-tauri\target\release\guardian-desktop.exe"
+        # ProductVersion в ресурсах exe Tauri берёт из `version` в tauri.conf.json. Exe — окно, поэтому не запускаем, а читаем ресурс.
+        $desktopVersion = (Get-Item -LiteralPath $desktopExe).VersionInfo.ProductVersion
+        if ($desktopVersion -ne $Version) {
+            throw "Версия guardian-desktop.exe ($desktopVersion) не равна версии MSI ($Version). Порядок смены версии — installer/README.md, «Сборка»."
+        }
+        $defs += "-dDesktopExe=$desktopExe"
     }
     if (-not (Test-Path (Join-Path $tools 'wix.exe'))) {
         Invoke-Native dotnet @('tool', 'install', 'wix', '--version', $WixVersion, '--tool-path', $tools)

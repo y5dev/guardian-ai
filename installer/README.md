@@ -24,6 +24,10 @@
   `guardian-agent.exe` (`packages/ipc`). Без подписи служба пишет `ipc: client rejected: service unsigned`, и десктоп к
   ней не подключится. MSI v0 проверяет установку и удаление службы, а не связку с десктопом. Подпись и рабочий IPC в
   релизе — отдельное решение владельца.
+- Десктоп запускает помощника исправлений `guardian-fix.exe` только из-под `%ProgramFiles%` и с подписью тем же
+  сертификатом, что у самого десктопа (`guardian_ipc::fix::trusted_helper`, T-0120). Без подписи исправление
+  отвечает «помощник не запустился», окно UAC не появляется. Какие файлы подписывает владелец — ADR 0003,
+  «Процесс выпуска».
 
 Ключа подписи, переменной среды или режима «разрешить неподписанное» в релизной сборке нет и не будет. `-WithDesktop`
 собирает десктоп (с фичей `tauri/custom-protocol`, иначе окно грузило бы `devUrl` с localhost); **такая сборка проверяет
@@ -81,7 +85,7 @@ COM и реестра без особых прав. Что служба с эт�
 `-KeepData` — отчёты и журнал остаются; каталог принимается, только если его владелец SYSTEM/администраторы и это не
 ссылка. Затем защищённый ACL заново задаётся на `%ProgramData%\GuardianAI`, `logs` и `reports`. Внутри `logs` и `reports`
 права сбрасываются только у обычных файлов верхнего уровня с нашими именами (`agent.log[.old]`,
-`report-<uuid>.json[.tmp]`) с ровно одной жёсткой ссылкой — без рекурсии: junction и жёсткие ссылки наружу не
+`report-<uuid>.json[.tmp]`, `baseline.json[.tmp]`) с ровно одной жёсткой ссылкой — без рекурсии: junction и жёсткие ссылки наружу не
 разыменовываются, всё прочее остаётся как есть и даёт предупреждение. Но `SetAccessControl` на каталог пересчитывает
 унаследованные права его детей: у файла вне каталога, на который ведёт жёсткая ссылка из `logs`, явные права целы, а
 унаследованные (общие у всех имён файла) могут измениться. В наследуемом ACL есть `OWNER RIGHTS` только на
@@ -91,7 +95,7 @@ COM и реестра без особых прав. Что служба с эт�
 
 Удаляет службу, `%ProgramFiles%\GuardianAI`, **источник событий `GuardianAI`**, значения `GuardianAI` в `Run`/`RunOnce`
 (машина и загруженные профили; v0 автозапуск не создаёт — очистка на будущее) и **данные службы**
-`%ProgramData%\GuardianAI`: только свои файлы (`agent.log*`, `report-<uuid>.json[.tmp]`, в `updates` — манифест
+`%ProgramData%\GuardianAI`: только свои файлы (`agent.log*`, `report-<uuid>.json[.tmp]`, `baseline.json[.tmp]`, в `updates` — манифест
 `release-v1.json`, подписи `release-v1.json.<ключ>.minisig`, пакет `GuardianAI-<версия>.msi`, их `.tmp`), затем пустые
 каталоги (`Directory.Delete` без рекурсии); ссылки не разыменовываются, посторонний файл остаётся вместе с каталогом, код
 выхода 0.
@@ -125,9 +129,18 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
 **Номер версии один** — `version` в `agent/Cargo.toml`. `build.ps1` берёт его из собранного `guardian-agent.exe` (exe без
 параметров печатает `guardian-agent <версия>`; с этим же номером подкоманда `update` сравнивает манифест) и передаёт в MSI.
 Сборка падает, если `-Version` задан и не равен версии exe, если номер не вида `x.y.z` и если `ProductVersion` готового MSI
-не равен версии exe (MSI при этом удаляется). Сменить номер: правка `version` в `agent/Cargo.toml`, затем
-`cargo update -w --offline` (иначе `cargo build --locked` откажет: номер записан и в `Cargo.lock`). Версия десктопа
-(`apps/desktop`) пока не сверяется.
+не равен версии exe (MSI при этом удаляется). С `-WithDesktop` сборка падает и тогда, когда `ProductVersion` собранного
+`guardian-desktop.exe` (Tauri берёт его из `version` в `tauri.conf.json`) не равен версии MSI.
+
+Сменить номер — одним PR во всех местах сразу:
+
+1. `version` в `agent/Cargo.toml`, затем `cargo update -w --offline` в корне (иначе `cargo build --locked` откажет: номер
+   записан и в `Cargo.lock`).
+2. Тот же номер в `apps/desktop/package.json`, `apps/desktop/src-tauri/Cargo.toml` и `apps/desktop/src-tauri/tauri.conf.json`.
+3. `npm install --package-lock-only --ignore-scripts` в `apps/desktop` и `cargo update -w --offline` в
+   `apps/desktop/src-tauri` — номер записан в их `package-lock.json` и `Cargo.lock`.
+
+Расхождение любого из этих номеров с `agent/Cargo.toml` ловит тест `apps/desktop/src/version.test.ts` (входит в `init.sh`).
 
 Нужны Rust (MSVC) и .NET SDK 8+. Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
 сливаются после явного «да» владельца.

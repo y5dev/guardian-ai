@@ -1,6 +1,6 @@
 // Проверка входа общей схемой. Валидатор собран заранее (scripts/build-validators.mjs), компиляции во время выполнения нет.
-import { validateEventBatch, validateSecurityEvent } from "../generated/validators.js";
-import type { EventBatch, SecurityEvent } from "../../../../packages/shared-types/src/generated.js";
+import { validateEventBatch } from "../generated/validators.js";
+import type { EventBatch } from "../../../../packages/shared-types/src/generated.js";
 
 interface AjvError { instancePath: string; keyword: string }
 export type Validator = ((v: unknown) => boolean) & { errors?: AjvError[] | null };
@@ -13,8 +13,6 @@ export function schemaCheck<T>(check: Validator, input: unknown): Checked<T> {
   const e = check.errors?.[0];
   return { ok: false, path: e?.instancePath ?? "", rule: e?.keyword ?? "schema" };
 }
-
-export const checkSecurityEvent = (input: unknown) => schemaCheck<SecurityEvent>(validateSecurityEvent as Validator, input);
 
 /**
  * Компоненты, события которых каталог данных разрешает отправлять в облако (docs/data-inventory.json, leaves_device

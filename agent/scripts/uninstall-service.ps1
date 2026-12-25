@@ -83,7 +83,7 @@ if ($PurgeLogs) {
         if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old'), (Join-Path $l 'actions.log'), (Join-Path $l 'actions.log.old') -Force -ErrorAction SilentlyContinue }
         # Учётные данные облака (T-0030, ADR 0004): удаляются вместе с приложением; при обновлении (без -PurgeLogs) остаются.
         if ($dir -eq $d) { Get-ChildItem -LiteralPath $d -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cloud-device\.bin(\.tmp)?$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
-        $pattern = @{ $r = '^report-[0-9a-f-]{36}\.json(\.tmp)?$'; $u = $updatesFiles }[$dir]
+        $pattern = @{ $r = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $u = $updatesFiles }[$dir]
         if ($pattern) { Get-ChildItem -LiteralPath $dir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         # Непустой каталог (посторонний файл) остаётся: Directory.Delete без рекурсии, ошибку глотаем — это не сбой удаления.
         try { [IO.Directory]::Delete($dir, $false) } catch { Write-Warning "$dir не удалён: $($_.Exception.Message)" }
