@@ -677,6 +677,7 @@ mod tests {
                     events: vec![ev],
                     checked: w.required_components.clone(),
                     incomplete: vec![],
+                    defender_summary: None,
                 },
             )
             .unwrap();

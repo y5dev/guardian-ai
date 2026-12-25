@@ -775,6 +775,82 @@ pub fn parse_incomplete_gap(s: &str) -> Result<IncompleteGap, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Защита Defender в реальном времени для сводки отчёта. on — включена. off — выключена: выключены защита в реальном времени, антивирус или его служба, либо Defender пассивен или отсутствует, а сторонний антивирус не подтверждён. unknown — состояние не удалось прочитать (ошибка, превышение времени, поле не вернулось); это не «выключено» и не «включено». not_applicable — Defender пассивен или отсутствует, основной антивирус — сторонний, подтверждённый Центром безопасности Windows (полностью или частично).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RealtimeState {
+    #[serde(rename = "on")]
+    On,
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "unknown")]
+    Unknown,
+    #[serde(rename = "not_applicable")]
+    NotApplicable,
+}
+
+/// Сводка состояния Microsoft Defender для показа (T-0137): защита в реальном времени и возраст антивирусных баз. Строится службой из того же чтения, что и события Defender (DI-001); версий, путей и имён в ней нет. signature_age_days — возраст баз в днях (AntivirusSignatureAge); нет поля — возраст неизвестен или не применим (realtime not_applicable).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DefenderSummaryRaw")]
+pub struct DefenderSummary {
+    realtime: RealtimeState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_age_days: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefenderSummaryRaw {
+    realtime: RealtimeState,
+    #[serde(default)]
+    signature_age_days: Option<u32>,
+}
+
+impl TryFrom<DefenderSummaryRaw> for DefenderSummary {
+    type Error = Error;
+
+    fn try_from(r: DefenderSummaryRaw) -> Result<Self, Error> {
+        let v = Self {
+            realtime: r.realtime,
+            signature_age_days: r.signature_age_days,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl DefenderSummary {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(realtime: RealtimeState, signature_age_days: Option<u32>) -> Result<Self, Error> {
+        let v = Self { realtime, signature_age_days };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(v) = &self.signature_age_days {
+if *v > 36500 { return Err(err("signature_age_days", "больше 36500")); }
+        }
+        Ok(())
+    }
+
+    pub fn realtime(&self) -> RealtimeState {
+        self.realtime
+    }
+
+    pub fn signature_age_days(&self) -> Option<u32> {
+        self.signature_age_days
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_defender_summary(s: &str) -> Result<DefenderSummary, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 /// Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён».
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ScanReportRaw")]
@@ -792,6 +868,8 @@ pub struct ScanReport {
     infection_assessment: InfectionAssessment,
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defender_summary: Option<DefenderSummary>,
 }
 
 #[derive(Deserialize)]
@@ -810,6 +888,8 @@ struct ScanReportRaw {
     infection_assessment: InfectionAssessment,
     #[serde(default)]
     truncated: Option<bool>,
+    #[serde(default)]
+    defender_summary: Option<DefenderSummary>,
 }
 
 impl TryFrom<ScanReportRaw> for ScanReport {
@@ -829,6 +909,7 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             findings: r.findings,
             infection_assessment: r.infection_assessment,
             truncated: r.truncated,
+            defender_summary: r.defender_summary,
         };
         v.validate()?;
         Ok(v)
@@ -837,8 +918,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, truncated: Option<bool>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, truncated };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, truncated: Option<bool>, defender_summary: Option<DefenderSummary>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, truncated, defender_summary };
         v.validate()?;
         Ok(v)
     }
@@ -933,6 +1014,10 @@ if v.len() > 1000 { return Err(err("findings", "больше 1000 элемент
 
     pub fn truncated(&self) -> Option<bool> {
         self.truncated
+    }
+
+    pub fn defender_summary(&self) -> Option<&DefenderSummary> {
+        self.defender_summary.as_ref()
     }
 }
 
