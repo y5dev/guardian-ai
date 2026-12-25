@@ -1,4 +1,4 @@
-﻿# Подготовка образа ВМ CI (docs/CI_VM.md, шаг 3). Запускать ТОЛЬКО в госте ВМ CI, в Windows PowerShell от
+﻿# Подготовка образа ВМ CI (docs/CI_VM.md, шаг 4). Запускать ТОЛЬКО в госте ВМ CI, в Windows PowerShell от
 # администратора. Не на рабочем компьютере: в этой ВМ раннер с правами администратора ставит и удаляет службу.
 # Раннер здесь только распаковывается, не регистрируется: регистрацию на одно задание (JIT) каждый раз выдаёт хост
 # (host-cycle.ps1). Токенов GitHub в ВМ нет. Повторный запуск безопасен.
@@ -10,6 +10,11 @@ param(
     #   gh api repos/actions/runner/releases/latest --jq '.tag_name, (.assets[]|select(.name|test("win-x64-[0-9.]+\\.zip$"))|.digest)'
     [string]$RunnerVersion = '2.339.1',
     [string]$RunnerSha256 = 'f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d',
+    # Версия и SHA-256 rustup-init (Windows x64 MSVC) из архива версий: адрес не меняется, хеш закреплён. На хосте:
+    #   curl -s https://static.rust-lang.org/rustup/release-stable.toml   (version = …)
+    #   curl -s https://static.rust-lang.org/rustup/archive/<версия>/x86_64-pc-windows-msvc/rustup-init.exe.sha256
+    [string]$RustupVersion = '1.29.4',
+    [string]$RustupSha256 = '0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b',
     # Канал из rust-toolchain.toml репо: тулчейн ставится в образ, чтобы прогон не качал его каждый раз.
     [string]$RustToolchain = '1.100.1'
 )
@@ -47,9 +52,11 @@ Write-Host '== 2. Rust'
 $env:RUSTUP_HOME = 'C:\rust\rustup'; $env:CARGO_HOME = 'C:\rust\cargo'
 if (-not (Test-Path 'C:\rust\cargo\bin\cargo.exe')) {
     $init = "$env:TEMP\rustup-init.exe"
-    Invoke-WebRequest -UseBasicParsing 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $init
+    Invoke-WebRequest -UseBasicParsing "https://static.rust-lang.org/rustup/archive/$RustupVersion/x86_64-pc-windows-msvc/rustup-init.exe" -OutFile $init
+    if ((Get-FileHash $init -Algorithm SHA256).Hash -ne $RustupSha256) { Remove-Item $init; throw 'SHA-256 rustup-init не совпал' }
     & $init -y --no-modify-path --default-toolchain none
     if ($LASTEXITCODE -ne 0) { throw "rustup-init: код $LASTEXITCODE" }
+    Remove-Item $init
 }
 & 'C:\rust\cargo\bin\rustup.exe' toolchain install $RustToolchain --profile minimal --component rustfmt,clippy
 if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install: код $LASTEXITCODE" }
@@ -70,10 +77,18 @@ if ($e.pull_request -and $e.pull_request.head.repo.full_name -ne $e.repository.f
 '@ | Set-Content -Encoding UTF8 $Hook
 
 Write-Host '== 4. Учётная запись раннера'
-# Пароль тот же, что владелец сохранил на хосте (docs/CI_VM.md, шаг 4): по нему хост входит через PowerShell Direct.
+# Здесь пароль временный, случайный и сразу забывается. Настоящий случайный пароль задаёт хост через PowerShell Direct
+# (docs/CI_VM.md, шаг 4): он хранится только на хосте и нигде больше не используется.
 # Администратор нужен тесту службы (установка и удаление), поэтому раннер живёт только в этой ВМ.
-$sec = Read-Host -AsSecureString "Пароль для $User (тот же, что в учётных данных на хосте)"
-if (Get-LocalUser $User -ErrorAction SilentlyContinue) { Set-LocalUser $User -Password $sec } else { New-LocalUser $User -Password $sec -PasswordNeverExpires | Out-Null }
+# Существующую учётную запись не трогаем: при обновлении снимка пароль, заданный хостом, остаётся.
+if (-not (Get-LocalUser $User -ErrorAction SilentlyContinue)) {
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $sec = ConvertTo-SecureString ([Convert]::ToBase64String($bytes) + 'aA1-') -AsPlainText -Force
+    Remove-Variable bytes
+    New-LocalUser $User -Password $sec -PasswordNeverExpires | Out-Null
+    Remove-Variable sec
+}
 if (-not (Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object Name -like "*\$User")) { Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $User }
 
 Write-Host '== 5. Раннер (только распаковка, без регистрации)'
@@ -88,14 +103,28 @@ if (Test-Path "$Dir\.runner") { throw "$Dir уже зарегистрирова�
 "ACTIONS_RUNNER_HOOK_JOB_STARTED=$Hook" | Set-Content -Encoding ASCII (Join-Path $Dir '.env')
 
 Write-Host '== 6. Маркер ВМ CI'
-# Каталог без наследования, доступ только «Администраторы» и SYSTEM: так его проверяет agent/tests/service_lifecycle.rs.
+# Так его проверяет agent/tests/service_lifecycle.rs: каталог и файл — не ссылки, владелец «Администраторы» (или
+# SYSTEM), у каталога нет наследования и доступ только у «Администраторов» и SYSTEM.
+$t = 'S-1-5-32-544', 'S-1-5-18'; $sid = [Security.Principal.SecurityIdentifier]
+$old = Get-Item -LiteralPath $MarkerDir -Force -ErrorAction SilentlyContinue
+if ($old -and ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$MarkerDir — ссылка; удалите её вручную." }
 New-Item -ItemType Directory -Force $MarkerDir | Out-Null
+Set-Content -Encoding ASCII "$MarkerDir\ci-vm.marker" 'guardian-ci-vm'
+# Владелец задаётся явно: на клиентских Windows новый объект может получить владельцем самого пользователя.
+icacls $MarkerDir /setowner '*S-1-5-32-544' /T | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls /setowner: код $LASTEXITCODE" }
 icacls $MarkerDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls: код $LASTEXITCODE" }
-Set-Content -Encoding ASCII "$MarkerDir\ci-vm.marker" 'guardian-ci-vm'
-$a = Get-Acl $MarkerDir
-$sids = @($a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
-if (-not $a.AreAccessRulesProtected -or ($sids | Where-Object { $_ -notin 'S-1-5-32-544', 'S-1-5-18' })) { throw "ACL маркера не тот: $($sids -join ', ')" }
+icacls "$MarkerDir\ci-vm.marker" /reset | Out-Null   # файл наследует закрытый ACL каталога
+if ($LASTEXITCODE -ne 0) { throw "icacls /reset: код $LASTEXITCODE" }
+$f = Get-Item -LiteralPath "$MarkerDir\ci-vm.marker" -Force
+foreach ($i in $f.Directory, $f) {
+    $o = $i.GetAccessControl().GetOwner($sid).Value
+    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($t -notcontains $o)) { throw "$($i.FullName): ссылка или владелец не тот ($o)" }
+}
+$a = $f.Directory.GetAccessControl()
+$sids = @($a.GetAccessRules($true, $true, $sid) | ForEach-Object { $_.IdentityReference.Value })
+if (-not $a.AreAccessRulesProtected -or ($sids | Where-Object { $t -notcontains $_ })) { throw "ACL маркера не тот: $($sids -join ', ')" }
 
 Write-Host '== 7. Не засыпать'
 powercfg /change standby-timeout-ac 0

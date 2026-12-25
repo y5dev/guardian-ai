@@ -1,7 +1,7 @@
 //! Интеграционный тест жизненного цикла службы на Windows: install → start → stop → uninstall.
 //! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1` (задаёт CI в job agent-windows) **и** в
 //! ВМ CI со снимком (docs/TEST_POLICY.md, правило 5; docs/CI_VM.md): self-hosted раннер, Hyper-V, имя `ci-*`, маркер
-//! в каталоге с ACL «только администраторы и SYSTEM». С флагом вне этой ВМ тест падает до установки службы; без флага
+//! (не ссылка, владелец и ACL — только администраторы и SYSTEM). С флагом вне этой ВМ тест падает до установки службы; без флага
 //! на машине разработчика пропускается, а в ВМ CI падает — проверку restricted sidtype и IPC на настоящей службе не
 //! отключить молча.
 #![cfg(windows)]
@@ -494,7 +494,8 @@ fn scan_checks() {
     set_image_path("service");
 }
 
-/// Маркер ВМ CI: кладётся в образ до снимка; каталог без наследования ACL, доступ только «Администраторы» и SYSTEM.
+/// Маркер ВМ CI: кладётся в образ до снимка. Каталог и файл — не ссылки, владелец «Администраторы» или SYSTEM; у
+/// каталога нет наследования ACL, доступ только у «Администраторов» и SYSTEM.
 const CI_VM_MARKER: &str = r"C:\ProgramData\GuardianCI\ci-vm.marker";
 const GATE_REFUSED: &str = "не ВМ CI со снимком; службу не ставлю";
 
@@ -509,14 +510,22 @@ struct CiVmProbe {
 
 fn probe_ci_vm() -> CiVmProbe {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
-    // Маркер засчитывается, только если его каталог закрыт: наследование выключено, доступ лишь у S-1-5-32-544
-    // (Администраторы) и S-1-5-18 (SYSTEM). Обычный пользователь каталог не прочитает — для него маркера «нет».
+    // Маркер засчитывается, только если (как Assert-Trusted в install-service.ps1) каталог и файл — не reparse point и
+    // их владелец S-1-5-32-544 (Администраторы) или S-1-5-18 (SYSTEM), а каталог закрыт: наследование выключено, доступ
+    // лишь у этих двух SID. Обычный пользователь каталог не прочитает — для него маркера «нет». Без Get-Acl: модуль
+    // может не загрузиться.
     let script = format!(
-        "$ErrorActionPreference = 'Stop'; $c = Get-CimInstance Win32_ComputerSystem; $m = '{CI_VM_MARKER}'; $ok = $false
-if (Test-Path -LiteralPath $m -PathType Leaf) {{
-  $a = Get-Acl -LiteralPath (Split-Path -LiteralPath $m)
-  $sids = @($a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object {{ $_.IdentityReference.Value }})
-  $ok = $a.AreAccessRulesProtected -and $sids.Count -gt 0 -and -not ($sids | Where-Object {{ $_ -notin 'S-1-5-32-544', 'S-1-5-18' }})
+        "$ErrorActionPreference = 'Stop'; $c = Get-CimInstance Win32_ComputerSystem; $ok = $false
+$t = 'S-1-5-32-544', 'S-1-5-18'; $sid = [Security.Principal.SecurityIdentifier]
+$f = Get-Item -LiteralPath '{CI_VM_MARKER}' -Force -ErrorAction SilentlyContinue
+if ($f -and -not $f.PSIsContainer) {{
+  $ok = $true
+  foreach ($i in $f.Directory, $f) {{
+    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($t -notcontains $i.GetAccessControl().GetOwner($sid).Value)) {{ $ok = $false }}
+  }}
+  $a = $f.Directory.GetAccessControl()
+  $sids = @($a.GetAccessRules($true, $true, $sid) | ForEach-Object {{ $_.IdentityReference.Value }})
+  $ok = $ok -and $a.AreAccessRulesProtected -and $sids.Count -gt 0 -and -not ($sids | Where-Object {{ $t -notcontains $_ }})
 }}
 $c.Model; $c.Name; $ok"
     );
@@ -545,6 +554,11 @@ fn ci_vm_verdict(p: &CiVmProbe) -> Result<(), String> {
             p.ci, p.runner_environment
         ));
     }
+    ci_vm_machine_verdict(p)
+}
+
+/// Часть допуска без переменных окружения: сама машина — ВМ CI (Hyper-V, имя `ci-*`, маркер).
+fn ci_vm_machine_verdict(p: &CiVmProbe) -> Result<(), String> {
     if p.model != "Virtual Machine" {
         return Err(format!("не ВМ Hyper-V (Model={:?})", p.model));
     }
@@ -553,7 +567,7 @@ fn ci_vm_verdict(p: &CiVmProbe) -> Result<(), String> {
     }
     if !p.marker_ok {
         return Err(format!(
-            "нет маркера {CI_VM_MARKER} в каталоге с ACL только для администраторов и SYSTEM"
+            "нет доверенного маркера {CI_VM_MARKER} (не ссылка, владелец и ACL — только администраторы и SYSTEM)"
         ));
     }
     Ok(())
@@ -570,11 +584,21 @@ fn ci_vm_verdict_needs_every_condition() {
     };
     assert_eq!(ci_vm_verdict(&vm()), Ok(()));
     type Spoil = fn(&mut CiVmProbe);
-    let cases: [(&str, Spoil); 7] = [
+    // Переменные окружения: отказ в допуске, но сама машина остаётся ВМ CI — по ней и выходит
+    // service_test_refuses_outside_ci_vm, не подделывая окружение в ВМ.
+    let env_cases: [(&str, Spoil); 2] = [
         ("машина разработчика", |p| p.ci.clear()),
         ("GitHub-hosted", |p| {
             p.runner_environment = "github-hosted".into()
         }),
+    ];
+    for (what, spoil) in env_cases {
+        let mut p = vm();
+        spoil(&mut p);
+        assert!(ci_vm_verdict(&p).is_err(), "{what}: должен быть отказ");
+        assert_eq!(ci_vm_machine_verdict(&p), Ok(()), "{what}: машина та же");
+    }
+    let cases: [(&str, Spoil); 5] = [
         ("железо", |p| p.model = "OptiPlex 7090".into()),
         ("Model с лишним", |p| {
             p.model = "Virtual Machine 2".into()
@@ -591,6 +615,7 @@ fn ci_vm_verdict_needs_every_condition() {
         let mut p = vm();
         spoil(&mut p);
         assert!(ci_vm_verdict(&p).is_err(), "{what}: должен быть отказ");
+        assert!(ci_vm_machine_verdict(&p).is_err(), "{what}: машина не та");
     }
 }
 
@@ -598,7 +623,9 @@ fn ci_vm_verdict_needs_every_condition() {
 /// окружения изображают self-hosted CI. Запускает сам тест жизненного цикла отдельным процессом.
 #[test]
 fn service_test_refuses_outside_ci_vm() {
-    if ci_vm_verdict(&probe_ci_vm()).is_ok() {
+    // Выход по машине, а не по полному допуску: дочерний процесс получает поддельные CI и RUNNER_ENVIRONMENT, и в ВМ CI
+    // (например, при ручном входе в неё) он прошёл бы допуск и поставил службу.
+    if ci_vm_machine_verdict(&probe_ci_vm()).is_ok() {
         return; // в ВМ CI идёт настоящий тест
     }
     let had_service = !sc(&["query", NAME]).contains("1060");
