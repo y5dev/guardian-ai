@@ -149,7 +149,10 @@ fn save_replaces_the_chosen_file_only_after_a_complete_write() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("guardian-ai-export.json");
     std::fs::write(&path, "прежний").unwrap();
-    let left = || std::fs::read_dir(&dir).unwrap().count();
+    // Чужой файл с «очевидным» временным именем: save его не открывает и не удаляет.
+    let foreign = dir.join("guardian-ai-export.json.tmp");
+    std::fs::write(&foreign, "чужой").unwrap();
+    let left = || std::fs::read_dir(&dir).unwrap().count() - 1;
 
     // Сбой посреди записи: прежний файл цел, временного не осталось.
     let r: Result<(), _> = export::save(&path, |out| {
@@ -167,5 +170,6 @@ fn save_replaces_the_chosen_file_only_after_a_complete_write() {
     assert_eq!(r, Ok(7));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     assert_eq!(left(), 1);
+    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "чужой");
     std::fs::remove_dir_all(&dir).unwrap();
 }

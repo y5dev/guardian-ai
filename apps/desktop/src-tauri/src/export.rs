@@ -93,16 +93,36 @@ pub fn settings(notifications: &Value) -> Option<Value> {
 }
 
 /// Пишет выгрузку во временный файл рядом с выбранным и только после полной записи и `sync_all` переименовывает
-/// его на место выбранного. При сбое удаляется лишь временный файл: прежний файл пользователя остаётся цел.
+/// его на место выбранного. При сбое удаляется лишь этот временный файл: прежний файл пользователя остаётся цел.
+/// Временный файл создаётся только новым (`create_new`, уже существующий файл или ссылку с этим именем не
+/// открывает) с неповторяющимся суффиксом — папка может быть общей, чужой файл не перезаписывается и не удаляется.
 pub fn save<T>(
     path: &std::path::Path,
     body: impl FnOnce(&mut dyn Write) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
+    use std::io::ErrorKind::AlreadyExists;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let (tmp, file) = (0..16)
+        .find_map(|n| {
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(format!(".{}-{stamp}-{n}.tmp", std::process::id()));
+            let tmp = std::path::PathBuf::from(tmp);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => Some(Ok((tmp, f))),
+                Err(e) if e.kind() == AlreadyExists => None,
+                Err(_) => Some(Err("failed")),
+            }
+        })
+        .unwrap_or(Err("failed"))?;
+    // Дальше удаляем только `tmp`: его создал этот вызов.
     let r = (|| {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|_| "failed")?);
+        let mut out = std::io::BufWriter::new(file);
         let v = body(&mut out)?;
         out.into_inner()
             .map_err(|_| "failed")?
