@@ -5,8 +5,28 @@
 //!   uiAccess=false); проверка — agent/tests/fix_helper.rs.
 //! - `guardian-agent.exe` (служба и подкоманда `update`, ADR 0003): `asInvoker` — права для `update` даёт окно UAC при
 //!   запуске; проверка — agent/tests/update_exe.rs.
+//!
+//! Время сборки `GUARDIAN_BUILD_TIME` — нижняя граница доверенного времени (`update_manifest::MIN_TRUSTED_TIME`, ADR 0003,
+//! «Часы»): `SOURCE_DATE_EPOCH` (сборка выпуска задаёт его), иначе часы машины при первой сборке в этом каталоге `target`;
+//! не раньше 2026-12-24.
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FLOOR: u64 = 1_798_070_400; // 2026-12-24T00:00:00Z
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let built = match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(s) => s
+            .trim()
+            .parse::<u64>()
+            .expect("SOURCE_DATE_EPOCH — секунды Unix"),
+        Err(_) => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("часы машины сборки раньше 1970 года")
+            .as_secs(),
+    };
+    println!("cargo:rustc-env=GUARDIAN_BUILD_TIME={}", built.max(FLOOR));
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         for (bin, level) in [
             ("guardian-fix", "requireAdministrator"),

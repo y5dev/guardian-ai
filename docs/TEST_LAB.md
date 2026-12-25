@@ -518,21 +518,29 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 
 **Лабораторная сборка (хост, компьютер для подписи без AI-агентов; в репозиторий ничего не коммитится).**
 1. Лабораторные ключ выпуска и сертификаты — **не** настоящие ключи владельца: `minisign -G -p lab.pub -s lab.key`;
-   корень `Guardian Lab Root` и выданный им сертификат подписи кода `Guardian AI Lab` (`New-SelfSignedCertificate
-   -Type CodeSigningCert -Signer <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем
-   `Guardian AI Lab`; ещё один сертификат `Guardian AI Lab` от `Guardian Lab Root`, но с прошедшим сроком (`-NotAfter`
-   в прошлом).
+   корень `Guardian Lab Root` (с `-KeyUsage CertSign, CRLSign, DigitalSignature` — им подписывается список отзыва) и
+   выданный им сертификат подписи кода `Guardian AI Lab` (`New-SelfSignedCertificate -Type CodeSigningCert -Signer
+   <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем `Guardian AI Lab`; ещё два
+   сертификата `Guardian AI Lab` от `Guardian Lab Root`: один с прошедшим сроком (`-NotAfter` в прошлом), другой
+   (`$revoked`) отзывается после подписи в шаге 3.
 2. В локальной копии (не коммитить): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
    `lab.pub`; `PUBLISHER` в `agent/src/update.rs` — `name: "Guardian AI Lab"` и отпечаток корня:
-   `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7).
+   `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7). С ключами
+   при версии крейта `0.0.0` сборка не компилируется (ADR 0003, «До вставки настоящих ключей и издателя»): перед каждой
+   сборкой шага 3 `version` в `agent/Cargo.toml` — та же, что `-Version`, затем `cargo check -p guardian-agent`
+   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт).
 3. `installer\build.ps1 -Version 0.1.0` (ставится как прошлая версия) и `-Version 0.2.0` (обновление). Подписать
-   0.2.0 **четыре раза** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
+   0.2.0 **пять раз** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
    оговорённого: `good` (`Guardian AI Lab` от `Guardian Lab Root`), `evil` (от `Guardian Lab Evil`), `expired`
-   (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине).
+   (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине), `revoked`
+   (`$revoked`). **После** подписи `revoked` — список отзыва с ним (PowerShell 7):
+   `$b = [Security.Cryptography.X509Certificates.CertificateRevocationListBuilder]::new(); $b.AddEntry($revoked, [DateTimeOffset]::UtcNow)`;
+   `[IO.File]::WriteAllBytes("lab.crl", $b.Build($root, 1, [DateTimeOffset]::UtcNow.AddDays(30), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1))`.
 4. Манифест `release-v1.json` на 0.2.0 (`sequence` — сегодняшний день и `01`, срок 30 дней, `size` и `sha256` — у
-   `good`) и подпись `minisign -S -s lab.key -m release-v1.json -x release-v1.json.lab.minisig`. Для `evil`, `expired`
-   и `tampered` — свои манифесты с их хешем и `sequence` `02`, `03`, `04`.
-5. MSI, манифесты, подписи, `Guardian Lab Root.cer` и `Guardian Lab Evil.cer` — в ISO (как в S3, метка `GUARDIAN_LAB`).
+   `good`) и подпись `minisign -S -s lab.key -m release-v1.json -x release-v1.json.lab.minisig`. Для `evil`, `expired`,
+   `tampered` и `revoked` — свои манифесты с их хешем и `sequence` `02`, `03`, `04`, `05`.
+5. MSI, манифесты, подписи, `lab.crl`, `$revoked` без ключа (`revoked.cer`), `Guardian Lab Root.cer` и
+   `Guardian Lab Evil.cer` — в ISO (как в S3, метка `GUARDIAN_LAB`).
 
 **Порядок (ВМ L01, снимок `golden`; PowerShell от администратора).** Каждый блок для гостя начинается с тех же трёх
 строк проверки «это ВМ», что в S3. Между пунктами — откат на снимок `lab-update` (после шага 1).
@@ -541,8 +549,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 2. **Положительный случай.** В `updates` — `GuardianAI-0.2.0.msi` (`good`), манифест и подпись. Запуск
    `& "$env:ProgramFiles\GuardianAI\guardian-agent.exe" update; $LASTEXITCODE` — **0**, Windows Installer ставит 0.2.0;
    в `…\GuardianAI\staging\<имя>\` есть `update.log` и `msiexec.log`; `reg query HKLM\SOFTWARE\GuardianAI\Update`
-   показывает запись с `sequence`. Повторный запуск с тем же манифестом пока тоже даёт **0**: версия exe — 0.0.0, а
-   равенство номеров exe и MSI (ADR, «Установщик») ещё не сделано; после него ожидается **1** (`Version`).
+   показывает запись с `sequence`. Повторный запуск с тем же манифестом — **1** (`Version`): установлен exe 0.2.0.
 3. **Враждебный `State`.** От имени того же пользователя:
    `Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\WinTrust\Trust Providers\Software Publishing' State 0x23FA0`
    (к значению по умолчанию 0x23C00 добавлены WTPF_TRUSTTEST, WTPF_TESTCANBEVALID, WTPF_IGNOREEXPIRATION и
@@ -564,7 +571,12 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    `COR_PROFILER_PATH=C:\Users\Public\evil.dll`, `PSModulePath=C:\Users\Public\mods`; выйти и войти. Повторить шаг 2 под
    Process Monitor (все процессы, `Load Image` и `CreateFile` по `C:\Users\Public`) — ни одного обращения. Иначе — по
    ADR: PowerShell из MSI убирается до выпуска.
+8. **Сертификат, отозванный после подписи.** `certutil -addstore CA lab.crl` (хранилище компьютера). Сначала стенд:
+   `certutil -verify revoked.cer` должен сообщить об отзыве (`CRYPT_E_REVOKED`); иначе Windows не видит список отзыва —
+   ошибка стенда, не продукта. Положить `revoked` с его манифестом — **1** (`Chain` с битом CERT_TRUST_IS_REVOKED, 0x4),
+   хотя подпись с меткой времени старше отзыва: отозванный сертификат отвергается независимо от даты (ADR 0003, «Смена,
+   потеря, утечка»).
 
-**Ожидается:** коды и причины как выше; в шагах 3–7 ничего не установлено и служба 0.1.0 работает. Результат — в журнал
+**Ожидается:** коды и причины как выше; в шагах 3–8 ничего не установлено и служба 0.1.0 работает. Результат — в журнал
 прогона (#228): ID ВМ, сборка Windows, коммит, коды выхода и строки `update.log` по шагам. Лабораторные ключи и
 сертификаты после прогона удалить; в тикет — только их назначение, не файлы.

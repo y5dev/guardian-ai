@@ -21,6 +21,17 @@ use sha2::{Digest, Sha256};
 /// открытые ключи вставляет владелец; ни CI, ни агентам закрытые ключи не выдаются. Тесты создают свои ключи в памяти и
 /// передают их параметром: способа добавить ключ в готовую сборку нет (ни настройки, ни переменной среды, ни feature).
 pub const RELEASE_KEYS: &[ReleaseKey] = &[];
+const _: () = assert!(
+    pins_allowed(RELEASE_KEYS.len(), env!("CARGO_PKG_VERSION")),
+    "RELEASE_KEYS вставлены, а версия крейта 0.0.0 (ADR 0003, «До вставки настоящих ключей и издателя»)"
+);
+
+/// Вшивать ключи выпуска и издателя (`pinned` — их число) можно только в сборку с настоящей версией крейта: у `0.0.0`
+/// не работает защита от понижения, а лабораторные ключи из стенда S5 (docs/TEST_LAB.md) не уйдут в коммит незамеченными
+/// — сборка с ними и версией `0.0.0` не соберётся.
+pub const fn pins_allowed(pinned: usize, version: &str) -> bool {
+    pinned == 0 || !matches!(version.as_bytes(), [b'0', b'.', b'0', b'.', b'0', ..])
+}
 
 /// Вшитый открытый ключ выпуска.
 #[derive(Clone, Copy, Debug)]
@@ -44,9 +55,17 @@ const DAY: u64 = 86_400;
 pub const MAX_VALIDITY: u64 = 45 * DAY;
 /// `issued` дальше этого в будущем — отказ: укравший ключ не займёт номера надолго вперёд.
 pub const MAX_FUTURE: u64 = DAY;
-/// Времени раньше этой даты не верим (ADR 0003, «Часы»): часы, отведённые назад, не «оживят» просроченный манифест.
-/// Обновляется вручную при выпусках; 2026-12-24T00:00:00Z.
-pub const MIN_TRUSTED_TIME: u64 = 1_798_070_400;
+/// Времени раньше сборки не верим (ADR 0003, «Часы»): часы, отведённые назад, не «оживят» просроченный манифест.
+/// Задаёт build.rs: `SOURCE_DATE_EPOCH` или дата сборки, не раньше 2026-12-24T00:00:00Z.
+pub const MIN_TRUSTED_TIME: u64 = match u64::from_str_radix(env!("GUARDIAN_BUILD_TIME"), 10) {
+    Ok(t) => t,
+    Err(_) => panic!("GUARDIAN_BUILD_TIME — секунды Unix"),
+};
+
+/// Часы компьютера, но не раньше `MIN_TRUSTED_TIME`.
+pub fn trusted_now(clock: u64) -> u64 {
+    clock.max(MIN_TRUSTED_TIME)
+}
 
 /// Почему манифест отвергнут.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +217,7 @@ pub fn parse_time(s: &str) -> Option<u64> {
 }
 
 /// Проверить манифест. `signatures[i]` — содержимое файла подписи для `keys[i]` (если файл есть). `now` — часы
-/// компьютера (секунды Unix); раньше `MIN_TRUSTED_TIME` и `issued` своей записи им не верим. `current` — версия
+/// компьютера через `trusted_now` (секунды Unix); раньше `issued` своей записи им не верим. `current` — версия
 /// запущенной программы.
 pub fn verify(
     raw: &[u8],
@@ -246,7 +265,7 @@ pub fn verify(
     let issued = parse_time(&m.issued).ok_or(Reject::Format)?;
     let expires = parse_time(&m.expires).ok_or(Reject::Format)?;
     let floor = remembered.map_or(0, |(_, r)| r.issued);
-    let now = now.max(MIN_TRUSTED_TIME).max(floor);
+    let now = now.max(floor);
     if issued > now + MAX_FUTURE {
         return Err(Reject::Future);
     }
@@ -555,7 +574,7 @@ mod tests {
         );
         let sig = k.sign(&old);
         assert_eq!(
-            verify(&old, &[Some(&sig)], &keys, None, 0, V0),
+            verify(&old, &[Some(&sig)], &keys, None, trusted_now(0), V0),
             Err(Reject::Expired)
         );
     }
@@ -702,7 +721,12 @@ mod tests {
             public: "x",
         };
         assert_eq!(signature_name(&k).unwrap(), "release-v1.json.main.minisig");
-        assert_eq!(clock::utc(MIN_TRUSTED_TIME), "2026-12-24T00:00:00Z");
+        assert!(MIN_TRUSTED_TIME >= parse_time("2026-12-24T00:00:00Z").unwrap());
+        assert_eq!(trusted_now(0), MIN_TRUSTED_TIME);
+        assert_eq!(trusted_now(u64::MAX), u64::MAX);
+        // Ключи и издатель — только при настоящей версии крейта.
+        assert!(pins_allowed(0, "0.0.0") && pins_allowed(2, "0.1.0") && pins_allowed(1, "10.0.0"));
+        assert!(!pins_allowed(1, "0.0.0") && !pins_allowed(1, "0.0.0-lab"));
         assert_eq!(clock::utc(NOW), "2027-02-02T00:00:00Z");
         assert_eq!(parse_time("2000-02-29T23:59:59Z"), Some(951_868_799));
         for bad in [
