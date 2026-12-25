@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import type { ActionOutcome } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Severity } from "../../../packages/shared-types/src/generated";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, saveNormal, type Mark } from "./normal";
-import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
+import { CATEGORIES, CATEGORY_LABEL, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
 import {
   actionLog,
   enableFirewall,
@@ -22,9 +22,11 @@ import {
   OUTCOME_SHORT,
   safeText,
   TARGET_TEXT,
+  type ComponentState,
   type DashboardView,
   type FixId,
   type Problem,
+  type Verdict,
 } from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.
@@ -69,7 +71,7 @@ export function Fix({
   if (step === "idle")
     return (
       <p>
-        <button type="button" onClick={() => setStep("confirm")}>
+        <button type="button" className="primary" onClick={() => setStep("confirm")}>
           {t.button}
         </button>
       </p>
@@ -104,7 +106,7 @@ export function Fix({
       </div>
     );
   return (
-    <p role="status" aria-live="polite">
+    <p role="status" aria-live="polite" className="fix-result">
       {step === "running" ? "Ждём ответа в окне Windows и результата исправления…" : FIX_RESULT[step]}
     </p>
   );
@@ -126,17 +128,90 @@ function MarkNormal({ p, onMark }: { p: Problem; onMark: (m: Mark) => void }) {
   );
 }
 
-/** Карточки под итогом. Обёртки — места сетки: score (T-0130), main (T-0131, T-0132), side (T-0130, T-0133). */
+const SCORE_WORD: Record<Verdict, string> = { ok: "проблем не найдено", attention: "требует внимания", risk: "под риском" };
+
+// Значок состояния компонента; смысл несёт текст рядом.
+const STATE_ICON: Record<ComponentState, [IconName, "ok" | "info" | "warn"]> = {
+  checked: ["check-circle", "ok"],
+  list_only: ["info", "info"],
+  incomplete: ["warning", "warn"],
+  list_incomplete: ["warning", "warn"],
+  not_checked: ["warning", "warn"],
+};
+
+/** Оценка защиты: кольцо по `score`, цвет — как у щита итога. Без отчёта — «нет данных», а не 0 или 100. */
+function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
+  const label = v
+    ? `Оценка ${v.score} из 100, ${SCORE_WORD[v.verdict]}${v.partial ? ", только по проверенному" : ""}`
+    : "Оценка защиты: нет данных";
+  return (
+    <section className="home-score" aria-labelledby="score-h">
+      <h2 id="score-h">Оценка защиты</h2>
+      <div className="score-body">
+        <div role="img" aria-label={label} className={`ring tone-${tone}`}>
+          <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+            <circle className="ring-track" cx="60" cy="60" r="52" />
+            {v && (
+              <circle
+                className="ring-fill"
+                cx="60"
+                cy="60"
+                r="52"
+                pathLength={100}
+                strokeDasharray={`${v.score} 100`}
+                transform="rotate(-90 60 60)"
+              />
+            )}
+          </svg>
+          <div className="ring-text">
+            {v ? (
+              <>
+                <strong className="score">{v.score}</strong>
+                <span className="muted">из 100</span>
+                <span className="ring-word">{SCORE_WORD[v.verdict]}</span>
+              </>
+            ) : (
+              <span className="muted">нет данных</span>
+            )}
+          </div>
+        </div>
+        <div className="score-notes">
+          {v ? (
+            <>
+              <p className="muted">Начальная версия оценки{v.partial ? ", только по проверенному" : ""}.</p>
+              <p>{v.infectionText}</p>
+            </>
+          ) : (
+            <p className="muted">Оценка появится, когда будет отчёт проверки. Без него оценки нет — это не 0 и не 100.</p>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// Значок важности; саму важность называет текст карточки.
+const SEVERITY_ICON: Record<Severity, [IconName, "info" | "warn" | "danger"]> = {
+  critical: ["warning", "danger"],
+  high: ["warning", "danger"],
+  medium: ["warning", "warn"],
+  low: ["info", "info"],
+  info: ["info", "info"],
+};
+
+/** Карточки под итогом и оценкой. Обёртки — места сетки: main (T-0131, T-0132), side (T-0130, T-0133). */
 function ReportView({
   report,
   stale,
   running,
   apply,
+  onReport,
 }: {
   report: Parameters<typeof buildView>[0];
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
+  onReport?: () => void;
 }) {
   const [stored, setStored] = useState(loadNormal);
   // Снятые отчётом отметки не показываем; из хранилища их убирает App (`syncNormal`) — и когда экран не открыт.
@@ -150,20 +225,20 @@ function ReportView({
   const update = (next: Mark[]) => {
     setStored(next);
     saveNormal(next);
+    void syncPrefs();
   };
   const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
   const v: DashboardView = buildView(report, stale, running, new Set(marks.map((m) => m.key)));
   return (
     <>
-      <section className="home-score" aria-labelledby="score-h">
-        <h2 id="score-h">Состояние защиты</h2>
-        <p>
-          Оценка: <strong className="score">{v.score}</strong> из 100 (начальная версия оценки
-          {v.partial ? ", только по проверенному" : ""}).
-        </p>
-        <p>{v.infectionText}</p>
-      </section>
       <div className="home-main">
+        <section className="next" aria-labelledby="next-h">
+          <h2 id="next-h">Следующий шаг</h2>
+          <p>
+            {v.next.from && <strong>{v.next.from.replace(/\.$/, "")}: </strong>}
+            {v.next.text}
+          </p>
+        </section>
         <section aria-labelledby="top-h">
           <h2 id="top-h">Главные проблемы</h2>
           {v.problems.length === 0 ? (
@@ -173,37 +248,53 @@ function ReportView({
                 : "Проблем в проверенном не найдено."}
             </p>
           ) : (
-            <ol>
-              {v.problems.map((p) => (
-                <li key={p.key}>
-                  <h3>{p.title}</h3>
-                  <p>
-                    Важность: {p.severity} ({p.ruleId})
-                    {p.label ? ` — ${p.label}` : ""}
-                    {p.object ? ` — объект: ${p.object}` : ""}
-                  </p>
-                  <p>Почему: {p.why}</p>
-                  <p>Что сделать вручную: {p.todo}</p>
-                  {p.fix && <Fix fix={p.fix} apply={apply} />}
-                  <MarkNormal p={p} onMark={mark} />
-                  {p.related.length > 0 && (
-                    <>
-                      <p>Связано с тем же объектом:</p>
-                      <ul>
-                        {p.related.map((x) => (
-                          <li key={x.key}>
-                            {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
-                            <MarkNormal p={x} onMark={mark} />
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
-                </li>
-              ))}
+            <ol className="problems">
+              {v.problems.map((p) => {
+                const [icon, tone] = SEVERITY_ICON[p.level] ?? ["warning", "warn"];
+                return (
+                  <li key={p.key}>
+                    <h3>
+                      <span className={`row-icon tone-${tone}`}>
+                        <Icon name={icon} size={20} />
+                      </span>
+                      {p.title}
+                    </h3>
+                    <p>
+                      Важность: <strong className={`tone-${tone}`}>{p.severity}</strong> ({p.ruleId})
+                      {p.label ? ` — ${p.label}` : ""}
+                      {p.object ? ` — объект: ${p.object}` : ""}
+                    </p>
+                    <p>Почему: {p.why}</p>
+                    <p>Что сделать вручную: {p.todo}</p>
+                    {p.related.length > 0 && (
+                      <>
+                        <p>Связано с тем же объектом:</p>
+                        <ul>
+                          {p.related.map((x) => (
+                            <li key={x.key}>
+                              {x.title} — {x.severity} ({x.ruleId}){x.object ? ` — объект: ${x.object}` : ""}. {x.why}
+                              <MarkNormal p={x} onMark={mark} />
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                    <div className="problem-actions">
+                      {p.fix && <Fix fix={p.fix} apply={apply} />}
+                      <MarkNormal p={p} onMark={mark} />
+                    </div>
+                  </li>
+                );
+              })}
             </ol>
           )}
-          {v.more > 0 && <p>…и ещё {v.more}.</p>}
+          {v.more > 0 && (
+            <p>
+              <button type="button" className="link" onClick={onReport}>
+                …и ещё {v.more} — открыть «Отчёт»
+              </button>
+            </p>
+          )}
         </section>
         {marks.length > 0 && (
           <section aria-labelledby="normal-h">
@@ -229,24 +320,25 @@ function ReportView({
             </ul>
           </section>
         )}
-        <section aria-labelledby="next-h">
-          <h2 id="next-h">Следующий шаг</h2>
-          <p>
-            {v.next.from ? `${v.next.from}: ` : ""}
-            {v.next.text}
-          </p>
-        </section>
       </div>
       <div className="home-side">
         <section aria-labelledby="comp-h">
           <h2 id="comp-h">Что проверено</h2>
-          <ul>
-            {v.components.map((c) => (
-              <li key={c.id}>
-                {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
-                {c.note ? ` — ${c.note}` : ""}
-              </li>
-            ))}
+          <ul className="rows">
+            {v.components.map((c) => {
+              const [icon, tone] = STATE_ICON[c.state];
+              return (
+                <li key={c.id}>
+                  <span className={`row-icon tone-${tone}`}>
+                    <Icon name={icon} size={20} />
+                  </span>
+                  <span className="row-text">
+                    {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
+                    {c.note && <span className="row-note">{c.note}</span>}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
           <p>
             Автозагрузка и программы из профиля пользователя (HKCU) службой пока не проверяются — это «не проверено», а
@@ -306,6 +398,7 @@ export function Dashboard({
   onRescan,
   onCancel,
   onFix,
+  onReport,
 }: {
   service: ServiceView;
   load: ReportLoad;
@@ -313,6 +406,7 @@ export function Dashboard({
   onRescan?: () => void;
   onCancel?: () => void;
   onFix?: () => Promise<FixReply>;
+  onReport?: () => void;
 }) {
   const first = load.kind === "none" && !scan.running;
   // Прежний отчёт — пока идёт новая проверка или последняя закончилась отменой/сбоем (а не по последнему уведомлению:
@@ -379,8 +473,9 @@ export function Dashboard({
           </div>
           <Shield tone={tone} />
         </section>
+        <ScoreCard v={v} tone={tone} />
         {load.kind === "report" && (
-          <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} />
+          <ReportView report={load.report} stale={stale} running={scan.running} apply={onFix} onReport={onReport} />
         )}
       </div>
     </section>
@@ -464,12 +559,48 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
   );
 }
 
+const GAP_TEXT: Record<(typeof GAPS)[number], string> = {
+  10: "не чаще раза в 10 минут",
+  60: "не чаще раза в час",
+  1440: "не чаще раза в сутки",
+};
+
+function HourSelect({
+  label,
+  value,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  disabled: boolean;
+  onChange: (h: number) => void;
+}) {
+  return (
+    <label className="field">
+      {label}
+      <select value={value} disabled={disabled} onChange={(e) => onChange(Number(e.target.value))}>
+        {Array.from({ length: 24 }, (_, h) => (
+          <option key={h} value={h}>
+            {String(h).padStart(2, "0")}:00
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 export function Settings() {
   const [prefs, setPrefs] = useState(() => loadSettings());
-  const toggle = (c: Category) => {
-    const next = { ...prefs, [c]: !prefs[c] };
+  const [shown, setShown] = useState<number | null>(null);
+  useEffect(() => {
+    void syncPrefs().then(setShown);
+  }, []);
+  const change = (patch: Partial<NotifySettings>) => {
+    const next = { ...prefs, ...patch };
     setPrefs(next);
     saveSettings(next);
+    void syncPrefs(next).then(setShown);
   };
   return (
     <section>
@@ -477,18 +608,71 @@ export function Settings() {
       <section aria-labelledby="notify-h">
         <h2 id="notify-h">Уведомления</h2>
         <p>
-          Guardian может напомнить, когда между двумя проверками что-то изменилось. В уведомлении — только тип изменения, без имён
-          файлов и программ. Настройка хранится на этом компьютере.
+          Guardian напоминает, когда между двумя проверками что-то изменилось, пока приложение открыто. Несколько
+          изменений приходят одним уведомлением, нажатие на него открывает главные проблемы. В уведомлении — только тип
+          изменения, без имён файлов и программ. Настройка хранится на этом компьютере.
         </p>
         <ul className="rows">
           {CATEGORIES.map((c) => (
             <li key={c}>
               <label className="switch">
-                <input type="checkbox" checked={prefs[c]} onChange={() => toggle(c)} /> {CATEGORY_LABEL[c]}
+                <input type="checkbox" checked={prefs[c]} onChange={() => change({ [c]: !prefs[c] })} />{" "}
+                <span>
+                  {CATEGORY_LABEL[c]}
+                  {c === "autostart" && (
+                    <small>если выключить, о новых записях вы узнаете только с главной в течение суток</small>
+                  )}
+                </span>
               </label>
             </li>
           ))}
         </ul>
+      </section>
+      <section aria-labelledby="noise-h">
+        <h2 id="noise-h">Тихие часы и частота</h2>
+        <p>
+          Действуют на рекомендации. Предупреждения (защита выключена) приходят всегда, не чаще раза в 10 минут.
+        </p>
+        <ul className="rows">
+          <li>
+            <label className="switch">
+              <input type="checkbox" checked={prefs.quiet} onChange={() => change({ quiet: !prefs.quiet })} />{" "}
+              <span>Тихие часы</span>
+            </label>
+          </li>
+          <li>
+            <HourSelect
+              label="Начало"
+              value={prefs.quiet_from}
+              disabled={!prefs.quiet}
+              onChange={(h) => change({ quiet_from: h })}
+            />
+          </li>
+          <li>
+            <HourSelect
+              label="Окончание"
+              value={prefs.quiet_to}
+              disabled={!prefs.quiet}
+              onChange={(h) => change({ quiet_to: h })}
+            />
+          </li>
+          <li>
+            <label className="field">
+              Напоминать об одном и том же
+              <select
+                value={prefs.gap_minutes}
+                onChange={(e) => change({ gap_minutes: GAPS.find((g) => g === Number(e.target.value)) })}
+              >
+                {GAPS.map((g) => (
+                  <option key={g} value={g}>
+                    {GAP_TEXT[g]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </li>
+        </ul>
+        {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
       </section>
     </section>
   );
