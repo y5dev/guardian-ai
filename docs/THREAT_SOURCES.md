@@ -1,6 +1,6 @@
 # Источники данных об угрозах и уязвимостях (T-0045)
 
-Связано: [DATA_INVENTORY](DATA_INVENTORY.md) (DI-023), код — `packages/rules-engine/src/vulns.rs`.
+Связано: [DATA_INVENTORY](DATA_INVENTORY.md) (DI-024), код — `packages/rules-engine/src/vulns.rs`.
 
 Новый источник подключается только после записи сюда лицензии и условий использования. Если нужен ключ API, аккаунт
 или договор — сначала решение владельца.

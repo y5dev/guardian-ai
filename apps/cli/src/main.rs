@@ -1,7 +1,7 @@
 //! `guardian` — консольный прототип диагностики (T-0012): собирает состояние защиты, строит отчёт и печатает его
 //! простым языком. Запускается обычным пользователем (не службой), без сети, без повышения прав, ничего не
 //! исправляет: подсказки — только текстом. JSON-отчёт сохраняется в каталог пользователя, не в каталог службы.
-// data-inventory: DI-011, DI-023 (docs/DATA_INVENTORY.md)
+// data-inventory: DI-011, DI-024 (docs/DATA_INVENTORY.md)
 
 use guardian_agent::anonymize::{redact, Identity};
 use guardian_agent::clock::{now, now_secs};

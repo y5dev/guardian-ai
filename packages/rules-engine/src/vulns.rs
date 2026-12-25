@@ -3,7 +3,7 @@
 //! Чистые функции: текст файлов и время даёт вызывающий, сети и диска здесь нет. Содержимое файлов — недоверенные
 //! данные: из них берутся только идентификатор CVE (по формату), названия для сравнения, границы версий и даты.
 //! Описания и ссылки не читаются. Сопоставление осторожное: пустой результат не значит «уязвимостей нет».
-// data-inventory: DI-023 (docs/DATA_INVENTORY.md)
+// data-inventory: DI-024 (docs/DATA_INVENTORY.md)
 
 use guardian_shared_types::{
     Confidence, Error, InstalledProgram, ReportStatus, ScanReport, ThreatSource, ThreatSourceId,
