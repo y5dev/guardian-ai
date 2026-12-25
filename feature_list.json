@@ -109,6 +109,25 @@
       "status": "passing",
       "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass.",
       "notes": "Набор синтетический, на реальных устройствах доля ложных срабатываний не измерялась."
+    },
+    {
+      "id": "F010",
+      "priority": 10,
+      "area": "ui",
+      "title": "Уведомления v1",
+      "behavior": "Ядро приложения уведомляет о смене состояния защиты и новых записях автозагрузки: приоритет по серьёзности, тихие часы и частота для рекомендаций, одно уведомление на несколько изменений, нажатие открывает главные проблемы; число уведомлений считается локально.",
+      "source": "Issue #45 (T-0040), docs/RISK_ENGINE.md.",
+      "verification": [
+        "cargo test -p guardian-notify",
+        "cd apps/desktop && npm test",
+        "bash init.sh с GUARDIAN_DESKTOP_RUST=1 на Windows"
+      ],
+      "depends_on": [
+        "F007"
+      ],
+      "status": "passing",
+      "evidence": "2026-12-25, локально на Windows: bash init.sh с GUARDIAN_DESKTOP_RUST=1 — baseline OK (guardian-notify 22 теста, десктоп 170); приложение запущено, настройки окна дошли до ядра (notify.json).",
+      "notes": "Показ и нажатие на настоящем уведомлении Windows с установленным приложением не проверялись."
     }
   ]
 }

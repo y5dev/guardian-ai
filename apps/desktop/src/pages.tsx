@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { ActionOutcome } from "../../../packages/shared-types/src/generated";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, saveNormal, type Mark } from "./normal";
-import { CATEGORIES, CATEGORY_LABEL, loadSettings, saveSettings, type Category } from "./notify";
+import { CATEGORIES, CATEGORY_LABEL, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
 import {
   actionLog,
   enableFirewall,
@@ -214,6 +214,7 @@ function ReportView({
   const update = (next: Mark[]) => {
     setStored(next);
     saveNormal(next);
+    void syncPrefs();
   };
   const mark = (m: Mark) => update([...marks.filter((x) => x.key !== m.key), m]);
   const v: DashboardView = buildView(report, stale, running, new Set(marks.map((m) => m.key)));
@@ -529,12 +530,48 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
   );
 }
 
+const GAP_TEXT: Record<(typeof GAPS)[number], string> = {
+  10: "не чаще раза в 10 минут",
+  60: "не чаще раза в час",
+  1440: "не чаще раза в сутки",
+};
+
+function HourSelect({
+  label,
+  value,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  disabled: boolean;
+  onChange: (h: number) => void;
+}) {
+  return (
+    <label className="field">
+      {label}
+      <select value={value} disabled={disabled} onChange={(e) => onChange(Number(e.target.value))}>
+        {Array.from({ length: 24 }, (_, h) => (
+          <option key={h} value={h}>
+            {String(h).padStart(2, "0")}:00
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 export function Settings() {
   const [prefs, setPrefs] = useState(() => loadSettings());
-  const toggle = (c: Category) => {
-    const next = { ...prefs, [c]: !prefs[c] };
+  const [shown, setShown] = useState<number | null>(null);
+  useEffect(() => {
+    void syncPrefs().then(setShown);
+  }, []);
+  const change = (patch: Partial<NotifySettings>) => {
+    const next = { ...prefs, ...patch };
     setPrefs(next);
     saveSettings(next);
+    void syncPrefs(next).then(setShown);
   };
   return (
     <section>
@@ -542,18 +579,71 @@ export function Settings() {
       <section aria-labelledby="notify-h">
         <h2 id="notify-h">Уведомления</h2>
         <p>
-          Guardian может напомнить, когда между двумя проверками что-то изменилось. В уведомлении — только тип изменения, без имён
-          файлов и программ. Настройка хранится на этом компьютере.
+          Guardian напоминает, когда между двумя проверками что-то изменилось, пока приложение открыто. Несколько
+          изменений приходят одним уведомлением, нажатие на него открывает главные проблемы. В уведомлении — только тип
+          изменения, без имён файлов и программ. Настройка хранится на этом компьютере.
         </p>
         <ul className="rows">
           {CATEGORIES.map((c) => (
             <li key={c}>
               <label className="switch">
-                <input type="checkbox" checked={prefs[c]} onChange={() => toggle(c)} /> {CATEGORY_LABEL[c]}
+                <input type="checkbox" checked={prefs[c]} onChange={() => change({ [c]: !prefs[c] })} />{" "}
+                <span>
+                  {CATEGORY_LABEL[c]}
+                  {c === "autostart" && (
+                    <small>если выключить, о новых записях вы узнаете только с главной в течение суток</small>
+                  )}
+                </span>
               </label>
             </li>
           ))}
         </ul>
+      </section>
+      <section aria-labelledby="noise-h">
+        <h2 id="noise-h">Тихие часы и частота</h2>
+        <p>
+          Действуют на рекомендации. Предупреждения (защита выключена) приходят всегда, не чаще раза в 10 минут.
+        </p>
+        <ul className="rows">
+          <li>
+            <label className="switch">
+              <input type="checkbox" checked={prefs.quiet} onChange={() => change({ quiet: !prefs.quiet })} />{" "}
+              <span>Тихие часы</span>
+            </label>
+          </li>
+          <li>
+            <HourSelect
+              label="Начало"
+              value={prefs.quiet_from}
+              disabled={!prefs.quiet}
+              onChange={(h) => change({ quiet_from: h })}
+            />
+          </li>
+          <li>
+            <HourSelect
+              label="Окончание"
+              value={prefs.quiet_to}
+              disabled={!prefs.quiet}
+              onChange={(h) => change({ quiet_to: h })}
+            />
+          </li>
+          <li>
+            <label className="field">
+              Напоминать об одном и том же
+              <select
+                value={prefs.gap_minutes}
+                onChange={(e) => change({ gap_minutes: GAPS.find((g) => g === Number(e.target.value)) })}
+              >
+                {GAPS.map((g) => (
+                  <option key={g} value={g}>
+                    {GAP_TEXT[g]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </li>
+        </ul>
+        {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
       </section>
     </section>
   );
