@@ -213,7 +213,8 @@ impl State {
             };
             let before = self.known.get(category).map(String::as_str);
             let changed = self.started && before != Some(now);
-            let partial = changed && now == "partial" && before.unwrap_or("ok") == "ok";
+            // T-0154: и после «выключено» тоже — частичное подтверждение можно подделать.
+            let partial = changed && now == "partial";
             let warning = findings.iter().any(|f| {
                 rules.contains(&str_of(f, "rule_id"))
                     && matches!(str_of(f, "severity"), "high" | "critical")

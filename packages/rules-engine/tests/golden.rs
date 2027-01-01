@@ -38,6 +38,7 @@ fn run(name: &str) -> String {
                 .into_iter()
                 .map(|c| (c, IncompleteReason::SourceUnread))
                 .collect(),
+            defender_summary: None,
         },
     )
     .unwrap();
