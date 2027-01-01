@@ -3,12 +3,14 @@
 //! закрытого перечня (`actions`, отдельный exe `guardian-fix` с окном UAC; служба только читает его журнал `journal`),
 //! жизненный цикл службы и IPC для десктопа.
 
+pub mod access;
 pub mod actions;
 pub mod anonymize;
 pub mod autostart;
 pub mod baseline;
 pub mod clock;
 pub mod cloud_auth;
+pub mod cloud_client;
 pub mod cloud_events;
 #[cfg(windows)]
 pub mod com;
@@ -39,6 +41,8 @@ mod trust_ffi;
 pub mod update;
 pub mod update_manifest;
 pub mod windows_update;
+#[cfg(windows)]
+pub mod winhttp;
 
 /// Имя компонента для логов и диагностики.
 pub fn name() -> &'static str {

@@ -59,6 +59,7 @@ fn report(part: guardian_agent::part::ReportPart) -> ScanReport {
             events,
             checked,
             incomplete,
+            defender_summary: None,
         },
     )
     .unwrap()

@@ -7,9 +7,9 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::security_center::{Host, ThirdParty};
 use guardian_shared_types::{
-    Component, Error, EventKind, SecurityEvent, Severity, SUBJECT_DEFENDER_ABSENT,
-    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_THIRD_PARTY_AV_ACTIVE,
-    SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+    Component, DefenderSummary, Error, EventKind, RealtimeState, SecurityEvent, Severity,
+    SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
+    SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
 };
 
 /// Сигнатурам столько дней и больше — считаем устаревшими (Defender обновляет их обычно ежедневно).
@@ -208,6 +208,44 @@ pub fn events_from_check<E>(
             new_id(),
         )?]),
     }
+}
+
+/// Сводка Defender для отчёта (T-0137) из того же чтения, что и события; `av` — сторонний антивирус из Центра
+/// безопасности. Сбой чтения — `unknown`, а не `off`. Пассивный или отсутствующий Defender: сторонний антивирус
+/// подтверждён (полностью или частично) — `not_applicable`; Центр безопасности не прочитан — `unknown` (не знаем, есть
+/// ли замена); иначе — `off`. Возраст баз — только у активного Defender; вне диапазона схемы — «неизвестен».
+pub fn summary_from_check<E>(
+    result: &Result<DefenderStatus, E>,
+    av: ThirdParty,
+) -> Result<DefenderSummary, Error> {
+    use RealtimeState::{NotApplicable, Off, On, Unknown};
+    let (realtime, age) = match result {
+        Err(_) => (Unknown, None),
+        Ok(s) => match s.mode {
+            Mode::Absent | Mode::Passive => match av {
+                ThirdParty::Confirmed | ThirdParty::Partial => (NotApplicable, None),
+                ThirdParty::Unknown => (Unknown, None),
+                ThirdParty::Unconfirmed | ThirdParty::None => (Off, None),
+            },
+            Mode::Active => {
+                let rt = if s.antivirus_enabled == Some(false) || s.realtime_enabled == Some(false)
+                {
+                    Off
+                } else if s.realtime_enabled == Some(true) {
+                    On
+                } else {
+                    Unknown
+                };
+                (rt, s.signature_age_days)
+            }
+        },
+    };
+    DefenderSummary::new(realtime, age).or_else(|_| DefenderSummary::new(realtime, None))
+}
+
+/// Сводка, когда этап Defender не дал результата (превышение времени, сбой): «неизвестно».
+pub fn unknown_summary() -> Result<DefenderSummary, Error> {
+    summary_from_check::<()>(&Err(()), ThirdParty::Unknown)
 }
 
 #[cfg(windows)]
@@ -508,12 +546,70 @@ mod tests {
         }
     }
 
+    fn rt(r: Result<Option<RawDefender>, ()>, av: ThirdParty) -> (RealtimeState, Option<u32>) {
+        let s = summary_from_check(&r.map(classify), av).expect("сводка проходит схему");
+        (s.realtime(), s.signature_age_days())
+    }
+
+    /// Критерии T-0137: включено / выключено / сторонний антивирус / ошибка чтения.
+    #[test]
+    fn summary_on_off_third_party_and_read_error() {
+        use RealtimeState::*;
+        let any = ThirdParty::Unknown;
+        assert_eq!(rt(Ok(Some(raw(true, "Normal", 2))), any), (On, Some(2)));
+        assert_eq!(rt(Ok(Some(raw(false, "Normal", 9))), any), (Off, Some(9)));
+        // Выключенный антивирус или его служба — тоже «выключено», даже если флаг реального времени true.
+        let mut r = raw(true, "Normal", 0);
+        r.service_enabled = Some(false);
+        assert_eq!(rt(Ok(Some(r)), any).0, Off);
+        // Сторонний антивирус подтверждён — «не применимо», возраста баз нет.
+        for av in [ThirdParty::Confirmed, ThirdParty::Partial] {
+            assert_eq!(
+                rt(Ok(Some(raw(false, "Passive", 0))), av),
+                (NotApplicable, None)
+            );
+            assert_eq!(rt(Ok(None), av), (NotApplicable, None), "{av:?}");
+        }
+        // Пассивен или отсутствует без подтверждённой замены — «выключено»; Центр не прочитан — «неизвестно».
+        for av in [ThirdParty::Unconfirmed, ThirdParty::None] {
+            assert_eq!(rt(Ok(Some(raw(false, "Passive", 0))), av), (Off, None));
+            assert_eq!(rt(Ok(None), av), (Off, None));
+        }
+        assert_eq!(rt(Ok(None), ThirdParty::Unknown), (Unknown, None));
+        // Ошибка чтения — «неизвестно», а не «выключено»; как и этап без результата.
+        for av in [ThirdParty::Confirmed, ThirdParty::None, ThirdParty::Unknown] {
+            assert_eq!(rt(Err(()), av), (Unknown, None));
+        }
+        let u = unknown_summary().unwrap();
+        assert_eq!((u.realtime(), u.signature_age_days()), (Unknown, None));
+        // Поле не вернулось — «неизвестно»; активный Defender от стороннего антивируса не зависит.
+        assert_eq!(rt(Ok(Some(RawDefender::default())), any), (Unknown, None));
+        assert_eq!(
+            rt(Ok(Some(raw(true, "Normal", 0))), ThirdParty::Confirmed),
+            (On, Some(0))
+        );
+    }
+
+    #[test]
+    fn summary_age_out_of_schema_range_is_unknown_not_an_error() {
+        assert_eq!(
+            rt(Ok(Some(raw(true, "Normal", u32::MAX))), ThirdParty::Unknown),
+            (RealtimeState::On, None)
+        );
+        assert_eq!(
+            rt(Ok(Some(raw(true, "Normal", 36500))), ThirdParty::Unknown).1,
+            Some(36500)
+        );
+    }
+
     /// Живой запрос только на чтение; ничего не меняет. Окружение без Defender (Absent) — тоже допустимый результат.
     #[cfg(windows)]
     #[test]
     fn live_read_only_smoke() {
         let com = crate::com::init().expect("безопасность COM");
         let s = super::collect(com).expect("чтение состояния Defender");
+        let sum = summary_from_check::<()>(&Ok(s), ThirdParty::Unknown).unwrap();
+        eprintln!("сводка Defender: {sum:?}");
         if s.mode == Mode::Active {
             assert!(s.realtime_enabled.is_some() || s.antivirus_enabled.is_some());
             assert!(s.tamper_protected.is_some(), "IsTamperProtected читается");

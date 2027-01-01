@@ -43,6 +43,7 @@ fn third_party_scenarios_give_expected_findings() {
                 events: vec![parse_security_event(&ev.to_string()).unwrap()],
                 checked,
                 incomplete: Vec::<(Component, IncompleteReason)>::new(),
+                defender_summary: None,
             },
         )
         .unwrap();

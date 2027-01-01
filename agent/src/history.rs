@@ -274,6 +274,8 @@ mod tests {
             findings,
             InfectionAssessment::NotAssessed,
             None,
+            None,
+            None,
         )
         .unwrap()
     }
@@ -313,6 +315,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("guardian-history-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
+        let d = crate::journal::tests::exact(d);
         let store = ReportStore::new(&d);
         store
             .save(&report(1, "2026-12-01T10:00:00Z", &["FW-001"], &[]))
