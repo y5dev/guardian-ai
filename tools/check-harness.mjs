@@ -61,7 +61,8 @@ export function checkRepo(gitignore, tracked) {
 // выражение, список, flow-маппинг, ключ в кавычках или многострочная форма тоже ошибка (не проверить). Fail-closed:
 // любая строка вне комментария со словом runs-on / uses, не совпавшая с канонической формой, — ошибка.
 // ponytail: построчный разбор, не YAML-парсер; ключ через escape ("runs\u002don") не видит — такое ловит ревью.
-const code = (text) => text.split(/\r?\n/).filter((l) => !/^\s*#/.test(l));
+// Делим по любому переводу строки (и одиночному CR, и NEL/LS/PS): иначе «# коммент\rruns-on: x» спрятал бы ключ.
+const code = (text) => text.split(/\r\n|[\n\r\u0085\u2028\u2029]/).filter((l) => !/^\s*#/.test(l));
 
 export function checkRunners(files) {
   const out = [];
@@ -75,18 +76,19 @@ export function checkRunners(files) {
   return out;
 }
 
-// Действия — только по полному SHA с версией в комментарии (теги и ветки можно переписать) или локальные (./...).
-// Чужой переиспользуемый workflow (job-уровня uses: owner/repo/.github/workflows/...) запрещён даже с SHA: его job'ы
-// гейт не видит. Локальный ./.github/workflows/... можно — его файл проверяется здесь же.
+// Действия — только по полному SHA с версией в комментарии: теги и ветки можно переписать. Чужой переиспользуемый
+// workflow (job-уровня uses: owner/repo/.github/workflows/...) запрещён даже с SHA: его job'ы гейт не видит. Из
+// локального можно только ./.github/workflows/<файл> — его проверяет этот же гейт; локальное действие (./path) нельзя:
+// его action.yml гейт не читает.
 export function checkUses(files) {
   const out = [];
   for (const [name, text] of files) {
     for (const l of code(text)) {
-      if (!/(^|[^\w-])uses([^\w-]|$)/.test(l)) continue;
-      if (/\.github\/workflows\//.test(l) && !/^\s*uses:\s+\.\/\S+\s*$/.test(l)) {
+      if (!/(^|[^\w-])uses([^\w-]|$)/.test(l) || /^\s*uses:\s+\.\/\.github\/workflows\/[\w.-]+\.ya?ml\s*$/.test(l)) continue;
+      if (/\.github\/workflows\//.test(l)) {
         out.push(err(`${name}: ${l.trim()}`, 'чужой переиспользуемый workflow: его job\'ы и раннеры гейт не проверяет', 'перенеси job\'ы в свой workflow или ./.github/workflows/'));
-      } else if (!/^\s*(-\s+)?uses:\s+(\.\/[\w.\/-]+|[\w.-]+\/[\w.\/-]+@[0-9a-f]{40}\s+#\s*v\d\S*)\s*$/.test(l)) {
-        out.push(err(`${name}: ${l.trim()}`, 'тег или ветку действия можно подменить', 'uses: owner/repo@<полный SHA> # vX.Y.Z'));
+      } else if (!/^\s*(-\s+)?uses:\s+[\w.-]+\/[\w.\/-]+@[0-9a-f]{40}\s+#\s*v\d\S*\s*$/.test(l)) {
+        out.push(err(`${name}: ${l.trim()}`, 'тег или ветку можно подменить, action.yml локального действия гейт не проверяет', 'uses: owner/repo@<полный SHA> # vX.Y.Z'));
       }
     }
   }

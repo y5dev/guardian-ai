@@ -30,6 +30,9 @@ test('workflows: runs-on только стандартные бесплатны�
     'jobs: {a: {runs-on: self-hosted}}',
     '  a: { runs-on: ubuntu-latest, steps: [] }',
     '    "runs-on": self-hosted',
+    // Одиночный CR и LS — тоже перевод строки: ключ не прячется за комментарием.
+    '    # коммент\rruns-on: self-hosted',
+    '    # коммент\u2028runs-on: self-hosted',
     "    'runs-on': ubuntu-latest",
     '    ? runs-on\n    : self-hosted',
     '    runs-on:\n      group: big',
@@ -42,7 +45,6 @@ test('workflows: uses — только полный SHA с версией в к�
     `      - uses: actions/checkout@${SHA} # v7.0.1`,
     `      - uses: Swatinem/rust-cache@${SHA} # v2.9.3`,
     `        uses: actions/upload-artifact@${SHA} # v4.6.2`,
-    '      - uses: ./.github/actions/setup',
     '    uses: ./.github/workflows/reusable.yml',
     '      # - uses: actions/checkout@v4',
   ].join('\n')]]), []);
@@ -54,6 +56,10 @@ test('workflows: uses — только полный SHA с версией в к�
     `      - uses: actions/checkout@${SHA}`,
     `      - uses: actions/checkout@${SHA} # latest`,
     '      - uses: docker://alpine:3',
+    // Локальное действие: его action.yml гейт не читает, внутри может быть тег.
+    '      - uses: ./.github/actions/setup',
+    '      - uses: ./.github/workflows/nested/x.yml',
+    `      # коммент\r      - uses: actions/checkout@v4`,
     `      - uses: "actions/checkout@${SHA}" # v7.0.1`,
     '    steps: [{uses: actions/checkout@v4}]',
     `      - {uses: actions/checkout@${SHA}} # v7.0.1`,
