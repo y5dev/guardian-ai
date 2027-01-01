@@ -122,6 +122,13 @@ pub const PUBLISHER: Publisher<'static> = Publisher {
     name: "",
     issuers: &[],
 };
+const _: () = assert!(
+    manifest::pins_allowed(
+        PUBLISHER.name.len() + PUBLISHER.issuers.len(),
+        env!("CARGO_PKG_VERSION")
+    ),
+    "PUBLISHER вставлен, а версия крейта 0.0.0 (ADR 0003, «До вставки настоящих ключей и издателя»)"
+);
 
 /// `UpgradeCode` из `installer/Package.wxs`.
 const UPGRADE_CODE: &str = "{6F1D3A52-8C4E-4B7A-9D21-5E0C7A3B94F8}";
@@ -1044,9 +1051,11 @@ fn install(p: &Places, stage: &Stage, log: &mut Log) -> Result<(), Refusal> {
         read_inputs(&dir, manifest::RELEASE_KEYS)
     })
     .map_err(|_| Refusal::TimedOut)??;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = manifest::trusted_now(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
     let current = Version::parse(env!("CARGO_PKG_VERSION")).ok_or(Refusal::Place)?;
     let sigs: Vec<Option<&str>> = sigs.iter().map(Option::as_deref).collect();
     let release = manifest::verify(
