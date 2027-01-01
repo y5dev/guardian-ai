@@ -270,6 +270,7 @@ fn offline_network_stage_failure_does_not_hide_changes() {
         Ok(Parts {
             firewall: None,
             other: parts,
+            defender: None,
         })
     });
     let Outcome::Done(parts) = out else {
@@ -351,6 +352,7 @@ fn gaps(b: &Baseline) -> Vec<(Component, IncompleteReason)> {
             Parts {
                 firewall: None,
                 other: vec![b.reset_part()],
+                defender: None,
             },
             "2026-12-24T10:00:00Z",
             ids(),
@@ -438,6 +440,7 @@ fn reset_mark_survives_restart_until_delivered_to_the_app() {
             Outcome::Done(Parts {
                 firewall: None,
                 other: vec![job.reset_part()],
+                defender: None,
             })
         }),
         Box::new(|_| {}),
@@ -565,6 +568,7 @@ fn delivering_the_report_starts_the_day() {
             Outcome::Done(Parts {
                 firewall: None,
                 other: vec![part],
+                defender: None,
             })
         }),
         Box::new(|_| {}),

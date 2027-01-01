@@ -80,6 +80,15 @@ export interface IncompleteGap {
   reason: IncompleteReason;
 }
 
+/** Защита Defender в реальном времени для сводки отчёта. on — включена. off — выключена: выключены защита в реальном времени, антивирус или его служба, либо Defender пассивен или отсутствует, а сторонний антивирус не подтверждён. unknown — состояние не удалось прочитать (ошибка, превышение времени, поле не вернулось); это не «выключено» и не «включено». not_applicable — Defender пассивен или отсутствует, основной антивирус — сторонний, подтверждённый Центром безопасности Windows (полностью или частично). */
+export type RealtimeState = "on" | "off" | "unknown" | "not_applicable";
+
+/** Сводка состояния Microsoft Defender для показа (T-0137): защита в реальном времени и возраст антивирусных баз. Строится службой из того же чтения, что и события Defender (DI-001); версий, путей и имён в ней нет. signature_age_days — возраст баз в днях (AntivirusSignatureAge); нет поля — возраст неизвестен или не применим (realtime not_applicable). */
+export interface DefenderSummary {
+  realtime: RealtimeState;
+  signature_age_days?: number;
+}
+
 /** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
@@ -94,6 +103,7 @@ export interface ScanReport {
   findings: ReportFinding[];
   infection_assessment: InfectionAssessment;
   truncated?: boolean;
+  defender_summary?: DefenderSummary;
 }
 
 /** Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние). */
