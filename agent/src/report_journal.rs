@@ -183,6 +183,7 @@ mod tests {
             InfectionAssessment::NotAssessed,
             None,
             None,
+            None,
         )
         .unwrap()
     }
@@ -205,6 +206,7 @@ mod tests {
             vec![],
             vec![f],
             InfectionAssessment::NotAssessed,
+            None,
             None,
             None,
         )

@@ -105,6 +105,7 @@ fn run(events: &[Value], checked: &[Component], incomplete: &[Component]) -> Ass
                 .iter()
                 .map(|c| (*c, IncompleteReason::SourceUnread))
                 .collect(),
+            defender_summary: None,
         },
     )
     .unwrap();
@@ -395,6 +396,7 @@ fn truncated_report_with_dropped_threat_event() {
             events: evs.iter().enumerate().map(|(i, e)| event(i, e)).collect(),
             checked: REQUIRED.to_vec(),
             incomplete: vec![],
+            defender_summary: None,
         },
     )
     .unwrap();
@@ -457,6 +459,7 @@ fn dropped_threat_event_still_floors_at_medium() {
             events: evs.iter().enumerate().map(|(i, e)| event(i, e)).collect(),
             checked: REQUIRED.to_vec(),
             incomplete: vec![],
+            defender_summary: None,
         },
     )
     .unwrap();

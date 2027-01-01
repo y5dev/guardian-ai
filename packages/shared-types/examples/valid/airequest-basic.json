@@ -1,0 +1,1 @@
+{"schema_version":"2.0","findings":[{"event_id":"11111111-1111-4111-8111-111111111111","rule_id":"FW-001","kind":"protection_state_changed","component":"firewall","severity":"high","subject_label":"fw_public_inactive"},{"event_id":"22222222-2222-4222-8222-222222222222","rule_id":"WU-001","kind":"update_missing","component":"windows_update","severity":"medium"}]}

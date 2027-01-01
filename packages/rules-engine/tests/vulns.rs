@@ -2,8 +2,8 @@ use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::vulns::{check, parse_kev, parse_nvd, utc_secs, Feed, TTL_SECS};
 use guardian_rules_engine::Engine;
 use guardian_shared_types::{
-    Confidence, InstalledProgram, ProgramSource, ReportStatus, ThreatSourceId, ThreatSourceState,
-    VulnerabilityCheck,
+    Confidence, DefenderSummary, InstalledProgram, ProgramSource, RealtimeState, ReportStatus,
+    ThreatSourceId, ThreatSourceState, VulnerabilityCheck,
 };
 
 const AS_OF: &str = "2026-12-24T10:00:00";
@@ -206,6 +206,7 @@ fn matches_go_into_report_and_status_is_not_ok() {
             events: vec![],
             checked: Weights::builtin().required_components.clone(),
             incomplete: vec![],
+            defender_summary: Some(DefenderSummary::new(RealtimeState::On, Some(3)).unwrap()),
         },
     )
     .unwrap();
@@ -214,6 +215,8 @@ fn matches_go_into_report_and_status_is_not_ok() {
     let out = guardian_rules_engine::vulns::attach(&report, c).unwrap();
     assert_eq!(out.status(), ReportStatus::Attention);
     assert_eq!(out.score(), report.score());
+    assert_eq!(out.defender_summary(), report.defender_summary());
+    assert!(out.defender_summary().is_some());
     assert_eq!(out.vulnerabilities().unwrap().items().len(), 1);
 }
 
