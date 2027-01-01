@@ -68,6 +68,12 @@ const RUST_CHECKS = {
             _ => false,
         }
 }`,
+  RuleId: `fn check_rule_id(s: &str) -> bool {
+    match s.split_once('-') {
+        Some((a, n)) => (2..=4).contains(&a.len()) && a.bytes().all(|c| c.is_ascii_uppercase()) && n.len() == 3 && n.bytes().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}`,
   IpcToken: `fn check_ipc_token(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }`,
@@ -102,7 +108,7 @@ const RUST_CHECKS = {
     }
 }`,
 };
-const checkFn = { Uuid: "check_uuid", Timestamp: "check_timestamp", IpcToken: "check_ipc_token", SafeText: "check_safe_text", Path: "check_path" };
+const checkFn = { Uuid: "check_uuid", Timestamp: "check_timestamp", IpcToken: "check_ipc_token", RuleId: "check_rule_id", SafeText: "check_safe_text", Path: "check_path" };
 for (const [n, d] of Object.entries(defs)) if (d.pattern && !RUST_CHECKS[n]) throw new Error(`для шаблона ${n} нет ручной проверки в RUST_CHECKS`);
 
 const CONSTRAINT_KEYS = new Set(["type", "$ref", "description", "pattern", "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "items", "enum"]);
