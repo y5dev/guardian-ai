@@ -89,7 +89,7 @@ pub fn recent(dir: &Path, now: SystemTime) -> bool {
 /// point, как `Assert-Trusted` в `install-service.ps1`). Без `FILE_SHARE_DELETE` каталог нельзя переименовать или
 /// удалить, а значит и подменить.
 #[cfg(windows)]
-fn pin(p: &Path) -> Option<File> {
+pub(crate) fn pin(p: &Path) -> Option<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let f = fs::OpenOptions::new()
         .read(true)
@@ -104,7 +104,7 @@ fn pin(p: &Path) -> Option<File> {
 
 // ponytail: на Unix (только тесты, продукт — Windows) каталог не удерживается.
 #[cfg(unix)]
-fn pin(p: &Path) -> Option<File> {
+pub(crate) fn pin(p: &Path) -> Option<File> {
     fs::symlink_metadata(p)
         .ok()?
         .is_dir()
@@ -113,7 +113,7 @@ fn pin(p: &Path) -> Option<File> {
 
 /// `child` лежит прямо в `parent` — по конечным путям открытых дескрипторов.
 #[cfg(windows)]
-fn child_of(child: &File, parent: &File) -> bool {
+pub(crate) fn child_of(child: &File, parent: &File) -> bool {
     use crate::update::{final_path, same_path};
     final_path(child)
         .zip(final_path(parent))
@@ -143,7 +143,7 @@ fn hold(dir: &Path) -> Option<[File; 3]> {
 
 /// Пометить открытый файл на удаление: в каталоге он остаётся, пока не закрыт дескриптор.
 #[cfg(windows)]
-fn delete_on_close(f: &File) -> bool {
+pub(crate) fn delete_on_close(f: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
@@ -299,6 +299,14 @@ pub(crate) mod tests {
             std::env::temp_dir().join(format!("guardian-journal-missing-{}", std::process::id()));
         assert!(open(&dir).is_none());
         assert!(!dir.exists());
+    }
+
+    /// Конечный путь существующего каталога (TEMP бывает в коротком виде 8.3): с ним сверяет `ReportStore::clear`.
+    pub(crate) fn exact(p: PathBuf) -> PathBuf {
+        #[cfg(windows)]
+        return crate::update::final_path(&pin(&p).unwrap()).unwrap();
+        #[cfg(unix)]
+        fs::canonicalize(p).unwrap()
     }
 
     /// Ссылка на каталог: на Windows — junction (без прав администратора), на Unix — symlink.
