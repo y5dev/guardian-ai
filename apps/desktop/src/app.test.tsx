@@ -9,7 +9,7 @@ const view = (text: string) => ({ text, alarm: false });
 describe("страницы-заглушки", () => {
   it("рендерят заголовки", () => {
     expect(renderToStaticMarkup(<Dashboard service={view("x")} load={{ kind: "none" }} />)).toContain("Dashboard");
-    expect(renderToStaticMarkup(<Report />)).toContain("Отчёт");
+    expect(renderToStaticMarkup(<Report service={view("x")} load={{ kind: "none" }} />)).toContain("Отчёт");
     expect(renderToStaticMarkup(<Settings />)).toContain("Настройки");
   });
 

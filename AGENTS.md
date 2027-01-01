@@ -151,11 +151,11 @@ lock-файлов и GitHub Actions. Плановые обновления ве�
 - `bash init.sh` — единый гейт (его же запускает CI `.github/workflows/ci.yml` на каждом PR): тесты хука
   `sensitive-guard` и `tools/check-harness.mjs` (валидность `feature_list.json`, `doc/` в `.gitignore` и не в git,
   в git нет секретов и ключей).
-- **CI — только self-hosted раннеры** (`[self-hosted, linux|windows, x64, guardian]`; раннеры GitHub не используются,
-  `check-harness` это проверяет). Раннеры постоянные: шаги не рассчитывают на чистую машину. Код PR из форков на них
-  не выполняется, `check` для форка падает. Windows-job'ы (`agent-windows`, `installer`) идут только при переменной
-  репозитория `GUARDIAN_WINDOWS_RUNNER=true`; без неё `check` зелёный по `agent-linux` с предупреждением «Windows-проверка
-  не выполнялась». Пока Windows-раннера нет, PR, затрагивающий Windows-код (`agent/`, `apps/desktop/src-tauri/`,
+- **CI — только стандартные бесплатные раннеры GitHub** (`ubuntu-latest`, `windows-latest`; ни self-hosted, ни larger
+  runners — `check-harness` это проверяет). Раннеры одноразовые: всё нужное (Rust из `rust-toolchain.toml`, Node) ставят
+  шаги workflow. Код PR из форков не выполняется, `check` для форка падает. Windows-job'ы (`agent-windows`, `installer`)
+  идут только при переменной репозитория `GUARDIAN_WINDOWS_RUNNER=true`; без неё `check` зелёный по `agent-linux` с
+  предупреждением «Windows-проверка не выполнялась». Пока они выключены, PR, затрагивающий Windows-код (`agent/`, `apps/desktop/src-tauri/`,
   `installer/`), перед слиянием проверяется локально на Windows (`bash init.sh` с `GUARDIAN_DESKTOP_RUST=1`, для
   `installer/` — `pwsh installer/build.ps1`), команда и результат пишутся в PR.
 - Когда появится стек — PR каркаса добавляет его lint/type-check/тесты/сборку **в `init.sh`**, а не мимо него.

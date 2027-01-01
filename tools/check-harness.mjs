@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Гейт фабрики агентов: feature_list.json валиден, doc/ игнорируется и не в git, в git нет секретов,
-// workflow запускаются только на self-hosted раннерах.
+// workflow запускаются только на стандартных бесплатных раннерах GitHub.
 // Запуск: node tools/check-harness.mjs (входит в bash init.sh и CI).
 import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -56,14 +56,15 @@ export function checkRepo(gitignore, tracked) {
   return out;
 }
 
-// Решение владельца: на раннерах GitHub ничего не запускаем. Каждый runs-on — в одну строку и с меткой self-hosted;
-// выражение или многострочная форма тоже ошибка (не проверить).
+// Решение владельца (2026-12-28): CI только на стандартных бесплатных раннерах GitHub — ни self-hosted, ни larger
+// runners (для публичного репо они платные). Каждый runs-on — одной строкой ровно ubuntu-latest или windows-latest;
+// выражение, список или многострочная форма тоже ошибка (не проверить).
 export function checkRunners(files) {
   const out = [];
   for (const [name, text] of files) {
     for (const m of text.matchAll(/^\s*runs-on:(.*)$/gm)) {
-      if (!/\bself-hosted\b/.test(m[1])) {
-        out.push(err(`${name}: runs-on:${m[1]}`, 'на раннерах GitHub ничего не запускаем', 'runs-on: [self-hosted, <os>, x64, guardian]'));
+      if (!/^\s*(ubuntu|windows)-latest\s*$/.test(m[1])) {
+        out.push(err(`${name}: runs-on:${m[1]}`, 'только стандартные бесплатные раннеры GitHub', 'runs-on: ubuntu-latest | windows-latest'));
       }
     }
   }
