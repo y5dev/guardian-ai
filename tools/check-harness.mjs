@@ -63,7 +63,12 @@ export function checkRepo(gitignore, tracked) {
 // ponytail: построчный разбор, не YAML-парсер. Поэтому checkYamlTricks запрещает целиком приёмы, которыми ключ пишут
 // не буквально; в run-скрипте они дадут ложное срабатывание — тогда скрипт выносится в файл.
 // Делим по любому переводу строки (и одиночному CR, и NEL/LS/PS): иначе «# коммент\rruns-on: x» спрятал бы ключ.
-const code = (text) => text.split(/\r\n|[\n\r\u0085\u2028\u2029]/).filter((l) => !/^\s*#/.test(l));
+// Пробел для YAML — только space и tab ([ \t], не \s: в JS \s включает NBSP и прочие Unicode-пробелы, а «NBSP#» для
+// YAML — начало скаляра, не комментарий). Unicode-пробелы и NEL/LS/PS запрещает checkYamlTricks; BOM — только в начале.
+const lines = (text) => text.replace(/^\ufeff/, '').split(/\r\n|[\n\r\u0085\u2028\u2029]/);
+const code = (text) => lines(text).filter((l) => !/^[ \t]*#/.test(l));
+const ODD_SPACE = /[\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+export const isWorkflow = (f) => /\.ya?ml$/i.test(f);
 
 // Ключ без слова runs-on/uses в строке: сложный ключ «? "runs-\⏎on"», алиас «*k : x» (при «&k …» в другом месте),
 // escape в двойных кавычках «"runs\x2don"». Всё это в workflow запрещено, строки вне комментариев.
@@ -77,8 +82,8 @@ function openQuote(l) {
       if (q === '"' && c === '\\') i++;
       else if (c === q && q === "'" && l[i + 1] === "'") i++;
       else if (c === q) q = '';
-    } else if ((c === '"' || c === "'") && (i === 0 || /[\s[{,:]/.test(l[i - 1]))) q = c;
-    else if (c === '#' && (i === 0 || /\s/.test(l[i - 1]))) break;
+    } else if ((c === '"' || c === "'") && (i === 0 || /[ \t[{,:]/.test(l[i - 1]))) q = c;
+    else if (c === '#' && (i === 0 || /[ \t]/.test(l[i - 1]))) break;
   }
   return q !== '';
 }
@@ -86,8 +91,12 @@ function openQuote(l) {
 export function checkYamlTricks(files) {
   const out = [];
   for (const [name, text] of files) {
+    // Все строки, и комментарии тоже: «# x<LS>runs-on: …» и «NBSP#» не должны прятать ключ.
+    for (const l of text.replace(/^\ufeff/, '').split(/\r\n|[\n\r]/)) {
+      if (ODD_SPACE.test(l)) out.push(err(`${name}: ${JSON.stringify(l.trim())}`, 'Unicode-пробел или перевод строки NEL/LS/PS: YAML и построчный гейт видят строку по-разному', 'только пробел, tab и \\n; BOM — только в начале файла'));
+    }
     for (const l of code(text)) {
-      const why = /(^|[\s[{,])\?(\s|$)/.test(l) ? 'сложный ключ (?)' : /(^|[\s[{,:])\*[\w-]/.test(l) ? 'алиас (*)' : /"[^"]*\\/.test(l) ? 'escape в двойных кавычках' : openQuote(l) ? 'строка в кавычках на несколько строк' : '';
+      const why = /(^|[ \t[{,])\?([ \t]|$)/.test(l) ? 'сложный ключ (?)' : /(^|[ \t[{,:])\*[^ \t,[\]{}]/.test(l) ? 'алиас (*)' : /"[^"]*\\/.test(l) ? 'escape в двойных кавычках' : openQuote(l) ? 'строка в кавычках на несколько строк' : '';
       if (why) out.push(err(`${name}: ${l.trim()}`, `${why}: так ключ runs-on/uses прячется от построчного гейта`, 'запиши буквально; скрипт с такими символами вынеси в файл'));
     }
   }
@@ -98,7 +107,8 @@ export function checkRunners(files) {
   const out = [];
   for (const [name, text] of files) {
     for (const l of code(text)) {
-      if (/runs-on/.test(l) && !/^\s*runs-on:\s+(ubuntu|windows)-latest\s*$/.test(l)) {
+      // /i: «Runs-On:» — тоже ошибка (fail-closed), каноническая форма — только в нижнем регистре.
+      if (/runs-on/i.test(l) && !/^[ \t]*runs-on:[ \t]+(ubuntu|windows)-latest[ \t]*$/.test(l)) {
         out.push(err(`${name}: ${l.trim()}`, 'только стандартные бесплатные раннеры GitHub', 'runs-on: ubuntu-latest | windows-latest'));
       }
     }
@@ -114,10 +124,10 @@ export function checkUses(files) {
   const out = [];
   for (const [name, text] of files) {
     for (const l of code(text)) {
-      if (!/(^|[^\w-])uses([^\w-]|$)/.test(l) || /^\s*uses:\s+\.\/\.github\/workflows\/[\w.-]+\.ya?ml\s*$/.test(l)) continue;
-      if (/\.github\/workflows\//.test(l)) {
+      if (!/(^|[^\w-])uses([^\w-]|$)/i.test(l) || /^[ \t]*uses:[ \t]+\.\/\.github\/workflows\/[\w.-]+\.ya?ml[ \t]*$/i.test(l)) continue;
+      if (/\.github\/workflows\//i.test(l)) {
         out.push(err(`${name}: ${l.trim()}`, 'чужой переиспользуемый workflow: его job\'ы и раннеры гейт не проверяет', 'перенеси job\'ы в свой workflow или ./.github/workflows/'));
-      } else if (!/^\s*(-\s+)?uses:\s+[\w.-]+\/[\w.\/-]+@[0-9a-f]{40}\s+#\s*v\d\S*\s*$/.test(l)) {
+      } else if (!/^[ \t]*(-[ \t]+)?uses:[ \t]+[\w.-]+\/[\w.\/-]+@[0-9a-f]{40}[ \t]+#[ \t]*v\d[^ \t]*[ \t]*$/.test(l)) {
         out.push(err(`${name}: ${l.trim()}`, 'тег или ветку можно подменить, action.yml локального действия гейт не проверяет', 'uses: owner/repo@<полный SHA> # vX.Y.Z'));
       }
     }
@@ -126,7 +136,7 @@ export function checkUses(files) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const workflows = readdirSync('.github/workflows').filter((f) => /\.ya?ml$/.test(f)).map((f) => [f, readFileSync(`.github/workflows/${f}`, 'utf8')]);
+  const workflows = readdirSync('.github/workflows').filter(isWorkflow).map((f) => [f, readFileSync(`.github/workflows/${f}`, 'utf8')]);
   const errors = [
     ...checkFeatures(JSON.parse(readFileSync('feature_list.json', 'utf8'))),
     ...checkRepo(readFileSync('.gitignore', 'utf8'), execFileSync('git', ['ls-files'], { encoding: 'utf8' }).split('\n').filter(Boolean)),

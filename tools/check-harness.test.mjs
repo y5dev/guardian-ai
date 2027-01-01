@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { checkFeatures, checkRepo, checkRunners, checkUses, checkYamlTricks } from './check-harness.mjs';
+import { checkFeatures, checkRepo, checkRunners, checkUses, checkYamlTricks, isWorkflow } from './check-harness.mjs';
 
 const f = (o) => ({ id: 'F1', title: 't', behavior: 'b', status: 'not_started', verification: ['x'], ...o });
 
@@ -97,4 +97,28 @@ test('workflows: ключ, записанный не буквально, — о�
     "      - {name: 'abc\n      # ', uses: actions/checkout@v4}",
     '    env: { X: "}\n    # ", runs-on: self-hosted }',
   ]) assert.strictEqual(checkYamlTricks([['ci.yml', `jobs:\n  a:\n${bad}\n`]]).length, 1, bad);
+});
+
+// Для YAML пробел — только space и tab; NBSP и прочие Unicode-пробелы — часть скаляра, а не отступ.
+test('workflows: Unicode-пробелы и переводы строк, регистр ключей, алиас, расширение', () => {
+  const all = (t) => [checkRunners, checkUses, checkYamlTricks].flatMap((c) => c([['ci.yml', t]]));
+  // «NBSP#» — не комментарий: ключ за ним виден и гейт падает.
+  assert.ok(checkRunners([['ci.yml', '  a:\n    \u00a0# x\n    runs-on: ubuntu-latest\n    \u00a0#runs-on: self-hosted']]).length >= 1);
+  assert.ok(checkUses([['ci.yml', '      \u00a0# - uses: evil/act@main']]).length >= 1);
+  assert.ok(checkUses([['ci.yml', '    \u00a0# uses: octo/ci/.github/workflows/b.yml@main']]).length >= 1);
+  for (const ch of ['\u0085', '\u00a0', '\u1680', '\u2000', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff']) {
+    assert.strictEqual(checkYamlTricks([['ci.yml', `jobs:\n  a:\n    # коммент${ch}x\n`]]).length, 1, ch.codePointAt(0).toString(16));
+  }
+  // «LS#» внутри flow-маппинга.
+  assert.ok(all('  a: {name: x,\u2028# , runs-on: self-hosted}').length >= 1);
+  // BOM в начале файла — можно, в т. ч. перед комментарием.
+  assert.deepStrictEqual(all('\ufeff# runs-on: [self-hosted]\njobs:\n  a:\n    runs-on: ubuntu-latest\n'), []);
+  // Другой регистр ключа — ошибка.
+  for (const bad of ['    Runs-On: self-hosted', '    RUNS-ON: ubuntu-latest', `      - Uses: actions/checkout@${SHA} # v7.0.1`, '      - USES: evil/act@main']) {
+    assert.ok(all(`jobs:\n  a:\n${bad}\n`).length >= 1, bad);
+  }
+  // Алиас с любым именем, не только [\w-].
+  for (const bad of ['    runs-on: *.k', '    <<: *я', '    x: [*a.b]']) assert.strictEqual(checkYamlTricks([['ci.yml', bad]]).length, 1, bad);
+  assert.ok(isWorkflow('ci.yml') && isWorkflow('CI.YML') && isWorkflow('a.Yaml') && !isWorkflow('x.yml.bak'));
+  assert.deepStrictEqual(checkUses([['ci.yml', '    uses: ./.github/workflows/R.YML']]), []);
 });
