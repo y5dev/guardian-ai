@@ -13,6 +13,7 @@
     firewall: flag,
     windows_update: flag,
     autostart: flag,
+    programs: flag,
     quiet: flag,
     quiet_from: count,
     quiet_to: count,

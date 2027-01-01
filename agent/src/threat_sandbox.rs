@@ -1,5 +1,5 @@
 //! Запуск процесса разбора без прав и без сети (T-0155): AppContainer без единой возможности (capability) и задание
-//! (job) с пределами. data-inventory: DI-025.
+//! (job) с пределами. data-inventory: DI-026.
 //!
 //! - **Сеть.** У контейнера нет `internetClient`/`privateNetworkClientServer`: соединения, в том числе на этот же
 //!   компьютер, запрещает сама Windows.

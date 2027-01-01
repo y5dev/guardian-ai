@@ -3,7 +3,7 @@
 import { validateAiReport, validateReportRequest } from "../generated/validators.js";
 import type { ActionId, AiReport, Component, ModelFinding, ReportRequest, Severity } from "../../../../packages/shared-types/src/generated.js";
 import { CLOUD_COMPONENTS, schemaCheck, type Checked, type Validator } from "./validate.js";
-import type { ModelPrompt } from "./types.js";
+import type { ModelPrompt, ModelProvider } from "./types.js";
 
 /**
  * Действие — только для своего компонента: совет «включить брандмауэр» к находке Defender отбрасывается. Record
@@ -14,6 +14,14 @@ export const ACTION_COMPONENT: Record<ActionId, Component> = {
   update_defender_signatures: "defender",
   enable_firewall: "firewall",
 };
+
+/**
+ * Пределы вызова модели (T-0158). Ответ по схеме AiReport — до ~1000 символов итога и по ~2000 на совет; больше, чем
+ * помещается в maxTokens, модель всё равно не напишет, а 64 КиБ — с запасом на кириллицу (2 байта на символ).
+ * Время ожидания — меньше минуты: устройство ждёт ответа, а при отказе показывает шаблонное объяснение.
+ */
+export const MODEL_LIMITS = { maxTokens: 4096, maxReplyBytes: 65536, timeoutMs: 20_000 };
+export type ModelLimitsConfig = typeof MODEL_LIMITS;
 
 /** Приоритет считает облако, не модель (THREAT_MODEL, правило 6): серьёзность, затем порядок находок в запросе. */
 const RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
@@ -90,4 +98,32 @@ export function checkModelReply(raw: string, req: ReportRequest): Checked<AiRepo
 
   const key = (id: string) => { const { f, i } = byId.get(id)!; return RANK[f.severity] * 1000 + i; };
   return { ok: true, value: { ...r.value, advice: [...r.value.advice].sort((x, y) => key(x.event_id) - key(y.event_id)) } };
+}
+
+export type ModelCall = { ok: true; raw: string } | { ok: false; status: 502 | 504; error: "model_failed" | "model_timeout" | "model_too_large" | "model_rejected" };
+
+const TIMEOUT = Symbol("timeout");
+
+/**
+ * Вызов модели под пределами. Адаптеру не верим: по истечении времени ожидания ядро отменяет сигнал и отвечает само,
+ * даже если адаптер сигнал не учёл; ответ больше предела отклоняется до JSON.parse. Текст ошибки поставщика не
+ * читается и никуда не идёт (в нём может быть запрос или ключ).
+ */
+export async function callModel(model: ModelProvider, prompt: ModelPrompt, lim: ModelLimitsConfig): Promise<ModelCall> {
+  const ctl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof TIMEOUT>((res) => { timer = setTimeout(() => (ctl.abort(), res(TIMEOUT)), lim.timeoutMs); });
+  const fail = (status: 502 | 504, error: Extract<ModelCall, { ok: false }>["error"]) => ({ ok: false as const, status, error });
+  try {
+    const raw = await Promise.race([model(prompt, { maxTokens: lim.maxTokens, maxReplyBytes: lim.maxReplyBytes, signal: ctl.signal }), timeout]);
+    if (raw === TIMEOUT) return fail(504, "model_timeout");
+    if (typeof raw !== "string") return fail(502, "model_rejected");
+    // Символ UTF-16 — не меньше байта UTF-8: длинную строку отсекаем, не кодируя.
+    if (raw.length > lim.maxReplyBytes || new TextEncoder().encode(raw).length > lim.maxReplyBytes) return fail(502, "model_too_large");
+    return { ok: true, raw };
+  } catch {
+    return ctl.signal.aborted ? fail(504, "model_timeout") : fail(502, "model_failed");
+  } finally {
+    clearTimeout(timer);
+  }
 }
