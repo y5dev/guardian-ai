@@ -77,6 +77,9 @@ test('workflows: ключ, записанный не буквально, — о�
     '        path: installer/out/*-unsigned.msi',
     '        run: echo "ok" # что? где?',
     "        run: echo 'a\\b'",
+    '        name: "foo " # коммент с "кавычкой',
+    "        run: echo don't 'a # b' \"c\" ''",
+    "        name: 'it''s'",
     '      # ? "runs-\\ *k',
   ].join('\n');
   assert.deepStrictEqual(checkYamlTricks([['ci.yml', ok]]), []);
@@ -89,5 +92,9 @@ test('workflows: ключ, записанный не буквально, — о�
     '    <<: *defaults',
     '    "r\\u0075ns-on": self-hosted',
     '    { "runs-\\\n on": self-hosted }',
+    // Продолжение строки в кавычках, начатое с #, — не комментарий.
+    '    a: {name: "abc\n    # ", runs-on: self-hosted}',
+    "      - {name: 'abc\n      # ', uses: actions/checkout@v4}",
+    '    env: { X: "}\n    # ", runs-on: self-hosted }',
   ]) assert.strictEqual(checkYamlTricks([['ci.yml', `jobs:\n  a:\n${bad}\n`]]).length, 1, bad);
 });

@@ -67,11 +67,27 @@ const code = (text) => text.split(/\r\n|[\n\r\u0085\u2028\u2029]/).filter((l) =>
 
 // Ключ без слова runs-on/uses в строке: сложный ключ «? "runs-\⏎on"», алиас «*k : x» (при «&k …» в другом месте),
 // escape в двойных кавычках «"runs\x2don"». Всё это в workflow запрещено, строки вне комментариев.
+// Строка в кавычках на несколько строк тоже: её продолжение, начатое с #, — не комментарий, а code() его пропустит
+// («a: {n: "x⏎# ", runs-on: self-hosted}»). Без неё строка на # — комментарий, содержимое run: | или конец plain-скаляра.
+function openQuote(l) {
+  let q = '';
+  for (let i = 0; i < l.length; i++) {
+    const c = l[i];
+    if (q) {
+      if (q === '"' && c === '\\') i++;
+      else if (c === q && q === "'" && l[i + 1] === "'") i++;
+      else if (c === q) q = '';
+    } else if ((c === '"' || c === "'") && (i === 0 || /[\s[{,:]/.test(l[i - 1]))) q = c;
+    else if (c === '#' && (i === 0 || /\s/.test(l[i - 1]))) break;
+  }
+  return q !== '';
+}
+
 export function checkYamlTricks(files) {
   const out = [];
   for (const [name, text] of files) {
     for (const l of code(text)) {
-      const why = /(^|[\s[{,])\?(\s|$)/.test(l) ? 'сложный ключ (?)' : /(^|[\s[{,:])\*[\w-]/.test(l) ? 'алиас (*)' : /"[^"]*\\/.test(l) ? 'escape в двойных кавычках' : '';
+      const why = /(^|[\s[{,])\?(\s|$)/.test(l) ? 'сложный ключ (?)' : /(^|[\s[{,:])\*[\w-]/.test(l) ? 'алиас (*)' : /"[^"]*\\/.test(l) ? 'escape в двойных кавычках' : openQuote(l) ? 'строка в кавычках на несколько строк' : '';
       if (why) out.push(err(`${name}: ${l.trim()}`, `${why}: так ключ runs-on/uses прячется от построчного гейта`, 'запиши буквально; скрипт с такими символами вынеси в файл'));
     }
   }
