@@ -12,18 +12,19 @@ describe.each(envs)("wrangler.jsonc: %s", (_n, e) => {
     expect(Number(e.vars.MAX_BODY_BYTES)).toBeGreaterThan(0);
   });
   it("хранение журналов платформы не включено (решение владельца)", () => expect(e.observability.enabled).toBe(false));
-  it("лимиты частоты регистрации и токена заданы (ADR 0004)", () => {
+  it("лимиты частоты регистрации, токена и ИИ-отчёта заданы (ADR 0004, T-0032)", () => {
     const rl = Object.fromEntries(e.ratelimits.map((r: { name: string; simple: { limit: number; period: number } }) => [r.name, r.simple]));
-    expect(Object.keys(rl).sort()).toEqual(["REG_LIMITER", "TOKEN_LIMITER"]);
+    expect(Object.keys(rl).sort()).toEqual(["REG_LIMITER", "REPORT_LIMITER", "TOKEN_LIMITER"]);
     for (const s of Object.values(rl) as { limit: number; period: number }[]) expect(s.limit).toBeGreaterThan(0);
     expect(rl.REG_LIMITER.limit).toBeLessThanOrEqual(10);
+    expect(rl.REPORT_LIMITER).toEqual({ limit: 2, period: 60 }); // вызовы модели — главная статья расходов (ADR 0002, п. 5)
   });
   it("секрет хеширования токенов не в конфиге; минимальная версия агента задана", () => {
     expect(Object.keys(e.vars).sort()).toEqual(["MAX_BODY_BYTES", "MIN_AGENT_VERSION"]);
     expect(e.vars.MIN_AGENT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
   });
-  it("нет R2 и прочих привязок сверх D1 и лимитов частоты", () => {
-    for (const k of ["r2_buckets", "kv_namespaces", "durable_objects", "queues", "analytics_engine_datasets", "logpush"]) expect(e[k]).toBeUndefined();
+  it("нет R2, кэша и прочих привязок сверх D1 и лимитов частоты; секрета модели в конфиге нет", () => {
+    for (const k of ["ai", "r2_buckets", "kv_namespaces", "durable_objects", "queues", "analytics_engine_datasets", "logpush"]) expect(e[k]).toBeUndefined();
   });
 });
 

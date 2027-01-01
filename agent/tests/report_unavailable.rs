@@ -35,6 +35,7 @@ fn report(
             events,
             checked: checked.to_vec(),
             incomplete: incomplete.to_vec(),
+            defender_summary: None,
         },
     )
     .unwrap()
