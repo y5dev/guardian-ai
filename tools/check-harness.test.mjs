@@ -20,7 +20,7 @@ test('repo: doc/ must be ignored and untracked, secrets untracked', () => {
   assert.strictEqual(checkRepo('doc/\n', ['doc/plan.md', '.env', 'app/.env.local', 'certs/sign.pfx', 'secrets/k', 'api/.dev.vars', 'Doc/x', 'KEY.PEM']).length, 8);
 });
 
-test('workflows: runs-on только self-hosted', () => {
-  assert.deepStrictEqual(checkRunners([['ci.yml', 'jobs:\n  a:\n    runs-on: [self-hosted, linux, x64, guardian]\n    # runs-on: ubuntu-latest\n']]), []);
-  assert.strictEqual(checkRunners([['ci.yml', '  a:\n    runs-on: ubuntu-latest\n  b:\n    runs-on: [windows-2022]\n  c:\n    runs-on: ${{ matrix.os }}\n']]).length, 3);
+test('workflows: runs-on только стандартные бесплатные раннеры GitHub', () => {
+  assert.deepStrictEqual(checkRunners([['ci.yml', 'jobs:\n  a:\n    runs-on: ubuntu-latest\n  b:\n    runs-on: windows-latest \n    # runs-on: [self-hosted, linux]\n']]), []);
+  assert.strictEqual(checkRunners([['ci.yml', '  a:\n    runs-on: [self-hosted, linux, x64, guardian]\n  b:\n    runs-on: ubuntu-latest-4-cores\n  c:\n    runs-on: ${{ matrix.os }}\n  d:\n    runs-on: [ubuntu-latest]\n']]).length, 4);
 });
