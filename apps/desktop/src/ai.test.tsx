@@ -30,14 +30,25 @@ afterEach(() => {
 });
 
 describe("экран ИИ-отчёта", () => {
-  it("итог и советы в порядке ответа, у каждого названа находка, есть пометка про ИИ", () => {
+  it("итог и советы по локальной важности, у каждого названа находка, есть пометка про ИИ", () => {
     const el = dom(answer());
     expect(el.textContent).toContain(AI_REPLY.summary);
     expect(el.textContent).toContain("написан ИИ");
     const titles = (d: Element) => [...d.querySelectorAll(".problems h3")].map((h) => h.textContent);
     const fromReport = buildView(local, false, false, new Set(), Infinity).problems;
     expect(titles(el)).toEqual(fromReport.map((p) => p.title));
-    expect(titles(dom(answer({ advice: [...AI_REPLY.advice].reverse() })))).toEqual(titles(el).reverse());
+    expect(titles(dom(answer({ advice: [...AI_REPLY.advice].reverse() })))).toEqual(titles(el));
+    // Низкая важность не поднимается выше высокой, даже если модель прислала её первой.
+    const low = { ...local, findings: [{ ...local.findings[0], severity: "low" as const }, local.findings[1]] };
+    const html2 = renderToStaticMarkup(<AiReportPage report={low} load={answer()} />);
+    expect(html2.indexOf("FW-001")).toBeLessThan(html2.indexOf("DEF-001"));
+  });
+
+  it("пустые советы не прячут находки и кнопку: шаблонный текст у каждой", () => {
+    const el = dom(answer({ advice: [] }));
+    expect(el.querySelectorAll(".problems > li")).toHaveLength(2);
+    expect(el.textContent!.split("Почему:")).toHaveLength(3);
+    expect([...el.querySelectorAll("button.primary")].map((b) => b.textContent)).toEqual(["Исправить: включить брандмауэр…"]);
   });
 
   it("HTML, Markdown и адреса — обычные символы: ни новых элементов, ни ссылок, ни загрузки", () => {
@@ -68,7 +79,7 @@ describe("экран ИИ-отчёта", () => {
     expect([...el.querySelectorAll(".problems strong")].map((s) => s.textContent)).toEqual(["высокая", "высокая"]);
   });
 
-  const one = { event_id: FW, explanation: "Пояснение." };
+  const one = { schema_version: "2.0", event_id: FW, explanation: "Пояснение." };
   it.each([
     ["неизвестное действие", answer({ advice: [{ ...one, action_id: "disable_firewall" }] })],
     ["действие чужого компонента", answer({ advice: [{ ...one, action_id: "update_defender_signatures" }] })],
@@ -80,6 +91,10 @@ describe("экран ИИ-отчёта", () => {
     ["пустое объяснение", answer({ advice: [{ ...one, explanation: "" }] })],
     ["советы не список", answer({ advice: "x" })],
     ["другая версия схемы", answer({ schema_version: "9.0" })],
+    ["совет без версии схемы", answer({ advice: [{ event_id: FW, explanation: "Пояснение." }] })],
+    ["другая версия схемы совета", answer({ advice: [{ ...one, schema_version: "9.0" }] })],
+    ["итог длиннее 1000", answer({ summary: "а".repeat(1001), advice: [one] })],
+    ["объяснение длиннее 2000", answer({ advice: [{ ...one, explanation: "Пояснение.".padEnd(2001, "а") }] })],
     ["не объект", { kind: "reply", reply: "всё в порядке" } as AiLoad],
   ])("ответ не показывается: %s", (_, load) => {
     const text = dom(load).textContent!;
@@ -105,12 +120,20 @@ describe("экран ИИ-отчёта", () => {
     expect(el.querySelectorAll(".problems > li")).toHaveLength(2);
   });
 
+  it("ровно 1000 и 2000 символов — показываются целиком", () => {
+    const [summary, explanation] = ["а".repeat(1000), "б".repeat(2000)];
+    const text = dom(answer({ summary, advice: [{ ...one, explanation }] })).textContent!;
+    expect(text).toContain(summary);
+    expect(text).toContain(explanation);
+  });
+
   it("кнопка действия — только по локальной находке", () => {
     const buttons = (load: AiLoad) => [...dom(load).querySelectorAll("button.primary")].map((b) => b.textContent);
     expect(buttons(answer())).toEqual(["Исправить: включить брандмауэр…"]);
-    // Модель не выбрала действие — кнопки нет; выбрала то, чего десктоп не умеет, — тоже.
-    expect(buttons(answer({ advice: [one] }))).toEqual([]);
-    expect(buttons(answer({ advice: [{ ...one, event_id: DEF, action_id: "enable_defender_realtime" }] }))).toEqual([]);
+    // Выбор модели кнопку не убирает и не добавляет.
+    const local = ["Исправить: включить брандмауэр…"];
+    expect(buttons(answer({ advice: [one] }))).toEqual(local);
+    expect(buttons(answer({ advice: [{ ...one, event_id: DEF, action_id: "enable_defender_realtime" }] }))).toEqual(local);
   });
 
   it("исправление из совета идёт через обычное подтверждение", async () => {

@@ -3,7 +3,7 @@
 // текстом JSX, не сохраняется и не попадает в журнал. Итог, важность, названия находок и действия — из локального отчёта.
 import type { ActionId, Component, ModelAdvice, ScanReport } from "../../../packages/shared-types/src/generated";
 import { Fix, Plaque, Skeleton } from "./pages";
-import { buildView, safeText, type Problem } from "./report";
+import { buildView, safeText, SEVERITIES, type Problem } from "./report";
 import { enableFirewall, type FixReply } from "./service";
 
 /** Что отдаёт источник ИИ-отчёта. `reply` — ещё не проверенный ответ, поэтому `unknown`. */
@@ -28,29 +28,28 @@ const plain = (s: string, max: number) => safeText(s.replace(/\s+/g, " ").replac
 
 const onlyKeys = (o: object, keys: string[]) => Object.keys(o).every((k) => keys.includes(k));
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
-type Advice = { p: Problem; explanation: string; fix: Problem["fix"] };
+/** Длина по схеме AiReport — в символах Unicode; длиннее — отказ всего ответа, а не обрезка. */
+const isText = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && Array.from(v).length <= max;
 
 /** Ответ целиком или `null`: чужая или повторная находка, неизвестное действие, лишнее поле — не показываем ничего. */
 function check(reply: unknown, findings: Map<string, Problem & { component?: Component }>) {
   if (!isObject(reply) || !onlyKeys(reply, ["schema_version", "summary", "advice"])) return null;
-  if (reply.schema_version !== "2.0" || !isText(reply.summary) || !Array.isArray(reply.advice)) return null;
+  if (reply.schema_version !== "2.0" || !isText(reply.summary, 1000) || !Array.isArray(reply.advice)) return null;
   const seen = new Set<string>();
-  const advice: Advice[] = [];
+  const explanations = new Map<string, string>(); // ключ локальной проблемы → текст модели
   for (const a of reply.advice as unknown[]) {
     if (!isObject(a) || !onlyKeys(a, ["schema_version", "event_id", "explanation", "action_id"])) return null;
-    const { event_id, explanation, action_id } = a as Partial<ModelAdvice>;
-    if (!isText(event_id) || !isText(explanation) || seen.has(event_id)) return null;
+    const { schema_version, event_id, explanation, action_id } = a as Partial<ModelAdvice>;
+    if (schema_version !== "2.0" || typeof event_id !== "string" || seen.has(event_id) || !isText(explanation, 2000)) return null;
     const p = findings.get(event_id);
     if (!p) return null;
     if (action_id !== undefined && !(Object.hasOwn(ACTION_COMPONENT, action_id) && ACTION_COMPONENT[action_id] === p.component))
       return null;
     seen.add(event_id);
-    // Кнопка — только если то же действие предлагает локальное правило; модель лишь не может добавить своё.
-    advice.push({ p, explanation: plain(explanation, 2000), fix: action_id === p.fix ? p.fix : undefined });
+    explanations.set(p.key, plain(explanation, 2000));
   }
-  return { summary: plain(reply.summary, 1000), advice };
+  return { summary: plain(reply.summary, 1000), explanations };
 }
 
 function Head({ p }: { p: Problem }) {
@@ -76,10 +75,14 @@ export function AiReportPage({
   onReport?: () => void;
 }) {
   const v = buildView(report, false, false, new Set(), Infinity);
-  const problems = v.problems.flatMap((p) => [p, ...p.related]);
+  // По важности локальной находки: порядок ответа ничего не решает.
+  const problems = v.problems
+    .flatMap((p) => [p, ...p.related])
+    .sort((a, b) => SEVERITIES.indexOf(a.level) - SEVERITIES.indexOf(b.level));
   // event_id → локальная находка: ключ проблемы начинается с номера находки в отчёте.
+  // Одно событие у нескольких находок — совет достаётся самой важной (reverse: в Map побеждает последняя запись).
   const findings = new Map(
-    problems.flatMap((p) => {
+    [...problems].reverse().flatMap((p) => {
       const f = report.findings[parseInt(p.key, 10)];
       const component = f.component ?? report.events.find((e) => e.event_id === f.event_id)?.component;
       return f.event_id ? [[f.event_id, { ...p, component }] as const] : [];
@@ -99,46 +102,43 @@ export function AiReportPage({
         </section>
         <div className="home-main">
           {ai ? (
-            <>
-              <section aria-labelledby="ai-h">
-                <h2 id="ai-h">Пояснение ИИ</h2>
-                <p className="muted">Текст ниже написан ИИ и может ошибаться.</p>
-                <p dir="ltr">{ai.summary}</p>
-              </section>
-              {ai.advice.length > 0 && (
-                <ol className="problems">
-                  {ai.advice.map(({ p, explanation, fix }) => (
-                    <li key={p.key}>
-                      <Head p={p} />
-                      <p dir="ltr">{explanation}</p>
-                      <div className="problem-actions">{fix && <Fix fix={fix} apply={apply} />}</div>
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </>
+            <section aria-labelledby="ai-h">
+              <h2 id="ai-h">Пояснение ИИ</h2>
+              <p className="muted">Текст ниже написан ИИ и может ошибаться.</p>
+              <p dir="ltr">{ai.summary}</p>
+            </section>
           ) : (
             <>
               <Plaque kind={PLAQUES[state][0]} role="status">
                 {PLAQUES[state][1]}
               </Plaque>
               {state === "loading" && <Skeleton />}
-              <section aria-labelledby="tpl-h">
-                <h2 id="tpl-h">Шаблонное объяснение</h2>
-                {problems.length === 0 && <p>В проверенном проблем не найдено.</p>}
-                <ol className="problems">
-                  {problems.map((p) => (
-                    <li key={p.key}>
-                      <Head p={p} />
-                      <p>Почему: {p.why}</p>
-                      <p>Что сделать вручную: {p.todo}</p>
-                      <div className="problem-actions">{p.fix && <Fix fix={p.fix} apply={apply} />}</div>
-                    </li>
-                  ))}
-                </ol>
-              </section>
             </>
           )}
+          {/* Все локальные находки и кнопки — всегда: ответ модели не может ничего из них скрыть. */}
+          <section aria-labelledby="list-h">
+            <h2 id="list-h">{ai ? "Находки" : "Шаблонное объяснение"}</h2>
+            {problems.length === 0 && <p>В проверенном проблем не найдено.</p>}
+            <ol className="problems">
+              {problems.map((p) => {
+                const explanation = ai?.explanations.get(p.key);
+                return (
+                  <li key={p.key}>
+                    <Head p={p} />
+                    {explanation === undefined ? (
+                      <>
+                        <p>Почему: {p.why}</p>
+                        <p>Что сделать вручную: {p.todo}</p>
+                      </>
+                    ) : (
+                      <p dir="ltr">Пояснение ИИ: {explanation}</p>
+                    )}
+                    <div className="problem-actions">{p.fix && <Fix fix={p.fix} apply={apply} />}</div>
+                  </li>
+                );
+              })}
+            </ol>
+          </section>
           <p>
             <button type="button" className="link" onClick={onReport}>
               Открыть «Отчёт»
