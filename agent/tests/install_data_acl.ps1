@@ -1,0 +1,200 @@
+﻿# Права каталогов данных при обновлении (install-service.ps1 -KeepData) без прав администратора: функции установщика
+# берутся из его AST и работают во временном каталоге, владелец которого — текущий пользователь. Запуск —
+# agent/tests/install_data_acl.rs. Код выхода 0 — все проверки прошли.
+param([Parameter(Mandatory = $true)][string]$Script, [Parameter(Mandatory = $true)][string]$Work)
+$ErrorActionPreference = 'Stop'
+$Work = [IO.Path]::GetFullPath($Work)
+
+$ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+foreach ($f in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    . ([scriptblock]::Create($f.Extent.Text))
+}
+
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$TrustedOwners = @($me.Value)
+$guests = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-546')  # метка «права заданы установщиком»
+$flags = 'ContainerInherit,ObjectInherit'
+$failed = 0
+function Check([bool]$ok, [string]$what) {
+    if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed++ }
+}
+function Rules([string]$p) {
+    $sec = if (Test-Path -LiteralPath $p -PathType Container) { (New-Object IO.DirectoryInfo $p).GetAccessControl() } else { (New-Object IO.FileInfo $p).GetAccessControl() }
+    @($sec.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+}
+function Marked([string]$p) { [bool](Rules $p | Where-Object { $_.IdentityReference -eq $guests }) }
+function New-Dir([string]$p) {
+    [IO.Directory]::CreateDirectory($p) | Out-Null
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, 'FullControl', $flags, 'None', 'Allow')))
+    (New-Object IO.DirectoryInfo $p).SetAccessControl($sec)
+}
+
+# New-DataSecurity вызывается между проверкой каталога и назначением прав. Если задан $script:relink, здесь каталог
+# переименовывается, а на его место ставится junction на другой каталог.
+$script:relink = $null
+function New-DataSecurity {
+    if ($script:relink) {
+        $d = $script:relink; $script:relink = $null
+        try {
+            Rename-Item -LiteralPath $d.Path -NewName ((Split-Path -Leaf $d.Path) + '.moved')
+            New-Item -ItemType Junction -Path $d.Path -Target $d.Target | Out-Null
+            $script:relinked = $true
+        } catch { $script:relinked = $false }
+    }
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, 'FullControl', $flags, 'None', 'Allow')))
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($guests, 'ReadAndExecute', $flags, 'None', 'Allow')))
+    $sec
+}
+
+if (Test-Path -LiteralPath $Work) { cmd.exe /c rmdir /s /q "$Work" }
+New-Dir $Work
+$outer = Join-Path $Work 'outer'
+New-Dir $outer
+
+# 1. Обычный каталог: права заданы.
+$logs = Join-Path $Work 'logs'
+New-Dir $logs
+Protect-DataDir $logs
+Check (Marked $logs) 'обычный каталог: права заданы'
+Check ((New-Object IO.DirectoryInfo $logs).GetAccessControl().AreAccessRulesProtected) 'обычный каталог: наследование отключено'
+
+# 2. После проверки на месте каталога junction: права цели junction не меняются.
+$reports = Join-Path $Work 'reports'
+New-Dir $reports
+$script:relinked = $null
+$script:relink = @{ Path = $reports; Target = $outer }
+try { Protect-DataDir $reports } catch { Write-Host "     Protect-DataDir: $_" }
+Check (-not (Marked $outer)) "junction после проверки: права цели не изменились (junction создан: $script:relinked)"
+if (-not $script:relinked) { Check (Marked $reports) 'junction не создан: права заданы самому каталогу' }
+if ((Get-Item -LiteralPath $reports -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd.exe /c rmdir "$reports" }
+
+# 3. Каталог — уже junction: отказ, права цели прежние.
+$updates = Join-Path $Work 'updates'
+New-Item -ItemType Junction -Path $updates -Target $outer | Out-Null
+$threw = $false
+try { Protect-DataDir $updates } catch { $threw = $true }
+Check ($threw -and -not (Marked $outer)) 'junction вместо каталога: отказ'
+cmd.exe /c rmdir "$updates"
+
+# 4. Владелец не из доверенных: отказ.
+$TrustedOwners = @('S-1-5-18')
+$threw = $false
+try { Assert-Trusted $logs } catch { $threw = $true }
+Check $threw 'владелец не SYSTEM/администраторы: отказ'
+$TrustedOwners = @($me.Value)
+
+# 4а. После проверки logs на месте его родителя junction на каталог со своим logs —
+# права того logs не меняются (промежуточные элементы пути разрешаются всегда).
+$parent = Join-Path $Work 'data'
+New-Dir $parent
+$plogs = Join-Path $parent 'logs'
+New-Dir $plogs
+$oparent = Join-Path $Work 'oparent'
+New-Dir $oparent
+$ologs = Join-Path $oparent 'logs'
+New-Dir $ologs
+$script:relinked = $null
+$script:relink = @{ Path = $parent; Target = $oparent }
+try { Protect-DataDir $plogs } catch { Write-Host "     Protect-DataDir: $_" }
+Check (-not (Marked $ologs)) "junction вместо родителя после проверки: права цели не изменились (junction создан: $script:relinked)"
+if ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd.exe /c rmdir "$parent" }
+
+# 4б. Жёсткая ссылка наружу в каталоге: назначение прав каталогу не меняет права внешнего файла (ни явные, ни
+# унаследованные — они общие у всех имён файла).
+$hl = Join-Path $Work 'hl'
+New-Dir $hl
+$ext = Join-Path $outer 'ext.dll'; Set-Content -LiteralPath $ext -Value x
+$before = (New-Object IO.FileInfo $ext).GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+New-Item -ItemType HardLink -Path (Join-Path $hl 'agent.log') -Target $ext | Out-Null
+$ownhl = Join-Path $hl 'actions.log'; Set-Content -LiteralPath $ownhl -Value x
+Protect-DataDir $hl
+Reset-DataFiles $hl '^(agent|actions)\.log$' 3>$null
+$after = (New-Object IO.FileInfo $ext).GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+Check ($before -eq $after) "жёсткая ссылка в каталоге: права внешнего файла не изменились ($before -> $after)"
+Check (Marked $hl) 'жёсткая ссылка в каталоге: права самому каталогу заданы'
+Check ((Marked $ownhl) -and @(Rules $ownhl | Where-Object { -not $_.IsInherited }).Count -eq 0) 'свой файл после Protect-DataDir и сброса наследует новые права каталога'
+
+# 5. Сброс прав файлов: наш обычный файл — только унаследованные права; жёсткая ссылка, junction и чужое имя не тронуты.
+$files = Join-Path $Work 'files'
+New-Dir $files
+$mark = New-Object Security.AccessControl.FileSystemAccessRule($guests, 'Read', 'Allow')
+function Add-Mark([string]$p) { $s = (New-Object IO.FileInfo $p).GetAccessControl(); $s.AddAccessRule($mark); (New-Object IO.FileInfo $p).SetAccessControl($s) }
+$own = Join-Path $files 'agent.log'; Set-Content -LiteralPath $own -Value x; Add-Mark $own
+$outside = Join-Path $outer 'keep.txt'; Set-Content -LiteralPath $outside -Value x; Add-Mark $outside
+New-Item -ItemType HardLink -Path (Join-Path $files 'actions.log') -Target $outside | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $files 'agent.log.old') -Target $outer | Out-Null
+$foreign = Join-Path $files 'other.txt'; Set-Content -LiteralPath $foreign -Value x; Add-Mark $foreign
+Reset-DataFiles $files '^(agent|actions)\.log(\.old)?$' 3>$null
+$r = Rules $own
+Check ((-not (Marked $own)) -and @($r | Where-Object { -not $_.IsInherited }).Count -eq 0 -and @($r | Where-Object { $_.IsInherited }).Count -gt 0) 'наш файл: явные права сняты, унаследованные на месте'
+Check (Marked $outside) 'жёсткая ссылка наружу: права цели не тронуты'
+Check (Marked $foreign) 'чужое имя: права не тронуты'
+cmd.exe /c rmdir (Join-Path $files 'agent.log.old')
+
+# 6. После перечисления на месте каталога junction на другой каталог с файлом того же имени —
+# права того файла не меняются (icacls /L не переходит только по последнему элементу пути).
+$listed = Join-Path $Work 'listed'
+New-Dir $listed
+$own = Join-Path $listed 'agent.log'; Set-Content -LiteralPath $own -Value x; Add-Mark $own
+$outside = Join-Path $outer 'agent.log'; Set-Content -LiteralPath $outside -Value x; Add-Mark $outside
+$script:relinked = $null
+function Get-ChildItem {
+    $r = @(Microsoft.PowerShell.Management\Get-ChildItem @args)
+    try {
+        Rename-Item -LiteralPath $listed -NewName 'listed.moved'
+        New-Item -ItemType Junction -Path $listed -Target $outer | Out-Null
+        $script:relinked = $true
+    } catch { $script:relinked = $false }
+    $r
+}
+try { Reset-DataFiles $listed '^agent\.log$' 3>$null } catch { Write-Host "     Reset-DataFiles: $_" }
+Remove-Item Function:\Get-ChildItem
+Check (Marked $outside) "junction после перечисления: права другого файла не изменились (junction создан: $script:relinked)"
+if (-not $script:relinked) { Check (-not (Marked $own)) 'junction не создан: права своего файла сброшены' }
+if ((Get-Item -LiteralPath $listed -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd.exe /c rmdir "$listed" }
+
+# 6а. Наш файл не открывается (держат открытым с общим доступом только на удаление), но запись удалить можно: удаляется
+# само имя в каталоге, обновление идёт. Имя — жёсткая ссылка на внешний файл: внешний файл цел.
+$gone = Join-Path $Work 'gone'
+New-Dir $gone
+$keep = Join-Path $outer 'held-keep.txt'; Set-Content -LiteralPath $keep -Value keep
+$name = Join-Path $gone 'agent.log'
+New-Item -ItemType HardLink -Path $name -Target $keep | Out-Null
+$other = Join-Path $gone 'actions.log'; Set-Content -LiteralPath $other -Value x; Add-Mark $other
+$lock = [IO.File]::Open($keep, 'Open', 'Read', 'Delete')
+$threw = $false
+try { Reset-DataFiles $gone '^(agent|actions)\.log$' 3>$null } catch { $threw = $true; Write-Host "     Reset-DataFiles: $_" }
+$lock.Dispose()
+Check (-not $threw) 'наш файл не открывается, но удаляется: обновление идёт'
+Check (-not (Get-Item -LiteralPath $name -Force -ErrorAction SilentlyContinue)) 'наш файл не открывается: запись удалена'
+Check ((Get-Content -LiteralPath $keep) -eq 'keep') 'удалено имя, а не цель жёсткой ссылки'
+Check (-not (Marked $other)) 'остальные наши файлы после удаления записи обработаны'
+
+# 6б. Удаление записи не идёт по ссылке в пути: каталог (опустошённый и превращённый в junction) ведёт в другой каталог —
+# отказ, файл с тем же именем там цел.
+$jdir = Join-Path $Work 'jdir'
+$outerLog = Join-Path $outer 'agent.log'
+if (-not (Test-Path -LiteralPath $outerLog)) { Set-Content -LiteralPath $outerLog -Value x }
+New-Item -ItemType Junction -Path $jdir -Target $outer | Out-Null
+$threw = $false
+try { [GuardianPin]::Remove((Join-Path $jdir 'agent.log')) } catch { $threw = $true }
+Check ($threw -and (Test-Path -LiteralPath $outerLog)) 'удаление записи через junction в пути: отказ, файл в другом каталоге цел'
+cmd.exe /c rmdir "$jdir"
+
+# 7. Наш файл держат открытым без общего доступа: ни открыть, ни удалить — отказ (откат), а не пропуск с прежними правами.
+$held = Join-Path $Work 'held'
+New-Dir $held
+$own = Join-Path $held 'agent.log'; Set-Content -LiteralPath $own -Value x
+$lock = [IO.File]::Open($own, 'Open', 'Read', 'None')
+$threw = $false
+try { Reset-DataFiles $held '^agent\.log$' 3>$null } catch { $threw = $true }
+$lock.Dispose()
+Check $threw 'наш файл удерживается открытым: отказ'
+Check (Test-Path -LiteralPath $own) 'наш файл удерживается открытым: запись на месте'
+
+cmd.exe /c rmdir /s /q "$Work"
+if ($failed) { Write-Host "провалено проверок: $failed"; exit 1 }
