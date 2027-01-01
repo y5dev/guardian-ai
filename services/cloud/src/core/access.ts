@@ -65,6 +65,8 @@ export async function grantUntil(body: string, keys: string[], now: number): Pro
 
 /** status — точная строка JSON, которую подписали; служба проверяет подпись над её байтами, потом разбирает. */
 export async function signStatus(seedHex: string, keyId: string, now: number, grantExpiresAt: number | null = null) {
+  // Статус «из будущего» служба не примет и не сохранит; миллисекунды вместо секунд — ошибка облака, а не ответ.
+  if (!Number.isSafeInteger(now) || now <= 0 || now >= 1e11) throw new Error("now: нужны целые секунды Unix");
   const access: Access = grantExpiresAt ? "extended" : "basic";
   const expiresAt = Math.min(now + ACCESS_TTL_SEC, grantExpiresAt ?? Infinity); // статус не переживает ключ доступа
   const status = JSON.stringify({ purpose: "guardian-access-status", v: 1, keyId, access, issuedAt: now, expiresAt });

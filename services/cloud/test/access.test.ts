@@ -112,6 +112,12 @@ describe("статус доступа: решает и подписывает с
     expect(GRANT_KEYS).not.toContain(vector.publicKey);
   });
 
+  it("signStatus не подписывает время в миллисекундах или не целое", async () => {
+    for (const bad of [Date.now(), 1.5, 0, -1, NaN]) {
+      await expect(signStatus(vector.seed, "a".repeat(32), bad)).rejects.toThrow("now");
+    }
+  });
+
   it("signStatus без ключа доступа = базовый", async () => {
     expect(JSON.parse((await signStatus(vector.seed, "a".repeat(32), 100)).status)).toMatchObject({ access: "basic", expiresAt: 100 + ACCESS_TTL_SEC });
   });

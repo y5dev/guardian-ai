@@ -659,6 +659,7 @@ installer/README). Тесты: `agent/src/actions.rs`
 - Статус решает и подписывает облако (Ed25519), служба проверяет подпись вшитым ключом, назначение, `keyId` и сроки
   (T-0043). Всё, что не проверилось, — базовый уровень; базовая диагностика от статуса не зависит.
 - Служба хранит принятый статус и не принимает статус с `issuedAt` не новее принятого, в том числе после перезапуска.
+  Статус «из будущего» или сроком больше 7 дней не сохраняется — он не может стать отсчётом и заблокировать честные.
 - Файл статуса — в каталоге данных службы с ACL «SYSTEM, администраторы, SID службы», под DPAPI машинной области со
   своей меткой назначения; ссылки вместо файла не читаются. Повреждённый или чужой файл — базовый уровень.
 - Срок ключа доступа — не больше 400 дней от момента предъявления: облако отклоняет ключ с более далёким сроком, так
@@ -670,7 +671,8 @@ installer/README). Тесты: `agent/src/actions.rs`
 ловится.
 
 **Статус:** реализовано (T-0160, [ADR 0005](adr/0005-access-status-storage.md)): `agent/src/access.rs` — тесты
-`older_status_never_replaces_accepted`, `older_status_rejected_after_restart`, `broken_or_foreign_file_is_basic`;
+`older_status_never_replaces_accepted`, `older_status_rejected_after_restart`, `future_or_overlong_status_is_not_stored`,
+`future_status_does_not_block_honest_ones`, `broken_or_foreign_file_is_basic`;
 предел ключа — `services/cloud/test/access.test.ts`. Сетевого клиента нет: облако выключено по умолчанию.
 
 ## Недоверенные входные данные для LLM

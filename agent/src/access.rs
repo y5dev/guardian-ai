@@ -79,16 +79,26 @@ fn verified(status: &str, signature: &str, keys: &[&str], key_id: &str) -> Optio
     authentic(status, signature, keys).filter(|s| s.key_id == key_id)
 }
 
-/// Заменит ли статус из облака принятый ранее: он проверен и выдан позже (`last_issued_at` — `issuedAt` принятого,
-/// 0 — принятого нет). Старый, в том числе честно подписанный, ответ облака не принимается. Возвращает его `issuedAt`.
+/// Выдан не «из будущего» (часы компьютера отстают не больше [`MAX_SKEW`]) и на срок не больше [`MAX_TTL`].
+fn plausible(s: &Status, now: u64) -> bool {
+    s.issued_at <= now.saturating_add(MAX_SKEW)
+        && s.expires_at.saturating_sub(s.issued_at) <= MAX_TTL
+}
+
+/// Заменит ли статус из облака принятый ранее: он проверен, правдоподобен по часам `now` и выдан позже
+/// (`last_issued_at` — `issuedAt` принятого, 0 — принятого нет). Старый, в том числе честно подписанный, ответ облака
+/// не принимается. Статус «из будущего» тоже: иначе один сбой часов облака (миллисекунды вместо секунд) сделал бы все
+/// следующие честные статусы «старше принятого». Возвращает его `issuedAt`.
 pub fn newer(
     status: &str,
     signature: &str,
     keys: &[&str],
     key_id: &str,
     last_issued_at: u64,
+    now: u64,
 ) -> Option<u64> {
     verified(status, signature, keys, key_id)
+        .filter(|s| plausible(s, now))
         .map(|s| s.issued_at)
         .filter(|&t| t > last_issued_at)
 }
@@ -100,10 +110,7 @@ pub fn effective(status: &str, signature: &str, keys: &[&str], key_id: &str, now
         return Access::Basic;
     };
     // ponytail: перевод часов назад внутри срока статуса не ловится; нужна запись последнего виденного времени.
-    let fresh = s.issued_at <= now.saturating_add(MAX_SKEW)
-        && now < s.expires_at.saturating_add(GRACE)
-        && s.expires_at.saturating_sub(s.issued_at) <= MAX_TTL;
-    if fresh && s.access == "extended" {
+    if plausible(&s, now) && now < s.expires_at.saturating_add(GRACE) && s.access == "extended" {
         Access::Extended
     } else {
         Access::Basic
@@ -145,21 +152,23 @@ pub mod store {
             ))
         }
 
-        /// Сохранить статус из облака, если он новее принятого ([`super::newer`]). `Ok(false)` — отвергнут, файл не
-        /// тронут. Принятый статус ищется по любому `keyId` (после ротации счёт времени общий). Повреждённый файл —
-        /// как нет принятого: его заменит первый проверенный статус.
+        /// Сохранить статус из облака, если он правдоподобен по часам `now` и новее принятого ([`super::newer`]).
+        /// `Ok(false)` — отвергнут, файл не тронут. Принятый статус ищется по любому `keyId` (после ротации счёт
+        /// времени общий). Повреждённый файл — как нет принятого: его заменит первый проверенный статус.
+        // ponytail: чтение и запись не сериализованы — параллельные вызовы offer упорядочит тикет транспорта.
         pub fn offer(
             &self,
             status: &str,
             signature: &str,
             keys: &[&str],
             key_id: &str,
+            now: u64,
         ) -> io::Result<bool> {
             let last = self
                 .load()
                 .and_then(|(s, sig)| super::authentic(&s, &sig, keys))
                 .map_or(0, |s| s.issued_at);
-            if super::newer(status, signature, keys, key_id, last).is_none() {
+            if super::newer(status, signature, keys, key_id, last, now).is_none() {
                 return Ok(false);
             }
             let plain = serde_json::json!({ "status": status, "signature": signature }).to_string();
@@ -311,12 +320,45 @@ mod tests {
         let keys = [pk.as_str()];
         let old = ext();
         let new = signed("basic", KEY_ID, T + 86400, T + 8 * 86400, PURPOSE);
-        assert_eq!(newer(&old.0, &old.1, &keys, KEY_ID, 0), Some(T)); // принятого нет
-        assert_eq!(newer(&new.0, &new.1, &keys, KEY_ID, T), Some(T + 86400));
-        assert_eq!(newer(&old.0, &old.1, &keys, KEY_ID, T + 86400), None); // повтор старого «extended»
-        assert_eq!(newer(&old.0, &old.1, &keys, KEY_ID, T), None); // тот же ещё раз
-        assert_eq!(newer(&old.0, &old.1, &keys, &"f".repeat(32), 0), None); // чужой keyId
-        assert_eq!(newer(&old.0, "00", &keys, KEY_ID, 0), None); // подпись не сходится
+        assert_eq!(newer(&old.0, &old.1, &keys, KEY_ID, 0, T), Some(T)); // принятого нет
+        assert_eq!(
+            newer(&new.0, &new.1, &keys, KEY_ID, T, T + 86400),
+            Some(T + 86400)
+        );
+        assert_eq!(
+            newer(&old.0, &old.1, &keys, KEY_ID, T + 86400, T + 86400),
+            None
+        ); // повтор старого «extended»
+        assert_eq!(newer(&old.0, &old.1, &keys, KEY_ID, T, T), None); // тот же ещё раз
+        assert_eq!(newer(&old.0, &old.1, &keys, &"f".repeat(32), 0, T), None); // чужой keyId
+        assert_eq!(newer(&old.0, "00", &keys, KEY_ID, 0, T), None); // подпись не сходится
+    }
+
+    #[test]
+    fn future_or_overlong_status_is_not_stored() {
+        // Статус «из будущего» (миллисекунды вместо секунд, сбой часов облака) не должен стать отсчётом: иначе все
+        // следующие честные статусы были бы «старше принятого».
+        let pk = field("publicKey");
+        let keys = [pk.as_str()];
+        let ms = signed("extended", KEY_ID, T * 1000, T * 1000 + 86400, PURPOSE);
+        assert_eq!(newer(&ms.0, &ms.1, &keys, KEY_ID, 0, T), None);
+        let ahead = signed(
+            "extended",
+            KEY_ID,
+            T + MAX_SKEW + 1,
+            T + 2 * MAX_SKEW,
+            PURPOSE,
+        );
+        assert_eq!(newer(&ahead.0, &ahead.1, &keys, KEY_ID, 0, T), None);
+        let near = signed("extended", KEY_ID, T + MAX_SKEW, T + 2 * MAX_SKEW, PURPOSE);
+        assert_eq!(
+            newer(&near.0, &near.1, &keys, KEY_ID, 0, T),
+            Some(T + MAX_SKEW)
+        ); // часы слегка отстают
+        let long = signed("extended", KEY_ID, T, T + MAX_TTL + 1, PURPOSE);
+        assert_eq!(newer(&long.0, &long.1, &keys, KEY_ID, 0, T), None);
+        // Честный статус после отвергнутого принимается.
+        assert_eq!(newer(&ext().0, &ext().1, &keys, KEY_ID, 0, T), Some(T));
     }
 
     #[cfg(windows)]
@@ -334,7 +376,7 @@ mod tests {
         }
 
         fn offer(st: &StatusStore, s: &(String, String)) -> bool {
-            st.offer(&s.0, &s.1, &[&field("publicKey")], KEY_ID)
+            st.offer(&s.0, &s.1, &[&field("publicKey")], KEY_ID, T + 86400)
                 .unwrap()
         }
 
@@ -361,6 +403,18 @@ mod tests {
             );
             assert_eq!(level(&after, T + 86400), Access::Basic);
             assert!(!d.join(format!("{FILE}.tmp")).exists());
+            fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn future_status_does_not_block_honest_ones() {
+            let d = tmp("future");
+            let st = StatusStore::new(&d);
+            let ms = signed("extended", KEY_ID, T * 1000, T * 1000 + 86400, PURPOSE);
+            assert!(!offer(&st, &ms), "статус из будущего не сохраняется");
+            assert!(!d.join(FILE).exists());
+            assert!(offer(&st, &ext()));
+            assert_eq!(level(&st, T), Access::Extended);
             fs::remove_dir_all(&d).unwrap();
         }
 
