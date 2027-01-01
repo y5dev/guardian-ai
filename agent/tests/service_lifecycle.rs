@@ -723,25 +723,60 @@ fn install_start_stop_uninstall() {
             .unwrap();
         assert!(st.success(), "icacls grant {p:?}");
     };
-    // Непустой каталог с именем нашего файла: отказ и откат, содержимое и история целы. До выдачи прав ниже:
-    // отказ наступает уже после сброса прав каталогов.
-    let base_dir = data.join("reports").join("baseline.json");
-    let _ = std::fs::remove_file(&base_dir);
-    std::fs::create_dir(&base_dir).unwrap();
-    std::fs::write(base_dir.join("a.txt"), "x").unwrap();
-    assert!(
-        !ps_ok(
+    // Непустой каталог с именем файла данных не останавливает ни обновление, ни восстановление прежней версии.
+    // Команды — как в Package.wxs: UpgradeService и RestoreService, между ними RemoveServiceKeepData.
+    let reports = data.join("reports");
+    let base = reports.join("baseline.json");
+    let install = || {
+        ps(
             "install-service.ps1",
-            &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"]
-        ),
-        "непустой каталог на месте baseline.json — отказ"
-    );
-    assert!(
-        sc(&["query", NAME]).contains("1060"),
-        "отказ не оставляет службу"
-    );
-    assert!(base_dir.join("a.txt").exists() && marker.exists());
-    std::fs::remove_dir_all(&base_dir).unwrap();
+            &[
+                "-Exe",
+                env!("CARGO_BIN_EXE_guardian-agent"),
+                "-Start",
+                "-KeepFiles",
+                "-KeepData",
+            ],
+        );
+        wait_state("RUNNING");
+    };
+    let occupy = || {
+        let _ = std::fs::remove_file(&base);
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+    };
+    let moved = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&reports)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir() && *p != base)
+            .collect()
+    };
+    occupy();
+    install();
+    assert!(!base.is_dir(), "каталог должен быть переименован");
+    assert_eq!(moved().len(), 1);
+    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    // Переименовать нельзя (внутри открыт файл): каталог остаётся, служба всё равно запускается.
+    occupy();
+    let held = std::fs::File::open(base.join("a.txt")).unwrap();
+    install();
+    assert!(base.join("a.txt").exists());
+    assert_eq!(moved().len(), 1);
+    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    drop(held);
+    // Ещё раз: прежний переименованный каталог не мешает.
+    install();
+    assert!(!base.is_dir());
+    let dirs = moved();
+    assert_eq!(dirs.len(), 2);
+    for d in dirs {
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "x");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    assert!(marker.exists(), "история цела");
+    ps("uninstall-service.ps1", &[]);
+    std::fs::remove_file(data.join("logs").join("agent.log")).expect("журнал службы");
     for d in [data.to_path_buf(), data.join("logs"), data.join("reports")] {
         grant(&d, &[]);
     }

@@ -164,16 +164,56 @@ Check ($sddl -eq (New-Object IO.FileInfo $target).GetAccessControl().GetSecurity
 Check ($outerSddl -eq (New-Object IO.DirectoryInfo $outer).GetAccessControl().GetSecurityDescriptorSddlForm('Access')) 'права каталога-цели не изменены'
 (Get-Item -LiteralPath $target).IsReadOnly = $false
 
-# 5б. Непустой каталог с нашим именем: отказ (установщик откатывает обновление), содержимое цело.
+# 5б. Непустой каталог с нашим именем: получает имя вне шаблона, содержимое и права прежние, обновление идёт — и повторно,
+# и когда переименовать не удалось (внутри открыт файл): тогда каталог остаётся на месте.
 $full = Join-Path $Work 'full'
 New-Dir $full
+$pattern = '^agent\.log$'
 $inner = Join-Path $full 'agent.log'
+function Sddl([string]$p) { (Get-Acl -LiteralPath $p).GetSecurityDescriptorSddlForm('Access') }
+foreach ($n in 1, 2) {
+    New-Dir $inner
+    Set-Content -LiteralPath (Join-Path $inner 'a.txt') -Value "keep$n"
+    Add-Mark (Join-Path $inner 'a.txt')
+    $before = (Sddl $inner), (Sddl (Join-Path $inner 'a.txt')) -join '|'
+    $out = @(Reset-DataFiles $full $pattern 3>&1)
+    $moved = @(Get-ChildItem -LiteralPath $full -Force | Where-Object { (Get-Content -LiteralPath (Join-Path $_.FullName 'a.txt')) -eq "keep$n" })
+    Check (-not (Test-Path -LiteralPath $inner) -and @(Get-ChildItem -LiteralPath $full -Force).Count -eq $n) "непустой каталог с нашим именем: переименован (обновление $n)"
+    Check ($moved.Count -eq 1 -and $moved[0].Name -notmatch $pattern) "непустой каталог: содержимое цело, имя вне шаблона (обновление $n)"
+    Check ($before -eq ((Sddl $moved[0].FullName), (Sddl (Join-Path $moved[0].FullName 'a.txt')) -join '|')) "непустой каталог: права не изменились (обновление $n)"
+    Check ([bool]($out -match 'переименован: ')) "непустой каталог: предупреждение (обновление $n)"
+}
 New-Dir $inner
 Set-Content -LiteralPath (Join-Path $inner 'a.txt') -Value keep
-$threw = $false
-try { Reset-DataFiles $full '^agent\.log$' 3>$null } catch { $threw = $true; Write-Host "     Reset-DataFiles: $_" }
-Check $threw 'непустой каталог с нашим именем: отказ'
-Check ((Get-Content -LiteralPath (Join-Path $inner 'a.txt')) -eq 'keep') 'непустой каталог с нашим именем: содержимое цело'
+$later = Join-Path $full 'agent.log.old'; Set-Content -LiteralPath $later -Value x; Add-Mark $later
+$lock = [IO.File]::Open((Join-Path $inner 'a.txt'), 'Open', 'Read', 'ReadWrite')
+$threw = $false; $out = @()
+try { $out = @(Reset-DataFiles $full '^agent\.log(\.old)?$' 3>&1) } catch { $threw = $true; Write-Host "     Reset-DataFiles: $_" }
+$lock.Dispose()
+Check (-not $threw -and [bool]($out -match 'остался на месте')) 'каталог не переименовался: предупреждение, обновление идёт'
+Check ((Get-Content -LiteralPath (Join-Path $inner 'a.txt')) -eq 'keep') 'каталог не переименовался: содержимое на месте'
+Check (-not (Marked $later)) 'каталог не переименовался: остальные файлы обработаны'
+
+# 5в. Учётные данные облака: файл, жёсткая ссылка и junction с этими именами удаляются, цели целы, другие имена на месте;
+# непустой каталог переименован.
+$cloud = Join-Path $Work 'cloud'
+New-Dir $cloud
+Set-Content -LiteralPath (Join-Path $cloud 'cloud-device.bin') -Value x
+New-Item -ItemType Junction -Path (Join-Path $cloud 'cloud-device.bin.tmp') -Target $outer | Out-Null
+Set-Content -LiteralPath (Join-Path $cloud 'other.bin') -Value x
+Remove-CloudDevice $cloud
+Check ((@(Get-ChildItem -LiteralPath $cloud -Force | ForEach-Object { $_.Name }) -join '/') -eq 'other.bin') 'учётные данные облака: файл и junction удалены, чужое имя на месте'
+Check ((Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $ext)) 'учётные данные облака: содержимое цели junction цело'
+New-Item -ItemType HardLink -Path (Join-Path $cloud 'cloud-device.bin') -Target $target | Out-Null
+New-Dir (Join-Path $cloud 'cloud-device.bin.tmp')
+Remove-CloudDevice $cloud
+Check (@(Get-ChildItem -LiteralPath $cloud -Force).Count -eq 1 -and (Get-Content -LiteralPath $target) -eq 'keep') 'учётные данные облака: жёсткая ссылка и пустой каталог удалены, цель цела'
+$inner = Join-Path $cloud 'cloud-device.bin'
+New-Dir $inner
+Set-Content -LiteralPath (Join-Path $inner 'a.txt') -Value keep
+Remove-CloudDevice $cloud 3>$null
+$moved = @(Get-ChildItem -LiteralPath $cloud -Force -Directory)
+Check ($moved.Count -eq 1 -and $moved[0].Name -ne 'cloud-device.bin' -and (Get-Content -LiteralPath (Join-Path $moved[0].FullName 'a.txt')) -eq 'keep') 'учётные данные облака: непустой каталог переименован, содержимое цело'
 
 # 6. После перечисления на месте каталога junction на другой каталог с файлом того же имени —
 # права того файла не меняются (icacls /L не переходит только по последнему элементу пути).

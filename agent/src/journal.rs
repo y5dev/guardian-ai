@@ -8,7 +8,7 @@
 
 // data-inventory: DI-012 (docs/DATA_INVENTORY.md)
 
-use crate::log::{is_safe, open_checked};
+use crate::log::{is_safe, open_checked, open_shared, SHARE_ALL};
 use guardian_ipc::MAX_LOG;
 use guardian_shared_types::ActionRecord;
 use std::fs::{self, File};
@@ -59,7 +59,8 @@ pub fn parse(line: &str) -> Option<ActionRecord> {
 
 /// Последние записи (не больше `MAX_LOG`), от старых к новым. Нет файла или он небезопасен — пусто.
 pub fn read(dir: &Path) -> Vec<ActionRecord> {
-    let Some(mut f) = open_checked(&path(dir), false) else {
+    // Общий доступ на запись: помощник держит журнал открытым всё действие, и чтение не должно мешать ни ему, ни себе.
+    let Some(mut f) = open_shared(&path(dir), false, SHARE_ALL) else {
         return Vec::new();
     };
     let len = f.metadata().map_or(0, |m| m.len());
@@ -262,6 +263,7 @@ pub(crate) mod tests {
             ))
             .unwrap();
         }
+        assert_eq!(read(&dir).len(), MAX_LOG, "читается и при открытом журнале");
         drop(j);
         let mut f = fs::OpenOptions::new()
             .append(true)
