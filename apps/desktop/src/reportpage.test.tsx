@@ -73,7 +73,7 @@ describe("экран «Отчёт»", () => {
       report: report({ score: 80, status: "risk", findings: [{ rule_id: "FW-001", severity: "high", points: 20, component: "firewall" }] }),
     });
     const fix = [...host.querySelectorAll("button")].find((b) => b.textContent!.startsWith("Исправить: включить брандмауэр"))!;
-    expect(host.querySelector('[role="group"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Подтверждение исправления"]')).toBeNull();
     await act(() => userEvent.setup().click(fix));
     const group = host.querySelector('[aria-label="Подтверждение исправления"]')!;
     expect(group.textContent).toContain("Что изменится:");

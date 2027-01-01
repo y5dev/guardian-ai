@@ -38,12 +38,17 @@ describe("стенд состояний (только dev)", () => {
       reportStale: "Ниже прежний отчёт",
       reportNone: "Проверка ещё не выполнялась",
       reportForeign: "связь со службой заблокирована",
+      reportLoading: 'class="skeleton"',
+      reportError: "Не удалось получить отчёт",
       logEmpty: "Изменений не было",
       logEntries: "выполнено, результат проверен",
       logUnavailable: "журнал получить не удалось",
+      logLoading: "Загрузка журнала…",
+      logForeign: "Связь со службой заблокирована",
       history: "Пропало по проверке от",
       historyEmpty: "Находок в сохранённых отчётах нет",
       historyUnavailable: "историю получить не удалось",
+      historyLoading: "Загрузка истории…",
       settings: 'type="checkbox"',
     };
     expect(Object.keys(STATES)).toEqual(Object.keys(expected));
