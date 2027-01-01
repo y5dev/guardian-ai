@@ -117,3 +117,41 @@ fn helper_launch_is_rate_limited() {
     ));
     assert!(answer::fix_allowed(&mut last, t + answer::FIX_GAP));
 }
+
+/// Отзыв согласия не ждёт минуту, но и не засыпает окнами UAC: одно окно одновременно и пауза после него.
+#[test]
+fn consent_prompts_are_one_at_a_time_with_a_pause_after() {
+    use std::time::Duration;
+    let gate = std::sync::Mutex::new(None);
+    let (pause, done) = (answer::PROMPT_GAP, || answer::only("done"));
+    let first = answer::one_prompt(&gate, pause, || {
+        // Пока окно открыто, второе не запускается.
+        assert_eq!(
+            answer::one_prompt(&gate, Duration::ZERO, || unreachable!()),
+            answer::only("too_often")
+        );
+        done()
+    });
+    assert_eq!(first, answer::only("done"));
+    assert_eq!(
+        answer::one_prompt(&gate, pause, || unreachable!()),
+        answer::only("too_often")
+    );
+    assert_eq!(
+        answer::one_prompt(&gate, Duration::ZERO, done),
+        answer::only("done")
+    );
+}
+
+#[test]
+fn threat_data_answer_is_on_off_or_no_answer() {
+    use guardian_ipc::pipe::ServiceReply;
+    for (reply, state) in [
+        (ServiceReply::Answer(true), "on"),
+        (ServiceReply::Answer(false), "off"),
+        (ServiceReply::Unavailable, "unavailable"),
+        (ServiceReply::Foreign, "foreign"),
+    ] {
+        assert_eq!(answer::threat_data_answer(reply), answer::only(state));
+    }
+}

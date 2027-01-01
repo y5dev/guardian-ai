@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const PERMISSIONS: [&str; 9] = [
+const PERMISSIONS: [&str; 12] = [
     "allow-service-status",
     "allow-latest-report",
     "allow-rescan",
@@ -14,6 +14,9 @@ const PERMISSIONS: [&str; 9] = [
     "allow-action-log",
     "allow-history",
     "allow-clear-history",
+    "allow-threat-data",
+    "allow-threat-data-on",
+    "allow-threat-data-off",
 ];
 // Полный набор ключей: новое поле (devCsp, assetProtocol, capabilities, remote, webviews…) роняет проверку.
 const SECURITY_KEYS: [&str; 3] = ["csp", "freezePrototype", "pattern"];

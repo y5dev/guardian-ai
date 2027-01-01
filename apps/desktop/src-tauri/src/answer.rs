@@ -58,6 +58,29 @@ pub fn fix_allowed(last: &mut Option<std::time::Instant>, now: std::time::Instan
     true
 }
 
+/// Пауза после окна UAC о согласии (T-0155): отзыв не ждёт [`FIX_GAP`], но скрипт в WebView не засыплет окнами.
+pub const PROMPT_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Одно окно UAC одновременно и не раньше `gap` после закрытия прошлого; иначе `too_often`, `run` не вызывается.
+pub fn one_prompt(
+    closed: &std::sync::Mutex<Option<std::time::Instant>>,
+    gap: std::time::Duration,
+    run: impl FnOnce() -> Answer,
+) -> Answer {
+    use std::sync::TryLockError;
+    let mut closed = match closed.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return only("too_often"),
+    };
+    if closed.is_some_and(|t| t.elapsed() < gap) {
+        return only("too_often");
+    }
+    let answer = run();
+    *closed = Some(std::time::Instant::now());
+    answer
+}
+
 /// Ответ UI на `action_log`: `{"state": "log", "log": [ActionRecord…]}` (записи уже прошли схему в клиенте IPC)
 /// либо `unavailable`/`foreign`.
 #[cfg(windows)]

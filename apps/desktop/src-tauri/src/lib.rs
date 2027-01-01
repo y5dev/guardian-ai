@@ -286,16 +286,20 @@ fn threat_data_on() -> Answer {
     set_threat_data(true)
 }
 
-/// Отозвать согласие: тем же путём, но без ограничения частоты — отзыв не откладывается.
+/// Отозвать согласие: тем же путём, но без минутного ограничения — только общая для обеих команд пауза между окнами UAC.
 #[tauri::command(async)]
 fn threat_data_off() -> Answer {
     set_threat_data(false)
 }
 
+static CONSENT_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 fn set_threat_data(on: bool) -> Answer {
     #[cfg(windows)]
     {
-        answer::action_answer(guardian_ipc::fix::launch_threat_data(on))
+        answer::one_prompt(&CONSENT_PROMPT, answer::PROMPT_GAP, || {
+            answer::action_answer(guardian_ipc::fix::launch_threat_data(on))
+        })
     }
     #[cfg(not(windows))]
     {

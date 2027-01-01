@@ -18,7 +18,7 @@ use crate::clock;
 use crate::cloud_client::NetError;
 use crate::log::open_checked;
 use guardian_rules_engine::threat_set::{self, is_sha256, Kind, Wanted};
-use guardian_rules_engine::vulns::Feed;
+use guardian_rules_engine::vulns::{Feed, FUTURE_SLACK_SECS};
 use guardian_shared_types::InstalledProgram;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -368,8 +368,13 @@ impl Updater<'_> {
         if end.records == 0 {
             return Err(Fail::Data);
         }
+        // Такой набор проверка не использует (`vulns`), а как «новый» он вытеснил бы рабочий.
+        let content = threat_set::content_secs(&end);
+        if content > now + FUTURE_SLACK_SECS {
+            return Err(Fail::Data);
+        }
         Ok(Entry {
-            content: threat_set::content_secs(&end),
+            content,
             sha256: end.sha256,
             confirmed: now,
         })
@@ -395,7 +400,8 @@ impl Updater<'_> {
             expected = Some(sha);
         }
         let new = self.download(s, expected.as_deref(), now)?;
-        if old.is_some_and(|o| new.content < o.content) {
+        // Дата «из будущего» в списке — не точка отсчёта: иначе настоящий файл не приняли бы до этой даты.
+        if old.is_some_and(|o| new.content < o.content && o.content <= now + FUTURE_SLACK_SECS) {
             return Err(Fail::Data);
         }
         Ok(Some(new))
@@ -921,6 +927,8 @@ mod tests {
         let big = vec![b'x'; MAX_META as usize + 1];
         let old = nvd(NOW - 9 * DAY, "CVE-2003-0003", "9.0");
         let old_sha = format!("sha256:{}", hex(&old)).into_bytes();
+        let ahead = nvd(later + 2 * DAY, "CVE-2003-0003", "9.0");
+        let ahead_sha = format!("sha256:{}", hex(&ahead)).into_bytes();
         for (what, m, f, why) in [
             (
                 "sha256",
@@ -965,6 +973,13 @@ mod tests {
                 Fail::Status,
             ),
             ("старее", (200, old_sha), (200, gz(&old)), Fail::Data),
+            // Набор «из будущего» проверка не использует, а настоящие файлы после него казались бы старыми.
+            (
+                "из будущего",
+                (200, ahead_sha),
+                (200, gz(&ahead)),
+                Fail::Data,
+            ),
         ] {
             set(&meta, m);
             set(&data, f);
@@ -987,6 +1002,20 @@ mod tests {
         assert!(!cves(&d, later).contains(&"CVE-2003-0002".to_owned()));
         let after = files(&d);
         assert_eq!(after.len(), before.len(), "{after:?}");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Дата «из будущего» в действующем списке (испорчен или записан при неверных часах) не мешает настоящему файлу.
+    #[test]
+    fn future_date_in_index_does_not_block_updates() {
+        let (d, site) = (tmp("future"), Site::full(NOW));
+        agree(&d);
+        pass(&d, &site, NOW).unwrap();
+        let mut i = index(&d);
+        i.files.get_mut("kev").unwrap().content = NOW + 400 * DAY;
+        fs::write(d.join(INDEX), serde_json::to_vec(&i).unwrap()).unwrap();
+        assert_eq!(pass(&d, &site, NOW + DAY), Ok(true));
+        assert!(index(&d).files["kev"].content <= NOW + DAY);
         let _ = fs::remove_dir_all(d);
     }
 
