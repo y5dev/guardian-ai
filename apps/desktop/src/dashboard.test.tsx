@@ -246,11 +246,17 @@ describe("карточка «Оценка защиты» (T-0130)", () => {
   });
 
   it("без отчёта и без службы — «нет данных», кольцо без числа", () => {
-    for (const k of ["none", "loading", "unavailable", "error", "foreign"] as const) {
+    for (const k of ["none", "unavailable", "error", "foreign"] as const) {
       const h = html({ kind: k });
       expect(ring(h).replace(/<[^>]*>/g, "")).toBe("нет данных");
       expect(label(h)).toBe("Оценка защиты: нет данных");
     }
+  });
+
+  it("загрузка (T-0136) — скелет вместо карточек, без чисел: ни 0, ни 100", () => {
+    const h = html({ kind: "loading" });
+    expect(h).toContain('class="skeleton"');
+    expect(h).not.toMatch(/role="img"|из 100|всего|Все проблемы/);
   });
 
   it("у каждого компонента — текст состояния и значок, не только цвет", () => {
@@ -297,7 +303,7 @@ describe("карточка «Проблемы по важности» (T-0132)",
     const empty = card(html({ kind: "report", report: report() }));
     expect(empty).toContain("В проверенном проблем не найдено");
     expect(empty).not.toContain('role="img"');
-    for (const k of ["none", "loading", "unavailable", "error", "foreign"] as const) {
+    for (const k of ["none", "unavailable", "error", "foreign"] as const) {
       const c = card(html({ kind: k }));
       expect(c).toContain("нет данных");
       expect(c).not.toMatch(/role="img"|Все проблемы/);
