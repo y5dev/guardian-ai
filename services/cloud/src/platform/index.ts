@@ -17,7 +17,7 @@ export interface Env {
   TOKEN_LIMITER: RateLimit;
   REPORT_LIMITER: RateLimit;
   REPORT_ADDR_LIMITER: RateLimit;
-  /** Общий потолок вызовов модели: один ключ на Worker (счёт — в каждой точке сети отдельно). */
+  /** Вызовы модели: 20 в 60 с в каждой точке сети (один ключ; счёт в каждой точке отдельно). */
   REPORT_TOTAL_LIMITER: RateLimit;
 }
 

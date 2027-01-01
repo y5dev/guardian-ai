@@ -3,7 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkEventBatch } from "./validate.js";
 import { grantUntil, signStatus } from "./access.js";
-import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
+import { addressHash, agentVersion, noQuery, deriveSecret, newKeyId, requireDevice, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
 import { buildPrompt, callModel, checkModelReply, checkReportRequest, MODEL_LIMITS, type ModelLimitsConfig } from "./report.js";
 import type { Config, Limiter, LogSink, ModelProvider, TokenStore } from "./types.js";
 
@@ -11,7 +11,7 @@ export interface Deps {
   config: Config;
   log: LogSink;
   store: TokenStore;
-  /** report — на устройство, reportAddress — на адрес, reportTotal — общий потолок вызовов модели на Worker. */
+  /** report — на учётные данные устройства, reportAddress — на адрес, reportTotal — 20 в 60 с в каждой точке сети. */
   limit: { register: Limiter; token: Limiter; report: Limiter; reportAddress: Limiter; reportTotal: Limiter };
   /** Поставщик модели; нет — ИИ-отчёт недоступен (503), устройство показывает шаблонные объяснения. */
   model?: ModelProvider;
@@ -45,8 +45,8 @@ export function createApp(deps: Deps) {
     return { keyId, secret: await deriveSecret(k, keyId), hash: await tokenHash(k, keyId), expiresAt: now() + TOKEN_TTL_SEC };
   };
   // Выдача новых учётных данных (регистрация и ротация) — под общим лимитом на адрес: иначе ротация давала бы новый
-  // счётчик лимита на токен. Адрес — только хешем в ключе лимита, не в базе и журнале.
-  const addressAllowed = async (ip: string | undefined) => limit.register(`addr:${await sha256Hex(addressKey(ip ?? "none"))}`);
+  // счётчик лимита на токен. Адрес — только HMAC в ключе лимита (auth.ts, addressHash), не в базе и журнале.
+  const addressAllowed = async (ip: string | undefined) => limit.register(`addr:${await addressHash(config.tokenHashKey, "addr", ip ?? "none")}`);
   const credentials = (t: Awaited<ReturnType<typeof issue>>) => ({ keyId: t.keyId, secret: t.secret, expiresAt: t.expiresAt });
 
   // Регистрация без аккаунта (ADR 0004).
@@ -97,7 +97,7 @@ export function createApp(deps: Deps) {
   });
 
   // ИИ-отчёт (T-0032, T-0158). Находки и ответ модели живут только в памяти запроса: не сохраняются, не кешируются,
-  // не логируются. Лимиты на устройство и на адрес — до разбора тела; общий потолок — сразу перед моделью, чтобы его
+  // не логируются. Лимиты на учётные данные и на адрес — до разбора тела; лимит точки сети — сразу перед моделью, чтобы его
   // тратили только запросы, которые до неё дошли бы. Ответ модели недоверенный: отказ — весь ответ.
   app.post("/v1/report", limited, noQuery, version, device, async (c) => {
     c.header("cache-control", "no-store");
@@ -105,7 +105,7 @@ export function createApp(deps: Deps) {
     if (!model) return c.json({ error: "model_unavailable" }, 503);
     if (!(await limit.report(`rep:${c.get("tokenHash")}`))) return c.json({ error: "rate_limited" }, 429);
     const ip = c.req.header("cf-connecting-ip") ?? "none";
-    if (!(await limit.reportAddress(`radr:${await sha256Hex(addressKey(ip))}`))) return c.json({ error: "rate_limited" }, 429);
+    if (!(await limit.reportAddress(`radr:${await addressHash(config.tokenHashKey, "radr", ip)}`))) return c.json({ error: "rate_limited" }, 429);
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
     const r = checkReportRequest(body);

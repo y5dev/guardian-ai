@@ -5,7 +5,8 @@ import { env, exports } from "cloudflare:workers";
 import { applyD1Migrations } from "cloudflare:test";
 import { ACTION_COMPONENT, MODEL_LIMITS, REPORT_INSTRUCTIONS, unsafeWording } from "../src/core/report";
 import type { LogLine, ModelLimits, ModelPrompt, ModelProvider } from "../src/core/types";
-import { VERSION, makeApp, register, send, signed, type Opts } from "./helpers";
+import { KEY_A, KEY_B, VERSION, makeApp, register, send, signed, type Opts } from "./helpers";
+import { addressKey } from "../src/core/auth";
 
 beforeAll(() => applyD1Migrations(env.DB, env.TEST_MIGRATIONS));
 
@@ -228,6 +229,26 @@ describe("частота и расходы: каждый предел — до �
     expect(keys.join()).not.toContain(IP);
   });
 
+  it("ключ лимита по адресу — HMAC ключом сервера с меткой, не голый sha256 (IPv4 и /64 не перебрать)", async () => {
+    const enc = new TextEncoder();
+    const hx = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+    const hmac = async (k: string, d: string) => hx(await crypto.subtle.sign("HMAC", await crypto.subtle.importKey("raw", enc.encode(k), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), enc.encode(d)));
+    const keysFor = async (key: string) => {
+      const keys: string[] = [];
+      const app = makeApp({ key, model: stub().model, limiterKeys: keys });
+      const { cred } = await register(app, { "cf-connecting-ip": IP });
+      await send(app, await signed(cred, PATH, request([finding()])), {}, { "cf-connecting-ip": IP });
+      return { addr: hashed(keys, "addr:")[0].slice(5), radr: hashed(keys, "radr:")[0].slice(5) };
+    };
+    const a = await keysFor(KEY_A), b = await keysFor(KEY_B);
+    const bare = hx(await crypto.subtle.digest("SHA-256", enc.encode(addressKey(IP))));
+    expect(a.addr).toBe(await hmac(KEY_A, `addr\n${addressKey(IP)}`));
+    expect(a.radr).toBe(await hmac(KEY_A, `radr\n${addressKey(IP)}`));
+    expect([a.addr, a.radr]).not.toContain(bare);
+    expect(a.addr).not.toBe(a.radr); // метка разводит лимиты регистрации и отчёта
+    expect(b.addr).not.toBe(a.addr); // без ключа сервера не вычислить
+  });
+
   it("лимит на адрес общий для устройств одного адреса, IPv6 — по /64", async () => {
     const keys: string[] = [];
     const { model } = stub();
@@ -241,7 +262,7 @@ describe("частота и расходы: каждый предел — до �
     expect(hashed(keys, "rep:")[0]).not.toBe(hashed(keys, "rep:")[1]);
   });
 
-  it("общий потолок на Worker: 503 busy с retry-after, модель не вызывается", async () => {
+  it("лимит точки сети (20 в 60 с): 503 busy с retry-after, модель не вызывается", async () => {
     const keys: string[] = [];
     const { model, calls } = stub();
     const { post } = await device({ model, allowReportTotal: false, limiterKeys: keys });
@@ -252,7 +273,7 @@ describe("частота и расходы: каждый предел — до �
     expect(hashed(keys, "rtot:")).toEqual(["rtot:all"]);
   });
 
-  it("общий потолок тратят только запросы, которые дошли бы до модели", async () => {
+  it("лимит точки сети тратят только запросы, которые дошли бы до модели", async () => {
     const keys: string[] = [];
     const { post } = await device({ model: stub().model, allowReportTotal: false, limiterKeys: keys });
     expect((await post("{")).status).toBe(400);

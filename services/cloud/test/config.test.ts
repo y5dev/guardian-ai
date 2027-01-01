@@ -17,7 +17,7 @@ describe.each(envs)("wrangler.jsonc: %s", (_n, e) => {
     expect(Object.keys(rl).sort()).toEqual(["REG_LIMITER", "REPORT_ADDR_LIMITER", "REPORT_LIMITER", "REPORT_TOTAL_LIMITER", "TOKEN_LIMITER"]);
     for (const s of Object.values(rl) as { limit: number; period: number }[]) expect(s.limit).toBeGreaterThan(0);
     expect(rl.REG_LIMITER.limit).toBeLessThanOrEqual(10);
-    // Вызовы модели — главная статья расходов (ADR 0002, п. 5): устройство, адрес и общий потолок на Worker.
+    // Вызовы модели — главная статья расходов (ADR 0002, п. 5): учётные данные, адрес и 20 в 60 с в каждой точке сети.
     expect(rl.REPORT_LIMITER).toEqual({ limit: 2, period: 60 });
     expect(rl.REPORT_ADDR_LIMITER).toEqual({ limit: 10, period: 60 });
     expect(rl.REPORT_TOTAL_LIMITER).toEqual({ limit: 20, period: 60 });
