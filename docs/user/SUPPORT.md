@@ -47,7 +47,7 @@
 Откройте обычный PowerShell (права администратора не нужны) и выполните:
 
 ```powershell
-$file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'guardian-diagnostics.txt'
+$file = Join-Path $env:TEMP 'guardian-diagnostics.txt'
 & {
   '== Windows'
   Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber
@@ -60,9 +60,11 @@ $file = Join-Path ([Environment]::GetFolderPath('Desktop')) 'guardian-diagnostic
     Format-Table TimeCreated, Message -AutoSize -Wrap
 } *>&1 | Out-String -Width 200 | Set-Content -Encoding utf8 $file
 notepad $file
+$file
 ```
 
-Файл появится на рабочем столе. Сообщения об ошибках в нём (например, «служба не найдена») тоже полезны — оставьте их.
+Файл откроется в «Блокноте», а PowerShell напишет путь к нему. Он лежит во временной папке, а не на рабочем столе:
+рабочий стол может синхронизироваться с OneDrive ещё до того, как вы проверите файл. Сообщения об ошибках в нём (например, «служба не найдена») тоже полезны — оставьте их.
 Пустой раздел журнала — это нормально.
 
 **Журнал службы (по желанию).** Его читают только администраторы. Откройте PowerShell «от имени администратора»,
@@ -81,4 +83,4 @@ Get-Content "$env:ProgramData\GuardianAI\logs\agent.log" -Tail 200
 - пароли, ключи, коды.
 
 Текст сообщений об ошибках Windows может содержать такие сведения, поэтому просмотр обязателен. После отправки удалите
-файл с рабочего стола.
+файл из временной папки.
