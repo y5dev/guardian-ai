@@ -1055,10 +1055,11 @@ fn install_start_stop_uninstall() {
         .join("report-11111111-1111-4111-8111-111111111111.json");
     std::fs::write(&owned, "{}").unwrap();
     // Пароль случайный и не покидает процесс PowerShell: ни в командной строке, ни в выводе. Удаляет учётку Cleanup.
+    // ADSI, а не New-LocalUser/ConvertTo-SecureString: модули 5.1 не грузятся под PSModulePath от pwsh 7 (шаг CI).
     let add_user = "$ErrorActionPreference = 'Stop'; $b = [byte[]]::new(18)
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
-$pw = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String($b)) -AsPlainText -Force
-New-LocalUser -Name guardianit -Password $pw -AccountNeverExpires | Out-Null";
+$u = ([ADSI]('WinNT://' + [Environment]::MachineName + ',computer')).Create('User', 'guardianit')
+$u.SetPassword('Aa1!' + [Convert]::ToBase64String($b)); $u.SetInfo()";
     assert!(
         Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", add_user])
