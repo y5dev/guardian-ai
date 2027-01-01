@@ -1,7 +1,9 @@
 //! Интеграционный тест жизненного цикла службы на Windows: install → start → stop → uninstall.
-//! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1`
-//! (включено в CI в job agent-windows; локально без этого тест пропускается). В CI пропуск запрещён: без флага на
-//! GitHub-hosted раннере тест падает — проверку restricted sidtype и IPC на настоящей службе не отключить молча.
+//! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1` (задаёт CI в job agent-windows) **и** на
+//! одноразовом раннере GitHub (docs/TEST_POLICY.md, правило 5): переменные `CI`/`RUNNER_ENVIRONMENT` и признаки самой
+//! машины — ВМ Azure (Model, Manufacturer), учётная запись `runneradmin`, повышенный процесс. С флагом вне раннера тест
+//! падает до установки службы; без флага на машине разработчика пропускается, а на раннере падает — проверку
+//! restricted sidtype и IPC на настоящей службе не отключить молча.
 #![cfg(windows)]
 
 use std::path::Path;
@@ -492,22 +494,206 @@ fn scan_checks() {
     set_image_path("service");
 }
 
+const GATE_REFUSED: &str = "не одноразовый раннер GitHub; службу не ставлю";
+
+/// Что известно о среде прогона. Переменные окружения — лишь часть: их легко подставить на машине разработчика,
+/// поэтому допуск требует ещё признаков самой машины.
+struct RunnerProbe {
+    ci: String,
+    runner_environment: String,
+    model: String,
+    manufacturer: String,
+    /// Имя учётной записи без имени машины (часть после `\`), из токена процесса, а не из переменных окружения.
+    account: String,
+    elevated: bool,
+}
+
+fn probe_runner() -> RunnerProbe {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let script = "$ErrorActionPreference = 'Stop'; $c = Get-CimInstance Win32_ComputerSystem
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$c.Model; $c.Manufacturer; $id.Name.Split('\\')[-1]
+([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .expect("powershell");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let mut lines = out.lines().map(|l| l.trim().to_string());
+    let mut next = || lines.next().unwrap_or_default();
+    let (model, manufacturer, account, elevated) = (next(), next(), next(), next());
+    RunnerProbe {
+        ci: var("CI"),
+        runner_environment: var("RUNNER_ENVIRONMENT"),
+        model,
+        manufacturer,
+        account,
+        // IsInRole(Administrator) истинно только для повышенного токена: у отфильтрованного UAC — ложно.
+        elevated: o.status.success() && elevated == "True",
+    }
+}
+
+/// Допуск к установке службы (TEST_POLICY, правило 5): все условия сразу, иначе — причина отказа.
+fn runner_verdict(p: &RunnerProbe) -> Result<(), String> {
+    if p.ci != "true" || p.runner_environment != "github-hosted" {
+        return Err(format!(
+            "нужен раннер GitHub (CI={:?}, RUNNER_ENVIRONMENT={:?})",
+            p.ci, p.runner_environment
+        ));
+    }
+    runner_machine_verdict(p)
+}
+
+/// Часть допуска без переменных окружения: сама машина похожа на одноразовый раннер GitHub (ВМ Azure, `runneradmin`,
+/// повышенный процесс).
+fn runner_machine_verdict(p: &RunnerProbe) -> Result<(), String> {
+    if p.model != "Virtual Machine" || p.manufacturer != "Microsoft Corporation" {
+        return Err(format!(
+            "не ВМ Azure (Model={:?}, Manufacturer={:?})",
+            p.model, p.manufacturer
+        ));
+    }
+    if !p.account.eq_ignore_ascii_case("runneradmin") {
+        return Err(format!("учётная запись не runneradmin ({:?})", p.account));
+    }
+    if !p.elevated {
+        return Err("процесс без прав администратора (не повышен)".into());
+    }
+    Ok(())
+}
+
+/// Значения допуска — в лог прогона. Прямо в stderr, а не `eprintln!`: вывод макросов у пройденного теста libtest
+/// перехватывает и не показывает.
+fn log_gate(p: &RunnerProbe, v: &Result<(), String>) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "допуск теста службы: CI={:?} RUNNER_ENVIRONMENT={:?} Model={:?} Manufacturer={:?} account={:?} elevated={} → {}",
+        p.ci,
+        p.runner_environment,
+        p.model,
+        p.manufacturer,
+        p.account,
+        p.elevated,
+        v.as_ref().map_or_else(|e| format!("отказ: {e}"), |()| "допущен".into())
+    );
+}
+
+#[test]
+fn runner_verdict_needs_every_condition() {
+    let runner = || RunnerProbe {
+        ci: "true".into(),
+        runner_environment: "github-hosted".into(),
+        model: "Virtual Machine".into(),
+        manufacturer: "Microsoft Corporation".into(),
+        account: "runneradmin".into(),
+        elevated: true,
+    };
+    assert_eq!(runner_verdict(&runner()), Ok(()));
+    assert_eq!(
+        runner_verdict(&RunnerProbe {
+            account: "RunnerAdmin".into(),
+            ..runner()
+        }),
+        Ok(()),
+        "имя учётной записи в Windows без учёта регистра"
+    );
+    type Spoil = fn(&mut RunnerProbe);
+    // Переменные окружения: отказ в допуске, но сама машина остаётся раннером — по ней и выходит
+    // service_test_refuses_outside_runner, не подделывая окружение на раннере.
+    let env_cases: [(&str, Spoil); 3] = [
+        ("машина разработчика", |p| p.ci.clear()),
+        ("CI не true", |p| p.ci = "1".into()),
+        ("self-hosted", |p| {
+            p.runner_environment = "self-hosted".into()
+        }),
+    ];
+    for (what, spoil) in env_cases {
+        let mut p = runner();
+        spoil(&mut p);
+        assert!(runner_verdict(&p).is_err(), "{what}: должен быть отказ");
+        assert_eq!(runner_machine_verdict(&p), Ok(()), "{what}: машина та же");
+    }
+    let cases: [(&str, Spoil); 7] = [
+        ("железо", |p| p.model = "OptiPlex 7090".into()),
+        ("Model с лишним", |p| {
+            p.model = "Virtual Machine 2".into()
+        }),
+        ("ВМ не Microsoft", |p| {
+            p.manufacturer = "VMware, Inc.".into()
+        }),
+        ("другая учётная запись", |p| {
+            p.account = "dev".into()
+        }),
+        ("runneradmin внутри имени", |p| {
+            p.account = "runneradmin2".into()
+        }),
+        ("пустая учётная запись", |p| {
+            p.account.clear()
+        }),
+        ("не повышен", |p| p.elevated = false),
+    ];
+    for (what, spoil) in cases {
+        let mut p = runner();
+        spoil(&mut p);
+        assert!(runner_verdict(&p).is_err(), "{what}: должен быть отказ");
+        assert!(runner_machine_verdict(&p).is_err(), "{what}: машина не та");
+    }
+}
+
+/// Вне раннера GitHub тест службы с `GUARDIAN_SERVICE_IT=1` падает на допуске, до установки, даже если переменные
+/// окружения изображают раннер. Запускает сам тест жизненного цикла отдельным процессом.
+#[test]
+fn service_test_refuses_outside_runner() {
+    // Выход по машине, а не по полному допуску: дочерний процесс получает поддельные CI и RUNNER_ENVIRONMENT, и на
+    // раннере он прошёл бы допуск и поставил службу.
+    if runner_machine_verdict(&probe_runner()).is_ok() {
+        return; // на раннере идёт настоящий тест
+    }
+    let had_service = !sc(&["query", NAME]).contains("1060");
+    let o = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "install_start_stop_uninstall",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GUARDIAN_SERVICE_IT", "1")
+        .env("CI", "true")
+        .env("RUNNER_ENVIRONMENT", "github-hosted")
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success(),
+        "вне раннера тест службы должен упасть:\n{text}"
+    );
+    assert!(text.contains(GATE_REFUSED), "упал не на допуске:\n{text}");
+    if !had_service {
+        assert!(
+            sc(&["query", NAME]).contains("1060"),
+            "служба не должна появиться"
+        );
+    }
+}
+
 #[test]
 fn install_start_stop_uninstall() {
-    let env = |k: &str| std::env::var(k).unwrap_or_default();
-    let ci = env("CI") == "true" && env("RUNNER_ENVIRONMENT") == "github-hosted";
-    if env("GUARDIAN_SERVICE_IT") != "1" {
+    let probe = probe_runner();
+    let verdict = runner_verdict(&probe);
+    log_gate(&probe, &verdict);
+    if std::env::var("GUARDIAN_SERVICE_IT").as_deref() != Ok("1") {
         assert!(
-            !ci,
-            "в CI тест службы обязателен: задайте GUARDIAN_SERVICE_IT=1 (см. .github/workflows/ci.yml)"
+            verdict.is_err(),
+            "на раннере GitHub тест службы обязателен: задайте GUARDIAN_SERVICE_IT=1 (см. .github/workflows/ci.yml)"
         );
         eprintln!("пропуск: GUARDIAN_SERVICE_IT != 1");
         return;
     }
-    assert!(
-        ci,
-        "GUARDIAN_SERVICE_IT=1 допустим только на одноразовом GitHub-hosted раннере; службу не ставлю"
-    );
+    if let Err(why) = verdict {
+        panic!("{GATE_REFUSED}: {why}");
+    }
     let _cleanup = Cleanup;
 
     // Откат: сбой после создания каталогов (exe не служба, Start-Service падает) → ни службы, ни источника событий, ни
