@@ -9,7 +9,8 @@ use guardian_shared_types::{
     Confidence, Error, InstalledProgram, ReportStatus, ScanReport, ThreatSource, ThreatSourceId,
     ThreatSourceState, VulnerabilityCheck, VulnerabilityMatch,
 };
-use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// Срок действия снимка источника от даты его актуальности. Старше — записи не используются.
@@ -24,24 +25,33 @@ const MIN_BARE_PRODUCT: usize = 4;
 /// Разобранный снимок источника.
 pub struct Feed {
     /// Дата актуальности, `YYYY-MM-DDTHH:MM:SSZ`.
-    as_of: String,
-    secs: u64,
-    records: Vec<Record>,
+    pub(crate) as_of: String,
+    pub(crate) secs: u64,
+    /// Дата содержимого: из двух файлов с одной CVE действует более новый. Отличается от `secs`, когда источник
+    /// подтвердил, что старый файл не менялся (`threat_set::load`).
+    pub(crate) content: u64,
+    pub(crate) records: Vec<Record>,
 }
 
-struct Record {
-    cve: String,
-    cpes: Vec<Cpe>,
+/// Запись об уязвимости после разбора: только идентификатор и условия для сравнения. В таком виде её отдаёт процесс
+/// разбора и хранит служба (`threat_set`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub(crate) cve: String,
+    pub(crate) cpes: Vec<Cpe>,
 }
 
-struct Cpe {
-    vendor: String,
-    product: String,
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cpe {
+    pub(crate) vendor: String,
+    pub(crate) product: String,
     /// Точная версия из критерия; `*` — любая.
-    version: String,
-    bounds: [Option<String>; 4],
+    pub(crate) version: String,
+    pub(crate) bounds: [Option<String>; 4],
     /// Уязвимость зависит от дополнительных условий конфигурации (`AND`).
-    conditional: bool,
+    pub(crate) conditional: bool,
 }
 
 #[derive(Deserialize)]
@@ -58,12 +68,6 @@ struct KevVuln {
     #[serde(rename = "vendorProject")]
     vendor: String,
     product: String,
-}
-
-#[derive(Deserialize)]
-struct NvdDoc {
-    timestamp: String,
-    vulnerabilities: Vec<NvdItem>,
 }
 
 #[derive(Deserialize)]
@@ -115,12 +119,13 @@ impl Feed {
         Feed {
             as_of: String::new(),
             secs: 0,
+            content: 0,
             records: Vec::new(),
         }
     }
 }
 
-fn bad(what: &str) -> String {
+pub(crate) fn bad(what: &str) -> String {
     format!("файл источника не разобран: {what}")
 }
 
@@ -149,16 +154,17 @@ pub fn utc_secs(s: &str) -> Option<u64> {
     Some(days * 86_400 + h * 3600 + min * 60 + sec)
 }
 
-fn feed(date: &str, records: Vec<Record>) -> Result<Feed, String> {
+pub(crate) fn feed(date: &str, records: Vec<Record>) -> Result<Feed, String> {
     let secs = utc_secs(date).ok_or_else(|| bad("дата"))?;
     Ok(Feed {
         as_of: format!("{}Z", &date[..19]),
         secs,
+        content: secs,
         records,
     })
 }
 
-fn is_cve(s: &str) -> bool {
+pub(crate) fn is_cve(s: &str) -> bool {
     let digits =
         |p: &str, min, max| (min..=max).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_digit());
     s.strip_prefix("CVE-")
@@ -167,7 +173,7 @@ fn is_cve(s: &str) -> bool {
 }
 
 /// Название как набор слов: регистр, знаки и экранирование CPE не важны (`+` значим: notepad++).
-fn words(s: &str) -> String {
+pub(crate) fn words(s: &str) -> String {
     s.to_lowercase()
         .replace('\\', "")
         .split(|c: char| !c.is_alphanumeric() && c != '+')
@@ -178,7 +184,15 @@ fn words(s: &str) -> String {
 
 /// Файл `known_exploited_vulnerabilities.json`.
 pub fn parse_kev(json: &str) -> Result<Feed, String> {
-    let d: KevDoc = serde_json::from_str(json).map_err(|_| bad("CISA KEV"))?;
+    let (date, records) = kev_records(&mut serde_json::Deserializer::from_str(json))?;
+    feed(&date, records)
+}
+
+/// Записи CISA KEV и `dateReleased` из любого источника JSON.
+pub(crate) fn kev_records<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<(String, Vec<Record>), String> {
+    let d = KevDoc::deserialize(d).map_err(|_| bad("CISA KEV"))?;
     let records = d
         .vulnerabilities
         .into_iter()
@@ -194,7 +208,7 @@ pub fn parse_kev(json: &str) -> Result<Feed, String> {
             }],
         })
         .collect();
-    feed(&d.date_released, records)
+    Ok((d.date_released, records))
 }
 
 /// Части строки `cpe:2.3:…` по неэкранированным `:`.
@@ -231,29 +245,100 @@ fn cpe(m: NvdMatch, conditional: bool) -> Option<Cpe> {
     })
 }
 
-/// Файл фида NVD JSON 2.0 (`nvdcve-2.0-*.json`). Отклонённые CVE остаются без критериев: они перекрывают старые.
+/// Файл фида NVD JSON 2.0 (`nvdcve-2.0-*.json`).
 pub fn parse_nvd(json: &str) -> Result<Feed, String> {
-    let d: NvdDoc = serde_json::from_str(json).map_err(|_| bad("NVD"))?;
-    let and = |o: &Option<String>| o.as_deref() == Some("AND");
     let mut records = Vec::new();
-    for item in d.vulnerabilities {
-        let c = item.cve;
-        if !is_cve(&c.id) {
-            continue;
+    let date = nvd_records(&mut serde_json::Deserializer::from_str(json), |r| {
+        records.push(r);
+        true
+    })?;
+    feed(&date, records)
+}
+
+/// Отклонённые CVE остаются без критериев: они перекрывают старые.
+fn nvd_record(c: NvdCve) -> Option<Record> {
+    if !is_cve(&c.id) {
+        return None;
+    }
+    let and = |o: &Option<String>| o.as_deref() == Some("AND");
+    let mut cpes = Vec::new();
+    if c.status != "Rejected" {
+        for config in c.configurations.into_iter().filter(|c| !c.negate) {
+            let outer = and(&config.operator);
+            for node in config.nodes.into_iter().filter(|n| !n.negate) {
+                let conditional = outer || and(&node.operator);
+                cpes.extend(node.matches.into_iter().filter_map(|m| cpe(m, conditional)));
+            }
         }
-        let mut cpes = Vec::new();
-        if c.status != "Rejected" {
-            for config in c.configurations.into_iter().filter(|c| !c.negate) {
-                let outer = and(&config.operator);
-                for node in config.nodes.into_iter().filter(|n| !n.negate) {
-                    let conditional = outer || and(&node.operator);
-                    cpes.extend(node.matches.into_iter().filter_map(|m| cpe(m, conditional)));
+    }
+    Some(Record { cve: c.id, cpes })
+}
+
+/// Записи фида NVD по одной (файл года — сотни мегабайт, целиком в памяти он не держится) и `timestamp`. `sink`
+/// вернул `false` — разбор прерван с ошибкой.
+pub(crate) fn nvd_records<'de, D: Deserializer<'de>>(
+    d: D,
+    sink: impl FnMut(Record) -> bool,
+) -> Result<String, String> {
+    d.deserialize_map(Doc(sink)).map_err(|_| bad("NVD"))
+}
+
+struct Doc<F>(F);
+
+impl<'de, F: FnMut(Record) -> bool> Visitor<'de> for Doc<F> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("NVD 2.0")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut m: A) -> Result<String, A::Error> {
+        use serde::de::Error;
+        let (mut timestamp, mut listed) = (None, false);
+        while let Some(key) = m.next_key::<String>()? {
+            match key.as_str() {
+                "timestamp" if timestamp.is_none() => timestamp = Some(m.next_value()?),
+                "vulnerabilities" if !listed => {
+                    m.next_value_seed(Items(&mut self.0))?;
+                    listed = true;
+                }
+                "timestamp" | "vulnerabilities" => return Err(A::Error::custom("повтор поля")),
+                _ => {
+                    m.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        records.push(Record { cve: c.id, cpes });
+        timestamp
+            .filter(|_| listed)
+            .ok_or_else(|| A::Error::custom("нет поля"))
     }
-    feed(&d.timestamp, records)
+}
+
+struct Items<'a, F>(&'a mut F);
+
+impl<'de, F: FnMut(Record) -> bool> DeserializeSeed<'de> for Items<'_, F> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de, F: FnMut(Record) -> bool> Visitor<'de> for Items<'_, F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("vulnerabilities")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<(), A::Error> {
+        while let Some(item) = s.next_element::<NvdItem>()? {
+            if nvd_record(item.cve).is_some_and(|r| !(self.0)(r)) {
+                return Err(serde::de::Error::custom("прервано"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Числовая версия без хвостовых нулей; всё прочее (`23.01-beta`) не сравниваем.
@@ -292,7 +377,7 @@ fn affected(v: &[u64], c: &Cpe) -> Option<bool> {
 /// Название программы из реестра без пояснений в скобках, разрядности и номера версии.
 // ponytail: сравнение названий целиком, без словаря псевдонимов и CPE-словаря NVD; пропуски возможны — добавить
 // таблицу псевдонимов, когда появятся реальные примеры пропусков.
-fn program_key(name: &str, ver: Option<&str>) -> String {
+pub(crate) fn program_key(name: &str, ver: Option<&str>) -> String {
     let (mut plain, mut depth) = (String::new(), 0u32);
     for c in name.chars() {
         match c {
@@ -422,7 +507,7 @@ pub fn check(
     for f in nvd.iter().filter(|f| usable(f, now)) {
         for r in &f.records {
             let e = latest.entry(&r.cve).or_insert((f, r));
-            if f.secs > e.0.secs {
+            if f.content > e.0.content {
                 *e = (f, r);
             }
         }

@@ -172,18 +172,42 @@ export const CLEAR_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | 
   unknown: "Неизвестно, удалена ли история. Обновите список.",
 };
 
+/** Итог согласия на загрузку данных об уязвимостях; успех — `done` и `already_done` — зависит от того, что просили. */
+export const consentResult = (on: boolean, r: ActionOutcome | "cancelled" | "not_started" | "unknown"): string => {
+  switch (r) {
+    case "done":
+    case "already_done":
+      return on
+        ? "Загрузка разрешена. Первые данные появятся через несколько минут и войдут в следующую проверку."
+        : "Загрузка запрещена: новых запросов не будет, загруженные данные удаляются в течение минуты.";
+    case "cancelled":
+      return "Вы отказали в окне Windows — ничего не изменено.";
+    case "not_started":
+      return "Помощник Guardian не запустился (возможно, установка повреждена). Ничего не изменено.";
+    case "no_permission":
+      return "Не хватило прав администратора. Ничего не изменено.";
+    case "too_often":
+      return "Не чаще раза в минуту. Ничего не изменено — попробуйте чуть позже.";
+    default:
+      return "Неизвестно, изменилась ли настройка. Откройте настройки ещё раз и проверьте.";
+  }
+};
+
 /** Журнал действий: только наши тексты по кодам из перечней схемы. */
 export const ACTION_NAME: Record<RecordedAction, string> = {
   enable_defender_realtime: "включить защиту Defender в реальном времени",
   update_defender_signatures: "обновить базы Defender",
   enable_firewall: "включить брандмауэр",
   clear_history: "удалить историю проверок",
+  threat_data_on: "разрешить загрузку данных об уязвимостях",
+  threat_data_off: "запретить загрузку данных об уязвимостях",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
   firewall_private: "частный профиль",
   firewall_public: "публичный профиль",
   history: "сохранённые отчёты",
+  threat_data: "сайты CISA и NVD",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",
@@ -332,6 +356,8 @@ const NEXT_TRUNCATED =
 const NEXT_STALE =
   "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
 const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
+const NEXT_VULNERABLE =
+  "Обновите программы из раздела «Уязвимые программы» в отчёте: сначала те, уязвимости которых уже используют в атаках.";
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 
@@ -388,7 +414,9 @@ export function buildView(
             ? running
               ? NEXT_WAIT
               : NEXT_STALE
-            : gaps
+            : r.vulnerabilities?.items.length
+              ? NEXT_VULNERABLE
+              : gaps
               ? NEXT_PARTIAL
               : r.truncated === true
                 ? NEXT_TRUNCATED

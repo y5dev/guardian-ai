@@ -278,6 +278,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     );
     scanner.watch_baseline(delivery_base);
     scanner.watch_history(crate::history::Reader::new(ReportStore::default_dir()));
+    scanner.watch_threats(crate::threat_data::default_dir());
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
     let background = monitor_thread(wake_rx, scanner);
@@ -347,6 +348,8 @@ fn serve(log: &Log) -> windows_service::Result<()> {
             move |m| cloud_log.line(m),
         )
     });
+    // Данные об уязвимостях (T-0155): без согласия поток только смотрит на файл согласия.
+    let threats = crate::threat_data::start(Log::new(&log_dir()));
     log.line("service: started");
     set(
         ServiceState::Running,
@@ -366,6 +369,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
     journal.flush_on_stop(Duration::from_secs(5)); // SCM ждёт: запись не дольше 5 с
     drop(watch); // отписка от NLM и остановка потока перепроверки
+    drop(threats); // загрузка обрывается на ближайшей части, процесс разбора — сразу
     drop(cloud); // поток облака выходит на ближайшем ожидании
     log.line("service: stopped");
     set(

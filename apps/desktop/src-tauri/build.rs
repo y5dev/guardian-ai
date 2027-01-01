@@ -11,6 +11,9 @@ fn main() {
             "action_log",
             "history",
             "clear_history",
+            "threat_data",
+            "threat_data_on",
+            "threat_data_off",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }

@@ -7,6 +7,11 @@ fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("update")) {
         std::process::exit(guardian_agent::update::main());
     }
+    // `guardian-agent parse-threat-data kev|nvd` — разбор скачанного файла (T-0155): stdin → stdout. Служба запускает его
+    // в AppContainer без сети и доступа к файлам (`threat_sandbox`).
+    if std::env::args().nth(1).as_deref() == Some(guardian_agent::threat_parse::ARG) {
+        std::process::exit(guardian_agent::threat_parse::main());
+    }
     // `guardian-agent service` — запуск диспетчером служб Windows (так прописан в ImagePath); иначе — версия.
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("service") {

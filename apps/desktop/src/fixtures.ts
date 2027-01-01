@@ -18,6 +18,24 @@ export const report = (o: Partial<ScanReport> = {}): ScanReport => ({
   ...o,
 });
 
+/** `n` совпадений с уязвимостями: первое уже используется в атаках. */
+export const vulnerabilitiesOf = (n: number, omitted = 0): NonNullable<ScanReport["vulnerabilities"]> => ({
+  sources: [
+    { source: "cisa_kev", state: "fresh", as_of: "2026-12-20T00:00:00Z" },
+    { source: "nvd", state: "partial", as_of: "2026-12-20T00:00:00Z" },
+  ],
+  items: Array.from({ length: n }, (_, i) => ({
+    cve: `CVE-2026-${String(i + 1).padStart(4, "0")}`,
+    program: "Example Editor",
+    version: "1.0",
+    source: "nvd" as const,
+    as_of: "2026-12-20T00:00:00Z",
+    confidence: "medium" as const,
+    known_exploited: i === 0,
+  })),
+  omitted,
+});
+
 export const historyOf = (): History => ({
   items: [
     {

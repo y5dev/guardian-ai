@@ -1655,7 +1655,7 @@ pub fn parse_ai_report(s: &str) -> Result<AiReport, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение). Удаление истории и согласие не команды IPC: их делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1670,6 +1670,8 @@ pub enum IpcCommand {
     ActionLog,
     #[serde(rename = "history")]
     History,
+    #[serde(rename = "threat_data")]
+    ThreatData,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -1683,7 +1685,7 @@ pub enum IpcError {
     StaleSnapshot,
 }
 
-/// Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость.
+/// Действие в журнале помощника: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв). Последние три не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordedAction {
     #[serde(rename = "enable_defender_realtime")]
@@ -1694,6 +1696,10 @@ pub enum RecordedAction {
     EnableFirewall,
     #[serde(rename = "clear_history")]
     ClearHistory,
+    #[serde(rename = "threat_data_on")]
+    ThreatDataOn,
+    #[serde(rename = "threat_data_off")]
+    ThreatDataOff,
 }
 
 /// Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.
@@ -1866,7 +1872,7 @@ pub fn parse_history(s: &str) -> Result<History, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра или история проверок), а не строка от вызывающего.
+/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionTarget {
     #[serde(rename = "firewall_domain")]
@@ -1877,6 +1883,8 @@ pub enum ActionTarget {
     FirewallPublic,
     #[serde(rename = "history")]
     History,
+    #[serde(rename = "threat_data")]
+    ThreatData,
 }
 
 /// Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.
@@ -2159,7 +2167,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log, history или threat_data) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -2179,6 +2187,8 @@ pub struct IpcResponse {
     history: Option<History>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action_log: Option<Vec<ActionRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threat_data: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2200,6 +2210,8 @@ struct IpcResponseRaw {
     history: Option<History>,
     #[serde(default)]
     action_log: Option<Vec<ActionRecord>>,
+    #[serde(default)]
+    threat_data: Option<bool>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -2216,6 +2228,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             error: r.error,
             history: r.history,
             action_log: r.action_log,
+            threat_data: r.threat_data,
         };
         v.validate()?;
         Ok(v)
@@ -2224,8 +2237,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, threat_data: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, threat_data };
         v.validate()?;
         Ok(v)
     }
@@ -2279,6 +2292,10 @@ if v.len() > 20 { return Err(err("action_log", "больше 20 элементо
 
     pub fn action_log(&self) -> Option<&[ActionRecord]> {
         self.action_log.as_deref()
+    }
+
+    pub fn threat_data(&self) -> Option<bool> {
+        self.threat_data
     }
 }
 

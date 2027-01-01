@@ -1,7 +1,7 @@
 // Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { historyOf, report } from "./fixtures";
+import { historyOf, report, vulnerabilitiesOf } from "./fixtures";
 import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
 import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
@@ -68,6 +68,7 @@ export const STATES = {
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
+  reportVulnerable: { title: "Отчёт: уязвимые программы", report: show({ status: "attention", vulnerabilities: vulnerabilitiesOf(25, 3) }) },
   reportNone: { title: "Отчёт: проверки не было", report: { kind: "none" } },
   reportForeign: { title: "Отчёт: тревога связи", report: { kind: "foreign" }, service: describeService("foreign") },
   logEmpty: { title: "Журнал: пусто", log: { kind: "log", log: [] } },

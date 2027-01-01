@@ -121,14 +121,16 @@ impl WinHttp {
     }
 }
 
-impl Transport for WinHttp {
-    fn post(
+impl WinHttp {
+    /// Один запрос и код ответа; тело ответа ещё не прочитано. Перенаправление — ошибка.
+    fn request(
         &self,
+        verb: &str,
         path: &str,
-        headers: &[(&str, String)],
+        headers: &str,
         body: &[u8],
-    ) -> Result<Response, NetError> {
-        let (verb, object) = (wide("POST"), wide(path));
+    ) -> Result<(Handle, u16), NetError> {
+        let (verb, object) = (wide(verb), wide(path));
         // SAFETY: строки живут до конца вызова; типы ответа — по умолчанию (null); только HTTPS.
         let req = open(unsafe {
             WinHttpOpenRequest(
@@ -158,6 +160,106 @@ impl Transport for WinHttp {
         if !ok {
             return Err(last_error());
         }
+        let text: Vec<u16> = headers.encode_utf16().collect();
+        let len = u32::try_from(body.len()).map_err(|_| NetError::TooLarge)?;
+        // У пустого среза указатель ненулевой, но висячий, и WinHTTP по нему читает: пустое передаётся как null.
+        let head = if text.is_empty() {
+            std::ptr::null()
+        } else {
+            text.as_ptr()
+        };
+        let data = if body.is_empty() {
+            std::ptr::null()
+        } else {
+            body.as_ptr()
+        };
+        // SAFETY: заголовки и тело живут до конца синхронного вызова.
+        let sent = unsafe {
+            WinHttpSendRequest(req.0, head, text.len() as u32, data.cast(), len, len, 0) != 0
+                && WinHttpReceiveResponse(req.0, std::ptr::null_mut()) != 0
+        };
+        if !sent {
+            return Err(last_error());
+        }
+        let status = query_number(&req, WINHTTP_QUERY_STATUS_CODE).ok_or_else(last_error)?;
+        let status = u16::try_from(status).map_err(|_| NetError::Network)?;
+        if (300..400).contains(&status) {
+            return Err(NetError::Redirect);
+        }
+        Ok((req, status))
+    }
+
+    /// `GET` без тела и своих заголовков (T-0155): ни параметров, ни идентификатора устройства, ни cookies. Тело
+    /// ответа 200 уходит в `sink` частями; больше `limit` — [`NetError::TooLarge`], меньше объявленной длины — обрыв.
+    /// Другой код ответа возвращается без тела.
+    pub fn get(
+        &self,
+        path: &str,
+        limit: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>,
+    ) -> Result<u16, NetError> {
+        let (req, status) = self.request("GET", path, "", &[])?;
+        if status != 200 {
+            return Ok(status);
+        }
+        let declared = query_number(&req, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
+        if declared.is_some_and(|n| n > limit) {
+            return Err(NetError::TooLarge);
+        }
+        let (mut buf, mut total) = (vec![0u8; 1 << 16], 0u64);
+        loop {
+            let n = read(&req, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > limit {
+                return Err(NetError::TooLarge);
+            }
+            sink(&buf[..n])?;
+        }
+        if declared.is_some_and(|n| n != total) {
+            return Err(NetError::Network);
+        }
+        Ok(status)
+    }
+}
+
+/// Числовой заголовок ответа; нет его или не число — `None`.
+fn query_number(req: &Handle, what: u32) -> Option<u32> {
+    let (mut value, mut size) = (0u32, 4u32);
+    // SAFETY: число в u32 на стеке; имя заголовка — по индексу (null).
+    let got = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            what | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (got != 0).then_some(value)
+}
+
+fn read(req: &Handle, buf: &mut [u8]) -> Result<usize, NetError> {
+    let mut n = 0u32;
+    // SAFETY: буфер вызывающего, длина его.
+    let ok = unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) };
+    if ok == 0 {
+        Err(last_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+impl Transport for WinHttp {
+    fn post(
+        &self,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Response, NetError> {
         let mut text = String::new();
         for (k, v) in headers {
             text += &format!("{k}: {v}\r\n");
@@ -165,58 +267,8 @@ impl Transport for WinHttp {
         if !body.is_empty() {
             text += "content-type: application/json\r\n";
         }
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let len = u32::try_from(body.len()).map_err(|_| NetError::TooLarge)?;
-        // SAFETY: заголовки и тело живут до конца синхронного вызова.
-        let sent = unsafe {
-            WinHttpSendRequest(
-                req.0,
-                text.as_ptr(),
-                text.len() as u32,
-                body.as_ptr().cast(),
-                len,
-                len,
-                0,
-            ) != 0
-                && WinHttpReceiveResponse(req.0, std::ptr::null_mut()) != 0
-        };
-        if !sent {
-            return Err(last_error());
-        }
-        let (mut status, mut size) = (0u32, 4u32);
-        // SAFETY: число в u32 на стеке; имя заголовка — по индексу (null).
-        let got = unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                (&mut status as *mut u32).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-            )
-        };
-        if got == 0 {
-            return Err(last_error());
-        }
-        let status = u16::try_from(status).map_err(|_| NetError::Network)?;
-        if (300..400).contains(&status) {
-            return Err(NetError::Redirect);
-        }
-        let body = read_limited(
-            |buf| {
-                let mut n = 0u32;
-                // SAFETY: буфер на стеке вызывающего, длина его.
-                let ok = unsafe {
-                    WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n)
-                };
-                if ok == 0 {
-                    Err(last_error())
-                } else {
-                    Ok(n as usize)
-                }
-            },
-            MAX_RESPONSE_BYTES,
-        )?;
+        let (req, status) = self.request("POST", path, &text, body)?;
+        let body = read_limited(|buf| read(&req, buf), MAX_RESPONSE_BYTES)?;
         Ok(Response { status, body })
     }
 }
@@ -475,6 +527,86 @@ mod tests {
             Some(NetError::Timeout)
         );
         assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+
+    fn get(c: &WinHttp, limit: u64) -> Result<(u16, Vec<u8>), NetError> {
+        let mut out = vec![];
+        let status = c.get("/feeds/kev.json", limit, &mut |b| {
+            out.extend_from_slice(b);
+            Ok(())
+        })?;
+        Ok((status, out))
+    }
+
+    /// T-0155: наружу — только строка запроса и то, без чего HTTP не работает; присланная cookie не возвращается.
+    #[test]
+    fn get_sends_nothing_but_the_request_line() {
+        let cookie = "set-cookie: id=1; path=/\r\n";
+        let (ep, seen) = server(Some(Cert::Good), Some(http("200 OK", cookie, b"data")));
+        let c = client(&ep, TEST_CA, TIMEOUT);
+        for _ in 0..2 {
+            assert_eq!(get(&c, 4).unwrap(), (200, b"data".to_vec()));
+        }
+        let expected = format!(
+            "GET /feeds/kev.json HTTP/1.1\r\nConnection: Keep-Alive\r\nUser-Agent: GuardianAI\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            ep.port
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for req in seen.iter() {
+            assert_eq!(String::from_utf8_lossy(req), expected);
+        }
+    }
+
+    #[test]
+    fn get_rejects_bad_certificate_plain_http_and_redirect() {
+        let ok = || Some(http("200 OK", "", b"data"));
+        for (cert, ignore) in [
+            (Cert::Good, 0),
+            (Cert::Expired, TEST_CA),
+            (Cert::OtherName, TEST_CA),
+        ] {
+            let (ep, seen) = server(Some(cert), ok());
+            assert_eq!(get(&client(&ep, ignore, TIMEOUT), 9), Err(NetError::Tls));
+            assert!(seen.lock().unwrap().is_empty());
+        }
+        let (ep, seen) = server(None, ok());
+        assert!(get(&client(&ep, TEST_CA, Duration::from_secs(3)), 9).is_err());
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (other, other_seen) = server(Some(Cert::Good), ok());
+        let loc = format!(
+            "location: https://127.0.0.1:{}/feeds/kev.json\r\n",
+            other.port
+        );
+        let (ep, _) = server(Some(Cert::Good), Some(http("302 Found", &loc, b"")));
+        let r = get(&client(&ep, TEST_CA, TIMEOUT), 9);
+        assert_eq!(r, Err(NetError::Redirect));
+        assert!(other_seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_rejects_truncated_and_too_large_body() {
+        let run = |reply: Vec<u8>, limit| {
+            let (ep, _) = server(Some(Cert::Good), Some(reply));
+            get(&client(&ep, TEST_CA, TIMEOUT), limit)
+        };
+        let full = http("200 OK", "", &[b'x'; 100_000]);
+        assert_eq!(run(full.clone(), 100_000).unwrap().1.len(), 100_000);
+        assert_eq!(run(full.clone(), 99_999), Err(NetError::TooLarge));
+        assert_eq!(
+            run(full[..90_000].to_vec(), 100_000),
+            Err(NetError::Network)
+        );
+        // Длина не объявлена: предел считается по прочитанному.
+        let mut open_end = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_vec();
+        open_end.extend([b'x'; 100_000]);
+        assert_eq!(run(open_end, 99_999), Err(NetError::TooLarge));
+        // Не 200 — код без тела.
+        assert_eq!(
+            run(http("404 Not Found", "", b"page"), 9),
+            Ok((404, vec![]))
+        );
     }
 
     #[test]

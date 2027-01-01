@@ -74,7 +74,9 @@ function looksLikeReport(v: unknown): v is ScanReport {
     Array.isArray(v.findings) &&
     Array.isArray(v.checked_components) &&
     Array.isArray(v.incomplete_components) &&
-    Array.isArray(v.incomplete_reasons)
+    Array.isArray(v.incomplete_reasons) &&
+    (v.vulnerabilities === undefined ||
+      (isObj(v.vulnerabilities) && Array.isArray(v.vulnerabilities.items) && Array.isArray(v.vulnerabilities.sources)))
   );
 }
 
@@ -330,6 +332,25 @@ export async function history(): Promise<HistoryLoad> {
 export async function clearHistory(): Promise<FixReply> {
   try {
     return parseFix(await invoke<unknown>("clear_history"));
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Согласие на загрузку данных об уязвимостях; `null` — служба недоступна, состояние неизвестно. */
+export async function threatData(): Promise<boolean | null> {
+  try {
+    const state = (await invoke<{ state?: unknown } | null>("threat_data"))?.state;
+    return state === "on" ? true : state === "off" ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Дать или отозвать согласие: Windows спрашивает разрешение (UAC). Параметров у команд нет. */
+export async function setThreatData(on: boolean): Promise<FixReply> {
+  try {
+    return parseFix(await invoke<unknown>(on ? "threat_data_on" : "threat_data_off"));
   } catch {
     return "unknown";
   }

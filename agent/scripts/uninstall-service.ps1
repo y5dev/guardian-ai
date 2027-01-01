@@ -1,6 +1,6 @@
 ﻿#Requires -RunAsAdministrator
 # Останавливает и удаляет службу GuardianAI, её каталог в Program Files, источник событий GuardianAI (журнал Application)
-# и записи автозапуска GuardianAI. Данные (журналы, отчёты, входящие обновления и учётные данные облака в
+# и записи автозапуска GuardianAI. Данные (журналы, отчёты, входящие обновления, данные об уязвимостях и учётные данные облака в
 # %ProgramData%\GuardianAI) остаются; -PurgeLogs — полное удаление: и их, и каталог staging подкоманды `update`, и её запись
 # HKLM\SOFTWARE\GuardianAI\Update (при обновлении MSI флага нет: запись о принятых манифестах и staging остаются).
 # Файлы в профилях пользователей (%LOCALAPPDATA%\GuardianAI\cli) не трогаем: см. installer/README.md.
@@ -75,15 +75,18 @@ if ($PurgeLogs) {
     if ($top -and ($top.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$d — ссылка, очистка отменена." }
     $r = Join-Path $d 'reports'
     $u = Join-Path $d 'updates'
+    $t = Join-Path $d 'threats'
     # Шаблон имён — как $UpdatesFiles в install-service.ps1.
     $updatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?$'
-    foreach ($dir in $l, $r, $u, $d) {
+    # Как $ThreatsFiles в install-service.ps1.
+    $threatsFiles = '^(consent|index\.(json|tmp)|(download|parsed)\.tmp|(kev|modified|[0-9]{4})-[0-9a-f]{64}\.jsonl)$'
+    foreach ($dir in $l, $r, $u, $t, $d) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old'), (Join-Path $l 'actions.log'), (Join-Path $l 'actions.log.old') -Force -ErrorAction SilentlyContinue }
         # Учётные данные облака (T-0030, ADR 0004): удаляются вместе с приложением; при обновлении (без -PurgeLogs) остаются.
         if ($dir -eq $d) { Get-ChildItem -LiteralPath $d -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cloud-device\.bin(\.tmp)?$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
-        $pattern = @{ $r = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $u = $updatesFiles }[$dir]
+        $pattern = @{ $r = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $u = $updatesFiles; $t = $threatsFiles }[$dir]
         if ($pattern) { Get-ChildItem -LiteralPath $dir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         # Непустой каталог (посторонний файл) остаётся: Directory.Delete без рекурсии, ошибку глотаем — это не сбой удаления.
         try { [IO.Directory]::Delete($dir, $false) } catch { Write-Warning "$dir не удалён: $($_.Exception.Message)" }

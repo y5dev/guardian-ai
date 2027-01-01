@@ -80,6 +80,14 @@ pub fn history_answer(reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::Hist
     })
 }
 
+/// Ответ UI на `threat_data`: `{"state": "on" | "off"}` либо `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn threat_data_answer(reply: guardian_ipc::pipe::ServiceReply<bool>) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| {
+        v.as_bool().map(|on| only(if on { "on" } else { "off" }))
+    })
+}
+
 #[cfg(windows)]
 fn service_answer(
     reply: guardian_ipc::pipe::ServiceReply<serde_json::Result<serde_json::Value>>,

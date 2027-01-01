@@ -202,7 +202,26 @@
       "depends_on": [],
       "status": "passing",
       "evidence": "2026-12-25, локально на Windows: GUARDIAN_DESKTOP_RUST=1 bash init.sh — exit 0 (13 тестов cargo test -p guardian-rules-engine --test vulns; тест threat_data_dir_is_matched_and_shown_without_claiming_clean в guardian-cli).",
-      "notes": "Только CLI. Автоматическая загрузка источников и показ в приложении — после решения владельца."
+      "notes": "Здесь — CLI. Автоматическая загрузка источников службой и показ в приложении — F014 (T-0155)."
+    },
+    {
+      "id": "F014",
+      "priority": 14,
+      "area": "core",
+      "title": "Данные об уязвимостях: загрузка CISA KEV и NVD службой",
+      "behavior": "С согласия пользователя (Настройки, окно UAC) служба по расписанию загружает файлы только с www.cisa.gov и nvd.nist.gov, разбирает их в отдельном процессе без прав и сети, заменяет набор целиком и показывает уязвимые программы в отчёте. Без согласия и после отзыва запросов нет. Данные старше 7 дней не используются.",
+      "source": "Issue #319 (T-0155), docs/THREAT_SOURCES.md, docs/THREAT_MODEL.md (УГ-22).",
+      "verification": [
+        "cargo test -p guardian-agent --lib threat_",
+        "cargo test -p guardian-agent --lib winhttp",
+        "cargo test -p guardian-agent --test threat_sandbox",
+        "cargo test -p guardian-rules-engine --test threat_set",
+        "bash init.sh"
+      ],
+      "depends_on": ["F013"],
+      "status": "passing",
+      "evidence": "@@EVIDENCE@@",
+      "notes": "Тесты к настоящим сайтам не обращаются; загрузка настоящих файлов проверена вручную (замер в docs/THREAT_SOURCES.md). Лимитные подключения не учитываются."
     }
   ]
 }

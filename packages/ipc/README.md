@@ -11,7 +11,7 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
-   `latest_report`, `rescan`, `cancel_scan`, `action_log`). Параметров у команд нет.
+   `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `threat_data`). Параметров у команд нет.
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
    и `scan_progress`; `action_log` у `action_log`) или фиксированный код
    (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.

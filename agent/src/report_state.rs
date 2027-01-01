@@ -10,8 +10,8 @@
 
 use crate::part::ReportPart;
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
-use guardian_rules_engine::Engine;
-use guardian_shared_types::{DefenderSummary, Error, ScanReport};
+use guardian_rules_engine::{vulns, Engine};
+use guardian_shared_types::{DefenderSummary, Error, ScanReport, VulnerabilityCheck};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -22,6 +22,8 @@ pub struct Parts {
     pub other: Vec<ReportPart>,
     /// Сводка Defender этой проверки (T-0137); `None` — сводки нет, в отчёте поля не будет.
     pub defender: Option<DefenderSummary>,
+    /// Сопоставление программ с данными об уязвимостях (T-0155); `None` — согласия на загрузку нет.
+    pub vulnerabilities: Option<VulnerabilityCheck>,
 }
 
 #[derive(Default)]
@@ -30,6 +32,8 @@ struct Inner {
     other: Option<Vec<ReportPart>>,
     /// Сводка Defender последней полной проверки (перепроверка брандмауэра её не меняет).
     defender: Option<DefenderSummary>,
+    /// Уязвимости программ из последней полной проверки (перепроверка брандмауэра их не меняет).
+    vulnerabilities: Option<VulnerabilityCheck>,
     /// Вклад брандмауэра и метка его сбора: побеждает более свежая.
     firewall: Option<(u64, ReportPart)>,
     report: Option<Arc<ScanReport>>,
@@ -54,6 +58,7 @@ fn assemble(
     other: &[ReportPart],
     firewall: Option<&ReportPart>,
     defender: Option<&DefenderSummary>,
+    vulnerabilities: Option<&VulnerabilityCheck>,
     now: &str,
     report_id: String,
 ) -> Result<ScanReport, Error> {
@@ -62,7 +67,7 @@ fn assemble(
         p.clone()
             .merge_into(&mut events, &mut checked, &mut incomplete);
     }
-    build_report(
+    let report = build_report(
         &Engine::builtin(),
         &Weights::builtin(),
         ReportInput {
@@ -73,7 +78,11 @@ fn assemble(
             incomplete,
             defender_summary: defender.cloned(),
         },
-    )
+    )?;
+    match vulnerabilities {
+        Some(v) => vulns::attach(&report, v.clone()),
+        None => Ok(report),
+    }
 }
 
 impl LiveReport {
@@ -116,11 +125,13 @@ impl LiveReport {
             &parts.other,
             firewall.as_ref().map(|(_, p)| p),
             parts.defender.as_ref(),
+            parts.vulnerabilities.as_ref(),
             now,
             new_id(),
         )?);
         g.other = Some(parts.other);
         g.defender = parts.defender;
+        g.vulnerabilities = parts.vulnerabilities;
         g.scanned_at = now.to_owned();
         g.firewall = firewall;
         g.report = Some(report.clone());
@@ -145,6 +156,7 @@ impl LiveReport {
                 other,
                 Some(&part),
                 g.defender.as_ref(),
+                g.vulnerabilities.as_ref(),
                 &g.scanned_at,
                 new_id(),
             )?)),
@@ -191,6 +203,7 @@ mod tests {
                 ..ReportPart::default()
             }],
             defender: None,
+            vulnerabilities: None,
         }
     }
 
@@ -223,6 +236,21 @@ mod tests {
         assert_eq!(fresh.defender_summary(), Some(&sum));
         let next = s.complete(scan(None), NOW, id).unwrap();
         assert_eq!(next.defender_summary(), None);
+    }
+
+    /// T-0155: уязвимости — в отчёте, перепроверка брандмауэра их не теряет; проверка без согласия — отчёт без них.
+    #[test]
+    fn vulnerabilities_go_into_report_and_survive_firewall_recheck() {
+        let s = LiveReport::new();
+        let check = vulns::check(&[], None, &[], 0).unwrap();
+        let mut parts = scan(None);
+        parts.vulnerabilities = Some(check.clone());
+        let r = s.complete(parts, NOW, id).unwrap();
+        assert_eq!(r.vulnerabilities(), Some(&check));
+        let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
+        assert_eq!(fresh.vulnerabilities(), Some(&check));
+        let next = s.complete(scan(None), NOW, id).unwrap();
+        assert_eq!(next.vulnerabilities(), None);
     }
 
     #[test]

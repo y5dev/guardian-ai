@@ -189,14 +189,7 @@ impl ReportStore {
     }
 
     fn clear_then(&self, before_delete: impl FnOnce()) -> io::Result<(usize, usize)> {
-        let refused = || bad("каталог отчётов — не обычный каталог");
-        let parent = self.dir.parent().ok_or_else(refused)?;
-        let data = pin(parent).ok_or_else(refused)?;
-        let reports = pin(&self.dir).ok_or_else(refused)?;
-        // Конечный путь `GuardianAI` — ровно ожидаемый (как `open_exact` в update.rs): выше тоже нет ссылок.
-        if !is_at(&data, parent) || !child_of(&reports, &data) {
-            return Err(refused());
-        }
+        let (_data, reports) = hold(&self.dir)?;
         before_delete();
         let (mut removed, mut failed) = (0, 0);
         for e in fs::read_dir(&self.dir)? {
@@ -213,10 +206,24 @@ impl ReportStore {
     }
 }
 
+/// Удерживает `GuardianAI` и каталог данных `dir` прямо в нём: оба — обычные каталоги, не ссылки; пока дескрипторы
+/// открыты, подменить их нельзя.
+pub(crate) fn hold(dir: &Path) -> io::Result<(fs::File, fs::File)> {
+    let refused = || bad("каталог данных — не обычный каталог");
+    let parent = dir.parent().ok_or_else(refused)?;
+    let data = pin(parent).ok_or_else(refused)?;
+    let held = pin(dir).ok_or_else(refused)?;
+    // Конечный путь `GuardianAI` — ровно ожидаемый (как `open_exact` в update.rs): выше тоже нет ссылок.
+    if !is_at(&data, parent) || !child_of(&held, &data) {
+        return Err(refused());
+    }
+    Ok((data, held))
+}
+
 /// Удаляет файл по дескриптору, если это обычный файл с одной жёсткой ссылкой прямо в удерживаемом `dir`
 /// (открыт без перехода по ссылке).
 #[cfg(windows)]
-fn remove_in(dir: &fs::File, path: &Path) -> bool {
+pub(crate) fn remove_in(dir: &fs::File, path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     let Ok(f) = OpenOptions::new()
         .access_mode(0x0001_0000 | 0x80) // DELETE | FILE_READ_ATTRIBUTES
@@ -231,7 +238,7 @@ fn remove_in(dir: &fs::File, path: &Path) -> bool {
 
 // ponytail: на Unix (только тесты, продукт — Windows) проверка и удаление по пути не атомарны.
 #[cfg(unix)]
-fn remove_in(_dir: &fs::File, path: &Path) -> bool {
+pub(crate) fn remove_in(_dir: &fs::File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() == 1)
         && fs::remove_file(path).is_ok()

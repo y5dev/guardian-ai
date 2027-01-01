@@ -22,12 +22,16 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба
 # Имена файлов в updates (agent/src/update_manifest.rs: манифест, подписи `<манифест>.<ключ>.minisig`, пакет) и их
 # временные копии. Тот же шаблон у uninstall-service.ps1 — меняйте вместе.
 $UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?$'
+# Имена файлов в threats (agent/src/threat_data.rs: согласие, индекс, наборы, временные). Тот же шаблон у uninstall-service.ps1.
+$ThreatsFiles = '^(consent|index\.(json|tmp)|(download|parsed)\.tmp|(kev|modified|[0-9]{4})-[0-9a-f]{64}\.jsonl)$'
 $progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
 $dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GuardianAI'
 $logDir = Join-Path $dataDir 'logs'
 $reportDir = Join-Path $dataDir 'reports'
 # Входящие обновления (ADR 0003): пишет служба, читает подкоманда `update` от администратора. ACL — как у reports.
 $updatesDir = Join-Path $dataDir 'updates'
+# Данные об уязвимостях CISA KEV и NVD и согласие на их загрузку (T-0155): пишет служба и guardian-fix.exe. ACL — как у reports.
+$threatsDir = Join-Path $dataDir 'threats'
 
 # Предпроверка (до любых изменений): %ProgramData%\GuardianAI не должен существовать — его мог создать заранее обычный
 # пользователь (подмена/ссылка). Проверять чужое дерево и доверять ему нельзя, поэтому отказ; удалите вручную
@@ -57,7 +61,7 @@ if ((Resolve-Path -LiteralPath $Exe).Path -ne $dest) { Copy-Item -LiteralPath $E
 
 # ImagePath в кавычках (защита от unquoted path); New-Service передаёт строку в CreateService как есть.
 New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 'Guardian AI' `
-    -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' `
+    -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение; из сети — только данные об уязвимостях с сайтов CISA и NVD и только с согласия пользователя).' `
     -StartupType Disabled | Out-Null  # Automatic — последним шагом, когда учётная запись и sidtype уже заданы
 
 # Учётная запись: встроенная LocalService (минимум привилегий). Итоговая модель привилегий — открытый вопрос (docs/ARCHITECTURE.md).
@@ -248,7 +252,7 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     $dataPin = Open-Pinned $dataDir
     try {
         Assert-Pinned $dataPin $dataDir
-        foreach ($d in $logDir, $reportDir, $updatesDir) {
+        foreach ($d in $logDir, $reportDir, $updatesDir, $threatsDir) {
             if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, (New-DataSecurity)) | Out-Null }
         }
         # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на каталоги (Protect-DataDir:
@@ -256,13 +260,13 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
         # именами на верхнем уровне (Reset-DataFiles): не каталог, не reparse point, ровно одна жёсткая ссылка. Без рекурсии
         # (/T заходит в junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой
         # пользователь.
-        foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Protect-DataDir $d }
+        foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir, $threatsDir) { Protect-DataDir $d }
         # Учётные данные облака (T-0030, ADR 0004): права файла не чиним, а удаляем его. Блоб DPAPI машинной области
         # расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами, ссылка или жёсткая ссылка недопустимы;
         # служба просто зарегистрируется заново. Remove-Item удаляет саму ссылку, а не её цель.
         Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cloud-device\.bin(\.tmp)?$' } | Remove-Item -Force
-        $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
-        foreach ($d in $logDir, $reportDir, $updatesDir) { Reset-DataFiles $d $ours[$d] }
+        $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles; $threatsDir = $ThreatsFiles }
+        foreach ($d in $logDir, $reportDir, $updatesDir, $threatsDir) { Reset-DataFiles $d $ours[$d] }
     } finally { $dataPin.Dispose() }
 } else {
     if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
@@ -272,9 +276,10 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
     # Каталог отчётов (T-0011): тот же защищённый ACL; обычным пользователям доступа нет — отчёт им покажет приложение.
     [IO.Directory]::CreateDirectory($reportDir, (New-DataSecurity)) | Out-Null
     [IO.Directory]::CreateDirectory($updatesDir, (New-DataSecurity)) | Out-Null
+    [IO.Directory]::CreateDirectory($threatsDir, (New-DataSecurity)) | Out-Null
 }
 # Проверка результата: каталоги — не ссылки и принадлежат SYSTEM/администраторам.
-foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Assert-Trusted $d }
+foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir, $threatsDir) { Assert-Trusted $d }
 
 # Автозапуск включаем последним: до этого служба не стартует сама, даже если установка оборвётся.
 Set-Service -Name $name -StartupType Automatic

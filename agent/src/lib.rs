@@ -35,6 +35,10 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod threat_data;
+pub mod threat_parse;
+#[cfg(windows)]
+pub mod threat_sandbox;
 #[cfg(windows)]
 mod trust_ffi;
 #[cfg(windows)]

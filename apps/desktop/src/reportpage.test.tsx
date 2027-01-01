@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { ReportFinding, Severity } from "../../../packages/shared-types/src/generated";
-import { report } from "./fixtures";
+import { report, vulnerabilitiesOf } from "./fixtures";
 import { loadNormal, NORMAL_CHANGED, saveNormal } from "./normal";
 import { IDLE, Report } from "./pages";
 import { buildView } from "./report";
@@ -47,6 +47,29 @@ describe("экран «Отчёт»", () => {
     const all = buildView(many, false, false, new Set(), Infinity);
     expect(all.problems.map((p) => p.ruleId)).toEqual(EXPECTED);
     expect(all.more).toBe(0);
+  });
+
+  it("уязвимые программы: первые 20, остальные по кнопке, не показанное посчитано; имя программы — текст", async () => {
+    const vulnerabilities = vulnerabilitiesOf(25, 3);
+    vulnerabilities.items[0].program = "<img src=x onerror=alert(1)>";
+    const r = report({ status: "attention", vulnerabilities });
+    const { host, close } = await open({ kind: "report", report: r });
+    const rows = () => host.querySelectorAll('[aria-labelledby="vuln-h"] li').length;
+    expect(host.textContent).toContain("Уязвимые программы: 28");
+    expect(host.textContent).toContain("CVE-2026-0001, уже используется в атаках");
+    expect(host.textContent).toContain("NVD: часть данных устарела");
+    expect(host.querySelector("img")).toBeNull();
+    expect(rows()).toBe(20);
+    const more = [...host.querySelectorAll("button")].find((b) => b.textContent!.includes("Показать все (25)"))!;
+    await act(() => userEvent.setup().click(more));
+    expect(rows()).toBe(25);
+    close();
+    // Совет на главной ведёт к обновлению; без согласия (поля нет) раздела нет, пустой список — не «уязвимостей нет».
+    expect(buildView(r).next.text).toContain("Обновите программы");
+    const html = (o: Parameters<typeof report>[0]) =>
+      renderToStaticMarkup(<Report service={svc} load={{ kind: "report", report: report(o) }} />);
+    expect(html({})).not.toContain("Уязвимые программы");
+    expect(html({ vulnerabilities: vulnerabilitiesOf(0) })).toContain("Это не значит, что уязвимостей нет");
   });
 
   it("при 12 находках показывает все 12 по порядку; фильтр по важности оставляет только нужные", async () => {

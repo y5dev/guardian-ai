@@ -7,7 +7,7 @@
 
 use guardian_shared_types::{
     parse_ipc_request, Error, IpcCommand, IpcError, IpcHello, IpcResponse, ReportState, ScanReport,
-    SchemaVersion, SecurityEvent, ServiceState, Severity, MAX_DOCUMENT_BYTES,
+    SchemaVersion, SecurityEvent, ServiceState, Severity, VulnerabilityCheck, MAX_DOCUMENT_BYTES,
 };
 use std::collections::HashSet;
 use std::io;
@@ -45,6 +45,10 @@ pub trait ReportBackend: Sync {
     /// История находок по сохранённым отчётам (T-0039). Без хранилища — пустая.
     fn history(&self) -> History {
         History::new(Vec::new(), Vec::new(), false).expect("пустая история проходит схему")
+    }
+    /// Дано ли согласие на загрузку данных об уязвимостях (T-0155).
+    fn threat_data(&self) -> bool {
+        false
     }
     /// Отчёт записан в канал клиенту.
     fn delivered(&self, _report: &ScanReport) {}
@@ -156,6 +160,7 @@ impl Session {
                 error,
                 None,
                 log,
+                None,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
@@ -182,6 +187,19 @@ impl Session {
                 log.drain(..log.len().saturating_sub(MAX_LOG));
                 full(None, None, None, Some(log))
             }
+            IpcCommand::ThreatData => IpcResponse::new(
+                SchemaVersion::V20,
+                current_snapshot.to_owned(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(reports.threat_data()),
+            )
+            .expect("снимок службы — валидный UUID"),
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
             IpcCommand::LatestReport => report_response(
                 current_snapshot,
@@ -200,7 +218,8 @@ impl Session {
 }
 
 /// Ответ с отчётом целиком; не помещается в `limit` — урезаны `events` (находки, `checked_components` и
-/// `incomplete_components`, `incomplete_reasons` не трогаются) и у отчёта выставлен `truncated`. Молча не режем. Даже без событий не
+/// `incomplete_components`, `incomplete_reasons` не трогаются) и у отчёта выставлен `truncated`. Без событий всё ещё не
+/// помещается — урезаны совпадения с уязвимостями, их число прибавлено к `omitted`. Молча не режем. И так не
 /// помещается (по схеме невозможно) — отчёта в ответе нет, клиент отвергнет ответ как непоследовательный.
 fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse {
     let make = |report: Option<ScanReport>| {
@@ -211,6 +230,7 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             Some(a.state),
             report,
             a.progress.map(|p| p.min(100)),
+            None,
             None,
             None,
             None,
@@ -226,9 +246,14 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
         return full;
     }
     let mut keep = report.events().len();
-    while keep > 0 {
-        keep /= 2;
-        let cut = make(Some(cut_events(report, keep)));
+    let mut matches = report.vulnerabilities().map_or(0, |v| v.items().len());
+    while keep > 0 || matches > 0 {
+        if keep > 0 {
+            keep /= 2;
+        } else {
+            matches /= 2;
+        }
+        let cut = make(Some(cut_report(report, keep, matches)));
         if fits(&cut) {
             return cut;
         }
@@ -256,6 +281,7 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             None,
             Some(cut),
             None,
+            None,
         )
         .expect("снимок службы — валидный UUID");
         if keep == 0 || serde_json::to_vec(&r).is_ok_and(|v| v.len() <= limit) {
@@ -265,9 +291,21 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
     }
 }
 
-/// Отчёт с первыми `keep` событиями (сначала те, на которые ссылаются находки, затем более серьёзные) и признаком
-/// `truncated`.
-fn cut_events(r: &ScanReport, keep: usize) -> ScanReport {
+/// Первые `keep` совпадений; остальные — в `omitted`.
+fn cut_matches(v: &VulnerabilityCheck, keep: usize) -> VulnerabilityCheck {
+    let keep = keep.min(v.items().len());
+    let cut = v.items().len() - keep;
+    VulnerabilityCheck::new(
+        v.sources().to_vec(),
+        v.items()[..keep].to_vec(),
+        v.omitted().saturating_add(cut as u32),
+    )
+    .expect("части проверенного результата проходят схему")
+}
+
+/// Отчёт с первыми `keep` событиями (сначала те, на которые ссылаются находки, затем более серьёзные), первыми
+/// `matches` совпадениями с уязвимостями и признаком `truncated`.
+fn cut_report(r: &ScanReport, keep: usize, matches: usize) -> ScanReport {
     let referenced: HashSet<&str> = r.findings().iter().filter_map(|f| f.event_id()).collect();
     let rank = |s: Severity| match s {
         Severity::Info => 0,
@@ -296,7 +334,7 @@ fn cut_events(r: &ScanReport, keep: usize) -> ScanReport {
         r.incomplete_reasons().to_vec(),
         r.findings().to_vec(),
         r.infection_assessment(),
-        r.vulnerabilities().cloned(),
+        r.vulnerabilities().map(|v| cut_matches(v, matches)),
         Some(true),
         r.defender_summary().cloned(),
     )
@@ -336,6 +374,7 @@ pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
         || resp.service_state().is_some()
         || resp.action_log().is_some()
         || resp.history().is_some()
+        || resp.threat_data().is_some()
     {
         return None;
     }
@@ -363,7 +402,8 @@ pub fn action_log(resp: &IpcResponse) -> Option<Vec<ActionRecord>> {
         && resp.report_state().is_none()
         && resp.report().is_none()
         && resp.scan_progress().is_none()
-        && resp.history().is_none();
+        && resp.history().is_none()
+        && resp.threat_data().is_none();
     resp.action_log().filter(|_| alone).map(<[_]>::to_vec)
 }
 
@@ -374,8 +414,21 @@ pub fn history(resp: &IpcResponse) -> Option<History> {
         && resp.report_state().is_none()
         && resp.report().is_none()
         && resp.scan_progress().is_none()
-        && resp.action_log().is_none();
+        && resp.action_log().is_none()
+        && resp.threat_data().is_none();
     resp.history().filter(|_| alone).cloned()
+}
+
+/// Согласие из ответа `threat_data` (клиент): только `threat_data`, без прочего; иначе `None`.
+pub fn threat_data(resp: &IpcResponse) -> Option<bool> {
+    let alone = resp.error().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.action_log().is_none()
+        && resp.history().is_none();
+    resp.threat_data().filter(|_| alone)
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -631,7 +684,75 @@ mod tests {
         }
     }
 
-    /// Самый большой `ScanReport` по схеме (1000 событий с полями максимальной длины из 4-байтовых символов,
+    fn vulnerabilities_json(n: usize, name: &str) -> serde_json::Value {
+        let items: Vec<_> = (0..n)
+            .map(|i| {
+                serde_json::json!({
+                    "program": name,
+                    "version": "1.0",
+                    "cve": format!("CVE-2026-{:07}", i + 1_000_000),
+                    "source": "nvd",
+                    "as_of": "2026-12-20T10:00:00Z",
+                    "confidence": "medium",
+                    "known_exploited": false
+                })
+            })
+            .collect();
+        serde_json::json!({"sources": [], "items": items, "omitted": 3})
+    }
+
+    /// T-0155: события кончились, а ответ всё ещё не помещается — урезаны совпадения, их число — в `omitted`.
+    #[test]
+    fn oversized_vulnerability_list_is_cut_and_counted() {
+        let mut v = serde_json::to_value(report_from(vec![event_json(1, "x")], vec![])).unwrap();
+        v["vulnerabilities"] = vulnerabilities_json(200, &BIG.repeat(100));
+        let report = guardian_shared_types::parse_scan_report(&v.to_string()).unwrap();
+        let limit = 40_000;
+        let r = report_response(
+            &snap(),
+            answer_with(ReportState::Report, Some(report)),
+            limit,
+        );
+        assert!(serde_json::to_vec(&r).unwrap().len() <= limit);
+        let got = r.report().expect("отчёт есть");
+        let v = got.vulnerabilities().unwrap();
+        assert!(!v.items().is_empty() && v.items().len() < 200);
+        assert_eq!(v.items().len() + v.omitted() as usize, 203);
+        assert_eq!(got.truncated(), Some(true));
+    }
+
+    #[test]
+    fn threat_data_consent_is_answered_alone() {
+        struct On;
+        impl ReportBackend for On {
+            fn latest_report(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn rescan(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn cancel_scan(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn threat_data(&self) -> bool {
+                true
+            }
+        }
+        for (backend, expected) in [(&On as &dyn ReportBackend, true), (&NoReports, false)] {
+            let s = snap();
+            let (session, hello) = Session::new(&s).unwrap();
+            let r = session.answer(&request(hello.token(), &s, "threat_data"), &s, backend);
+            assert_eq!(threat_data(&r), Some(expected));
+            assert!(report_info(&r).is_none() && history(&r).is_none() && action_log(&r).is_none());
+        }
+        // Ответ на другую команду согласием не считается.
+        let s = snap();
+        let (session, hello) = Session::new(&s).unwrap();
+        let other = session.answer(&valid(&hello), &s, &On);
+        assert_eq!(threat_data(&other), None);
+    }
+
+    /// Самый большой `ScanReport` по схеме (200 совпадений с уязвимостями, 1000 событий с полями максимальной длины из 4-байтовых символов,
     /// 1000 находок, самые длинные метки времени) помещается в `MAX_REPORT_MESSAGE` с запасом в четверть.
     /// Предельный размер — около 5 МБ; общий `MAX_MESSAGE` не менялся.
     #[test]
@@ -681,6 +802,8 @@ mod tests {
             "findings": findings,
             "infection_assessment": "indicators_found"
         });
+        let mut doc = doc;
+        doc["vulnerabilities"] = vulnerabilities_json(200, &BIG.repeat(256));
         let text = serde_json::json!({
             "schema_version": "2.0",
             "snapshot_id": "11111111-1111-4111-8111-111111111111",
@@ -820,6 +943,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap()
         };
@@ -852,6 +976,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -865,6 +990,7 @@ mod tests {
             None,
             None,
             Some(vec![]),
+            None,
         )
         .unwrap();
         assert!(report_info(&action).is_none());
@@ -876,6 +1002,7 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
             None,
             None,
         )
