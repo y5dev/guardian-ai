@@ -55,10 +55,11 @@ describe("экран «Приватность» (T-0044)", () => {
     expect(groups.map((g) => g.querySelector("h3")?.textContent)).toEqual([
       "Может уйти только с вашего согласия",
       "Учётные данные для облака",
+      "Только проверка подписи при установке обновления",
       "Не покидает этот компьютер",
     ]);
     const shown = groups.map((g) => [...g.querySelectorAll("li")].map((li) => li.textContent));
-    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "never"].entries())
+    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "revocation_on_consent", "never"].entries())
       expect(shown[i]).toEqual(inventory.entries.filter((e) => e.leaves_device === leaves).map((e) => e.title));
     expect(shown.flat()).toHaveLength(inventory.entries.length);
     for (const t of inventory.not_collected) expect(text()).toContain(t);

@@ -7,7 +7,7 @@ import { exportData, forgetDevice, type ExportReply, type ForgetReply } from "./
 // CI), а не по отдельному списку. Облачная часть не подключена (решение владельца): ничего не отправляется,
 // переключатель аналитики выключен и недоступен. Экспорт и удаление — только после подтверждения на экране.
 
-type Leaves = "on_consent" | "credential_to_cloud" | "never";
+type Leaves = "on_consent" | "credential_to_cloud" | "revocation_on_consent" | "never";
 const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
   {
     leaves: "on_consent",
@@ -18,6 +18,11 @@ const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
     leaves: "credential_to_cloud",
     title: "Учётные данные для облака",
     note: "Нужны только для обращений к облаку; с именем пользователя и компьютера не связаны.",
+  },
+  {
+    leaves: "revocation_on_consent",
+    title: "Только проверка подписи при установке обновления",
+    note: "После вашего согласия в окне Windows — запрос списка отзыва к центру сертификации издателя, как у любого установщика. Данных о вас и о компьютере в нём нет.",
   },
   { leaves: "never", title: "Не покидает этот компьютер", note: "Хранится только здесь." },
 ];
