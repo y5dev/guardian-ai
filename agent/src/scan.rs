@@ -40,9 +40,11 @@ use crate::process::{self, ProcessInfo};
 use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
+use crate::update_download::Updates;
 use guardian_ipc::{ReportAnswer, ReportBackend};
 use guardian_shared_types::{
     Component, Error, History, IncompleteGap, IncompleteReason, ReportState, ScanReport,
+    UpdateStatus,
 };
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -526,6 +528,8 @@ struct Shared {
     baseline: OnceLock<Arc<Baseline>>,
     /// История по сохранённым отчётам (команда `history`).
     history: OnceLock<history::Reader>,
+    /// Обновления программы (команды `update_*`).
+    updates: OnceLock<Arc<Updates>>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -553,6 +557,7 @@ impl Scanner {
             on_report,
             baseline: OnceLock::new(),
             history: OnceLock::new(),
+            updates: OnceLock::new(),
         }))
     }
 
@@ -562,6 +567,10 @@ impl Scanner {
     }
 
     /// Повторный вызов ничего не меняет.
+    pub fn watch_updates(&self, updates: Arc<Updates>) {
+        let _ = self.0.updates.set(updates);
+    }
+
     pub fn watch_history(&self, reader: history::Reader) {
         let _ = self.0.history.set(reader);
     }
@@ -621,6 +630,14 @@ impl ReportBackend for Scanner {
         match self.0.history.get() {
             Some(h) => h.history(),
             None => History::new(Vec::new(), Vec::new(), false).expect("пустая история"),
+        }
+    }
+
+    fn updates(&self, set: Option<bool>) -> Option<UpdateStatus> {
+        let u = self.0.updates.get()?;
+        match set {
+            Some(on) => u.set_checks(on),
+            None => Some(u.status()),
         }
     }
 

@@ -21,7 +21,7 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба
 # Пути — через API, а не переменные среды (их может подменить запустивший процесс).
 # Имена файлов в updates (agent/src/update_manifest.rs: манифест, подписи `<манифест>.<ключ>.minisig`, пакет) и их
 # временные копии. Тот же шаблон у uninstall-service.ps1 — меняйте вместе.
-$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?$'
+$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json)(\.tmp)?$'
 $progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
 $dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GuardianAI'
 $logDir = Join-Path $dataDir 'logs'
@@ -57,7 +57,7 @@ if ((Resolve-Path -LiteralPath $Exe).Path -ne $dest) { Copy-Item -LiteralPath $E
 
 # ImagePath в кавычках (защита от unquoted path); New-Service передаёт строку в CreateService как есть.
 New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 'Guardian AI' `
-    -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' `
+    -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение; запросы в сеть — только с согласия пользователя).' `
     -StartupType Disabled | Out-Null  # Automatic — последним шагом, когда учётная запись и sidtype уже заданы
 
 # Учётная запись: встроенная LocalService (минимум привилегий). Итоговая модель привилегий — открытый вопрос (docs/ARCHITECTURE.md).

@@ -1,0 +1,913 @@
+//! Обновления программы в службе (T-0116, ADR 0003): согласие на проверку, скачивание по расписанию, состояние для
+//! десктопа. **Служба ничего не ставит**: проверяет и запускает установку только `guardian-agent.exe update` (`update.rs`)
+//! после согласия человека в окне UAC — на каждое обновление отдельно, и этой проверке служба не нужна и не верится.
+// data-inventory: DI-026 (docs/DATA_INVENTORY.md)
+//!
+//! - **Согласие.** Пока пользователь не ответил «да» (команда IPC `update_checks_on`), нет ни одного запроса; ответ
+//!   проверяется перед каждым запросом, на каждой части ответа и перед каждой заменой файла. Отозвал — скачанное удаляется.
+//!   Файл состояния не читается — согласия нет.
+//! - **Запросы** — `GET` постоянных имён с вшитого адреса [`URL`] общим клиентом (`winhttp::WinHttp::get`): без версии,
+//!   идентификатора устройства и параметров. Вшитых ключей нет (как сейчас) — принять нечего, и запросов тоже нет.
+//! - **Порядок.** Манифест проверен (`update_manifest::accept`) → его номер запомнен → манифест и подписи на диске → пакеты
+//!   других версий удалены → пакет скачан во временный файл, размер и SHA-256 сошлись → переименован. Не сошлись — удалён.
+//!   Отозванный выпуск так перестаёт предлагаться, даже если новый пакет не скачался.
+//! - **Сорванная установка** состояние службы не меняет: прежнюю версию возвращает Windows Installer
+//!   (`installer/README.md`), она снова видит тот же проверенный пакет, и пользователь может повторить.
+
+use crate::clock;
+use crate::cloud_client::NetError;
+use crate::log::open_checked;
+use crate::update_manifest::{self as manifest, Record, Release, ReleaseKey, Version};
+use guardian_shared_types::{UpdateChecks, UpdateResult, UpdateStatus};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Адрес файлов обновлений. **ЗАГЛУШКА** в зарезервированной зоне `.invalid` (RFC 2606): домен выбирает владелец (ADR 0003,
+/// вопрос 7). Вшит в сборку: ни настройки, ни переменной среды для него нет.
+pub const URL: &str = "https://updates.guardian.invalid";
+
+/// Ответ пользователя и память службы. Имя есть в шаблоне файлов `updates` у install-service.ps1 и uninstall-service.ps1.
+const STATE: &str = "state.json";
+const MAX_STATE: u64 = 4096;
+const DAY: u64 = 86_400;
+/// Дальше время не записать в формате схемы (год из четырёх цифр).
+const YEAR_10000: u64 = 253_402_300_800;
+const TICK: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_secs(3600);
+/// Предел загрузки одного файла.
+const FILE_TIME: Duration = Duration::from_secs(3600);
+/// Сколько места на диске оставить сверх пакета.
+const DISK_RESERVE: u64 = 1 << 30;
+
+pub type Chunk<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), NetError>;
+/// `GET` файла с этим именем: тело ответа 200 — частями в `sink`, не больше предела. В службе — [`web`], в тестах — подделка.
+pub type Get<'a> = dyn Fn(&str, u64, Chunk) -> Result<u16, NetError> + 'a;
+
+/// Рабочая загрузка: тот же клиент WinHTTP, что и у облака (T-0146).
+#[cfg(windows)]
+pub fn web(name: &str, limit: u64, sink: Chunk) -> Result<u16, NetError> {
+    let ep = crate::cloud_client::Endpoint::parse(URL);
+    let client = ep.as_ref().and_then(crate::winhttp::WinHttp::new);
+    client
+        .ok_or(NetError::Network)?
+        .get(&format!("/{name}"), limit, sink)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct State {
+    /// Ответ на вопрос о проверке обновлений; `None` — ещё не отвечал.
+    checks: Option<bool>,
+    /// Последний принятый манифест (своя память, отдельно от `update`).
+    record: Option<Record>,
+    /// Последняя удачная проверка, секунды Unix.
+    confirmed: Option<u64>,
+}
+
+struct Memory {
+    state: State,
+    /// Отзыв согласия не записался на диск: запросов нет всё равно.
+    halted: bool,
+}
+
+impl Memory {
+    fn allowed(&self) -> bool {
+        self.state.checks == Some(true) && !self.halted
+    }
+}
+
+/// Почему проверка не удалась; в журнал идёт только [`Fail::line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fail {
+    /// Согласие отозвано или служба останавливается.
+    Stopped,
+    /// В сборке нет ключей выпуска: принять нечего, запроса не было.
+    NoKeys,
+    Network,
+    /// Ответ не 200.
+    Status,
+    Manifest(manifest::Reject),
+    /// Размер или SHA-256 пакета не сошлись с манифестом; пакет удалён.
+    Package,
+    Disk,
+}
+
+impl Fail {
+    fn line(self) -> &'static str {
+        match self {
+            Self::Stopped => "update: check stopped",
+            Self::NoKeys => "update: no release keys in this build, nothing is requested",
+            Self::Network => "update: check failed (network)",
+            Self::Status => "update: check failed (server response)",
+            Self::Manifest(_) => "update: check failed (manifest rejected)",
+            Self::Package => "update: package rejected and removed",
+            Self::Disk => "update: check failed (disk)",
+        }
+    }
+}
+
+fn disk(_: io::Error) -> Fail {
+    Fail::Disk
+}
+
+/// Согласие, память и файлы службы в каталоге `updates`.
+pub struct Updates {
+    dir: PathBuf,
+    keys: Vec<ReleaseKey>,
+    current: Version,
+    memory: Mutex<Memory>,
+}
+
+/// Каталог по умолчанию: `%ProgramData%\GuardianAI\updates`. Создаёт установщик с тем же ACL, что у отчётов.
+pub fn default_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
+        .join("GuardianAI")
+        .join("updates")
+}
+
+fn small(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let f = open_checked(path, false)?;
+    f.take(limit + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= limit).then_some(out)
+}
+
+fn is_signature(name: &str) -> bool {
+    name.strip_prefix(manifest::MANIFEST_NAME)
+        .and_then(|n| n.strip_prefix('.')?.strip_suffix(".minisig"))
+        .is_some_and(manifest::valid_key_name)
+}
+
+fn is_package(name: &str) -> bool {
+    name.strip_prefix("GuardianAI-")
+        .and_then(|n| n.strip_suffix(".msi"))
+        .is_some_and(|v| Version::parse(v).is_some())
+}
+
+/// Свободное место для службы в каталоге; не узнать — ноль.
+#[cfg(windows)]
+fn free_space(dir: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: строка с нулём и число на стеке живут до конца вызова; остальные выходы не нужны (null).
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        free
+    }
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> u64 {
+    u64::MAX
+}
+
+/// Размер и SHA-256 файла — ровно из манифеста.
+fn matches(path: &Path, release: &Release) -> bool {
+    let Some(f) = open_checked(path, false) else {
+        return false;
+    };
+    let (mut f, mut hash) = (f.take(release.size + 1), Sha256::new());
+    let (mut buf, mut total) = (vec![0u8; 1 << 16], 0u64);
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                hash.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    total == release.size && hash.finalize()[..] == release.sha256
+}
+
+impl Updates {
+    pub fn new(dir: PathBuf, keys: &[ReleaseKey], current: Version) -> Self {
+        let state = small(&dir.join(STATE), MAX_STATE)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self {
+            dir,
+            keys: keys.to_vec(),
+            current,
+            memory: Mutex::new(Memory {
+                state,
+                halted: false,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Дано ли согласие на проверку обновлений.
+    pub fn allowed(&self) -> bool {
+        self.lock().allowed()
+    }
+
+    fn tmp(&self, name: &str) -> io::Result<(File, PathBuf)> {
+        let p = self.dir.join(format!("{name}.tmp"));
+        if fs::symlink_metadata(&p).is_ok() {
+            fs::remove_file(&p)?;
+        }
+        let f = OpenOptions::new().write(true).create_new(true).open(&p)?;
+        Ok((f, p))
+    }
+
+    /// Запись через временный файл: прежний заменяется целиком или остаётся.
+    fn write(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        let (mut f, tmp) = self.tmp(name)?;
+        f.write_all(data).and_then(|()| f.sync_all())?;
+        drop(f);
+        fs::rename(tmp, self.dir.join(name))
+    }
+
+    fn save(&self, state: &State) -> io::Result<()> {
+        self.write(STATE, &serde_json::to_vec(state)?)
+    }
+
+    /// Удаляет наши файлы обновлений (не [`STATE`] и не чужие), кроме тех, что оставляет `keep`.
+    fn remove_except(&self, keep: impl Fn(&str) -> bool) -> io::Result<()> {
+        for e in fs::read_dir(&self.dir)? {
+            let e = e?;
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let base = name.strip_suffix(".tmp").unwrap_or(name);
+            let ours = base == manifest::MANIFEST_NAME || is_signature(base) || is_package(base);
+            if ours && !keep(name) {
+                fs::remove_file(e.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ответ пользователя на вопрос о проверке. `None` — не сохранён. Отзыв действует сразу, даже если не записался.
+    pub fn set_checks(&self, on: bool) -> Option<UpdateStatus> {
+        {
+            let mut m = self.lock();
+            let next = State {
+                checks: Some(on),
+                ..m.state.clone()
+            };
+            m.halted |= !on;
+            self.save(&next).ok()?;
+            m.state = next;
+            m.halted = false;
+            if !on {
+                // Не удалилось сейчас — удалит поток загрузки ([`run`]); предлагать скачанное без согласия всё равно нельзя.
+                let _ = self.remove_except(|_| false);
+            }
+        }
+        Some(self.status())
+    }
+
+    /// Действующий манифест на диске: проверяется заново при каждом чтении (срок, номер, подпись).
+    fn stored(&self, record: Option<&Record>, now: u64) -> Option<Release> {
+        let raw = small(
+            &self.dir.join(manifest::MANIFEST_NAME),
+            manifest::MAX_MANIFEST_BYTES as u64,
+        )?;
+        let sigs: Vec<Option<String>> = self
+            .keys
+            .iter()
+            .map(|k| {
+                let path = self.dir.join(manifest::signature_name(k)?);
+                String::from_utf8(small(&path, manifest::MAX_SIGNATURE_BYTES as u64)?).ok()
+            })
+            .collect();
+        let sigs: Vec<_> = sigs.iter().map(Option::as_deref).collect();
+        manifest::accept(&raw, &sigs, &self.keys, record, now).ok()
+    }
+
+    pub fn status(&self) -> UpdateStatus {
+        self.status_at(clock::now_secs())
+    }
+
+    fn status_at(&self, now: u64) -> UpdateStatus {
+        let (state, allowed) = {
+            let m = self.lock();
+            (m.state.clone(), m.allowed())
+        };
+        let release = allowed
+            .then(|| self.stored(state.record.as_ref(), manifest::trusted_now(now)))
+            .flatten();
+        let (result, version) = match release {
+            Some(r) if r.version <= self.current => (UpdateResult::UpToDate, None),
+            // SHA-256 сверен при скачивании; перед установкой его заново сверяет `update`.
+            Some(r)
+                if open_checked(&self.dir.join(&r.package), false)
+                    .and_then(|f| f.metadata().ok())
+                    .is_some_and(|m| m.len() == r.size) =>
+            {
+                (UpdateResult::Available, Some(r.version.to_string()))
+            }
+            _ => (UpdateResult::Unconfirmed, None),
+        };
+        let checks = match state.checks {
+            None => UpdateChecks::Unanswered,
+            Some(true) => UpdateChecks::On,
+            Some(false) => UpdateChecks::Off,
+        };
+        UpdateStatus::new(
+            checks,
+            result,
+            version,
+            state.confirmed.filter(|&t| t < YEAR_10000).map(clock::utc),
+        )
+        .expect("версия и время — по формату схемы")
+    }
+
+    /// Пора ли проверять: раз в сутки. Время ушло назад — тоже пора.
+    fn due(&self, now: u64) -> bool {
+        let last = self.lock().state.confirmed;
+        last.is_none_or(|t| t > now || now - t >= DAY)
+    }
+}
+
+/// Один проход загрузки.
+pub struct Check<'a> {
+    pub updates: &'a Updates,
+    pub get: &'a Get<'a>,
+    /// Служба работает (не останавливается).
+    pub running: &'a dyn Fn() -> bool,
+}
+
+impl Check<'_> {
+    /// Изменение на диске — только пока есть согласие: отзыв и запись не пересекаются.
+    fn commit<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> Result<T, Fail> {
+        let mut m = self.updates.lock();
+        if !m.allowed() || !(self.running)() {
+            return Err(Fail::Stopped);
+        }
+        f(&mut m.state).map_err(disk)
+    }
+
+    fn remember(&self, f: impl FnOnce(&mut State)) -> Result<(), Fail> {
+        self.commit(|state| {
+            let mut next = state.clone();
+            f(&mut next);
+            self.updates.save(&next)?;
+            *state = next;
+            Ok(())
+        })
+    }
+
+    fn fetch(&self, name: &str, limit: u64, out: &mut dyn Write) -> Result<u16, Fail> {
+        let go = || (self.running)() && self.updates.allowed();
+        if !go() {
+            return Err(Fail::Stopped);
+        }
+        let (deadline, mut why) = (Instant::now() + FILE_TIME, Fail::Network);
+        let got = (self.get)(name, limit, &mut |b| {
+            if !go() {
+                why = Fail::Stopped;
+            } else if Instant::now() > deadline {
+                why = Fail::Network;
+            } else if out.write_all(b).is_err() {
+                why = Fail::Disk;
+            } else {
+                return Ok(());
+            }
+            Err(NetError::Network)
+        });
+        got.map_err(|_| why)
+    }
+
+    fn package(&self, release: &Release) -> Result<(), Fail> {
+        let u = self.updates;
+        if free_space(&u.dir) < release.size.saturating_add(DISK_RESERVE) {
+            return Err(Fail::Disk);
+        }
+        let (mut f, tmp) = self.commit(|_| u.tmp(&release.package))?;
+        let got = self
+            .fetch(&release.package, release.size, &mut f)
+            .and_then(|status| {
+                f.sync_all().map_err(disk)?;
+                if status != 200 {
+                    Err(Fail::Status)
+                } else if !matches(&tmp, release) {
+                    Err(Fail::Package)
+                } else {
+                    Ok(())
+                }
+            });
+        drop(f);
+        let done =
+            got.and_then(|()| self.commit(|_| fs::rename(&tmp, u.dir.join(&release.package))));
+        if done.is_err() {
+            // Непроверенное на диске не остаётся. Уже удалено при отзыве согласия — не ошибка.
+            let _ = fs::remove_file(&tmp);
+        }
+        done
+    }
+
+    /// Забрать манифест и, если он предлагает версию новее, её пакет.
+    pub fn pass(&self, now: u64) -> Result<(), Fail> {
+        let u = self.updates;
+        if u.keys.is_empty() {
+            return Err(Fail::NoKeys);
+        }
+        let mut raw = Vec::new();
+        let limit = manifest::MAX_MANIFEST_BYTES as u64;
+        if self.fetch(manifest::MANIFEST_NAME, limit, &mut raw)? != 200 {
+            return Err(Fail::Status);
+        }
+        // Подписи нет (404) — обычное дело: выпуск подписан не всеми ключами.
+        let mut signed = Vec::new();
+        for k in &u.keys {
+            let name = manifest::signature_name(k).ok_or(Fail::NoKeys)?;
+            let mut sig = Vec::new();
+            let limit = manifest::MAX_SIGNATURE_BYTES as u64;
+            let sig = match self.fetch(&name, limit, &mut sig)? {
+                200 => String::from_utf8(sig).ok(),
+                404 => None,
+                _ => return Err(Fail::Status),
+            };
+            signed.push((name, sig));
+        }
+        let sigs: Vec<_> = signed.iter().map(|(_, s)| s.as_deref()).collect();
+        let record = u.lock().state.record.clone();
+        let time = manifest::trusted_now(now);
+        let release = manifest::accept(&raw, &sigs, &u.keys, record.as_ref(), time)
+            .map_err(Fail::Manifest)?;
+        let newer = release.version > u.current;
+
+        // С этого места прежний манифест (например, отозванного выпуска) уже не действует.
+        self.remember(|s| s.record = Some(release.record.clone()))?;
+        self.commit(|_| {
+            for (name, sig) in &signed {
+                if let Some(sig) = sig {
+                    u.write(name, sig.as_bytes())?;
+                }
+            }
+            u.write(manifest::MANIFEST_NAME, &raw)?;
+            u.remove_except(|n| {
+                n == manifest::MANIFEST_NAME
+                    || signed.iter().any(|(s, sig)| s == n && sig.is_some())
+                    || newer && n == release.package
+            })
+        })?;
+        if newer && !matches(&u.dir.join(&release.package), &release) {
+            self.package(&release)?;
+        }
+        self.remember(|s| s.confirmed = Some(now))
+    }
+}
+
+/// Цикл службы: раз в минуту смотрит на согласие и расписание. `wait` ждёт до следующего раза; `false` — остановка.
+pub fn run(c: &Check, mut wait: impl FnMut(Duration) -> bool, log: impl Fn(&'static str)) {
+    let (mut retry, mut fails, mut idle) = (None::<Instant>, 0u32, false);
+    loop {
+        if !c.updates.allowed() {
+            if !idle {
+                idle = c.updates.remove_except(|_| false).is_ok();
+                log(if idle {
+                    "update: checks are not allowed, nothing is requested"
+                } else {
+                    "update: checks are not allowed, old files not removed"
+                });
+            }
+            (retry, fails) = (None, 0);
+        } else if retry.map_or_else(|| c.updates.due(clock::now_secs()), |t| Instant::now() >= t) {
+            idle = false;
+            match c.pass(clock::now_secs()) {
+                Ok(()) => {
+                    (retry, fails) = (None, 0);
+                    log("update: checked");
+                }
+                Err(e) => {
+                    log(e.line());
+                    retry = Some(Instant::now() + pause(fails));
+                    fails += 1;
+                }
+            }
+        } else {
+            idle = false;
+        }
+        if !wait(TICK) {
+            return;
+        }
+    }
+}
+
+/// Пауза после сбоя: час, дальше вдвое дольше, но не больше суток.
+fn pause(fails: u32) -> Duration {
+    (RETRY * 2u32.pow(fails.min(5))).min(Duration::from_secs(DAY))
+}
+
+/// Поток обновлений. `drop` — остановка: загрузка обрывается на ближайшей части ответа. Поток не ждём: запрос ограничен по
+/// времени, а недокачанный файл удалит следующий проход.
+#[cfg(windows)]
+pub struct Worker {
+    updates: std::sync::Arc<Updates>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _wake: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(windows)]
+impl Worker {
+    pub fn shared(&self) -> std::sync::Arc<Updates> {
+        self.updates.clone()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Запускает поток обновлений службы.
+#[cfg(windows)]
+pub fn start(log: crate::log::Log) -> Worker {
+    use std::sync::{atomic::AtomicBool, atomic::Ordering, mpsc, Arc};
+    const CURRENT: &str = env!("CARGO_PKG_VERSION");
+    let current = Version::parse(CURRENT).expect("версия крейта — x.y.z (тест update_manifest)");
+    let updates = Arc::new(Updates::new(default_dir(), manifest::RELEASE_KEYS, current));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (wake, sleep) = mpsc::channel::<()>();
+    let (shared, flag) = (updates.clone(), stopped.clone());
+    std::thread::spawn(move || {
+        let check = Check {
+            updates: &shared,
+            get: &web,
+            running: &|| !flag.load(Ordering::Relaxed),
+        };
+        let wait = |d| sleep.recv_timeout(d) == Err(mpsc::RecvTimeoutError::Timeout);
+        run(&check, wait, |m| log.line(m));
+    });
+    Worker {
+        updates,
+        stopped,
+        _wake: wake,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ключи создаются в тестах, «сервер» — словарь в памяти: наружу ни одного запроса.
+    use super::*;
+    use crate::update_manifest::tests::{key, TestKey};
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    const NOW: u64 = 1_801_526_400; // 2027-02-02T00:00:00Z
+    const CURRENT: Version = Version(0, 3, 0);
+    const SIG: &str = "release-v1.json.main.minisig";
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("guardian-upd-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn updates(dir: &Path, k: &TestKey) -> Updates {
+        Updates::new(dir.to_path_buf(), &[k.release("main")], CURRENT)
+    }
+
+    /// Подделка сервера: файлы по именам и журнал запросов.
+    #[derive(Default)]
+    struct Server {
+        files: RefCell<HashMap<String, Vec<u8>>>,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Server {
+        fn publish(&self, k: &TestKey, seq: u64, version: &str, package: &[u8]) {
+            let sha: String = Sha256::digest(package)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let raw = format!(
+                r#"{{"schema":1,"purpose":"guardian-app-release","sequence":{seq},"issued":"2027-02-01T00:00:00Z","expires":"2027-03-01T00:00:00Z","version":"{version}","package":{{"name":"GuardianAI-{version}.msi","size":{},"sha256":"{sha}"}}}}"#,
+                package.len()
+            );
+            let mut f = self.files.borrow_mut();
+            f.insert(SIG.into(), k.sign(raw.as_bytes()).into_bytes());
+            f.insert(manifest::MANIFEST_NAME.into(), raw.into_bytes());
+            f.insert(format!("GuardianAI-{version}.msi"), package.to_vec());
+        }
+
+        fn get(&self, name: &str, limit: u64, sink: Chunk) -> Result<u16, NetError> {
+            self.asked.borrow_mut().push(name.into());
+            let Some(body) = self.files.borrow().get(name).cloned() else {
+                return Ok(404);
+            };
+            if body.len() as u64 > limit {
+                return Err(NetError::TooLarge);
+            }
+            for part in body.chunks(4) {
+                sink(part)?;
+            }
+            Ok(200)
+        }
+
+        fn pass(&self, u: &Updates) -> Result<(), Fail> {
+            let get = |n: &str, l: u64, s: Chunk| self.get(n, l, s);
+            let running = || true;
+            Check {
+                updates: u,
+                get: &get,
+                running: &running,
+            }
+            .pass(NOW)
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn seen(u: &Updates) -> (UpdateChecks, UpdateResult, Option<String>) {
+        let s = u.status_at(NOW);
+        (s.checks(), s.result(), s.version().map(str::to_owned))
+    }
+
+    /// Критерий 1: без «да» — ни одного запроса: ни до ответа, ни после «нет», ни с испорченным файлом состояния.
+    #[test]
+    fn no_request_without_permission() {
+        let (d, k, s) = (tmp("consent"), key(1), Server::default());
+        s.publish(&k, 2027020101, "0.3.1", b"new package");
+        let cycle = |u: &Updates| {
+            let get = |n: &str, l: u64, c: Chunk| s.get(n, l, c);
+            let (running, left) = (|| true, Cell::new(3));
+            let check = Check {
+                updates: u,
+                get: &get,
+                running: &running,
+            };
+            let wait = |_| {
+                left.set(left.get() - 1);
+                left.get() > 0
+            };
+            run(&check, wait, |_| ());
+            assert_eq!(check.pass(NOW), Err(Fail::Stopped));
+        };
+        let u = updates(&d, &k);
+        cycle(&u);
+        assert_eq!(seen(&u).0, UpdateChecks::Unanswered);
+        u.set_checks(false).unwrap();
+        cycle(&u);
+        assert_eq!(seen(&u).0, UpdateChecks::Off);
+        for bad in ["", "{}x", r#"{"checks":"yes"}"#, r#"{"checks":true,"x":1}"#] {
+            fs::write(d.join(STATE), bad).unwrap();
+            cycle(&updates(&d, &k));
+        }
+        assert!(s.asked.borrow().is_empty(), "{:?}", s.asked);
+        // Тот же цикл с согласием запрос делает: проверка выше не пустая.
+        u.set_checks(true).unwrap();
+        let get = |n: &str, l: u64, c: Chunk| s.get(n, l, c);
+        let check = Check {
+            updates: &u,
+            get: &get,
+            running: &|| true,
+        };
+        run(&check, |_| false, |_| ());
+        assert!(!s.asked.borrow().is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn answer_is_kept_and_withdrawal_removes_files() {
+        let (d, k, s) = (tmp("answer"), key(1), Server::default());
+        s.publish(&k, 2027020101, "0.3.1", b"new package");
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        s.pass(&u).unwrap();
+        fs::write(d.join("foreign.txt"), "x").unwrap();
+        assert!(updates(&d, &k).allowed(), "ответ пережил перезапуск");
+        u.set_checks(false).unwrap();
+        assert_eq!(files(&d), ["foreign.txt", STATE]);
+        assert!(!updates(&d, &k).allowed());
+        assert_eq!(
+            seen(&u),
+            (UpdateChecks::Off, UpdateResult::Unconfirmed, None)
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Отзыв посреди загрузки: следующая часть не принимается, на диске ничего не остаётся.
+    #[test]
+    fn withdrawal_stops_a_running_download() {
+        let (d, k, s) = (tmp("midway"), key(1), Server::default());
+        s.publish(&k, 2027020101, "0.3.1", b"new package");
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        let parts = Cell::new(0);
+        let get = |n: &str, l: u64, sink: Chunk| {
+            s.get(n, l, &mut |b| {
+                if n.ends_with(".msi") {
+                    parts.set(parts.get() + 1);
+                    if parts.get() == 2 {
+                        u.set_checks(false).unwrap();
+                    }
+                }
+                sink(b)
+            })
+        };
+        let check = Check {
+            updates: &u,
+            get: &get,
+            running: &|| true,
+        };
+        assert_eq!(check.pass(NOW), Err(Fail::Stopped));
+        assert_eq!(parts.get(), 2);
+        assert_eq!(files(&d), [STATE]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Отзыв не записался на диск: служба всё равно замолкает и не говорит, что сохранила.
+    #[test]
+    fn unsaved_withdrawal_still_stops_requests() {
+        let (d, k, s) = (tmp("unsaved"), key(1), Server::default());
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        // На месте временного файла — непустой каталог: записать нельзя.
+        fs::create_dir_all(d.join("state.json.tmp").join("x")).unwrap();
+        assert!(u.set_checks(false).is_none());
+        assert!(!u.allowed());
+        assert_eq!(s.pass(&u), Err(Fail::Stopped));
+        assert!(s.asked.borrow().is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Критерий 2: пакет, не прошедший проверку, удаляется и не предлагается.
+    #[test]
+    fn package_that_fails_the_check_is_removed() {
+        let (d, k) = (tmp("package"), key(1));
+        let package = "GuardianAI-0.3.1.msi";
+        for bad in [&b"new packagX"[..], b"new", b"new package and more", b""] {
+            let s = Server::default();
+            s.publish(&k, 2027020101, "0.3.1", b"new package");
+            s.files.borrow_mut().insert(package.into(), bad.to_vec());
+            let u = updates(&d, &k);
+            u.set_checks(true).unwrap();
+            let want = if bad.len() > 11 {
+                Fail::Network // предел — размер из манифеста: лишнее не читается
+            } else {
+                Fail::Package
+            };
+            assert_eq!(s.pass(&u), Err(want));
+            assert_eq!(files(&d), [manifest::MANIFEST_NAME, SIG, STATE]);
+            assert_eq!(seen(&u).1, UpdateResult::Unconfirmed);
+            // Исправили на сервере — следующий проход принимает.
+            s.publish(&k, 2027020101, "0.3.1", b"new package");
+            s.pass(&u).unwrap();
+            assert_eq!(seen(&u).1, UpdateResult::Available);
+            // Пакет на диске испорчен при том же размере — заменяется.
+            fs::write(d.join(package), b"new packagX").unwrap();
+            s.pass(&u).unwrap();
+            assert_eq!(fs::read(d.join(package)).unwrap(), b"new package");
+            u.set_checks(false).unwrap();
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rejected_manifest_changes_nothing() {
+        let (d, k, s) = (tmp("manifest"), key(1), Server::default());
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        s.publish(&key(2), 2027020101, "0.3.1", b"foreign key");
+        assert_eq!(s.pass(&u), Err(Fail::Manifest(manifest::Reject::Signature)));
+        assert_eq!(files(&d), [STATE]);
+        assert!(!s.asked.borrow().iter().any(|n| n.ends_with(".msi")));
+        s.publish(&k, 2027020102, "0.3.1", b"new package");
+        s.pass(&u).unwrap();
+        // Меньший номер (повтор старого манифеста) — отказ, принятое остаётся.
+        s.publish(&k, 2027020101, "0.3.2", b"replayed");
+        assert_eq!(s.pass(&u), Err(Fail::Manifest(manifest::Reject::Replay)));
+        assert_eq!(seen(&u).2.as_deref(), Some("0.3.1"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Отозванный выпуск: новый манифест указывает на прежнюю версию или на другой пакет, который ещё не скачался.
+    #[test]
+    fn recalled_release_is_no_longer_offered() {
+        let (d, k, s) = (tmp("recall"), key(1), Server::default());
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        s.publish(&k, 2027020101, "0.3.1", b"bad release");
+        s.pass(&u).unwrap();
+        s.publish(&k, 2027020102, "0.3.2", b"fixed release");
+        s.files.borrow_mut().remove("GuardianAI-0.3.2.msi");
+        assert_eq!(s.pass(&u), Err(Fail::Status));
+        assert_eq!(seen(&u).1, UpdateResult::Unconfirmed);
+        assert!(!d.join("GuardianAI-0.3.1.msi").exists());
+        s.publish(&k, 2027020103, "0.3.0", b"installed");
+        s.pass(&u).unwrap();
+        assert_eq!(seen(&u).1, UpdateResult::UpToDate);
+        assert_eq!(files(&d), [manifest::MANIFEST_NAME, SIG, STATE]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Критерий 3 (служба): скачанное и проверенное обновление только лежит и предлагается. Запустить установку службе
+    /// нечем — в её коде нет ни установки, ни запуска процессов.
+    #[test]
+    fn downloaded_update_only_waits_for_the_user() {
+        let (d, k, s) = (tmp("waits"), key(1), Server::default());
+        s.publish(&k, 2027020101, "0.3.1", b"new package");
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        s.pass(&u).unwrap();
+        s.pass(&u).unwrap();
+        assert_eq!(
+            files(&d),
+            ["GuardianAI-0.3.1.msi", manifest::MANIFEST_NAME, SIG, STATE]
+        );
+        assert_eq!(
+            s.asked
+                .borrow()
+                .iter()
+                .filter(|n| n.ends_with(".msi"))
+                .count(),
+            1,
+            "тот же пакет второй раз не качается"
+        );
+        assert_eq!(
+            seen(&u),
+            (
+                UpdateChecks::On,
+                UpdateResult::Available,
+                Some("0.3.1".into())
+            )
+        );
+        for (name, src) in [
+            ("service.rs", include_str!("service.rs")),
+            ("scan.rs", include_str!("scan.rs")),
+            ("update_download.rs", include_str!("update_download.rs")),
+            ("ipc", include_str!("../../packages/ipc/src/lib.rs")),
+            ("pipe.rs", include_str!("../../packages/ipc/src/pipe.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]\n").next().unwrap();
+            for word in [
+                "launch_msiexec",
+                "update::main",
+                "CreateProcess",
+                "Command::new",
+            ] {
+                assert!(!code.contains(word), "{name}: {word}");
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn expired_manifest_is_not_up_to_date() {
+        let (d, k, s) = (tmp("expired"), key(1), Server::default());
+        let u = updates(&d, &k);
+        u.set_checks(true).unwrap();
+        s.publish(&k, 2027020101, "0.3.0", b"installed");
+        s.pass(&u).unwrap();
+        assert_eq!(seen(&u).1, UpdateResult::UpToDate);
+        let late = u.status_at(NOW + 40 * DAY);
+        assert_eq!(late.result(), UpdateResult::Unconfirmed);
+        assert_eq!(late.confirmed_at(), Some("2027-02-02T00:00:00Z"));
+        assert!(!u.due(NOW + DAY - 1) && u.due(NOW + DAY) && u.due(NOW - 1));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn build_has_placeholder_address_and_no_keys() {
+        assert!(URL.starts_with("https://") && URL.ends_with(".invalid"));
+        let (d, s) = (tmp("nokeys"), Server::default());
+        let u = Updates::new(d.clone(), manifest::RELEASE_KEYS, CURRENT);
+        u.set_checks(true).unwrap();
+        assert_eq!(s.pass(&u), Err(Fail::NoKeys));
+        assert!(s.asked.borrow().is_empty());
+        assert_eq!(pause(0), RETRY);
+        assert_eq!(pause(40), Duration::from_secs(DAY));
+        // Имена файлов в каталоге — из шаблона, по которому их убирает и чинит установщик.
+        for script in [
+            include_str!("../scripts/install-service.ps1"),
+            include_str!("../scripts/uninstall-service.ps1"),
+        ] {
+            assert!(script.contains(r"\.msi|state\.json)(\.tmp)?$'"));
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+}

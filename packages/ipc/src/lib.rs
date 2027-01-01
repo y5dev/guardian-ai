@@ -18,7 +18,9 @@ pub mod fix;
 pub mod pipe;
 
 /// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
-pub use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, History};
+pub use guardian_shared_types::{
+    ActionId, ActionOutcome, ActionRecord, History, UpdateChecks, UpdateResult, UpdateStatus,
+};
 
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
 pub const SERVICE_NAME: &str = "GuardianAI";
@@ -45,6 +47,11 @@ pub trait ReportBackend: Sync {
     /// История находок по сохранённым отчётам (T-0039). Без хранилища — пустая.
     fn history(&self) -> History {
         History::new(Vec::new(), Vec::new(), false).expect("пустая история проходит схему")
+    }
+    /// Состояние обновлений программы (T-0116). `set` — ответ пользователя на вопрос о проверке обновлений: сохранить, затем
+    /// вернуть состояние. `None` — обновлений у службы нет или ответ не сохранён. Установить обновление служба не может.
+    fn updates(&self, _set: Option<bool>) -> Option<UpdateStatus> {
+        None
     }
     /// Отчёт записан в канал клиенту.
     fn delivered(&self, _report: &ScanReport) {}
@@ -156,6 +163,7 @@ impl Session {
                 error,
                 None,
                 log,
+                None,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
@@ -181,6 +189,13 @@ impl Session {
                 let mut log = journal.log();
                 log.drain(..log.len().saturating_sub(MAX_LOG));
                 full(None, None, None, Some(log))
+            }
+            IpcCommand::UpdateStatus => update_response(current_snapshot, reports.updates(None)),
+            IpcCommand::UpdateChecksOn => {
+                update_response(current_snapshot, reports.updates(Some(true)))
+            }
+            IpcCommand::UpdateChecksOff => {
+                update_response(current_snapshot, reports.updates(Some(false)))
             }
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
             IpcCommand::LatestReport => report_response(
@@ -214,6 +229,7 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             None,
             None,
             None,
+            None,
         )
         .expect("снимок службы — валидный UUID, прогресс не больше 100")
     };
@@ -236,6 +252,23 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
     make(None)
 }
 
+/// Состояние обновлений; `None` — ответ без результата, клиент его отвергнет (`update_status`).
+fn update_response(snapshot: &str, status: Option<UpdateStatus>) -> IpcResponse {
+    IpcResponse::new(
+        SchemaVersion::V20,
+        snapshot.to_owned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        status,
+    )
+    .expect("снимок службы — валидный UUID")
+}
+
 /// История целиком; не помещается в `limit` — остаются самые новые пункты и выставлен `truncated`.
 fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
     let mut keep = h.items().len();
@@ -255,6 +288,7 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             None,
             None,
             Some(cut),
+            None,
             None,
         )
         .expect("снимок службы — валидный UUID");
@@ -336,6 +370,7 @@ pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
         || resp.service_state().is_some()
         || resp.action_log().is_some()
         || resp.history().is_some()
+        || resp.update_status().is_some()
     {
         return None;
     }
@@ -363,7 +398,8 @@ pub fn action_log(resp: &IpcResponse) -> Option<Vec<ActionRecord>> {
         && resp.report_state().is_none()
         && resp.report().is_none()
         && resp.scan_progress().is_none()
-        && resp.history().is_none();
+        && resp.history().is_none()
+        && resp.update_status().is_none();
     resp.action_log().filter(|_| alone).map(<[_]>::to_vec)
 }
 
@@ -374,8 +410,26 @@ pub fn history(resp: &IpcResponse) -> Option<History> {
         && resp.report_state().is_none()
         && resp.report().is_none()
         && resp.scan_progress().is_none()
-        && resp.action_log().is_none();
+        && resp.action_log().is_none()
+        && resp.update_status().is_none();
     resp.history().filter(|_| alone).cloned()
+}
+
+/// Состояние обновлений из ответа (клиент): только `update_status`, без прочего и непротиворечивое (версия — ровно при
+/// `available`, а `available` и `up_to_date` — только при разрешённой проверке); иначе `None`.
+pub fn update_status(resp: &IpcResponse) -> Option<UpdateStatus> {
+    let alone = resp.error().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.history().is_none()
+        && resp.action_log().is_none();
+    let fits = |u: &&UpdateStatus| {
+        u.version().is_some() == (u.result() == UpdateResult::Available)
+            && (u.checks() == UpdateChecks::On || u.result() == UpdateResult::Unconfirmed)
+    };
+    resp.update_status().filter(|_| alone).filter(fits).cloned()
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -805,6 +859,61 @@ mod tests {
         assert!(report_info(&resp).is_none());
     }
 
+    /// T-0116: команды обновлений доходят до службы как «спросить», «да» и «нет» и ничего, кроме состояния, не дают;
+    /// противоречивый ответ клиент отвергает.
+    #[test]
+    fn update_commands_carry_only_the_answer() {
+        struct Backend(std::sync::Mutex<Vec<Option<bool>>>);
+        impl ReportBackend for Backend {
+            fn latest_report(&self) -> ReportAnswer {
+                NoReports.latest_report()
+            }
+            fn rescan(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn cancel_scan(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn updates(&self, set: Option<bool>) -> Option<UpdateStatus> {
+                self.0.lock().unwrap().push(set);
+                UpdateStatus::new(UpdateChecks::On, UpdateResult::UpToDate, None, None).ok()
+            }
+        }
+        let (b, s) = (Backend(Default::default()), snap());
+        let ask = |command: &str, b: &dyn ReportBackend| {
+            let (session, hello) = Session::new(&s).unwrap();
+            session.answer(&request(hello.token(), &s, command), &s, b)
+        };
+        for c in ["update_status", "update_checks_on", "update_checks_off"] {
+            let r = ask(c, &b);
+            assert_eq!(update_status(&r).unwrap().checks(), UpdateChecks::On);
+            assert!(report_info(&r).is_none() && action_log(&r).is_none() && history(&r).is_none());
+        }
+        assert_eq!(*b.0.lock().unwrap(), [None, Some(true), Some(false)]);
+        assert_eq!(
+            ask("update_install", &b).error(),
+            Some(IpcError::BadRequest),
+            "команды установки нет"
+        );
+        assert!(
+            update_status(&ask("update_checks_on", &NoReports)).is_none(),
+            "ответ не сохранён — клиент не видит «да»"
+        );
+        use {UpdateChecks as C, UpdateResult as R};
+        for (c, r, v, good) in [
+            (C::On, R::Available, Some("0.3.1"), true),
+            (C::Unanswered, R::Unconfirmed, None, true),
+            (C::On, R::Available, None, false),
+            (C::On, R::UpToDate, Some("0.3.1"), false),
+            (C::Off, R::Available, Some("0.3.1"), false),
+            (C::Off, R::UpToDate, None, false),
+        ] {
+            let u = UpdateStatus::new(c, r, v.map(str::to_owned), None).unwrap();
+            let got = update_status(&update_response(&s, Some(u)));
+            assert_eq!(got.is_some(), good, "{c:?} {r:?} {v:?}");
+        }
+    }
+
     #[test]
     fn report_info_rejects_inconsistent_answers() {
         let snap = "11111111-1111-4111-8111-111111111111";
@@ -817,6 +926,7 @@ mod tests {
                 Some(state),
                 report,
                 progress,
+                None,
                 None,
                 None,
                 None,
@@ -852,6 +962,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -865,6 +976,7 @@ mod tests {
             None,
             None,
             Some(vec![]),
+            None,
         )
         .unwrap();
         assert!(report_info(&action).is_none());
@@ -876,6 +988,7 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
             None,
             None,
         )

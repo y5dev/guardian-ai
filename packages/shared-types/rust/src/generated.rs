@@ -1655,7 +1655,7 @@ pub fn parse_ai_report(s: &str) -> Result<AiReport, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. update_status — состояние обновлений программы. update_checks_on и update_checks_off — ответ пользователя на вопрос о проверке обновлений (ADR 0003): служба сохраняет его у себя, без «да» за обновлениями не обращается. Команды установки обновления нет: её запускает только пользователь через окно UAC. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1670,6 +1670,12 @@ pub enum IpcCommand {
     ActionLog,
     #[serde(rename = "history")]
     History,
+    #[serde(rename = "update_status")]
+    UpdateStatus,
+    #[serde(rename = "update_checks_on")]
+    UpdateChecksOn,
+    #[serde(rename = "update_checks_off")]
+    UpdateChecksOff,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -1979,6 +1985,113 @@ pub fn parse_action_record(s: &str) -> Result<ActionRecord, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
+/// Разрешил ли пользователь проверку обновлений. unanswered — ещё не отвечал (для сети это «нет»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateChecks {
+    #[serde(rename = "unanswered")]
+    Unanswered,
+    #[serde(rename = "on")]
+    On,
+    #[serde(rename = "off")]
+    Off,
+}
+
+/// Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateResult {
+    #[serde(rename = "unconfirmed")]
+    Unconfirmed,
+    #[serde(rename = "up_to_date")]
+    UpToDate,
+    #[serde(rename = "available")]
+    Available,
+}
+
+/// Состояние обновлений программы у службы. version — только при available. confirmed_at — время последней удачной проверки.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "UpdateStatusRaw")]
+pub struct UpdateStatus {
+    checks: UpdateChecks,
+    result: UpdateResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateStatusRaw {
+    checks: UpdateChecks,
+    result: UpdateResult,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    confirmed_at: Option<String>,
+}
+
+impl TryFrom<UpdateStatusRaw> for UpdateStatus {
+    type Error = Error;
+
+    fn try_from(r: UpdateStatusRaw) -> Result<Self, Error> {
+        let v = Self {
+            checks: r.checks,
+            result: r.result,
+            version: r.version,
+            confirmed_at: r.confirmed_at,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl UpdateStatus {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(checks: UpdateChecks, result: UpdateResult, version: Option<String>, confirmed_at: Option<String>) -> Result<Self, Error> {
+        let v = Self { checks, result, version, confirmed_at };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(v) = &self.version {
+if v.chars().count() < 5 { return Err(err("version", "короче 5 символов")); }
+if v.chars().count() > 13 { return Err(err("version", "длиннее 13 символов")); }
+if !check_safe_text(v) { return Err(err("version", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.confirmed_at {
+if v.chars().count() > 40 { return Err(err("confirmed_at", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("confirmed_at", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn checks(&self) -> UpdateChecks {
+        self.checks
+    }
+
+    pub fn result(&self) -> UpdateResult {
+        self.result
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn confirmed_at(&self) -> Option<&str> {
+        self.confirmed_at.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_update_status(s: &str) -> Result<UpdateStatus, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceState {
     #[serde(rename = "running")]
@@ -2159,7 +2272,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log, history или update_status) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -2179,6 +2292,8 @@ pub struct IpcResponse {
     history: Option<History>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action_log: Option<Vec<ActionRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_status: Option<UpdateStatus>,
 }
 
 #[derive(Deserialize)]
@@ -2200,6 +2315,8 @@ struct IpcResponseRaw {
     history: Option<History>,
     #[serde(default)]
     action_log: Option<Vec<ActionRecord>>,
+    #[serde(default)]
+    update_status: Option<UpdateStatus>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -2216,6 +2333,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             error: r.error,
             history: r.history,
             action_log: r.action_log,
+            update_status: r.update_status,
         };
         v.validate()?;
         Ok(v)
@@ -2224,8 +2342,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, update_status: Option<UpdateStatus>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, update_status };
         v.validate()?;
         Ok(v)
     }
@@ -2279,6 +2397,10 @@ if v.len() > 20 { return Err(err("action_log", "больше 20 элементо
 
     pub fn action_log(&self) -> Option<&[ActionRecord]> {
         self.action_log.as_deref()
+    }
+
+    pub fn update_status(&self) -> Option<&UpdateStatus> {
+        self.update_status.as_ref()
     }
 }
 

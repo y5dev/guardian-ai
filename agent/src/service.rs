@@ -278,6 +278,9 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     );
     scanner.watch_baseline(delivery_base);
     scanner.watch_history(crate::history::Reader::new(ReportStore::default_dir()));
+    // Обновления программы (T-0116): без разрешения пользователя запросов нет; служба только скачивает, не ставит.
+    let updates = crate::update_download::start(Log::new(&log_dir()));
+    scanner.watch_updates(updates.shared());
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
     let background = monitor_thread(wake_rx, scanner);
@@ -366,6 +369,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     let _ = ipc.join(); // не дольше опроса канала и таймаутов текущего клиента
     journal.flush_on_stop(Duration::from_secs(5)); // SCM ждёт: запись не дольше 5 с
     drop(watch); // отписка от NLM и остановка потока перепроверки
+    drop(updates); // загрузка обрывается на ближайшей части ответа
     drop(cloud); // поток облака выходит на ближайшем ожидании
     log.line("service: stopped");
     set(

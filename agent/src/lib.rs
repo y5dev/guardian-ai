@@ -39,6 +39,7 @@ pub mod signature;
 mod trust_ffi;
 #[cfg(windows)]
 pub mod update;
+pub mod update_download;
 pub mod update_manifest;
 pub mod windows_update;
 #[cfg(windows)]

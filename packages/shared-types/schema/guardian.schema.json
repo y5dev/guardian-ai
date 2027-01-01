@@ -279,9 +279,9 @@
       }
     },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. update_status — состояние обновлений программы. update_checks_on и update_checks_off — ответ пользователя на вопрос о проверке обновлений (ADR 0003): служба сохраняет его у себя, без «да» за обновлениями не обращается. Команды установки обновления нет: её запускает только пользователь через окно UAC. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history", "update_status", "update_checks_on", "update_checks_off"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
@@ -339,6 +339,28 @@
         "outcome": { "$ref": "#/$defs/ActionOutcome" }
       }
     },
+    "UpdateChecks": {
+      "description": "Разрешил ли пользователь проверку обновлений. unanswered — ещё не отвечал (для сети это «нет»).",
+      "type": "string",
+      "enum": ["unanswered", "on", "off"]
+    },
+    "UpdateResult": {
+      "description": "Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя.",
+      "type": "string",
+      "enum": ["unconfirmed", "up_to_date", "available"]
+    },
+    "UpdateStatus": {
+      "description": "Состояние обновлений программы у службы. version — только при available. confirmed_at — время последней удачной проверки.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checks", "result"],
+      "properties": {
+        "checks": { "$ref": "#/$defs/UpdateChecks" },
+        "result": { "$ref": "#/$defs/UpdateResult" },
+        "version": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 5, "maxLength": 13 },
+        "confirmed_at": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
     "ServiceState": {
       "type": "string",
       "enum": ["running"]
@@ -377,7 +399,7 @@
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state, action_log, history или update_status) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -390,7 +412,8 @@
         "scan_progress": { "description": "Прогресс идущей проверки, 0–100 (по завершённым этапам). Только при scan_started и scan_running.", "type": "integer", "minimum": 0, "maximum": 100 },
         "error": { "$ref": "#/$defs/IpcError" },
         "history": { "description": "Ответ на history. Лимит — MAX_REPORT_MESSAGE крейта ipc.", "$ref": "#/$defs/History" },
-        "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } }
+        "action_log": { "description": "Ответ на action_log: последние записи журнала действий, от старых к новым.", "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/ActionRecord" } },
+        "update_status": { "description": "Ответ на update_status, update_checks_on и update_checks_off: состояние после команды.", "$ref": "#/$defs/UpdateStatus" }
       }
     }
   }

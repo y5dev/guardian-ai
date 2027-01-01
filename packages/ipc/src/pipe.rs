@@ -1064,6 +1064,22 @@ pub fn history() -> ServiceReply<History> {
     service_request(IpcCommand::History, crate::history)
 }
 
+/// Состояние обновлений программы (`update_status`).
+pub fn update_status() -> ServiceReply<crate::UpdateStatus> {
+    service_request(IpcCommand::UpdateStatus, crate::update_status)
+}
+
+/// Ответ пользователя на вопрос о проверке обновлений. `Unavailable` — не известно, сохранён ли он: переспросить
+/// `update_status`.
+pub fn allow_update_checks(on: bool) -> ServiceReply<crate::UpdateStatus> {
+    let command = if on {
+        IpcCommand::UpdateChecksOn
+    } else {
+        IpcCommand::UpdateChecksOff
+    };
+    service_request(command, crate::update_status)
+}
+
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
 fn in_console_session() -> bool {
     let mut s = u32::MAX;

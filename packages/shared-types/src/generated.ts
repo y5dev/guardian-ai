@@ -171,8 +171,8 @@ export interface AiReport {
   advice: ModelAdvice[];
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. update_status — состояние обновлений программы. update_checks_on и update_checks_off — ответ пользователя на вопрос о проверке обновлений (ADR 0003): служба сохраняет его у себя, без «да» за обновлениями не обращается. Команды установки обновления нет: её запускает только пользователь через окно UAC. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "update_status" | "update_checks_on" | "update_checks_off";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
@@ -210,6 +210,20 @@ export interface ActionRecord {
   outcome: ActionOutcome;
 }
 
+/** Разрешил ли пользователь проверку обновлений. unanswered — ещё не отвечал (для сети это «нет»). */
+export type UpdateChecks = "unanswered" | "on" | "off";
+
+/** Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя. */
+export type UpdateResult = "unconfirmed" | "up_to_date" | "available";
+
+/** Состояние обновлений программы у службы. version — только при available. confirmed_at — время последней удачной проверки. */
+export interface UpdateStatus {
+  checks: UpdateChecks;
+  result: UpdateResult;
+  version?: string;
+  confirmed_at?: string;
+}
+
 export type ServiceState = "running";
 
 /** Ответ на latest_report, rescan и cancel_scan. no_report — отчёта ещё нет и проверка не идёт (это не «всё в порядке»). report — последняя проверка завершена, отчёт приложен. scan_started — rescan принят, проверка запущена. scan_running — проверка идёт (rescan не дублирует её; у latest_report — прогресс в scan_progress, а прежний полный отчёт, если он есть, приложен); для cancel_scan — отмена отклонена. too_often — rescan слишком скоро после прошлой проверки (минимальный интервал у службы). scan_canceled — последняя проверка отменена и не заменила прежний отчёт (он приложен, если есть); для cancel_scan — отмена принята. scan_failed — последняя проверка не удалась (прежний отчёт приложен, если есть). not_running — cancel_scan: отменять нечего. */
@@ -230,7 +244,7 @@ export interface IpcRequest {
   command: IpcCommand;
 }
 
-/** Ответ службы: результат команды (service_state, report_state, action_log или history) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_log, history или update_status) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -241,4 +255,5 @@ export interface IpcResponse {
   error?: IpcError;
   history?: History;
   action_log?: ActionRecord[];
+  update_status?: UpdateStatus;
 }
