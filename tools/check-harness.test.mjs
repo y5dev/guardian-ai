@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { checkFeatures, checkRepo, checkRunners, checkUses } from './check-harness.mjs';
+import { checkFeatures, checkRepo, checkRunners, checkUses, checkYamlTricks } from './check-harness.mjs';
 
 const f = (o) => ({ id: 'F1', title: 't', behavior: 'b', status: 'not_started', verification: ['x'], ...o });
 
@@ -69,4 +69,25 @@ test('workflows: uses — только полный SHA с версией в к�
     `    uses: octo/ci/.github/workflows/build.yml@${SHA} # v1.0.0`,
     '    uses: octo/ci/.github/workflows/build.yml@main',
   ]) assert.strictEqual(checkUses([['ci.yml', `jobs:\n  a:\n${bad}\n`]]).length, 1, bad);
+});
+
+test('workflows: ключ, записанный не буквально, — ошибка', () => {
+  const ok = [
+    '    runs-on: ubuntu-latest',
+    '        path: installer/out/*-unsigned.msi',
+    '        run: echo "ok" # что? где?',
+    "        run: echo 'a\\b'",
+    '      # ? "runs-\\ *k',
+  ].join('\n');
+  assert.deepStrictEqual(checkYamlTricks([['ci.yml', ok]]), []);
+  for (const bad of [
+    '    ? "runs-\\\n      on"\n    : self-hosted',
+    '    ? runs-on\n    : self-hosted',
+    '    {? runs-on : self-hosted}',
+    '    name: &k "runs\\x2don"',
+    '    *k : self-hosted',
+    '    <<: *defaults',
+    '    "r\\u0075ns-on": self-hosted',
+    '    { "runs-\\\n on": self-hosted }',
+  ]) assert.strictEqual(checkYamlTricks([['ci.yml', `jobs:\n  a:\n${bad}\n`]]).length, 1, bad);
 });

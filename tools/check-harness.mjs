@@ -60,9 +60,23 @@ export function checkRepo(gitignore, tracked) {
 // runners (для публичного репо они платные). Каждый runs-on — одной строкой ровно ubuntu-latest или windows-latest;
 // выражение, список, flow-маппинг, ключ в кавычках или многострочная форма тоже ошибка (не проверить). Fail-closed:
 // любая строка вне комментария со словом runs-on / uses, не совпавшая с канонической формой, — ошибка.
-// ponytail: построчный разбор, не YAML-парсер; ключ через escape ("runs\u002don") не видит — такое ловит ревью.
+// ponytail: построчный разбор, не YAML-парсер. Поэтому checkYamlTricks запрещает целиком приёмы, которыми ключ пишут
+// не буквально; в run-скрипте они дадут ложное срабатывание — тогда скрипт выносится в файл.
 // Делим по любому переводу строки (и одиночному CR, и NEL/LS/PS): иначе «# коммент\rruns-on: x» спрятал бы ключ.
 const code = (text) => text.split(/\r\n|[\n\r\u0085\u2028\u2029]/).filter((l) => !/^\s*#/.test(l));
+
+// Ключ без слова runs-on/uses в строке: сложный ключ «? "runs-\⏎on"», алиас «*k : x» (при «&k …» в другом месте),
+// escape в двойных кавычках «"runs\x2don"». Всё это в workflow запрещено, строки вне комментариев.
+export function checkYamlTricks(files) {
+  const out = [];
+  for (const [name, text] of files) {
+    for (const l of code(text)) {
+      const why = /(^|[\s[{,])\?(\s|$)/.test(l) ? 'сложный ключ (?)' : /(^|[\s[{,:])\*[\w-]/.test(l) ? 'алиас (*)' : /"[^"]*\\/.test(l) ? 'escape в двойных кавычках' : '';
+      if (why) out.push(err(`${name}: ${l.trim()}`, `${why}: так ключ runs-on/uses прячется от построчного гейта`, 'запиши буквально; скрипт с такими символами вынеси в файл'));
+    }
+  }
+  return out;
+}
 
 export function checkRunners(files) {
   const out = [];
@@ -102,6 +116,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     ...checkRepo(readFileSync('.gitignore', 'utf8'), execFileSync('git', ['ls-files'], { encoding: 'utf8' }).split('\n').filter(Boolean)),
     ...checkRunners(workflows),
     ...checkUses(workflows),
+    ...checkYamlTricks(workflows),
   ];
   if (errors.length) {
     console.error(errors.join('\n'));
