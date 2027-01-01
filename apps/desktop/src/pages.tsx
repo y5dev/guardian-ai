@@ -79,7 +79,7 @@ const PLAQUE_ICON: Record<PlaqueKind, [IconName, "info" | "warn" | "danger"]> = 
  * остальных (`alarm`), но role="alert" у неё нет: тревогу объявляет строка состояния окна (App) на любом экране,
  * второй alert дал бы двойное объявление.
  */
-function Plaque({
+export function Plaque({
   kind,
   role,
   action,
@@ -103,7 +103,7 @@ function Plaque({
 }
 
 /** Скелет карточки на время загрузки: приглушённые полосы. Диктору не виден — загрузку называет плашка рядом. */
-function Skeleton({ lines = 3 }: { lines?: number }) {
+export function Skeleton({ lines = 3 }: { lines?: number }) {
   return (
     <div className="skeleton" aria-hidden="true">
       {Array.from({ length: lines }, (_, i) => (

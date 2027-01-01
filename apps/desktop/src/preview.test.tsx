@@ -44,6 +44,12 @@ describe("стенд состояний (только dev)", () => {
       historyUnavailable: "историю получить не удалось",
       historyLoading: "Загрузка истории…",
       settings: 'type="checkbox"',
+      aiReply: "написан ИИ",
+      aiOff: "выключены или нет согласия",
+      aiLoading: "Ждём объяснение ИИ",
+      aiLimit: "Превышен лимит",
+      aiUnavailable: "Сервис ИИ недоступен",
+      aiRejected: "Ответ ИИ отклонён",
     };
     expect(Object.keys(STATES)).toEqual(Object.keys(expected));
     for (const [id, text] of Object.entries(expected)) expect(view(id as keyof typeof STATES)).toContain(text);
@@ -56,6 +62,6 @@ describe("стенд состояний (только dev)", () => {
     const output = [result].flat().flatMap((r) => ("output" in r ? r.output : []));
     const names = output.flatMap((o) => [o.fileName, ...(o.type === "chunk" ? o.moduleIds : [])]);
     expect(names.some((n) => n.endsWith("main.tsx"))).toBe(true);
-    expect(names.filter((n) => /preview|fixtures/.test(n))).toEqual([]);
+    expect(names.filter((n) => /preview|fixtures|[\\/]ai\.tsx/.test(n))).toEqual([]);
   });
 });
