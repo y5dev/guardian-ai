@@ -15,6 +15,15 @@ $TrustedOwners = @($me.Value)
 $guests = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-546')  # метка «права заданы установщиком»
 $flags = 'ContainerInherit,ObjectInherit'
 $failed = 0
+# Диагностика (временно): как открывается удерживаемый файл в этой среде.
+function Show-Open([string]$p, [string]$lockInfo) {
+    Write-Host "     diag lock: $lockInfo"
+    try { $h = Open-Pinned $p; Write-Host "     diag Open-Pinned: ok, Is=$([GuardianPin]::Is($h, $p, $false))"; $h.Dispose() } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; Write-Host "     diag Open-Pinned: error $($e.NativeErrorCode) $($e.Message)" }
+    try { $s = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite'); Write-Host '     diag FileStream Read: ok'; $s.Dispose() } catch { Write-Host "     diag FileStream Read: $($_.Exception.InnerException.Message)" }
+    Write-Host "     diag links: $(@(fsutil.exe hardlink list $p).Count)"
+}
+Write-Host "     diag os: $([Environment]::OSVersion.VersionString), fs: $((New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Work))).DriveFormat)"
+& (Join-Path ([Environment]::SystemDirectory) whoami.exe) /priv | ForEach-Object { Write-Host "     diag priv: $_" }
 function Check([bool]$ok, [string]$what) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed++ }
 }
@@ -166,6 +175,7 @@ $name = Join-Path $gone 'agent.log'
 New-Item -ItemType HardLink -Path $name -Target $keep | Out-Null
 $other = Join-Path $gone 'actions.log'; Set-Content -LiteralPath $other -Value x; Add-Mark $other
 $lock = [IO.File]::Open($keep, 'Open', 'Read', 'Delete')
+Show-Open $name 'access Read, share Delete'
 $threw = $false
 try { Reset-DataFiles $gone '^(agent|actions)\.log$' 3>$null } catch { $threw = $true; Write-Host "     Reset-DataFiles: $_" }
 $lock.Dispose()
@@ -190,6 +200,7 @@ $held = Join-Path $Work 'held'
 New-Dir $held
 $own = Join-Path $held 'agent.log'; Set-Content -LiteralPath $own -Value x
 $lock = [IO.File]::Open($own, 'Open', 'Read', 'None')
+Show-Open $own 'access Read, share None'
 $threw = $false
 try { Reset-DataFiles $held '^agent\.log$' 3>$null } catch { $threw = $true }
 $lock.Dispose()
