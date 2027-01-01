@@ -19,7 +19,9 @@ test('repo: doc/ must be ignored and untracked, secrets untracked', () => {
   assert.strictEqual(checkRepo('node_modules/\n', []).length, 1);
   // «doc/<NBSP>» — для git другой шаблон, doc/ не игнорируется.
   assert.strictEqual(checkRepo('doc/\u00a0\n', []).length, 1);
-  assert.deepStrictEqual(checkRepo('/doc/ \t\n', []), []);
+  // git срезает в конце строки только пробелы, не tab: «doc/<tab>» не игнорирует doc/.
+  assert.deepStrictEqual(checkRepo('/doc/  \n', []), []);
+  assert.strictEqual(checkRepo('doc/\t\n', []).length, 1);
   assert.strictEqual(checkRepo('doc/\n', ['doc/plan.md', '.env', 'app/.env.local', 'certs/sign.pfx', 'secrets/k', 'api/.dev.vars', 'Doc/x', 'KEY.PEM']).length, 8);
 });
 
@@ -127,7 +129,7 @@ test('workflows: Unicode-пробелы и переводы строк, реги
   // Без учёта регистра — только расширение; ./.GITHUB/WORKFLOWS — другой каталог, его файл гейт не читает.
   assert.strictEqual(checkUses([['ci.yml', '    uses: ./.GITHUB/WORKFLOWS/x.yml']]).length, 1);
   // Невидимые не-пробелы (Trojan Source в run:): ZWSP, LRM/RLM, bidi, word joiner, soft hyphen. U+FE0F (⚠️) — можно.
-  for (const ch of ['\u00ad', '\u200b', '\u200f', '\u202a', '\u202e', '\u2060', '\u2064', '\u2066', '\u2069']) {
+  for (const ch of ['\u00ad', '\u200b', '\u200f', '\u202a', '\u202e', '\u2060', '\u2064', '\u2066', '\u2069', '\u061c', '\u180e', '\u3164', '\ufe00', '\u{e0020}', '\u{e0100}']) {
     assert.strictEqual(checkYamlTricks([['ci.yml', `jobs:\n  a:\n    steps:\n      - run: echo ok${ch} # x\n`]]).length, 1, ch.codePointAt(0).toString(16));
   }
   assert.deepStrictEqual(checkYamlTricks([['ci.yml', '      - run: echo "### \u26a0\ufe0f предупреждение"\n']]), []);
