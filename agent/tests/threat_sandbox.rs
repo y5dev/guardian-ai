@@ -55,6 +55,29 @@ fn real_parser_works_inside_the_container() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// user32.dll при загрузке открывает оконную станцию службы, куда контейнеру нельзя: с ней разбор под службой не стартует
+/// (0xC0000142), а под обычным пользователем работает. Поэтому её в процессе быть не должно (`/DELAYLOAD`, build.rs).
+#[test]
+fn parser_process_does_not_load_user32() {
+    use std::process::{Command, Stdio};
+    let mut p = Command::new(AGENT)
+        .args(["parse-threat-data", "kev"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1)); // загрузился и ждёт stdin
+    let list = Command::new(r"C:\Windows\System32\tasklist.exe")
+        .args(["/m", "/fi", &format!("PID eq {}", p.id())])
+        .output()
+        .unwrap();
+    p.kill().unwrap();
+    p.wait().unwrap();
+    let list = String::from_utf8_lossy(&list.stdout).to_lowercase();
+    assert!(list.contains("kernel32.dll"), "список DLL получен: {list}");
+    assert!(!list.contains("user32.dll"), "{list}");
+}
+
 /// Негодный файл — код выхода не 0, зависание — завершение по времени, раздувание памяти — по пределу задания. Вызвавший
 /// процесс каждый раз получает ошибку и работает дальше.
 #[test]
