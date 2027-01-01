@@ -275,6 +275,7 @@ mod tests {
             InfectionAssessment::NotAssessed,
             None,
             None,
+            None,
         )
         .unwrap()
     }
