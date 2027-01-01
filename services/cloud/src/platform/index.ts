@@ -15,6 +15,7 @@ export interface Env {
   STATUS_SIGNING_KEY?: string;
   REG_LIMITER: RateLimit;
   TOKEN_LIMITER: RateLimit;
+  REPORT_LIMITER: RateLimit;
 }
 
 const sink = (line: LogLine) => console.log(JSON.stringify(line));
@@ -33,7 +34,8 @@ export default {
       config: { maxBodyBytes, tokenHashKey: env.TOKEN_HASH_KEY, minAgentVersion: env.MIN_AGENT_VERSION, statusKey, grantKeys: GRANT_KEYS },
       log: sink,
       store: d1Store(env.DB),
-      limit: { register: limiter(env.REG_LIMITER), token: limiter(env.TOKEN_LIMITER) },
+      limit: { register: limiter(env.REG_LIMITER), token: limiter(env.TOKEN_LIMITER), report: limiter(env.REPORT_LIMITER) },
+      // model не задан: провайдер модели не выбран владельцем (T-0032), /v1/report отвечает 503.
       now: () => Math.floor(Date.now() / 1000),
     }).fetch(request);
   },

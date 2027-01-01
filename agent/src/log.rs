@@ -41,7 +41,7 @@ pub(crate) fn open_checked(path: &Path, create: bool) -> Option<File> {
 }
 
 #[cfg(windows)]
-fn is_plain_file(f: &File) -> bool {
+pub(crate) fn is_plain_file(f: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
