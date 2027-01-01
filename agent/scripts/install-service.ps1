@@ -32,13 +32,14 @@ $updatesDir = Join-Path $dataDir 'updates'
 # Предпроверка (до любых изменений): %ProgramData%\GuardianAI не должен существовать — его мог создать заранее обычный
 # пользователь (подмена/ссылка). Проверять чужое дерево и доверять ему нельзя, поэтому отказ; удалите вручную
 # (uninstall-service.ps1 -PurgeLogs убирает каталог, созданный установщиком).
-function Assert-Trusted([string]$p) {
-    $item = Get-Item -LiteralPath $p -Force
-    $owner = $item.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value  # без Get-Acl: модуль может не загрузиться
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (@('S-1-5-18', 'S-1-5-32-544') -notcontains $owner)) {
+$TrustedOwners = 'S-1-5-18', 'S-1-5-32-544'
+# Проверка по дескриптору (Open-Pinned): каталог, не ссылка, конечный путь — $p, владелец — SYSTEM или администраторы.
+function Assert-Pinned($h, [string]$p) {
+    if (-not ([GuardianPin]::Is($h, $p, $true) -and $TrustedOwners -contains [GuardianPin]::Owner($h))) {
         throw "$p создан не администратором или является ссылкой."
     }
 }
+function Assert-Trusted([string]$p) { $h = Open-Pinned $p; try { Assert-Pinned $h $p } finally { $h.Dispose() } }
 if (-not $KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue)) {
     throw "$dataDir уже существует; удалите его вручную (uninstall-service.ps1 -PurgeLogs) и повторите."
 }
@@ -105,43 +106,165 @@ function New-DataSecurity {
     $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-3-4')), 'ReadPermissions', $flags, 'InheritOnly', 'Allow')))
     $sec
 }
+# Права каталогу задаём по удерживаемому и проверенному дескриптору (SetKernelObjectSecurity): путь после проверки не
+# разрешается заново (права получает именно проверенный каталог), и права не
+# распространяются на содержимое (права файла, на который ведёт жёсткая ссылка из каталога, не меняются). Своим
+# файлам права сбрасывает Reset-DataFiles.
+function Protect-DataDir([string]$d) {
+    $h = Open-Pinned $d -Write
+    try {
+        Assert-Pinned $h $d
+        [GuardianPin]::SetSecurity($h, (New-DataSecurity).GetSecurityDescriptorBinaryForm())
+    } finally { $h.Dispose() }
+}
+# Add-Type компилирует во временном каталоге процесса (TMP/TEMP). $tmp — каталог, куда пишут только SYSTEM и
+# администраторы; пусто — каталог процесса.
+function Initialize-GuardianPin([string]$tmp) {
+    if ('GuardianPin' -as [type]) { return }
+    $saved = $env:TMP, $env:TEMP
+    if ($tmp) { $env:TMP = $tmp; $env:TEMP = $tmp }
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class GuardianPin {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle h, out Info info);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder buf, uint len, uint flags);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetKernelObjectSecurity(SafeFileHandle h, uint info, byte[] sd, uint len, out uint needed);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool SetKernelObjectSecurity(SafeFileHandle h, uint info, byte[] sd);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle h, int cls, ref uint info, uint size);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Info { public uint Attributes, C1, C2, A1, A2, W1, W2, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
+    // READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES (без доступа к данным режим совместного доступа не действует и
+    // переименование проходит), для write — ещё WRITE_DAC | WRITE_OWNER; FILE_SHARE_READ | FILE_SHARE_WRITE; OPEN_EXISTING;
+    // OPEN_REPARSE_POINT, для каталога — ещё BACKUP_SEMANTICS (без него каталог не открыть). Файл — без BACKUP_SEMANTICS:
+    // при включённых SeBackupPrivilege и SeRestorePrivilege (администратор, SYSTEM) он не учитывает режим совместного
+    // доступа и DACL, и файл, открытый другим процессом без общего доступа, открылся бы.
+    public static SafeFileHandle Open(string path, bool write, bool dir) {
+        SafeFileHandle h = CreateFileW(path, 0x20081u | (write ? 0xC0000u : 0u), 3, IntPtr.Zero, 3, dir ? 0x02200000u : 0x00200000u, IntPtr.Zero);
+        if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
+        return h;
+    }
+    public static bool Is(SafeFileHandle h, string expected, bool dir) {
+        Info i;
+        if (!GetFileInformationByHandle(h, out i)) return false;
+        // 0x400 — FILE_ATTRIBUTE_REPARSE_POINT, 0x10 — FILE_ATTRIBUTE_DIRECTORY.
+        if ((i.Attributes & 0x400) != 0 || ((i.Attributes & 0x10) != 0) != dir || (!dir && i.Links != 1)) return false;
+        return PathIs(h, expected);
+    }
+    // Конечный путь объекта — ровно expected: ни один элемент пути (в том числе каталог, превращённый в junction на месте)
+    // не увёл в другое место.
+    static bool PathIs(SafeFileHandle h, string expected) {
+        StringBuilder sb = new StringBuilder(32768);
+        uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+        return n > 0 && n < sb.Capacity && string.Equals(sb.ToString(), @"\\?\" + expected, StringComparison.OrdinalIgnoreCase);
+    }
+    public static string Owner(SafeFileHandle h) {
+        uint n;
+        GetKernelObjectSecurity(h, 1, null, 0, out n);  // OWNER_SECURITY_INFORMATION: сначала размер
+        byte[] sd = new byte[n];
+        if (!GetKernelObjectSecurity(h, 1, sd, n, out n)) throw new Win32Exception();
+        return new RawSecurityDescriptor(sd, 0).Owner.Value;
+    }
+    // Удаляет саму запись path (ссылку, а не её цель; у жёсткой ссылки — только это имя): DELETE, без перехода по ссылке.
+    // POSIX-семантика — имя исчезает сразу, даже если объект держат открытым другие (с общим доступом на удаление).
+    // Удаление ставится, только если конечный путь открытого объекта — ровно path (DELETE | FILE_READ_ATTRIBUTES).
+    // Только файл: OPEN_REPARSE_POINT без BACKUP_SEMANTICS, чтобы режим совместного доступа действовал (см. Open).
+    public static void Remove(string path) {
+        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+            if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
+            if (!PathIs(h, path)) throw new InvalidOperationException(path + ": путь ведёт в другое место, запись не удалена.");
+            uint posix = 3;  // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS (Windows 10 1709+)
+            uint plain = 1;  // FileDispositionInfo: DeleteFile
+            if (!SetFileInformationByHandle(h, 21, ref posix, 4) && !SetFileInformationByHandle(h, 4, ref plain, 1))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), path);
+        }
+    }
+    // NtSetSecurityObject: только этот объект, без наследования от родителя и распространения на содержимое.
+    // DACL | PROTECTED_DACL, владелец — если задан в sd.
+    public static void SetSecurity(SafeFileHandle h, byte[] sd) {
+        uint info = 0x80000004u | (new RawSecurityDescriptor(sd, 0).Owner != null ? 1u : 0u);
+        if (!SetKernelObjectSecurity(h, info, sd)) throw new Win32Exception();
+    }
+}
+'@
+    } finally { $env:TMP = $saved[0]; $env:TEMP = $saved[1] }
+}
+function Open-Pinned([string]$p, [switch]$Write, [switch]$File) { Initialize-GuardianPin; [GuardianPin]::Open($p, [bool]$Write, -not $File) }
+# Внутри каталога права сбрасываем только у обычных файлов с нашими именами на верхнем уровне. icacls /L не переходит
+# по ссылке лишь в последнем элементе пути, поэтому каталог и файл держим открытыми (Open-Pinned) до конца icacls: путь
+# ведёт к проверенным объектам до конца сброса.
+function Reset-DataFiles([string]$d, [string]$pattern) {
+    $dh = Open-Pinned $d
+    try {
+        if (-not [GuardianPin]::Is($dh, $d, $true)) { throw "$d изменился во время установки." }
+        foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
+            $fh = $null
+            if ($f.Name -match $pattern) {
+                try { $fh = Open-Pinned $f.FullName -File:(-not $f.PSIsContainer) } catch {
+                    # Наш файл не открылся (держат открытым без общего доступа на чтение или его права не дают чтения):
+                    # удаляем саму запись в удерживаемом каталоге — пропуск оставил бы ему прежние права. Данные служба
+                    # создаст заново. Не удалилась — отказ и откат.
+                    [GuardianPin]::Remove($f.FullName)
+                    if (Get-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue) { throw "$($f.FullName): не открылся и не удалён." }
+                    Write-Warning "Удалён (не открылся для сброса прав): $($f.FullName)"
+                    continue
+                }
+            }
+            try {
+                if ($fh -and [GuardianPin]::Is($fh, $f.FullName, $false)) {
+                    & icacls.exe $f.FullName /reset /L | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $($f.FullName)" }
+                } else {
+                    Write-Warning "Права не сброшены (не наш обычный файл с одной ссылкой): $($f.FullName)"
+                }
+            } finally { if ($fh) { $fh.Dispose() } }
+        }
+    } finally { $dh.Dispose() }
+}
 # Источник событий GuardianAI в журнале Application (служба пишет в него запасные записи, см. agent/src/log.rs).
 # Ключ наследует ACL родителя (запись — SYSTEM и администраторы). Удаляет его uninstall-service.ps1.
 New-Item -Path $eventKey -Force | Out-Null
 New-ItemProperty -Path $eventKey -Name EventMessageFile -Value $dest -PropertyType ExpandString -Force | Out-Null
 New-ItemProperty -Path $eventKey -Name TypesSupported -Value 7 -PropertyType DWord -Force | Out-Null
+# Add-Type для Open-Pinned — во временном подкаталоге каталога установки (его ACL защищён выше), а не в общем TEMP.
+$pinTemp = Join-Path $progDir ('pin-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($pinTemp) | Out-Null
+try { Initialize-GuardianPin $pinTemp } finally { Remove-Item -LiteralPath $pinTemp -Recurse -Force -ErrorAction SilentlyContinue }
 if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue)) {
     # Обновление: каталог данных уже есть. Принимаем, только если его создали мы (владелец — администратор, не ссылка).
-    Assert-Trusted $dataDir
-    foreach ($d in $logDir, $reportDir, $updatesDir) {
-        if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, (New-DataSecurity)) | Out-Null }
-    }
-    # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на каталоги (logs, reports и updates
-    # не ссылки — это проверил Assert-Trusted выше). Внутри них права сбрасываем только у обычных файлов с нашими
-    # именами на верхнем уровне: не каталог, не reparse point, ровно одна жёсткая ссылка. Без рекурсии (/T заходит в
-    # junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой пользователь.
-    foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { (New-Object IO.DirectoryInfo $d).SetAccessControl((New-DataSecurity)) }
-    # Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): права файла не чиним, а удаляем его. Блоб DPAPI машинной области
-    # расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами, ссылка или жёсткая ссылка недопустимы;
-    # служба просто зарегистрируется заново. Remove-Item удаляет саму ссылку, а не её цель.
-    Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud-device|access-status)\.bin(\.tmp)?$' } | Remove-Item -Force
-    $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
-    foreach ($d in $logDir, $reportDir, $updatesDir) {
-        foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
-            # Сбой fsutil — «небезопасно» (-1), а не «одна ссылка».
-            $links = 0
-            if (-not $f.PSIsContainer) {
-                $out = @(& fsutil.exe hardlink list $f.FullName | Where-Object { $_ })
-                $links = if ($LASTEXITCODE -eq 0) { $out.Count } else { -1 }
-            }
-            if ($f.Name -match $ours[$d] -and -not $f.PSIsContainer -and -not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $links -eq 1) {
-                & icacls.exe $f.FullName /reset /L | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $($f.FullName)" }
-            } else {
-                Write-Warning "Права не сброшены (не наш обычный файл с одной ссылкой): $($f.FullName)"
-            }
+    # Держим его открытым до конца ветки: пока задаём права и чистим содержимое, его нельзя переименовать или удалить.
+    $dataPin = Open-Pinned $dataDir
+    try {
+        Assert-Pinned $dataPin $dataDir
+        foreach ($d in $logDir, $reportDir, $updatesDir) {
+            if (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue) { Assert-Trusted $d } else { [IO.Directory]::CreateDirectory($d, (New-DataSecurity)) | Out-Null }
         }
-    }
+        # Владелец-администратор ещё не значит «ACL прежний»: заново задаём защищённый DACL на каталоги (Protect-DataDir:
+        # по дескриптору, без распространения на содержимое). Внутри них права сбрасываем только у обычных файлов с нашими
+        # именами на верхнем уровне (Reset-DataFiles): не каталог, не reparse point, ровно одна жёсткая ссылка. Без рекурсии
+        # (/T заходит в junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой
+        # пользователь.
+        foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Protect-DataDir $d }
+        # Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): права файла не чиним, а удаляем
+        # его. Блоб DPAPI машинной области расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами,
+        # ссылка или жёсткая ссылка недопустимы; служба просто зарегистрируется заново. Remove-Item удаляет саму ссылку,
+        # а не её цель.
+        Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud-device|access-status)\.bin(\.tmp)?$' } | Remove-Item -Force
+        $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
+        foreach ($d in $logDir, $reportDir, $updatesDir) { Reset-DataFiles $d $ours[$d] }
+    } finally { $dataPin.Dispose() }
 } else {
     if (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyContinue) { throw "$dataDir появился во время установки." }
     [IO.Directory]::CreateDirectory($dataDir, (New-DataSecurity)) | Out-Null
