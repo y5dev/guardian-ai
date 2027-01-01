@@ -4,6 +4,8 @@
 #   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]
 # Номер версии один — `version` в agent/Cargo.toml: MSI получает номер, который печатает собранный guardian-agent.exe (с ним
 # `update` сравнивает манифест). -Version — только сверка: не совпала с exe — сборка падает.
+# Время сборки MSI (ADR 0003): SOURCE_DATE_EPOCH (секунды Unix) — то же значение, что build.rs кладёт в exe. Из него
+# берутся времена файлов в cab и «создан»/«сохранён» в сводке MSI. Без переменной времена — текущие, как их ставит WiX.
 # Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
     [string]$Version,
@@ -15,6 +17,14 @@ $root = Split-Path $PSScriptRoot
 $out = Join-Path $PSScriptRoot 'out'
 $tools = Join-Path $out 'wix'
 New-Item -ItemType Directory -Force $out | Out-Null
+$buildTime = $null
+if ($env:SOURCE_DATE_EPOCH) {
+    # Раньше 1980 года не бывает времени файла в cab; проверяем до долгой сборки.
+    if ($env:SOURCE_DATE_EPOCH -notmatch '^\d{9,10}$' -or [long]$env:SOURCE_DATE_EPOCH -lt 315532800) {
+        throw "SOURCE_DATE_EPOCH — секунды Unix не раньше 1980 года, а задано '$env:SOURCE_DATE_EPOCH'"
+    }
+    $buildTime = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH)
+}
 
 function Invoke-Native([string]$exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "$exe $($a -join ' ') — код $LASTEXITCODE" } }
 
@@ -59,11 +69,43 @@ try {
         }
         $defs += "-dDesktopExe=$desktopExe"
     }
+    if ($buildTime) {
+        # Cab хранит время изменения файла-источника. Меняем его у копий: у файлов репозитория и target (cargo) не трогаем.
+        $stage = Join-Path $out 'stage'
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        New-Item -ItemType Directory $stage | Out-Null
+        $defs = foreach ($def in $defs) {
+            $name, $path = $def -split '=', 2
+            if ($name -eq '-dVersion') { $def; continue }
+            Copy-Item -LiteralPath $path -Destination $stage -Recurse
+            "$name=$(Join-Path $stage (Split-Path $path -Leaf))"
+        }
+        foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) { $file.LastWriteTimeUtc = $buildTime.UtcDateTime }
+    }
     if (-not (Test-Path (Join-Path $tools 'wix.exe'))) {
         Invoke-Native dotnet @('tool', 'install', 'wix', '--version', $WixVersion, '--tool-path', $tools)
     }
     $msi = Join-Path $out "GuardianAI-$Version-unsigned.msi"
     Invoke-Native (Join-Path $tools 'wix.exe') (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
+    if ($buildTime) {
+        # Сводка MSI: 12 — «создан», 13 — «последнее сохранение» (WiX ставит туда текущее время).
+        $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 1)
+        $summary = $db.SummaryInformation(2)
+        foreach ($id in 12, 13) { $summary.Property($id) = $buildTime.LocalDateTime }
+        $summary.Persist()
+        $db.Commit()
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($summary)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+        # Сверка по файлу: после Persist прежний объект сводки значений не отдаёт.
+        $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 0)
+        $summary = $db.SummaryInformation(0)
+        foreach ($id in 12, 13) {
+            $time = $summary.Property($id)
+            if (-not $time -or $time.ToUniversalTime() -ne $buildTime.UtcDateTime) { throw "Время в сводке MSI (свойство $id) не равно SOURCE_DATE_EPOCH: '$time'." }
+        }
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($summary)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    }
     # Сверка готового MSI (не только параметра): ProductVersion внутри равен версии exe.
     $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 0)
     $view = $db.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")

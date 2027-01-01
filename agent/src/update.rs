@@ -1103,6 +1103,14 @@ fn install(p: &Places, stage: &Stage, log: &mut Log) -> Result<(), Refusal> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publisher_is_not_a_lab_one() {
+        assert!(manifest::lab_pins_allowed(
+            [PUBLISHER.name],
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+
     use super::*;
     use windows_sys::Win32::Foundation::{TRUST_E_NOSIGNATURE, WAIT_OBJECT_0};
     use windows_sys::Win32::Security::Cryptography::{
