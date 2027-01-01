@@ -7,6 +7,12 @@
 /** Срок статуса: служба обновляет его раньше; без сети — ещё льгота на стороне службы, потом базовый уровень. */
 export const ACCESS_TTL_SEC = 7 * 86400;
 
+/**
+ * Предел срока ключа доступа (ADR 0005): ключ, который действует дольше 400 дней от текущего момента, отклоняется.
+ * Отозвать ключ до срока нельзя (облако его не хранит), поэтому срок — единственное, что ограничивает утёкший ключ.
+ */
+export const MAX_GRANT_SEC = 400 * 86400;
+
 export type Access = "basic" | "extended";
 
 /**
@@ -40,7 +46,8 @@ async function verifiedBy(keys: string[], text: string, sig: string) {
 /**
  * Тело запроса: пусто — базовый уровень; `{grant, signature}` — ключ доступа. `grant` — строка JSON
  * `{purpose:"guardian-access-grant", v:1, access:"extended", expiresAt}`, подпись Ed25519 ключом владельца над её
- * байтами. Число — до какого времени (секунды Unix) действует расширенный доступ; null — ключ не принят.
+ * байтами. Число — до какого времени (секунды Unix) действует расширенный доступ; null — ключ не принят (в том числе
+ * истёк или действует дольше MAX_GRANT_SEC).
  */
 export async function grantUntil(body: string, keys: string[], now: number): Promise<number | null> {
   let req: unknown, g: unknown;
@@ -52,7 +59,8 @@ export async function grantUntil(body: string, keys: string[], now: number): Pro
   if (!g || typeof g !== "object" || Object.keys(g).sort().join() !== "access,expiresAt,purpose,v") return null;
   const { purpose, v, access, expiresAt } = g as Record<string, unknown>;
   if (purpose !== "guardian-access-grant" || v !== 1 || access !== "extended" || !Number.isSafeInteger(expiresAt)) return null;
-  return (expiresAt as number) > now ? (expiresAt as number) : null;
+  const until = expiresAt as number;
+  return until > now && until - now <= MAX_GRANT_SEC ? until : null;
 }
 
 /** status — точная строка JSON, которую подписали; служба проверяет подпись над её байтами, потом разбирает. */
