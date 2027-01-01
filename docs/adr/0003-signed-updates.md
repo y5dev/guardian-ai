@@ -393,12 +393,28 @@ flowchart LR
 
    ```powershell
    $s = 'guardian-agent.exe', 'guardian-desktop.exe', 'guardian-fix.exe' | ForEach-Object { Get-AuthenticodeSignature -LiteralPath $_ }
-   $s | Format-List Path, Status, @{n='Cert'; e={$_.SignerCertificate.Thumbprint}}, @{n='Timestamp'; e={$null -ne $_.TimeStamperCertificate}}
+   $s | Format-List Path, Status, @{n='Subject'; e={$_.SignerCertificate.Subject}}, @{n='Issuer'; e={$_.SignerCertificate.Issuer}}, @{n='EKU'; e={$_.SignerCertificate.EnhancedKeyUsageList.ObjectId}}, @{n='Cert'; e={$_.SignerCertificate.Thumbprint}}, @{n='Timestamp'; e={$null -ne $_.TimeStamperCertificate}}
    @($s | Where-Object { $_.Status -eq 'Valid' -and $_.TimeStamperCertificate }).Count -eq 3 -and @($s.SignerCertificate.Thumbprint | Sort-Object -Unique).Count -eq 1
    ```
 
-   **Ожидается:** у всех трёх `Status` — `Valid`, `Cert` одинаковый, `Timestamp` — `True`, последняя строка — `True`.
-   **Сбой:** последняя строка `False` (нет файла или подписи, нет метки времени, разные сертификаты) — MSI не собирается.
+   **Ожидается:** у всех трёх `Status` — `Valid`, `Cert` одинаковый, `Timestamp` — `True`, последняя строка — `True`;
+   `Subject` и `Issuer` — издатель и центр из сертификата выпуска (для Artifact Signing в `EKU` есть ещё и номер профиля
+   выпуска), см. [«Как проверяется издатель»](#как-проверяется-издатель). Издателя команда сама не проверяет: `True`
+   даёт любая доверенная подпись, в том числе лабораторная (S5), поэтому эти поля владелец сверяет глазами.
+   **Сбой:** последняя строка `False` (нет файла или подписи, нет метки времени, разные сертификаты), чужой издатель,
+   центр или профиль — MSI не собирается.
+
+   После подписи MSI — та же сверка для него (в `$msi` — путь к подписанному файлу):
+
+   ```powershell
+   $msi = 'GuardianAI-<версия>.msi'
+   $m = Get-AuthenticodeSignature -LiteralPath $msi
+   $m | Format-List Path, Status, @{n='Subject'; e={$_.SignerCertificate.Subject}}, @{n='Issuer'; e={$_.SignerCertificate.Issuer}}, @{n='EKU'; e={$_.SignerCertificate.EnhancedKeyUsageList.ObjectId}}, @{n='Timestamp'; e={$null -ne $_.TimeStamperCertificate}}
+   $m.Status -eq 'Valid' -and $null -ne $m.TimeStamperCertificate
+   ```
+
+   **Ожидается:** `True`, а `Subject`, `Issuer` и `EKU` профиля — те же, что у exe. **Сбой:** `False` или чужой издатель —
+   выпуск не выкладывается.
 5. Составляет манифест (версия, размер, хеш, `sequence` на сегодня, срок) и подписывает ключом выпуска.
 6. На лабораторной ВМ ставит прошлую версию и обновляет её этими файлами. Проверяет и отказ: испорченный MSI, старый манифест.
    После установки подписанного MSI выполняет **одно исправление из приложения** (при первом выпуске, когда прошлой
