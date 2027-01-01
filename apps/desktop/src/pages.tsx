@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { ActionOutcome, Component, ScanReport, Severity } from "../../../packages/shared-types/src/generated";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
@@ -61,6 +61,57 @@ const MESSAGES: Record<"none" | "unavailable" | "foreign" | "error", string> = {
   foreign: "Состояние защиты неизвестно: связь со службой заблокирована (см. тревогу выше).",
   error: "Не удалось получить отчёт. Состояние защиты неизвестно — попробуйте ещё раз.",
 };
+
+type PlaqueKind = "loading" | "empty" | "none" | "notice" | "stale" | "unavailable" | "error" | "foreign";
+const PLAQUE_ICON: Record<PlaqueKind, [IconName, "info" | "warn" | "danger"]> = {
+  loading: ["clock", "info"],
+  empty: ["info", "info"],
+  none: ["info", "info"],
+  notice: ["info", "info"],
+  stale: ["clock", "warn"],
+  unavailable: ["warning", "warn"],
+  error: ["warning", "warn"],
+  foreign: ["warning", "danger"],
+};
+
+/**
+ * Плашка состояния (T-0136) — одна на все экраны: значок, текст и при необходимости кнопка. Тревога связи заметнее
+ * остальных (`alarm`), но role="alert" у неё нет: тревогу объявляет строка состояния окна (App) на любом экране,
+ * второй alert дал бы двойное объявление.
+ */
+function Plaque({
+  kind,
+  role,
+  action,
+  children,
+}: {
+  kind: PlaqueKind;
+  role?: "status";
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  const [icon, tone] = PLAQUE_ICON[kind];
+  return (
+    <div className={`plaque tone-${tone}${kind === "foreign" ? " alarm" : ""}`} role={role}>
+      <Icon name={icon} size={20} />
+      <div>
+        <p>{children}</p>
+        {action}
+      </div>
+    </div>
+  );
+}
+
+/** Скелет карточки на время загрузки: приглушённые полосы. Диктору не виден — загрузку называет плашка рядом. */
+function Skeleton({ lines = 3 }: { lines?: number }) {
+  return (
+    <div className="skeleton" aria-hidden="true">
+      {Array.from({ length: lines }, (_, i) => (
+        <span key={i} />
+      ))}
+    </div>
+  );
+}
 
 /** Шаг исправления: кнопка → экран «что изменится» с подтверждением → выполнение → итог. */
 export type FixStep = "idle" | "confirm" | "running" | FixReply;
@@ -571,11 +622,11 @@ function Events({
             })}
       </ol>
       {log.kind !== "log" ? (
-        <p role="status" className="muted">
+        <Plaque kind={log.kind} role="status">
           {LOG_MESSAGES[log.kind]}
-        </p>
+        </Plaque>
       ) : (
-        log.log.length === 0 && <p className="muted">Изменений не было.</p>
+        log.log.length === 0 && <Plaque kind="empty">Изменений не было.</Plaque>
       )}
     </section>
   );
@@ -661,11 +712,19 @@ export function Dashboard({
               </p>
             )}
             <div role="status" aria-live="polite">
-              {ended && <p>{NOTICES[scan.lastEnd as "canceled" | "failed"]}</p>}
-              {scan.notice && scan.notice !== "canceled" && scan.notice !== "failed" && <p>{NOTICES[scan.notice]}</p>}
-              {load.kind === "loading" && <p>Загрузка отчёта…</p>}
-              {load.kind !== "loading" && load.kind !== "report" && <p>{MESSAGES[load.kind]}</p>}
-              {stale && v && <p>Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</p>}
+              {ended && (
+                <Plaque kind={scan.lastEnd === "failed" ? "error" : "notice"}>
+                  {NOTICES[scan.lastEnd as "canceled" | "failed"]}
+                </Plaque>
+              )}
+              {scan.notice && scan.notice !== "canceled" && scan.notice !== "failed" && (
+                <Plaque kind="notice">{NOTICES[scan.notice]}</Plaque>
+              )}
+              {load.kind === "loading" && <Plaque kind="loading">Загрузка отчёта…</Plaque>}
+              {load.kind !== "loading" && load.kind !== "report" && <Plaque kind={load.kind}>{MESSAGES[load.kind]}</Plaque>}
+              {stale && v && (
+                <Plaque kind="stale">Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</Plaque>
+              )}
             </div>
             <h2 id="hero-h" className={v ? `verdict verdict-${v.verdict}` : "verdict"}>
               {v ? v.verdictText : first ? "Первая проверка" : "Состояние защиты неизвестно"}
@@ -697,18 +756,37 @@ export function Dashboard({
           </div>
           <Shield tone={tone} />
         </section>
-        <ScoreCard v={v} tone={tone} />
-        {load.kind === "report" ? (
-          <ReportView
-            report={load.report}
-            stale={stale}
-            running={scan.running}
-            apply={fix}
-            onReport={onReport}
-            events={events}
-          />
+        {load.kind === "loading" ? (
+          <>
+            <section className="home-score">
+              <Skeleton lines={4} />
+            </section>
+            <div className="home-main">
+              <section>
+                <Skeleton />
+              </section>
+            </div>
+            <div className="home-side">
+              <section>
+                <Skeleton />
+              </section>
+            </div>
+          </>
+        ) : load.kind === "report" ? (
+          <>
+            <ScoreCard v={v} tone={tone} />
+            <ReportView
+              report={load.report}
+              stale={stale}
+              running={scan.running}
+              apply={fix}
+              onReport={onReport}
+              events={events}
+            />
+          </>
         ) : (
           <>
+            <ScoreCard v={null} tone={tone} />
             <div className="home-main">
               <SeverityCard report={null} />
             </div>
@@ -744,7 +822,18 @@ export function Report({
         <section>
           {/* Тревогу объявляет строка состояния (App): здесь только текст. */}
           <p className={service.alarm ? "alarm" : undefined}>Служба: {service.text}</p>
-          <p role="status">{load.kind === "loading" ? "Загрузка отчёта…" : MESSAGES[load.kind]}</p>
+          {load.kind === "loading" ? (
+            <>
+              <Plaque kind="loading" role="status">
+                Загрузка отчёта…
+              </Plaque>
+              <Skeleton lines={5} />
+            </>
+          ) : (
+            <Plaque kind={load.kind} role="status">
+              {MESSAGES[load.kind]}
+            </Plaque>
+          )}
         </section>
       )}
     </section>
@@ -771,7 +860,11 @@ function FullReport({
     <div className="home report">
       <section className="hero" aria-labelledby="rep-verdict-h">
         <div>
-          {stale && <p role="status">Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</p>}
+          {stale && (
+            <Plaque kind="stale" role="status">
+              Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.
+            </Plaque>
+          )}
           {v.infected && (
             <p role="alert" className="alarm">
               Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
@@ -794,7 +887,7 @@ function FullReport({
         <section aria-labelledby="all-h">
           <h2 id="all-h">Все проблемы: {v.problems.length}</h2>
           {v.problems.length > 0 && (
-            <div className="filters" aria-label="Важность">
+            <div className="filters" role="group" aria-label="Важность">
               <button type="button" aria-pressed={level === null} onClick={() => setLevel(null)}>
                 Все ({v.problems.length})
               </button>
@@ -860,7 +953,7 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
     };
   }, [initial, get]);
   return (
-    <section aria-labelledby="log-h">
+    <section aria-labelledby="log-h" aria-busy={load.kind === "loading"}>
       <h1 id="log-h">Журнал действий</h1>
       <section>
         <p>
@@ -871,9 +964,14 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
       </section>
       <section>
         {load.kind !== "log" ? (
-          <p role="status">{LOG_MESSAGES[load.kind]}</p>
+          <>
+            <Plaque kind={load.kind} role="status">
+              {LOG_MESSAGES[load.kind]}
+            </Plaque>
+            {load.kind === "loading" && <Skeleton />}
+          </>
         ) : load.log.length === 0 ? (
-          <p>Изменений не было.</p>
+          <Plaque kind="empty">Изменений не было.</Plaque>
         ) : (
           <ol className="rows">
             {load.log.map((r, i) => {
@@ -990,6 +1088,7 @@ export function HistoryPage({
   const [load, setLoad] = useState<HistoryLoad>(initial ?? { kind: "loading" });
   const [filter, setFilter] = useState<Filter>(NO_FILTER);
   const [round, setRound] = useState(0);
+  const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (initial) return;
     let alive = true;
@@ -1002,7 +1101,7 @@ export function HistoryPage({
   const all = load.kind === "history" ? load.history.items.map(toRow) : [];
   const found = incidents(all.filter((r) => matches(r, filter)));
   return (
-    <section aria-labelledby="history-h">
+    <section aria-labelledby="history-h" aria-busy={load.kind === "loading"}>
       <h1 id="history-h">История</h1>
       <section>
         <p>
@@ -1012,7 +1111,12 @@ export function HistoryPage({
         </p>
       </section>
       {load.kind !== "history" ? (
-        <p role="status">{HISTORY_MESSAGES[load.kind]}</p>
+        <section>
+          <Plaque kind={load.kind} role="status">
+            {HISTORY_MESSAGES[load.kind]}
+          </Plaque>
+          {load.kind === "loading" && <Skeleton />}
+        </section>
       ) : (
         <>
           <section aria-label="Поиск и фильтры">
@@ -1020,6 +1124,7 @@ export function HistoryPage({
               <label>
                 Поиск
                 <input
+                  ref={search}
                   type="search"
                   maxLength={100}
                   value={filter.text}
@@ -1070,13 +1175,30 @@ export function HistoryPage({
           <section aria-label="Находки">
             {load.history.truncated && all.length > 0 && <p role="note">Показана не вся история.</p>}
             {found.length === 0 ? (
-              <p>
-                {all.length > 0
-                  ? "По этим условиям ничего не найдено."
-                  : load.history.truncated
+              all.length > 0 ? (
+                <Plaque
+                  kind="empty"
+                  action={
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilter(NO_FILTER);
+                        search.current?.focus(); // кнопка исчезнет — фокус не должен пропасть
+                      }}
+                    >
+                      Сбросить фильтры
+                    </button>
+                  }
+                >
+                  По этим условиям ничего не найдено.
+                </Plaque>
+              ) : (
+                <Plaque kind="empty">
+                  {load.history.truncated
                     ? "История ещё готовится — откройте раздел чуть позже."
                     : "Находок в сохранённых отчётах нет."}
-              </p>
+                </Plaque>
+              )
             ) : (
               <ol className="rows">
                 {found.map(([head, ...rest]) => {
