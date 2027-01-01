@@ -150,6 +150,45 @@
         "reason": { "$ref": "#/$defs/IncompleteReason" }
       }
     },
+    "ThreatSourceId": { "description": "Открытый источник сведений об уязвимостях (docs/THREAT_SOURCES.md).", "type": "string", "enum": ["cisa_kev", "nvd"] },
+    "ThreatSourceState": { "description": "fresh — все файлы действуют и использованы; partial — часть файлов устарела или не разобрана и не использована; expired — старше срока, не использовались; unavailable — файла нет или он не разобран.", "type": "string", "enum": ["fresh", "partial", "expired", "unavailable"] },
+    "Confidence": { "description": "Достоверность совпадения: high — версия в уязвимом диапазоне NVD и издатель подтверждён; medium — версия в диапазоне, но издатель не подтверждён или есть доп. условия; low — только совпадение названия, версия не проверялась.", "type": "string", "enum": ["low", "medium", "high"] },
+    "ThreatSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "state"],
+      "properties": {
+        "source": { "$ref": "#/$defs/ThreatSourceId" },
+        "state": { "$ref": "#/$defs/ThreatSourceState" },
+        "as_of": { "description": "Дата актуальности снимка источника.", "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "VulnerabilityMatch": {
+      "description": "Установленная программа, совпавшая с записью об уязвимости. Это не доказательство, что компьютер уязвим: см. confidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cve", "program", "source", "as_of", "confidence", "known_exploited"],
+      "properties": {
+        "cve": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 32 },
+        "program": { "type": "string", "description": "Название из реестра (недоверенные данные, обезличено).", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 256 },
+        "version": { "type": "string", "$ref": "#/$defs/SafeText", "maxLength": 64 },
+        "source": { "$ref": "#/$defs/ThreatSourceId" },
+        "as_of": { "$ref": "#/$defs/Timestamp" },
+        "confidence": { "$ref": "#/$defs/Confidence" },
+        "known_exploited": { "description": "true — CVE есть в действующем каталоге эксплуатируемых уязвимостей (CISA KEV). false не значит, что её не эксплуатируют.", "type": "boolean" }
+      }
+    },
+    "VulnerabilityCheck": {
+      "description": "Результат сопоставления списка программ с открытыми источниками. Пустой items не значит «уязвимостей нет».",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources", "items", "omitted"],
+      "properties": {
+        "sources": { "type": "array", "maxItems": 2, "items": { "$ref": "#/$defs/ThreatSource" } },
+        "items": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/VulnerabilityMatch" } },
+        "omitted": { "description": "Сколько совпадений не вошло из-за предела items.", "type": "integer", "minimum": 0 }
+      }
+    },
     "RealtimeState": {
       "description": "Защита Defender в реальном времени для сводки отчёта. on — включена. off — выключена: выключены защита в реальном времени, антивирус или его служба, либо Defender пассивен или отсутствует, а сторонний антивирус не подтверждён. unknown — состояние не удалось прочитать (ошибка, превышение времени, поле не вернулось); это не «выключено» и не «включено». not_applicable — Defender пассивен или отсутствует, основной антивирус — сторонний, подтверждённый Центром безопасности Windows (полностью или частично).",
       "type": "string",
@@ -182,6 +221,7 @@
         "incomplete_reasons": { "description": "Причины неполноты: у каждого компонента из incomplete_components есть хотя бы одна запись; причин у компонента может быть несколько.", "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/IncompleteGap" } },
         "findings": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportFinding" } },
         "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" },
+        "vulnerabilities": { "description": "Есть только если пользователь передал данные открытых источников; отсутствие поля — проверка не выполнялась.", "$ref": "#/$defs/VulnerabilityCheck" },
         "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" },
         "defender_summary": { "description": "Сводка Defender (T-0137). Необязательна: отчёты без неё (до T-0137) читаются как есть, без миграции — поле не обязательное и перечня в уже существующих полях не меняет. Нет поля — сводки нет (UI её не показывает), а не «выключено».", "$ref": "#/$defs/DefenderSummary" }
       }
@@ -198,6 +238,46 @@
         "action_id": { "$ref": "#/$defs/ActionId" }
       }
         },
+    "RuleId": {
+      "description": "Идентификатор правила движка: 2–4 заглавные латинские буквы, дефис, 3 цифры (DEF-006). Код, не текст.",
+      "type": "string",
+      "pattern": "^[A-Z]{2,4}-[0-9]{3}$"
+    },
+    "ModelFinding": {
+      "description": "Находка для ИИ-отчёта (T-0032): только закрытые перечни, наши метки и ссылка на событие. Имён, издателей, путей и другого текста из системы здесь нет — в запрос к модели они не попадают.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "rule_id", "kind", "component", "severity"],
+      "properties": {
+        "event_id": { "description": "Ссылка на наблюдённое службой событие; совет модели может ссылаться только на неё.", "$ref": "#/$defs/Uuid" },
+        "rule_id": { "type": "string", "$ref": "#/$defs/RuleId" },
+        "kind": { "$ref": "#/$defs/EventKind" },
+        "component": { "$ref": "#/$defs/Component" },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "subject_label": { "$ref": "#/$defs/SubjectLabel" }
+      }
+    },
+    "ReportRequest": {
+      "description": "Запрос ИИ-отчёта (T-0032, POST /v1/report): нормализованные находки, не события. Облако сверх схемы требует компонент из каталога данных (on_consent) и уникальные event_id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "findings"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "findings": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "$ref": "#/$defs/ModelFinding" } }
+      }
+    },
+    "AiReport": {
+      "description": "ИИ-отчёт — недоверенный ввод для службы и UI: только текст и выбор действия из перечня. Порядок advice — приоритет, посчитанный облаком по серьёзности находок, а не моделью. Совет ссылается только на event_id из запроса.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "summary", "advice"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SchemaVersion" },
+        "summary": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 1, "maxLength": 1000 },
+        "advice": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/ModelAdvice" } }
+      }
+    },
     "IpcCommand": {
       "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет: объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему.",
       "type": "string",
