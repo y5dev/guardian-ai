@@ -170,7 +170,10 @@ $full = Join-Path $Work 'full'
 New-Dir $full
 $pattern = '^agent\.log$'
 $inner = Join-Path $full 'agent.log'
-function Sddl([string]$p) { (Get-Acl -LiteralPath $p).GetSecurityDescriptorSddlForm('Access') }
+function Sddl([string]$p) {
+    $i = if (Test-Path -LiteralPath $p -PathType Container) { New-Object IO.DirectoryInfo $p } else { New-Object IO.FileInfo $p }
+    $i.GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+}
 foreach ($n in 1, 2) {
     New-Dir $inner
     Set-Content -LiteralPath (Join-Path $inner 'a.txt') -Value "keep$n"
