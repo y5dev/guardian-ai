@@ -212,52 +212,15 @@ pub mod store {
             Some(crate::update::known_folder(&FOLDERID_ProgramData)?.join("GuardianAI"))
         }
 
-        fn path(&self) -> PathBuf {
-            self.dir.join(FILE)
-        }
-
-        /// Каталог не создаём: созданный службой унаследовал бы права %ProgramData% (чтение для всех пользователей).
-        fn check_dir(&self) -> io::Result<()> {
-            let m = fs::symlink_metadata(&self.dir)?;
-            if !m.is_dir() || m.file_type().is_symlink() {
-                return Err(bad("каталог данных не каталог или ссылка"));
-            }
-            Ok(())
-        }
-
         pub fn save(&self, c: &Credentials) -> io::Result<()> {
-            self.check_dir()?;
-            let blob = dpapi::protect(c.to_plain().as_bytes(), ENTROPY)?;
-            let (dest, tmp) = (self.path(), self.dir.join(format!("{FILE}.tmp")));
-            let _ = fs::remove_file(&tmp); // остаток прерванной записи; каталог пишут только служба и администраторы
-            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            let done = f
-                .write_all(&blob)
-                .and_then(|()| f.sync_all())
-                .and_then(|()| {
-                    drop(f);
-                    fs::rename(&tmp, &dest)
-                });
-            if done.is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-            done
+            write_protected(&self.dir, FILE, c.to_plain().as_bytes(), ENTROPY)
         }
 
         /// `None` — файла нет (устройство ещё не регистрировалось). Испорченный файл — ошибка.
         pub fn load(&self) -> io::Result<Option<Credentials>> {
-            self.check_dir()?;
-            // Ссылку не читаем: файл подменили бы ссылкой на чужой блоб. Права файла чинит установщик (удаляет его).
-            match fs::symlink_metadata(self.path()) {
-                Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
-                    return Err(bad("учётные данные не обычный файл"))
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-            }
-            let blob = fs::read(self.path())?;
-            let plain = dpapi::unprotect(&blob, ENTROPY)?;
+            let Some(plain) = read_protected(&self.dir, FILE, ENTROPY)? else {
+                return Ok(None);
+            };
             let s = std::str::from_utf8(&plain).map_err(|_| bad("учётные данные"))?;
             Credentials::from_plain(s)
                 .map(Some)
@@ -266,7 +229,7 @@ pub mod store {
 
         /// Удаляет учётные данные (отзыв, смена ключа облака, удаление приложения).
         pub fn delete(&self) -> io::Result<()> {
-            match fs::remove_file(self.path()) {
+            match fs::remove_file(self.dir.join(FILE)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
@@ -275,6 +238,60 @@ pub mod store {
         pub fn dir(&self) -> &Path {
             &self.dir
         }
+    }
+
+    /// Каталог не создаём: созданный службой унаследовал бы права %ProgramData% (чтение для всех пользователей).
+    fn check_dir(dir: &Path) -> io::Result<()> {
+        let m = fs::symlink_metadata(dir)?;
+        if !m.is_dir() || m.file_type().is_symlink() {
+            return Err(bad("каталог данных не каталог или ссылка"));
+        }
+        Ok(())
+    }
+
+    /// Атомарно записать `plain` под DPAPI в `dir\file` (общее для учётных данных и статуса доступа, `access.rs`).
+    pub(crate) fn write_protected(
+        dir: &Path,
+        file: &str,
+        plain: &[u8],
+        entropy: &[u8],
+    ) -> io::Result<()> {
+        check_dir(dir)?;
+        let blob = dpapi::protect(plain, entropy)?;
+        let (dest, tmp) = (dir.join(file), dir.join(format!("{file}.tmp")));
+        let _ = fs::remove_file(&tmp); // остаток прерванной записи; каталог пишут только служба и администраторы
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let done = f
+            .write_all(&blob)
+            .and_then(|()| f.sync_all())
+            .and_then(|()| {
+                drop(f);
+                fs::rename(&tmp, &dest)
+            });
+        if done.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        done
+    }
+
+    /// Прочитать и расшифровать `dir\file`. `None` — файла нет; ссылка, не файл или чужой блоб — ошибка.
+    pub(crate) fn read_protected(
+        dir: &Path,
+        file: &str,
+        entropy: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        check_dir(dir)?;
+        let path = dir.join(file);
+        // Ссылку не читаем: файл подменили бы ссылкой на чужой блоб. Права файла чинит установщик (удаляет его).
+        match fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
+                return Err(bad("файл данных службы не обычный файл"))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        dpapi::unprotect(&fs::read(path)?, entropy).map(Some)
     }
 
     /// DPAPI машинной области (ADR 0004): служба под LocalService с ограниченным SID, без зависимости от профиля.
