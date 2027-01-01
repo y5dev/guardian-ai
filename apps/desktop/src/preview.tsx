@@ -82,7 +82,12 @@ export const STATES = {
   },
   defPartial: {
     title: "Сторонний антивирус подтверждён частично",
-    load: show({ findings: [{ rule_id: "DEF-007", severity: "low", points: 2 }], defender_summary: { realtime: "not_applicable" } }),
+    load: show({
+      score: 97,
+      status: "attention",
+      findings: [{ rule_id: "DEF-007", severity: "low", points: 3 }],
+      defender_summary: { realtime: "not_applicable" },
+    }),
   },
   defNone: { title: "Отчёт без сводки Defender", load: show() },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
