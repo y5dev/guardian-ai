@@ -80,6 +80,15 @@ export interface IncompleteGap {
   reason: IncompleteReason;
 }
 
+/** Защита Defender в реальном времени для сводки отчёта. on — включена. off — выключена: выключены защита в реальном времени, антивирус или его служба, либо Defender пассивен или отсутствует, а сторонний антивирус не подтверждён. unknown — состояние не удалось прочитать (ошибка, превышение времени, поле не вернулось); это не «выключено» и не «включено». not_applicable — Defender пассивен или отсутствует, основной антивирус — сторонний, подтверждённый Центром безопасности Windows (полностью или частично). */
+export type RealtimeState = "on" | "off" | "unknown" | "not_applicable";
+
+/** Сводка состояния Microsoft Defender для показа (T-0137): защита в реальном времени и возраст антивирусных баз. Строится службой из того же чтения, что и события Defender (DI-001); версий, путей и имён в ней нет. signature_age_days — возраст баз в днях (AntivirusSignatureAge); нет поля — возраст неизвестен или не применим (realtime not_applicable). */
+export interface DefenderSummary {
+  realtime: RealtimeState;
+  signature_age_days?: number;
+}
+
 /** Локальный отчёт о состоянии защиты. score — состояние защиты Windows на этом компьютере (100 — нечего улучшать среди проверенного); каждое снижение баллов есть в findings. Компонент, которого нет в checked_components, не проверен — это не «защищён». */
 export interface ScanReport {
   schema_version: SchemaVersion;
@@ -94,6 +103,7 @@ export interface ScanReport {
   findings: ReportFinding[];
   infection_assessment: InfectionAssessment;
   truncated?: boolean;
+  defender_summary?: DefenderSummary;
 }
 
 /** Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние). */
@@ -102,6 +112,29 @@ export interface ModelAdvice {
   event_id: string;
   explanation: string;
   action_id?: ActionId;
+}
+
+/** Находка для ИИ-отчёта (T-0032): только закрытые перечни, наши метки и ссылка на событие. Имён, издателей, путей и другого текста из системы здесь нет — в запрос к модели они не попадают. */
+export interface ModelFinding {
+  event_id: string;
+  rule_id: string;
+  kind: EventKind;
+  component: Component;
+  severity: Severity;
+  subject_label?: SubjectLabel;
+}
+
+/** Запрос ИИ-отчёта (T-0032, POST /v1/report): нормализованные находки, не события. Облако сверх схемы требует компонент из каталога данных (on_consent) и уникальные event_id. */
+export interface ReportRequest {
+  schema_version: SchemaVersion;
+  findings: ModelFinding[];
+}
+
+/** ИИ-отчёт — недоверенный ввод для службы и UI: только текст и выбор действия из перечня. Порядок advice — приоритет, посчитанный облаком по серьёзности находок, а не моделью. Совет ссылается только на event_id из запроса. */
+export interface AiReport {
+  schema_version: SchemaVersion;
+  summary: string;
+  advice: ModelAdvice[];
 }
 
 /** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети). */

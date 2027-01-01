@@ -1,15 +1,19 @@
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { routePath } from "hono/route";
 import { checkEventBatch } from "./validate.js";
+import { grantUntil, signStatus } from "./access.js";
 import { addressKey, agentVersion, noQuery, deriveSecret, newKeyId, NONCE_KEEP_SEC, requireDevice, sha256Hex, tokenHash, TOKEN_TTL_SEC } from "./auth.js";
-import type { Config, Limiter, LogSink, TokenStore } from "./types.js";
+import { buildPrompt, checkModelReply, checkReportRequest } from "./report.js";
+import type { Config, Limiter, LogSink, ModelProvider, TokenStore } from "./types.js";
 
 export interface Deps {
   config: Config;
   log: LogSink;
   store: TokenStore;
-  limit: { register: Limiter; token: Limiter };
+  limit: { register: Limiter; token: Limiter; report: Limiter };
+  /** Поставщик модели; нет — ИИ-отчёт недоступен (503), устройство показывает шаблонные объяснения. */
+  model?: ModelProvider;
   /** Секунды Unix; подменяется в тестах. */
   now: () => number;
 }
@@ -75,6 +79,20 @@ export function createApp(deps: Deps) {
     return c.body(null, 204);
   });
 
+  // Статус доступа (T-0043): пустое тело — базовый, тело с ключом доступа владельца — расширенный до срока ключа.
+  // Подпись Ed25519, привязка к keyId запроса. Ни ключ доступа, ни статус не сохраняются и не логируются.
+  // Без ключа подписи — 500 до проверки подписи запроса: ни базы, ни одноразового значения не трогаем.
+  const statusKey = config.statusKey;
+  const keyReady: MiddlewareHandler = async (c, next) => (statusKey ? next() : c.json({ error: "config" }, 500));
+  app.post("/v1/access", keyReady, limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
+    const body = await c.req.text();
+    const t = now();
+    const until = body ? await grantUntil(body, config.grantKeys, t) : null;
+    if (body && until === null) return c.json({ error: "invalid_grant" }, 400); // подделан, чужой или истёк
+    return c.json(await signStatus(statusKey!, c.req.header("x-guardian-key-id")!, t, until));
+  });
+
   // Пакет событий (T-0031). Повтор отклоняет одноразовое значение запроса (requireDevice). События обрабатываются в
   // памяти этого запроса и не сохраняются: ни в D1, ни в кэше, ни в журнале. Размер — bodyLimit и maxItems схемы.
   app.post("/v1/events/batch", limited, noQuery, version, device, async (c) => {
@@ -83,6 +101,22 @@ export function createApp(deps: Deps) {
     try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
     const r = checkEventBatch(body);
     return r.ok ? c.json({ ok: true, received: r.value.events.length }) : c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
+  });
+
+  // ИИ-отчёт (T-0032). Находки и ответ модели живут только в памяти запроса: не сохраняются, не кешируются, не
+  // логируются. Лимит на устройство — до разбора тела и до модели. Ответ модели недоверенный: отказ — весь ответ.
+  app.post("/v1/report", limited, noQuery, version, device, async (c) => {
+    c.header("cache-control", "no-store");
+    if (!deps.model) return c.json({ error: "model_unavailable" }, 503);
+    if (!(await limit.report(`rep:${c.get("tokenHash")}`))) return c.json({ error: "rate_limited" }, 429);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ error: "bad_json" }, 400); }
+    const r = checkReportRequest(body);
+    if (!r.ok) return c.json({ error: "invalid", path: r.path, rule: r.rule }, 400);
+    let raw: string;
+    try { raw = await deps.model(buildPrompt(r.value)); } catch { return c.json({ error: "model_failed" }, 502); }
+    const out = typeof raw === "string" ? checkModelReply(raw, r.value) : null;
+    return out?.ok ? c.json(out.value) : c.json({ error: "model_rejected" }, 502); // причина отказа наружу не идёт
   });
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));

@@ -741,26 +741,33 @@ mod win {
                 wsc.third_party(Kind::Firewall),
             );
 
+            // Этап отдаёт и вклад, и сводку (T-0137): оба — из одного чтения. Нет результата — «не удалось проверить»
+            // и сводка «неизвестно», а не «выключено».
             let t = now.clone();
-            parts.other.push(st.part(
-                Stage::Defender,
-                Component::Defender,
-                WMI_TIMEOUT,
-                &now,
-                move || {
-                    let d = defender::collect(com);
-                    let checked = d.is_ok().then_some(Component::Defender);
-                    let events = match d {
-                        Ok(s) => s.to_events_with(av, security_center::host(), &t, new_id),
-                        Err(e) => defender::events_from_check(Err(e), &t, new_id),
-                    }?;
-                    Ok(ReportPart {
-                        events,
-                        checked,
-                        incomplete: vec![],
-                    })
-                },
-            )?);
+            let d = st.run(Stage::Defender, WMI_TIMEOUT, move || {
+                let d = defender::collect(com);
+                let summary = defender::summary_from_check(&d, av)?;
+                let checked = d.is_ok().then_some(Component::Defender);
+                let events = match d {
+                    Ok(s) => s.to_events_with(av, security_center::host(), &t, new_id),
+                    Err(e) => defender::events_from_check(Err(e), &t, new_id),
+                }?;
+                let part = ReportPart {
+                    events,
+                    checked,
+                    incomplete: vec![],
+                };
+                Ok((part, summary))
+            })?;
+            let (part, summary) = match d {
+                Some(v) => v,
+                None => (
+                    part::failed(Component::Defender, &now, new_id())?,
+                    defender::unknown_summary()?,
+                ),
+            };
+            parts.other.push(part);
+            parts.defender = Some(summary);
 
             let t = now.clone();
             let f = st.part(
@@ -1255,6 +1262,7 @@ mod tests {
         let healthy = Parts {
             firewall: Some((10, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
+            defender: None,
         };
         assert!(checked(&live.complete(healthy, NOW, id).unwrap()));
 
@@ -1292,6 +1300,7 @@ mod tests {
         let healthy = |at| Parts {
             firewall: Some((at, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
+            defender: None,
         };
         assert!(checked(&live.complete(healthy(15), NOW, id).unwrap()));
 
