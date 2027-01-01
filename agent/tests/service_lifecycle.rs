@@ -1,7 +1,8 @@
 //! Интеграционный тест жизненного цикла службы на Windows: install → start → stop → uninstall.
 //! Ставит настоящую службу, поэтому идёт только при `GUARDIAN_SERVICE_IT=1` (задаёт CI в job agent-windows) **и** на
 //! одноразовом раннере GitHub (docs/TEST_POLICY.md, правило 5): переменные `CI`/`RUNNER_ENVIRONMENT` и признаки самой
-//! машины — ВМ Azure (Model, Manufacturer), учётная запись `runneradmin`, повышенный процесс. С флагом вне раннера тест
+//! машины — ВМ Azure (Model, Manufacturer), локальная учётная запись `runneradmin`, повышенный процесс, а сама машина
+//! чистая (ни службы GuardianAI, ни её каталогов: очистка удаляет данные). С флагом вне раннера тест
 //! падает до установки службы; без флага на машине разработчика пропускается, а на раннере падает — проверку
 //! restricted sidtype и IPC на настоящей службе не отключить молча.
 #![cfg(windows)]
@@ -154,7 +155,8 @@ fn wait_state(state: &str) {
     panic!("служба не перешла в {state}: {}", sc(&["query", NAME]));
 }
 
-/// Убирает службу даже при падении теста — чтобы не оставлять её на машине.
+/// Убирает всё, что меняет тест (TEST_POLICY, правило 5), даже при его падении: службу с данными, учётную запись
+/// `guardianit` и каталоги в %TEMP%.
 struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -163,6 +165,12 @@ impl Drop for Cleanup {
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall-service.ps1"))
             .arg("-PurgeLogs")
             .status();
+        let _ = Command::new("net.exe")
+            .args(["user", "guardianit", "/delete"])
+            .output();
+        for d in ["guardian-it-outside", "guardian-it-staging-outside"] {
+            let _ = std::fs::remove_dir_all(std::env::temp_dir().join(d));
+        }
     }
 }
 
@@ -501,35 +509,57 @@ const GATE_REFUSED: &str = "не одноразовый раннер GitHub; с�
 struct RunnerProbe {
     ci: String,
     runner_environment: String,
+    /// Сбой самой пробы (PowerShell, WMI): без неё о машине ничего не известно.
+    probe_error: Option<String>,
     model: String,
     manufacturer: String,
-    /// Имя учётной записи без имени машины (часть после `\`), из токена процесса, а не из переменных окружения.
+    /// Учётная запись целиком (`МАШИНА\имя`), из токена процесса, а не из переменных окружения.
     account: String,
+    machine: String,
     elevated: bool,
+    /// Что от GuardianAI уже есть на машине (служба, каталоги данных и установки). Очистка теста (`-PurgeLogs`) снесла
+    /// бы настоящую установку, поэтому допуск — только на чистой машине.
+    leftovers: Vec<String>,
 }
 
 fn probe_runner() -> RunnerProbe {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
+    // Каталоги — через GetFolderPath, как в uninstall-service.ps1, а не из переменных окружения. Вывод — ASCII.
     let script = "$ErrorActionPreference = 'Stop'; $c = Get-CimInstance Win32_ComputerSystem
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-$c.Model; $c.Manufacturer; $id.Name.Split('\\')[-1]
-([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+[string]$c.Model; [string]$c.Manufacturer; $id.Name; [Environment]::MachineName
+([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$left = @(); if (Get-Service -Name GuardianAI -ErrorAction SilentlyContinue) { $left += 'service GuardianAI' }
+foreach ($f in 'CommonApplicationData', 'ProgramFiles') {
+    $d = Join-Path ([Environment]::GetFolderPath($f)) 'GuardianAI'; if (Test-Path -LiteralPath $d) { $left += $d } }
+'end'; $left";
     let o = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .expect("powershell");
     let out = String::from_utf8_lossy(&o.stdout);
-    let mut lines = out.lines().map(|l| l.trim().to_string());
-    let mut next = || lines.next().unwrap_or_default();
-    let (model, manufacturer, account, elevated) = (next(), next(), next(), next());
+    let lines: Vec<String> = out.lines().map(|l| l.trim().to_string()).collect();
+    let end = lines.iter().position(|l| l == "end");
+    let probe_error = match end {
+        Some(5) if o.status.success() => None,
+        _ => Some(format!(
+            "{}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+    };
+    let at = |i: usize| lines.get(i).cloned().unwrap_or_default();
     RunnerProbe {
         ci: var("CI"),
         runner_environment: var("RUNNER_ENVIRONMENT"),
-        model,
-        manufacturer,
-        account,
+        model: at(0),
+        manufacturer: at(1),
+        account: at(2),
+        machine: at(3),
         // IsInRole(Administrator) истинно только для повышенного токена: у отфильтрованного UAC — ложно.
-        elevated: o.status.success() && elevated == "True",
+        elevated: probe_error.is_none() && at(4) == "True",
+        leftovers: lines[end.map_or(lines.len(), |e| e + 1)..].to_vec(),
+        probe_error,
     }
 }
 
@@ -541,20 +571,36 @@ fn runner_verdict(p: &RunnerProbe) -> Result<(), String> {
             p.ci, p.runner_environment
         ));
     }
-    runner_machine_verdict(p)
+    runner_machine_verdict(p)?;
+    // Не в runner_machine_verdict: на раннере service_test_refuses_outside_runner выходит по машине, пока рядом идёт
+    // настоящий тест и служба уже стоит.
+    if !p.leftovers.is_empty() {
+        return Err(format!(
+            "машина не чистая, GuardianAI уже есть: {}",
+            p.leftovers.join("; ")
+        ));
+    }
+    Ok(())
 }
 
 /// Часть допуска без переменных окружения: сама машина похожа на одноразовый раннер GitHub (ВМ Azure, `runneradmin`,
 /// повышенный процесс).
 fn runner_machine_verdict(p: &RunnerProbe) -> Result<(), String> {
+    if let Some(e) = &p.probe_error {
+        return Err(format!("проба машины не удалась ({e})"));
+    }
     if p.model != "Virtual Machine" || p.manufacturer != "Microsoft Corporation" {
         return Err(format!(
             "не ВМ Azure (Model={:?}, Manufacturer={:?})",
             p.model, p.manufacturer
         ));
     }
-    if !p.account.eq_ignore_ascii_case("runneradmin") {
-        return Err(format!("учётная запись не runneradmin ({:?})", p.account));
+    if !account_local(p) || !account_user(p).eq_ignore_ascii_case("runneradmin") {
+        return Err(format!(
+            "учётная запись не локальная runneradmin ({:?}, локальная: {})",
+            account_user(p),
+            account_local(p)
+        ));
     }
     if !p.elevated {
         return Err("процесс без прав администратора (не повышен)".into());
@@ -562,19 +608,34 @@ fn runner_machine_verdict(p: &RunnerProbe) -> Result<(), String> {
     Ok(())
 }
 
-/// Значения допуска — в лог прогона. Прямо в stderr, а не `eprintln!`: вывод макросов у пройденного теста libtest
+/// Имя пользователя без имени машины или домена: их в лог не печатаем.
+fn account_user(p: &RunnerProbe) -> &str {
+    p.account.rsplit('\\').next().unwrap_or_default()
+}
+
+/// Учётная запись этой машины, а не домена или другой машины.
+fn account_local(p: &RunnerProbe) -> bool {
+    !p.machine.is_empty()
+        && p.account.len() > p.machine.len()
+        && p.account.as_bytes()[p.machine.len()] == b'\\'
+        && p.account[..p.machine.len()].eq_ignore_ascii_case(&p.machine)
+}
+
+/// Значения допуска — в лог прогона (имя машины — нет). Прямо в stderr, а не `eprintln!`: вывод макросов у пройденного теста libtest
 /// перехватывает и не показывает.
 fn log_gate(p: &RunnerProbe, v: &Result<(), String>) {
     use std::io::Write;
     let _ = writeln!(
         std::io::stderr(),
-        "допуск теста службы: CI={:?} RUNNER_ENVIRONMENT={:?} Model={:?} Manufacturer={:?} account={:?} elevated={} → {}",
+        "допуск теста службы: CI={:?} RUNNER_ENVIRONMENT={:?} Model={:?} Manufacturer={:?} account={:?} local={} elevated={} leftovers={:?} → {}",
         p.ci,
         p.runner_environment,
         p.model,
         p.manufacturer,
-        p.account,
+        account_user(p),
+        account_local(p),
         p.elevated,
+        p.leftovers,
         v.as_ref().map_or_else(|e| format!("отказ: {e}"), |()| "допущен".into())
     );
 }
@@ -586,13 +647,16 @@ fn runner_verdict_needs_every_condition() {
         runner_environment: "github-hosted".into(),
         model: "Virtual Machine".into(),
         manufacturer: "Microsoft Corporation".into(),
-        account: "runneradmin".into(),
+        account: r"RUNNERVM\runneradmin".into(),
+        machine: "RUNNERVM".into(),
         elevated: true,
+        leftovers: vec![],
+        probe_error: None,
     };
     assert_eq!(runner_verdict(&runner()), Ok(()));
     assert_eq!(
         runner_verdict(&RunnerProbe {
-            account: "RunnerAdmin".into(),
+            account: r"runnervm\RunnerAdmin".into(),
             ..runner()
         }),
         Ok(()),
@@ -601,11 +665,21 @@ fn runner_verdict_needs_every_condition() {
     type Spoil = fn(&mut RunnerProbe);
     // Переменные окружения: отказ в допуске, но сама машина остаётся раннером — по ней и выходит
     // service_test_refuses_outside_runner, не подделывая окружение на раннере.
-    let env_cases: [(&str, Spoil); 3] = [
+    // Чистота машины — тоже не про машину: на раннере служба стоит, пока идёт настоящий тест.
+    let env_cases: [(&str, Spoil); 6] = [
         ("машина разработчика", |p| p.ci.clear()),
         ("CI не true", |p| p.ci = "1".into()),
         ("self-hosted", |p| {
             p.runner_environment = "self-hosted".into()
+        }),
+        ("уже стоит служба", |p| {
+            p.leftovers = vec!["service GuardianAI".into()]
+        }),
+        ("есть данные", |p| {
+            p.leftovers = vec![r"C:\ProgramData\GuardianAI".into()]
+        }),
+        ("есть каталог установки", |p| {
+            p.leftovers = vec![r"C:\Program Files\GuardianAI".into()]
         }),
     ];
     for (what, spoil) in env_cases {
@@ -614,7 +688,10 @@ fn runner_verdict_needs_every_condition() {
         assert!(runner_verdict(&p).is_err(), "{what}: должен быть отказ");
         assert_eq!(runner_machine_verdict(&p), Ok(()), "{what}: машина та же");
     }
-    let cases: [(&str, Spoil); 7] = [
+    let cases: [(&str, Spoil); 11] = [
+        ("проба не удалась", |p| {
+            p.probe_error = Some("exit code: 1".into())
+        }),
         ("железо", |p| p.model = "OptiPlex 7090".into()),
         ("Model с лишним", |p| {
             p.model = "Virtual Machine 2".into()
@@ -623,10 +700,21 @@ fn runner_verdict_needs_every_condition() {
             p.manufacturer = "VMware, Inc.".into()
         }),
         ("другая учётная запись", |p| {
-            p.account = "dev".into()
+            p.account = r"RUNNERVM\dev".into()
         }),
         ("runneradmin внутри имени", |p| {
-            p.account = "runneradmin2".into()
+            p.account = r"RUNNERVM\runneradmin2".into()
+        }),
+        (
+            "runneradmin другой машины или домена",
+            |p| p.account = r"CORP\runneradmin".into(),
+        ),
+        ("без имени машины", |p| {
+            p.account = "runneradmin".into()
+        }),
+        ("пустое имя машины", |p| {
+            p.machine.clear();
+            p.account = r"\runneradmin".into()
         }),
         ("пустая учётная запись", |p| {
             p.account.clear()
@@ -647,7 +735,12 @@ fn runner_verdict_needs_every_condition() {
 fn service_test_refuses_outside_runner() {
     // Выход по машине, а не по полному допуску: дочерний процесс получает поддельные CI и RUNNER_ENVIRONMENT, и на
     // раннере он прошёл бы допуск и поставил службу.
-    if runner_machine_verdict(&probe_runner()).is_ok() {
+    let probe = probe_runner();
+    // Сбой пробы — не «это не раннер»: так на раннере дочерний процесс пошёл бы рядом с настоящим тестом.
+    if let Some(e) = &probe.probe_error {
+        panic!("проба машины не удалась: {e}");
+    }
+    if runner_machine_verdict(&probe).is_ok() {
         return; // на раннере идёт настоящий тест
     }
     let had_service = !sc(&["query", NAME]).contains("1060");
@@ -961,8 +1054,19 @@ fn install_start_stop_uninstall() {
         .join("reports")
         .join("report-11111111-1111-4111-8111-111111111111.json");
     std::fs::write(&owned, "{}").unwrap();
-    let pw = format!("Gt-{}-Aa1!", std::process::id());
-    cmd(&["net", "user", "guardianit", &pw, "/add"]);
+    // Пароль случайный и не покидает процесс PowerShell: ни в командной строке, ни в выводе. Удаляет учётку Cleanup.
+    let add_user = "$ErrorActionPreference = 'Stop'; $b = [byte[]]::new(18)
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+$pw = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String($b)) -AsPlainText -Force
+New-LocalUser -Name guardianit -Password $pw -AccountNeverExpires | Out-Null";
+    assert!(
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", add_user])
+            .status()
+            .unwrap()
+            .success(),
+        "учётная запись guardianit не создана"
+    );
     cmd(&["icacls", owned.to_str().unwrap(), "/setowner", "guardianit"]);
     // updates — ссылка (каталог есть, но это junction): обновление отказывает и не оставляет службу.
     let updates = data.join("updates");
@@ -1022,10 +1126,9 @@ fn install_start_stop_uninstall() {
         acl.contains("OWNER RIGHTS:(I)(OI)(CI)(Rc,S)") && !acl.contains("BUILTIN\\Users"),
         "у файла нет унаследованного OWNER RIGHTS только на чтение прав:\n{acl}"
     );
-    // Убираем ссылки и учётную запись: дальше обычная очистка.
+    // Убираем ссылки: дальше обычная очистка (учётную запись guardianit удаляет Cleanup).
     std::fs::remove_dir(&junction).expect("убрать junction");
     std::fs::remove_file(&hl).unwrap();
-    cmd(&["net", "user", "guardianit", "/delete"]);
     let _ = std::fs::remove_dir_all(&tmp);
     for p in [
         data.to_path_buf(),

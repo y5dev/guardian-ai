@@ -147,7 +147,9 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
 - **Допуск теста службы** — чистая функция `runner_verdict` с юнит-тестом на каждое условие. Условия:
   - `CI=true` и `RUNNER_ENVIRONMENT=github-hosted`;
   - признаки машины не из окружения: `Win32_ComputerSystem` Model «Virtual Machine» и Manufacturer «Microsoft
-    Corporation», учётная запись процесса `runneradmin`, повышенный токен.
+    Corporation», учётная запись процесса `<имя машины>\runneradmin`, повышенный токен; сбой пробы — отказ;
+  - машина чистая: нет службы GuardianAI, `%ProgramData%\GuardianAI` и `%ProgramFiles%\GuardianAI` (иначе очистка с
+    `-PurgeLogs` снесла бы настоящую установку).
 
   Значения печатаются в лог строкой «допуск теста службы: …». С `GUARDIAN_SERVICE_IT=1` вне раннера тест падает до
   установки. Это проверяет `service_test_refuses_outside_runner`: он запускает тест отдельным процессом с
