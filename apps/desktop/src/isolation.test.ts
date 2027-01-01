@@ -36,6 +36,7 @@ describe("isolation pattern: хук пропускает только переч
       firewall: false,
       windows_update: true,
       autostart: true,
+      programs: false,
       quiet: true,
       quiet_from: 22,
       quiet_to: 8,

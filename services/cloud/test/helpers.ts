@@ -27,7 +27,10 @@ export interface Opts {
   allowRegister?: boolean;
   allowToken?: boolean;
   allowReport?: boolean;
+  allowReportAddress?: boolean;
+  allowReportTotal?: boolean;
   model?: ModelProvider;
+  modelLimits?: Deps["modelLimits"];
   log?: (l: LogLine) => void;
   limiterKeys?: string[];
   minAgentVersion?: string;
@@ -45,8 +48,11 @@ export function makeApp(o: Opts = {}) {
       register: async (k) => (o.limiterKeys?.push(k), o.allowRegister ?? true),
       token: async (k) => (o.limiterKeys?.push(k), o.allowToken ?? true),
       report: async (k) => (o.limiterKeys?.push(k), o.allowReport ?? true),
+      reportAddress: async (k) => (o.limiterKeys?.push(k), o.allowReportAddress ?? true),
+      reportTotal: async (k) => (o.limiterKeys?.push(k), o.allowReportTotal ?? true),
     },
     model: o.model,
+    modelLimits: o.modelLimits,
     now: typeof o.now === "function" ? o.now : () => (o.now as number | undefined) ?? Math.floor(Date.now() / 1000),
   };
   return createApp(deps);

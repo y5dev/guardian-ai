@@ -70,6 +70,8 @@ export const STATES = {
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
   reportNone: { title: "Отчёт: проверки не было", report: { kind: "none" } },
   reportForeign: { title: "Отчёт: тревога связи", report: { kind: "foreign" }, service: describeService("foreign") },
+  reportLoading: { title: "Отчёт: загрузка", report: { kind: "loading" } },
+  reportError: { title: "Отчёт: ошибка", report: { kind: "error" }, service: UNKNOWN },
   logEmpty: { title: "Журнал: пусто", log: { kind: "log", log: [] } },
   logEntries: {
     title: "Журнал: записи",
@@ -84,12 +86,15 @@ export const STATES = {
     },
   },
   logUnavailable: { title: "Журнал: служба недоступна", log: { kind: "unavailable" } },
+  logLoading: { title: "Журнал: загрузка", log: { kind: "loading" } },
+  logForeign: { title: "Журнал: тревога связи", log: { kind: "foreign" } },
   history: { title: "История: записи", history: { kind: "history", history: historyOf() } },
   historyEmpty: {
     title: "История: пусто",
     history: { kind: "history", history: { items: [], unread: [], truncated: false } },
   },
   historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
+  historyLoading: { title: "История: загрузка", history: { kind: "loading" } },
   settings: { title: "Настройки", settings: true },
 } satisfies Record<string, State>;
 

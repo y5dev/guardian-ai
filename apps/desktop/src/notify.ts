@@ -5,7 +5,7 @@ import { loadNormal } from "./normal";
 // «состояние сменилось», тихие часы, группировку и тексты решает ядро (packages/notify) по отчётам, которые само
 // получает от службы.
 
-export const CATEGORIES = ["defender", "firewall", "windows_update", "autostart"] as const;
+export const CATEGORIES = ["defender", "firewall", "windows_update", "autostart", "programs"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
 export const CATEGORY_LABEL: Record<Category, string> = {
@@ -13,6 +13,7 @@ export const CATEGORY_LABEL: Record<Category, string> = {
   firewall: "Брандмауэр выключен или ослаблен",
   windows_update: "Автоматические обновления Windows выключены",
   autostart: "Появилась новая запись в автозагрузке",
+  programs: "Установлена новая программа",
 };
 
 // Настройки: только на этом компьютере (localStorage окна приложения), без облака и без службы.
@@ -32,6 +33,7 @@ export const DEFAULT_SETTINGS: NotifySettings = {
   firewall: true,
   windows_update: true,
   autostart: true,
+  programs: true,
   quiet: false,
   quiet_from: 22,
   quiet_to: 8,
