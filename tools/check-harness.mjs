@@ -46,7 +46,7 @@ const SECRET = /(^|\/)(\.env(?!\.example$)[^/]*|\.dev\.vars(?!\.example$)[^/]*|s
 
 export function checkRepo(gitignore, tracked) {
   const out = [];
-  if (!gitignore.split(/\r?\n/).some((l) => /^\/?doc\/?\s*$/.test(l))) {
+  if (!gitignore.split(/\r?\n/).some((l) => /^\/?doc\/?[ \t]*$/.test(l))) {
     out.push(err('doc/ нет в .gitignore', 'doc/ — локальная стратегия, репо публичный', 'добавь строку doc/ в .gitignore'));
   }
   for (const f of tracked) {
@@ -67,7 +67,9 @@ export function checkRepo(gitignore, tracked) {
 // YAML — начало скаляра, не комментарий). Unicode-пробелы и NEL/LS/PS запрещает checkYamlTricks; BOM — только в начале.
 const lines = (text) => text.replace(/^\ufeff/, '').split(/\r\n|[\n\r\u0085\u2028\u2029]/);
 const code = (text) => lines(text).filter((l) => !/^[ \t]*#/.test(l));
-const ODD_SPACE = /[\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+// И невидимые не-пробелы (Trojan Source в run:): soft hyphen, ZWSP, LRM/RLM, bidi-управляющие, word joiner.
+// U+FE0F (вариант эмодзи, ⚠️ в ci.yml) — можно.
+const ODD_SPACE = /[\u0085\u00a0\u00ad\u1680\u2000-\u200f\u2028-\u202f\u205f\u2060-\u2064\u2066-\u2069\u3000\ufeff]/;
 export const isWorkflow = (f) => /\.ya?ml$/i.test(f);
 
 // Ключ без слова runs-on/uses в строке: сложный ключ «? "runs-\⏎on"», алиас «*k : x» (при «&k …» в другом месте),
@@ -93,7 +95,7 @@ export function checkYamlTricks(files) {
   for (const [name, text] of files) {
     // Все строки, и комментарии тоже: «# x<LS>runs-on: …» и «NBSP#» не должны прятать ключ.
     for (const l of text.replace(/^\ufeff/, '').split(/\r\n|[\n\r]/)) {
-      if (ODD_SPACE.test(l)) out.push(err(`${name}: ${JSON.stringify(l.trim())}`, 'Unicode-пробел или перевод строки NEL/LS/PS: YAML и построчный гейт видят строку по-разному', 'только пробел, tab и \\n; BOM — только в начале файла'));
+      if (ODD_SPACE.test(l)) out.push(err(`${name}: ${JSON.stringify(l.trim())}`, 'Unicode-пробел, невидимый символ или перевод строки NEL/LS/PS: YAML, гейт и ревьюер видят строку по-разному', 'только пробел, tab и \\n; BOM — только в начале файла'));
     }
     for (const l of code(text)) {
       const why = /(^|[ \t[{,])\?([ \t]|$)/.test(l) ? 'сложный ключ (?)' : /(^|[ \t[{,:])\*[^ \t,[\]{}]/.test(l) ? 'алиас (*)' : /"[^"]*\\/.test(l) ? 'escape в двойных кавычках' : openQuote(l) ? 'строка в кавычках на несколько строк' : '';
@@ -124,7 +126,7 @@ export function checkUses(files) {
   const out = [];
   for (const [name, text] of files) {
     for (const l of code(text)) {
-      if (!/(^|[^\w-])uses([^\w-]|$)/i.test(l) || /^[ \t]*uses:[ \t]+\.\/\.github\/workflows\/[\w.-]+\.ya?ml[ \t]*$/i.test(l)) continue;
+      if (!/(^|[^\w-])uses([^\w-]|$)/i.test(l) || /^[ \t]*uses:[ \t]+\.\/\.github\/workflows\/[\w.-]+\.[yY][aA]?[mM][lL][ \t]*$/.test(l)) continue;
       if (/\.github\/workflows\//i.test(l)) {
         out.push(err(`${name}: ${l.trim()}`, 'чужой переиспользуемый workflow: его job\'ы и раннеры гейт не проверяет', 'перенеси job\'ы в свой workflow или ./.github/workflows/'));
       } else if (!/^[ \t]*(-[ \t]+)?uses:[ \t]+[\w.-]+\/[\w.\/-]+@[0-9a-f]{40}[ \t]+#[ \t]*v\d[^ \t]*[ \t]*$/.test(l)) {

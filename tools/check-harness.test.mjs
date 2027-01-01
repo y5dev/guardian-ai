@@ -17,6 +17,9 @@ test('rejects passing without evidence, two in_progress, broken depends_on', () 
 test('repo: doc/ must be ignored and untracked, secrets untracked', () => {
   assert.deepStrictEqual(checkRepo('doc/\r\n', ['README.md', '.env.example', 'docs/x.md']), []);
   assert.strictEqual(checkRepo('node_modules/\n', []).length, 1);
+  // «doc/<NBSP>» — для git другой шаблон, doc/ не игнорируется.
+  assert.strictEqual(checkRepo('doc/\u00a0\n', []).length, 1);
+  assert.deepStrictEqual(checkRepo('/doc/ \t\n', []), []);
   assert.strictEqual(checkRepo('doc/\n', ['doc/plan.md', '.env', 'app/.env.local', 'certs/sign.pfx', 'secrets/k', 'api/.dev.vars', 'Doc/x', 'KEY.PEM']).length, 8);
 });
 
@@ -118,7 +121,14 @@ test('workflows: Unicode-пробелы и переводы строк, реги
     assert.ok(all(`jobs:\n  a:\n${bad}\n`).length >= 1, bad);
   }
   // Алиас с любым именем, не только [\w-].
-  for (const bad of ['    runs-on: *.k', '    <<: *я', '    x: [*a.b]']) assert.strictEqual(checkYamlTricks([['ci.yml', bad]]).length, 1, bad);
+  for (const bad of ['    runs-on: *.k', '    <<: *я', '    x: [*.b]']) assert.strictEqual(checkYamlTricks([['ci.yml', bad]]).length, 1, bad);
   assert.ok(isWorkflow('ci.yml') && isWorkflow('CI.YML') && isWorkflow('a.Yaml') && !isWorkflow('x.yml.bak'));
   assert.deepStrictEqual(checkUses([['ci.yml', '    uses: ./.github/workflows/R.YML']]), []);
+  // Без учёта регистра — только расширение; ./.GITHUB/WORKFLOWS — другой каталог, его файл гейт не читает.
+  assert.strictEqual(checkUses([['ci.yml', '    uses: ./.GITHUB/WORKFLOWS/x.yml']]).length, 1);
+  // Невидимые не-пробелы (Trojan Source в run:): ZWSP, LRM/RLM, bidi, word joiner, soft hyphen. U+FE0F (⚠️) — можно.
+  for (const ch of ['\u00ad', '\u200b', '\u200f', '\u202a', '\u202e', '\u2060', '\u2064', '\u2066', '\u2069']) {
+    assert.strictEqual(checkYamlTricks([['ci.yml', `jobs:\n  a:\n    steps:\n      - run: echo ok${ch} # x\n`]]).length, 1, ch.codePointAt(0).toString(16));
+  }
+  assert.deepStrictEqual(checkYamlTricks([['ci.yml', '      - run: echo "### \u26a0\ufe0f предупреждение"\n']]), []);
 });
