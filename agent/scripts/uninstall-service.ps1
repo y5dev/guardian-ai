@@ -13,6 +13,7 @@ $name = 'GuardianAI'
 
 $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
 if ($OnlyIfInstalled -and -not $svc) { return }
+if (-not $svc) { Write-Host "Службы $name нет." }
 if ($svc) {
     if ($svc.Status -ne 'Stopped') {
         Stop-Service -Name $name -Force
@@ -89,4 +90,20 @@ if ($PurgeLogs) {
         try { [IO.Directory]::Delete($dir, $false) } catch { Write-Warning "$dir не удалён: $($_.Exception.Message)" }
     }
 }
-Write-Host "Служба $name удалена."
+# Проверка итога: остатки — сбой, а не предупреждение. SCM убирает запись службы, когда закрыты все её дескрипторы,
+# exe только что остановленной службы может быть ещё занят — до 10 с на то и другое.
+$eventKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+for ($i = 0; $i -lt 20; $i++) {
+    $left = @()
+    # Get-Service, а не sc.exe query: код 1060 остался бы в $LASTEXITCODE, и шаг pwsh в CI завершился бы с ним.
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { $left += "служба $name" }
+    if (-not $KeepFiles -and (Test-Path -LiteralPath $progDir)) {
+        Remove-Item -LiteralPath $progDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $progDir) { $left += $progDir }
+    }
+    if (Test-Path -LiteralPath $eventKey) { $left += $eventKey }
+    if (-not $left) { break }
+    Start-Sleep -Milliseconds 500
+}
+if ($left) { throw "Удаление не завершено, остались: $($left -join '; ')" }
+if ($svc) { Write-Host "Служба $name удалена." }
