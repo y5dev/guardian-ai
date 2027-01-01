@@ -9,6 +9,8 @@ declare namespace Cloudflare {
     REG_LIMITER: RateLimit;
     TOKEN_LIMITER: RateLimit;
     REPORT_LIMITER: RateLimit;
+    REPORT_ADDR_LIMITER: RateLimit;
+    REPORT_TOTAL_LIMITER: RateLimit;
     TEST_MIGRATIONS: import("@cloudflare/vitest-plugin").D1Migration[];
   }
 }
