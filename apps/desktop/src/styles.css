@@ -77,7 +77,7 @@ h2, h3 { font-size: var(--font-card); margin: 0 0 var(--space-2); }
 h3 { font-size: var(--font-body); }
 
 /* Вложенные разделы — карточки. */
-section section, [role="group"] {
+section section, [role="group"]:not(.filters) {
   margin: var(--space-4) 0;
   padding: var(--space-4) var(--space-5);
   background: var(--surface);
@@ -85,7 +85,7 @@ section section, [role="group"] {
   border-radius: var(--radius-m);
   box-shadow: var(--shadow);
 }
-[role="group"] { background: var(--surface-raised); border-color: var(--accent); }
+[role="group"]:not(.filters) { background: var(--surface-raised); border-color: var(--accent); }
 li { margin-bottom: var(--space-1); }
 
 /* Главный экран (T-0129): итог и оценка сверху, ниже — две колонки карточек; в узком окне всё в один столбец. */
@@ -264,6 +264,24 @@ select:disabled { color: var(--text-muted); }
 progress { display: block; width: 100%; height: var(--space-2); margin-top: var(--space-2); accent-color: var(--accent); }
 
 .alarm { color: var(--danger); font-weight: bold; border-left: 4px solid var(--danger); padding-left: var(--space-2); }
+
+/* Плашка состояния (T-0136): значок цвета состояния | текст и кнопка. Тревога связи — рамка и фон цвета опасности. */
+.plaque { display: flex; align-items: flex-start; gap: var(--space-3); margin: 0 0 var(--space-3); padding: var(--space-3) var(--space-4); background: var(--surface-raised); border: 1px solid var(--border); border-left: 4px solid currentColor; border-radius: var(--radius-s); }
+.plaque > svg { flex: none; margin-top: 2px; }
+.plaque > div { flex: 1; min-width: 0; color: var(--text); }
+.plaque p { margin: 0; }
+.plaque button { margin-top: var(--space-2); }
+.plaque.alarm { padding-left: var(--space-4); background: color-mix(in srgb, var(--danger) 14%, var(--surface-raised)); border-color: var(--danger); }
+.plaque.alarm > div { color: var(--text); }
+.events .plaque { margin: var(--space-3) 0 0; }
+
+/* Скелет на время загрузки: приглушённые полосы; мягкая пульсация выключается при prefers-reduced-motion (ниже). */
+.skeleton { display: grid; gap: var(--space-3); }
+.skeleton span { display: block; height: var(--space-4); background: var(--surface-raised); border-radius: var(--radius-s); animation: skeleton-pulse 1.6s ease-in-out infinite alternate; }
+.skeleton span:first-child { width: 40%; height: var(--space-5); }
+.skeleton span:last-child { width: 70%; }
+.home-score .skeleton span:nth-child(2) { width: 120px; height: 120px; border-radius: 50%; }
+@keyframes skeleton-pulse { to { opacity: 0.45; } }
 .verdict { font-size: var(--font-card); font-weight: bold; }
 .verdict-ok { color: var(--ok); }
 .verdict-risk { color: var(--danger); }
