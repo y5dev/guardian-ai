@@ -95,8 +95,8 @@ if ($PurgeLogs) {
 $eventKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
 for ($i = 0; $i -lt 20; $i++) {
     $left = @()
-    & sc.exe query $name | Out-Null
-    if ($LASTEXITCODE -ne 1060) { $left += "служба $name" }
+    # Get-Service, а не sc.exe query: код 1060 остался бы в $LASTEXITCODE, и шаг pwsh в CI завершился бы с ним.
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { $left += "служба $name" }
     if (-not $KeepFiles -and (Test-Path -LiteralPath $progDir)) {
         Remove-Item -LiteralPath $progDir -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $progDir) { $left += $progDir }
