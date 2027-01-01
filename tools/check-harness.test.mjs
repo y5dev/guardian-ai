@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { checkFeatures, checkRepo, checkRunners } from './check-harness.mjs';
+import { checkFeatures, checkRepo, checkRunners, checkUses } from './check-harness.mjs';
 
 const f = (o) => ({ id: 'F1', title: 't', behavior: 'b', status: 'not_started', verification: ['x'], ...o });
 
@@ -23,4 +23,44 @@ test('repo: doc/ must be ignored and untracked, secrets untracked', () => {
 test('workflows: runs-on только стандартные бесплатные раннеры GitHub', () => {
   assert.deepStrictEqual(checkRunners([['ci.yml', 'jobs:\n  a:\n    runs-on: ubuntu-latest\n  b:\n    runs-on: windows-latest \n    # runs-on: [self-hosted, linux]\n']]), []);
   assert.strictEqual(checkRunners([['ci.yml', '  a:\n    runs-on: [self-hosted, linux, x64, guardian]\n  b:\n    runs-on: ubuntu-latest-4-cores\n  c:\n    runs-on: ${{ matrix.os }}\n  d:\n    runs-on: [ubuntu-latest]\n']]).length, 4);
+  // Любое другое упоминание runs-on вне комментария — ошибка: выражение, flow-маппинг, ключ в кавычках, сложный ключ.
+  for (const bad of [
+    '    runs-on: ${{ vars.RUNNER }}',
+    '    runs-on: ubuntu-latest # коммент',
+    'jobs: {a: {runs-on: self-hosted}}',
+    '  a: { runs-on: ubuntu-latest, steps: [] }',
+    '    "runs-on": self-hosted',
+    "    'runs-on': ubuntu-latest",
+    '    ? runs-on\n    : self-hosted',
+    '    runs-on:\n      group: big',
+  ]) assert.strictEqual(checkRunners([['ci.yml', `jobs:\n  a:\n${bad}\n`]]).length, 1, bad);
+});
+
+const SHA = '3d3c42e5aac5ba805825da76410c181273ba90b1';
+test('workflows: uses — только полный SHA с версией в комментарии или локальный путь', () => {
+  assert.deepStrictEqual(checkUses([['ci.yml', [
+    `      - uses: actions/checkout@${SHA} # v7.0.1`,
+    `      - uses: Swatinem/rust-cache@${SHA} # v2.9.3`,
+    `        uses: actions/upload-artifact@${SHA} # v4.6.2`,
+    '      - uses: ./.github/actions/setup',
+    '    uses: ./.github/workflows/reusable.yml',
+    '      # - uses: actions/checkout@v4',
+  ].join('\n')]]), []);
+  for (const bad of [
+    '      - uses: actions/checkout@v4',
+    '      - uses: actions/checkout@main',
+    '      - uses: actions/checkout',
+    '      - uses: actions/checkout@3d3c42e',
+    `      - uses: actions/checkout@${SHA}`,
+    `      - uses: actions/checkout@${SHA} # latest`,
+    '      - uses: docker://alpine:3',
+    `      - uses: "actions/checkout@${SHA}" # v7.0.1`,
+    '    steps: [{uses: actions/checkout@v4}]',
+    `      - {uses: actions/checkout@${SHA}} # v7.0.1`,
+    '      - "uses": actions/checkout@v4',
+    '      - uses: >-\n          actions/checkout@v4',
+    // Чужой переиспользуемый workflow (job-уровень) — ошибка даже с SHA.
+    `    uses: octo/ci/.github/workflows/build.yml@${SHA} # v1.0.0`,
+    '    uses: octo/ci/.github/workflows/build.yml@main',
+  ]) assert.strictEqual(checkUses([['ci.yml', `jobs:\n  a:\n${bad}\n`]]).length, 1, bad);
 });

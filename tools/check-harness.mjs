@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Гейт фабрики агентов: feature_list.json валиден, doc/ игнорируется и не в git, в git нет секретов,
-// workflow запускаются только на стандартных бесплатных раннерах GitHub.
+// workflow запускаются только на стандартных бесплатных раннерах GitHub, действия закреплены полным SHA.
 // Запуск: node tools/check-harness.mjs (входит в bash init.sh и CI).
 import { readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -58,13 +58,35 @@ export function checkRepo(gitignore, tracked) {
 
 // Решение владельца (2026-12-28): CI только на стандартных бесплатных раннерах GitHub — ни self-hosted, ни larger
 // runners (для публичного репо они платные). Каждый runs-on — одной строкой ровно ubuntu-latest или windows-latest;
-// выражение, список или многострочная форма тоже ошибка (не проверить).
+// выражение, список, flow-маппинг, ключ в кавычках или многострочная форма тоже ошибка (не проверить). Fail-closed:
+// любая строка вне комментария со словом runs-on / uses, не совпавшая с канонической формой, — ошибка.
+// ponytail: построчный разбор, не YAML-парсер; ключ через escape ("runs\u002don") не видит — такое ловит ревью.
+const code = (text) => text.split(/\r?\n/).filter((l) => !/^\s*#/.test(l));
+
 export function checkRunners(files) {
   const out = [];
   for (const [name, text] of files) {
-    for (const m of text.matchAll(/^\s*runs-on:(.*)$/gm)) {
-      if (!/^\s*(ubuntu|windows)-latest\s*$/.test(m[1])) {
-        out.push(err(`${name}: runs-on:${m[1]}`, 'только стандартные бесплатные раннеры GitHub', 'runs-on: ubuntu-latest | windows-latest'));
+    for (const l of code(text)) {
+      if (/runs-on/.test(l) && !/^\s*runs-on:\s+(ubuntu|windows)-latest\s*$/.test(l)) {
+        out.push(err(`${name}: ${l.trim()}`, 'только стандартные бесплатные раннеры GitHub', 'runs-on: ubuntu-latest | windows-latest'));
+      }
+    }
+  }
+  return out;
+}
+
+// Действия — только по полному SHA с версией в комментарии (теги и ветки можно переписать) или локальные (./...).
+// Чужой переиспользуемый workflow (job-уровня uses: owner/repo/.github/workflows/...) запрещён даже с SHA: его job'ы
+// гейт не видит. Локальный ./.github/workflows/... можно — его файл проверяется здесь же.
+export function checkUses(files) {
+  const out = [];
+  for (const [name, text] of files) {
+    for (const l of code(text)) {
+      if (!/(^|[^\w-])uses([^\w-]|$)/.test(l)) continue;
+      if (/\.github\/workflows\//.test(l) && !/^\s*uses:\s+\.\/\S+\s*$/.test(l)) {
+        out.push(err(`${name}: ${l.trim()}`, 'чужой переиспользуемый workflow: его job\'ы и раннеры гейт не проверяет', 'перенеси job\'ы в свой workflow или ./.github/workflows/'));
+      } else if (!/^\s*(-\s+)?uses:\s+(\.\/[\w.\/-]+|[\w.-]+\/[\w.\/-]+@[0-9a-f]{40}\s+#\s*v\d\S*)\s*$/.test(l)) {
+        out.push(err(`${name}: ${l.trim()}`, 'тег или ветку действия можно подменить', 'uses: owner/repo@<полный SHA> # vX.Y.Z'));
       }
     }
   }
@@ -72,10 +94,12 @@ export function checkRunners(files) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const workflows = readdirSync('.github/workflows').filter((f) => /\.ya?ml$/.test(f)).map((f) => [f, readFileSync(`.github/workflows/${f}`, 'utf8')]);
   const errors = [
     ...checkFeatures(JSON.parse(readFileSync('feature_list.json', 'utf8'))),
     ...checkRepo(readFileSync('.gitignore', 'utf8'), execFileSync('git', ['ls-files'], { encoding: 'utf8' }).split('\n').filter(Boolean)),
-    ...checkRunners(readdirSync('.github/workflows').filter((f) => /\.ya?ml$/.test(f)).map((f) => [f, readFileSync(`.github/workflows/${f}`, 'utf8')])),
+    ...checkRunners(workflows),
+    ...checkUses(workflows),
   ];
   if (errors.length) {
     console.error(errors.join('\n'));
