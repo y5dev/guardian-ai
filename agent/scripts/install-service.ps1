@@ -148,9 +148,11 @@ public static class GuardianPin {
     struct Info { public uint Attributes, C1, C2, A1, A2, W1, W2, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
     // READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES (без доступа к данным режим совместного доступа не действует и
     // переименование проходит), для write — ещё WRITE_DAC | WRITE_OWNER; FILE_SHARE_READ | FILE_SHARE_WRITE; OPEN_EXISTING;
-    // BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
-    public static SafeFileHandle Open(string path, bool write) {
-        SafeFileHandle h = CreateFileW(path, 0x20081u | (write ? 0xC0000u : 0u), 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+    // OPEN_REPARSE_POINT, для каталога — ещё BACKUP_SEMANTICS (без него каталог не открыть). Файл — без BACKUP_SEMANTICS:
+    // при включённых SeBackupPrivilege и SeRestorePrivilege (администратор, SYSTEM) он не учитывает режим совместного
+    // доступа и DACL, и файл, открытый другим процессом без общего доступа, открылся бы.
+    public static SafeFileHandle Open(string path, bool write, bool dir) {
+        SafeFileHandle h = CreateFileW(path, 0x20081u | (write ? 0xC0000u : 0u), 3, IntPtr.Zero, 3, dir ? 0x02200000u : 0x00200000u, IntPtr.Zero);
         if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
         return h;
     }
@@ -178,8 +180,9 @@ public static class GuardianPin {
     // Удаляет саму запись path (ссылку, а не её цель; у жёсткой ссылки — только это имя): DELETE, без перехода по ссылке.
     // POSIX-семантика — имя исчезает сразу, даже если объект держат открытым другие (с общим доступом на удаление).
     // Удаление ставится, только если конечный путь открытого объекта — ровно path (DELETE | FILE_READ_ATTRIBUTES).
+    // Только файл: OPEN_REPARSE_POINT без BACKUP_SEMANTICS, чтобы режим совместного доступа действовал (см. Open).
     public static void Remove(string path) {
-        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
             if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
             if (!PathIs(h, path)) throw new InvalidOperationException(path + ": путь ведёт в другое место, запись не удалена.");
             uint posix = 3;  // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS (Windows 10 1709+)
@@ -198,7 +201,7 @@ public static class GuardianPin {
 '@
     } finally { $env:TMP = $saved[0]; $env:TEMP = $saved[1] }
 }
-function Open-Pinned([string]$p, [switch]$Write) { Initialize-GuardianPin; [GuardianPin]::Open($p, [bool]$Write) }
+function Open-Pinned([string]$p, [switch]$Write, [switch]$File) { Initialize-GuardianPin; [GuardianPin]::Open($p, [bool]$Write, -not $File) }
 # Внутри каталога права сбрасываем только у обычных файлов с нашими именами на верхнем уровне. icacls /L не переходит
 # по ссылке лишь в последнем элементе пути, поэтому каталог и файл держим открытыми (Open-Pinned) до конца icacls: путь
 # ведёт к проверенным объектам до конца сброса.
@@ -209,7 +212,7 @@ function Reset-DataFiles([string]$d, [string]$pattern) {
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
             $fh = $null
             if ($f.Name -match $pattern) {
-                try { $fh = Open-Pinned $f.FullName } catch {
+                try { $fh = Open-Pinned $f.FullName -File:(-not $f.PSIsContainer) } catch {
                     # Наш файл не открылся (держат открытым без общего доступа на чтение или его права не дают чтения):
                     # удаляем саму запись в удерживаемом каталоге — пропуск оставил бы ему прежние права. Данные служба
                     # создаст заново. Не удалилась — отказ и откат.
