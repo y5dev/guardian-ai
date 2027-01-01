@@ -11,4 +11,7 @@ fn inspect_file_from_env() {
         "hash={:?} signature={:?} revocation={:?} catalog={}",
         t.hash, t.signature, t.revocation, t.catalog_signed
     );
+    if let Ok(want) = std::env::var("GUARDIAN_SIG_EXPECT") {
+        assert_eq!(format!("{:?}", t.signature), want, "GUARDIAN_SIG_EXPECT");
+    }
 }

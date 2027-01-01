@@ -490,6 +490,19 @@ powershell -ExecutionPolicy Bypass -File C:\lab-probe\probe.ps1 -Out "$env:USERP
 От пользователя (это то, что видит CLI): пути SYSTEM- и PPL-процессов читаются с
 `PROCESS_QUERY_LIMITED_INFORMATION`.
 
+После обоих запусков убрать временную службу и маркер (или откатить снимок):
+
+```powershell
+# админ
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   sc.exe delete GuardianProbe
+   reg delete HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate /v LabMarker /f
+}
+```
+
 #### В. Варианты машины
 
 1. **Самая старая поддерживаемая Windows (L03).** Части А и Б: есть ли `IsTamperProtected` (если свойства нет, служба
@@ -501,10 +514,18 @@ powershell -ExecutionPolicy Bypass -File C:\lab-probe\probe.ps1 -Out "$env:USERP
    «Другой пользователь» с именем в другом регистре. Entra ID и домен без связи с контроллером — только если у
    владельца есть тенант или домен (в матрице их нет); иначе «не проверено». Подключение самого десктопа по IPC — после
    появления подписанной сборки (неподписанный клиент служба не пускает).
-4. **Профили брандмауэра (L01).** Блок «пользователь» при: общедоступной сети; частной
-   (`Set-NetConnectionProfile -NetworkCategory Private`, админ); отключённом адаптере
-   (`Disconnect-VMNetworkAdapter` на хосте). Wi-Fi + VPN и доменный Ethernet в ВМ не воспроизводятся — на железе
-   владельца или «не проверено».
+4. **Профили брандмауэра (L01).** Блок «пользователь» части Б при: общедоступной сети; частной (блок ниже);
+   отключённом адаптере (`Disconnect-VMNetworkAdapter` на хосте). Wi-Fi + VPN и доменный Ethernet в ВМ не
+   воспроизводятся — на железе владельца или «не проверено».
+   ```powershell
+   # админ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private
+   }
+   ```
 
 #### Г. Проверка подписи не ходит в сеть (L01, снимок после части А)
 
@@ -536,6 +557,7 @@ powershell -ExecutionPolicy Bypass -File C:\lab-probe\probe.ps1 -Out "$env:USERP
    }
    $t = Get-Date
    $env:GUARDIAN_SIG_FILE = 'C:\lab-probe\untrusted.exe'
+   $env:GUARDIAN_SIG_EXPECT = 'Invalid'
    C:\lab-probe\lab_signature.exe --ignored --nocapture
    Start-Sleep 10; "обращений к сети при проверке Guardian: $(queries $t)"
    $t = Get-Date
@@ -544,24 +566,53 @@ powershell -ExecutionPolicy Bypass -File C:\lab-probe\probe.ps1 -Out "$env:USERP
 }
 ```
 
-**Ожидается:** `signature=Invalid` (не `Signed` и не «отзыв не проверен»); обращений при проверке Guardian — 0, в
+**Ожидается:** тест `ok`, `signature=Invalid` (не `Signed` и не «отзыв не проверен»); обращений при проверке Guardian — 0, в
 контроле — больше 0 (иначе монитор ничего не видит, и ноль ничего не доказывает). `windowsupdate` в фильтре —
 автообновление корневых сертификатов. Затем откат снимка.
 
-#### Д. CLI при повышенном токене: код 5 (L01, каждый случай — со своего снимка)
+#### Д. CLI при повышенном токене: код 5 (L01, каждый случай — со своего снимка, сделанного после части А)
 
-1. UAC выключен: `reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 0
-   /f`, перезагрузка, обычный вход администратором; `C:\lab-probe\guardian.exe; $LASTEXITCODE`.
-2. Встроенный Administrator: `net user Administrator /active:yes`, `net user Administrator *` (пароль только для ВМ),
-   войти под ним; та же команда. Admin Approval Mode для него по умолчанию выключен.
+1. UAC выключен. Гость перезагрузится; войти обычным входом администратора и выполнить
+   `C:\lab-probe\guardian.exe; $LASTEXITCODE`.
+   ```powershell
+   # админ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 0 /f
+      Restart-Computer
+   }
+   ```
+2. Встроенный Administrator (Admin Approval Mode для него по умолчанию выключен). После блока войти под ним и
+   выполнить ту же команду.
+   ```powershell
+   # админ; пароль только для ВМ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      net user Administrator /active:yes
+      net user Administrator *
+   }
+   ```
 3. SYSTEM:
    ```powershell
-   # админ, в ВМ
-   $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -Command "& C:\lab-probe\guardian.exe; Set-Content C:\lab-probe\system-code.txt $LASTEXITCODE"'
-   Register-ScheduledTask -TaskName lab-cli -Action $a -User SYSTEM -Force | Start-ScheduledTask; Start-Sleep 30; Get-Content C:\lab-probe\system-code.txt
+   # админ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -Command "& C:\lab-probe\guardian.exe; Set-Content C:\lab-probe\system-code.txt $LASTEXITCODE"'
+      try {
+         Register-ScheduledTask -TaskName lab-cli -Action $a -User SYSTEM -Force | Start-ScheduledTask
+         Start-Sleep 30
+         Get-Content C:\lab-probe\system-code.txt
+      } finally { Unregister-ScheduledTask -TaskName lab-cli -Confirm:$false -ErrorAction SilentlyContinue }
+   }
    ```
 
-**Ожидается:** во всех трёх случаях `5`. Это изменения только гостя; после прогона откатить снимок.
+**Ожидается:** во всех трёх случаях `5`. Это изменения только гостя; после каждого случая откатить снимок.
 
 #### Е. Можно ли подделать launch-protected (L01, после части А; бинарник службы без ELAM-подписи)
 
