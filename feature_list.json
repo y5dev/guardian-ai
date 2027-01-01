@@ -127,7 +127,7 @@
       "depends_on": ["F002"],
       "status": "not_started",
       "evidence": "",
-      "notes": "Задачи #39, #170, #260. passing — только после прогона S3 на ВМ. В issue указан id F008, но он уже занят (риск-движок v2) — взят следующий свободный F009."
+      "notes": "Задачи #39, #170, #260. passing — только после прогона S3 на ВМ. В issue указан id F008, но он уже занят (риск-движок v2) — взят следующий свободный F009. T-0140 (issue #266): тест службы (agent/tests/service_lifecycle.rs) идёт в CI на одноразовом windows-latest; допуск — переменные CI/RUNNER_ENVIRONMENT и признаки машины (ВМ Azure, runneradmin, повышенный токен), вне раннера падает до установки (service_test_refuses_outside_runner). Статус не меняется: S3 и S5 на ВМ впереди."
     },
     {
       "id": "F010",
