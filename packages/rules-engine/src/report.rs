@@ -16,16 +16,17 @@
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
-    Component, Error, EventKind, IncompleteGap, IncompleteReason, InfectionAssessment,
-    ReportFinding, ReportStatus, ScanReport, SchemaVersion, SecurityEvent, Severity, SubjectLabel,
-    SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF,
-    SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_LISTENS_ALL_INTERFACES,
-    SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING, SUBJECT_THIRD_PARTY_AV_ACTIVE,
-    SUBJECT_THIRD_PARTY_AV_UNVERIFIED, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
-    SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED, SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
-    SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
-    SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVERS_BLOCKED,
-    SUBJECT_UPDATES_SERVER_MISSING, SUBJECT_UPDATE_SERVICE_DISABLED,
+    Component, DefenderSummary, Error, EventKind, IncompleteGap, IncompleteReason,
+    InfectionAssessment, ReportFinding, ReportStatus, ScanReport, SchemaVersion, SecurityEvent,
+    Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+    SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE,
+    SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+    SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
+    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
+    SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
+    SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
+    SUBJECT_UPDATES_SERVERS_BLOCKED, SUBJECT_UPDATES_SERVER_MISSING,
+    SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -132,13 +133,15 @@ fn cut_to_schema(events: &mut Vec<SecurityEvent>, findings: &mut Vec<ReportFindi
 
 /// Что собрал вызывающий. `checked` — компоненты, чей сборщик отработал до конца; `incomplete` — те, чей сборщик
 /// вернул неполный результат (для программ: `!Inventory::is_complete()`), с причиной. У компонента причин может быть
-/// несколько — тогда пар несколько; в `incomplete_components` отчёта он один раз.
+/// несколько — тогда пар несколько; в `incomplete_components` отчёта он один раз. `defender_summary` — сводка Defender
+/// (T-0137), в отчёт идёт как есть; `None` — сводки нет (CLI, тесты).
 pub struct ReportInput {
     pub report_id: String,
     pub generated_at: String,
     pub events: Vec<SecurityEvent>,
     pub checked: Vec<Component>,
     pub incomplete: Vec<(Component, IncompleteReason)>,
+    pub defender_summary: Option<DefenderSummary>,
 }
 
 /// Метка — только у события «состояние защиты изменилось» не от программ: у программ и автозапуска имя объекта —
@@ -218,6 +221,7 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         events,
         checked,
         incomplete,
+        defender_summary,
     } = input;
     let mut reasons: Vec<(Component, IncompleteReason)> = Vec::new();
     for g in incomplete {
@@ -345,6 +349,7 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
         findings,
         infection,
         truncated.then_some(true),
+        defender_summary,
     )
 }
 
@@ -399,6 +404,7 @@ mod tests {
                 events,
                 checked: checked.to_vec(),
                 incomplete: vec![],
+                defender_summary: None,
             },
         )
         .unwrap()

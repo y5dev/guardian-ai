@@ -681,7 +681,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("guardian-fix-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        journal::tests::exact(d)
     }
 
     fn args(a: &[&str]) -> Vec<OsString> {
@@ -813,6 +813,37 @@ mod tests {
     }
 
     #[test]
+    fn clear_history_fails_when_reports_or_data_dir_is_a_link() {
+        for linked in ["GuardianAI", "reports"] {
+            let base = tmp(&format!("clear-link-{linked}"));
+            let (data, other) = (base.join("GuardianAI"), base.join("other"));
+            let (logs, reports) = (data.join("logs"), data.join("reports"));
+            let name = "report-22222222-2222-4222-8222-222222222222.json";
+            let kept = if linked == "reports" {
+                std::fs::create_dir_all(&logs).unwrap();
+                std::fs::create_dir_all(&other).unwrap();
+                journal::tests::link_dir(&other, &reports);
+                other.join(name)
+            } else {
+                std::fs::create_dir_all(other.join("logs")).unwrap();
+                std::fs::create_dir_all(other.join("reports")).unwrap();
+                journal::tests::link_dir(&other, &data);
+                other.join("reports").join(name)
+            };
+            std::fs::write(&kept, "x").unwrap();
+            assert_eq!(
+                run_clear(Some(&logs), &reports, SystemTime::now()),
+                fix::exit_code(ActionOutcome::Failed),
+                "{linked}"
+            );
+            assert!(kept.exists(), "{linked}: вне каталога ничего не удалено");
+            let link = if linked == "reports" { &reports } else { &data };
+            let _ = std::fs::remove_dir(link).or_else(|_| std::fs::remove_file(link));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
     fn rank_prefers_the_alarming_outcome() {
         assert!(rank(ActionOutcome::Failed) > rank(ActionOutcome::Done));
         assert!(rank(ActionOutcome::RolledBack) > rank(ActionOutcome::NotEffective));
@@ -820,8 +851,7 @@ mod tests {
 
     #[test]
     fn clear_history_deletes_reports_and_journals_it() {
-        let d = std::env::temp_dir().join(format!("guardian-clear-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = tmp("clear");
         let (logs, reports) = (d.join("logs"), d.join("reports"));
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::create_dir_all(&reports).unwrap();
