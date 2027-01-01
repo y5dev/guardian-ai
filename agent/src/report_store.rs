@@ -17,6 +17,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::journal::pin;
+
 /// Срок хранения истории снимков (решение владельца).
 pub const RETENTION_DAYS: u64 = 90;
 
@@ -178,21 +180,82 @@ impl ReportStore {
     }
 
     /// Удаляет все отчёты (история по запросу пользователя; `baseline.json` и чужие файлы не трогаются).
-    /// Возвращает `(удалено, не удалось)`.
+    /// Возвращает `(удалено, не удалось)`. Удаляет только внутри каталога данных: `GuardianAI` и `reports`
+    /// удерживаются по дескриптору (как `logs` журналом), а каждый файл проверяется и удаляется по своему дескриптору.
+    /// Каталог не прошёл проверку — ничего не удалено. `save`, `prune` и `reports` выполняются с правами службы и
+    /// каталог не удерживают; `has_reports` только читает имена.
     pub fn clear(&self) -> io::Result<(usize, usize)> {
-        self.check_dir()?;
+        self.clear_then(|| ())
+    }
+
+    fn clear_then(&self, before_delete: impl FnOnce()) -> io::Result<(usize, usize)> {
+        let refused = || bad("каталог отчётов — не обычный каталог");
+        let parent = self.dir.parent().ok_or_else(refused)?;
+        let data = pin(parent).ok_or_else(refused)?;
+        let reports = pin(&self.dir).ok_or_else(refused)?;
+        // Конечный путь `GuardianAI` — ровно ожидаемый (как `open_exact` в update.rs): выше тоже нет ссылок.
+        if !is_at(&data, parent) || !child_of(&reports, &data) {
+            return Err(refused());
+        }
+        before_delete();
         let (mut removed, mut failed) = (0, 0);
         for e in fs::read_dir(&self.dir)? {
             let e = e?;
-            if e.file_name().to_str().is_some_and(is_ours) && e.file_type()?.is_file() {
-                match fs::remove_file(e.path()) {
-                    Ok(()) => removed += 1,
-                    Err(_) => failed += 1,
+            if e.file_name().to_str().is_some_and(is_ours) {
+                if remove_in(&reports, &e.path()) {
+                    removed += 1;
+                } else {
+                    failed += 1;
                 }
             }
         }
         Ok((removed, failed))
     }
+}
+
+/// Удаляет файл по дескриптору, если это обычный файл с одной жёсткой ссылкой прямо в удерживаемом `dir`
+/// (открыт без перехода по ссылке).
+#[cfg(windows)]
+fn remove_in(dir: &fs::File, path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(f) = OpenOptions::new()
+        .access_mode(0x0001_0000 | 0x80) // DELETE | FILE_READ_ATTRIBUTES
+        .share_mode(0x1 | 0x2 | 0x4) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        .custom_flags(0x0020_0000) // OPEN_REPARSE_POINT
+        .open(path)
+    else {
+        return false;
+    };
+    crate::log::is_plain_file(&f) && child_of(&f, dir) && crate::journal::delete_on_close(&f)
+}
+
+// ponytail: на Unix (только тесты, продукт — Windows) проверка и удаление по пути не атомарны.
+#[cfg(unix)]
+fn remove_in(_dir: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        && fs::remove_file(path).is_ok()
+}
+
+#[cfg(windows)]
+use crate::journal::child_of;
+
+/// Конечный путь открытого каталога совпадает с `path`.
+#[cfg(windows)]
+fn is_at(f: &fs::File, path: &Path) -> bool {
+    crate::update::final_path(f).is_some_and(|p| crate::update::same_path(&p, path))
+}
+
+// ponytail: на Unix (только тесты) сверка по пути, не по дескриптору.
+#[cfg(unix)]
+fn is_at(_: &fs::File, path: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|p| p == path)
+}
+
+// ponytail: на Unix (только тесты) вложенность по дескрипторам не проверяется; ссылки отсекает `pin`.
+#[cfg(unix)]
+fn child_of(_: &fs::File, _: &fs::File) -> bool {
+    true
 }
 
 /// Читает отчёт с диска. Содержимое — недоверенный вход, несмотря на ACL каталога: только обычный файл (не ссылка),
@@ -247,6 +310,8 @@ mod tests {
             vec![],
             InfectionAssessment::NotAssessed,
             None,
+            None,
+            None,
         )
         .unwrap()
     }
@@ -255,7 +320,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("guardian-store-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        crate::journal::tests::exact(d)
     }
 
     const ID: &str = "22222222-2222-4222-8222-222222222222";
@@ -495,5 +560,98 @@ mod tests {
         assert_eq!(s.clear().unwrap(), (0, 0));
         assert!(d.join("baseline.json").exists() && d.join("notes.txt").exists());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Ссылка на месте `GuardianAI` или `reports`: удаление отказывает, файлы за ссылкой целы.
+    #[test]
+    fn clear_refuses_linked_data_or_reports_dir() {
+        for linked in ["GuardianAI", "reports"] {
+            let base = tmp(&format!("clear-link-{linked}"));
+            let (data, other) = (base.join("GuardianAI"), base.join("other"));
+            let reports = data.join("reports");
+            let kept = if linked == "reports" {
+                fs::create_dir_all(&data).unwrap();
+                fs::create_dir_all(&other).unwrap();
+                crate::journal::tests::link_dir(&other, &reports);
+                other.join(format!("report-{ID}.json"))
+            } else {
+                fs::create_dir_all(other.join("reports")).unwrap();
+                crate::journal::tests::link_dir(&other, &data);
+                other.join("reports").join(format!("report-{ID}.json"))
+            };
+            fs::write(&kept, "x").unwrap();
+            assert!(ReportStore::new(&reports).clear().is_err(), "{linked}");
+            assert!(kept.exists(), "{linked}: за ссылкой ничего не удалено");
+            let link = if linked == "reports" { &reports } else { &data };
+            let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    /// Ссылка выше `GuardianAI` (на месте `%ProgramData%`): конечный путь `GuardianAI` не совпал с ожидаемым — отказ.
+    #[test]
+    fn clear_refuses_link_above_data_dir() {
+        let base = tmp("clear-above");
+        let (real, link) = (base.join("real"), base.join("link"));
+        let reports = real.join("GuardianAI").join("reports");
+        fs::create_dir_all(&reports).unwrap();
+        crate::journal::tests::link_dir(&real, &link);
+        let kept = reports.join(format!("report-{ID}.json"));
+        fs::write(&kept, "x").unwrap();
+        let via_link = ReportStore::new(link.join("GuardianAI").join("reports"));
+        assert!(via_link.clear().is_err());
+        assert!(kept.exists(), "за ссылкой ничего не удалено");
+        assert_eq!(ReportStore::new(&reports).clear().unwrap(), (1, 0));
+        let _ = fs::remove_dir(&link).or_else(|_| fs::remove_file(&link));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Файл с двумя жёсткими ссылками (и файл-ссылка на Unix) не удаляется и считается сбоем.
+    #[test]
+    fn clear_counts_linked_files_as_failures_and_keeps_them() {
+        let base = tmp("clear-hl");
+        let d = base.join("reports");
+        fs::create_dir_all(&d).unwrap();
+        let other = base.join("other.txt");
+        fs::write(&other, "x").unwrap();
+        let hl = d.join(format!("report-{ID}.json"));
+        fs::hard_link(&other, &hl).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, d.join(format!("report-{ID}.json.tmp"))).unwrap();
+        let expect = (0, if cfg!(unix) { 2 } else { 1 });
+        assert_eq!(ReportStore::new(&d).clear().unwrap(), expect);
+        assert!(hl.exists() && other.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Во время удаления `reports` удерживается: переименовать его нельзя, удаляются только файлы самого каталога.
+    #[cfg(windows)]
+    #[test]
+    fn reports_dir_stays_in_place_during_clear() {
+        let base = tmp("clear-pinned");
+        let (reports, other) = (base.join("GuardianAI").join("reports"), base.join("other"));
+        fs::create_dir_all(&reports).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let (ours, theirs) = (
+            reports.join(format!("report-{ID}.json")),
+            other.join(format!("report-{ID}.json")),
+        );
+        fs::write(&ours, "x").unwrap();
+        fs::write(&theirs, "x").unwrap();
+        let moved = base.join("GuardianAI").join("reports.old");
+        let got = ReportStore::new(&reports).clear_then(|| {
+            if fs::rename(&reports, &moved).is_ok() {
+                crate::journal::tests::link_dir(&other, &reports);
+            }
+        });
+        let renamed = moved.exists();
+        if renamed {
+            let _ = fs::remove_dir(&reports);
+        }
+        assert!(theirs.exists(), "за ссылкой ничего не удалено");
+        assert!(!renamed, "каталог удержан");
+        assert_eq!(got.unwrap(), (1, 0));
+        assert!(!ours.exists());
+        fs::remove_dir_all(base).unwrap();
     }
 }

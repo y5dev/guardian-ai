@@ -11,7 +11,7 @@
 use crate::part::ReportPart;
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::{Error, ScanReport};
+use guardian_shared_types::{DefenderSummary, Error, ScanReport};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -20,12 +20,16 @@ use std::time::Instant;
 pub struct Parts {
     pub firewall: Option<(u64, ReportPart)>,
     pub other: Vec<ReportPart>,
+    /// Сводка Defender этой проверки (T-0137); `None` — сводки нет, в отчёте поля не будет.
+    pub defender: Option<DefenderSummary>,
 }
 
 #[derive(Default)]
 struct Inner {
     /// Вклады последней завершённой полной проверки; `None` — полной проверки ещё не было.
     other: Option<Vec<ReportPart>>,
+    /// Сводка Defender последней полной проверки (перепроверка брандмауэра её не меняет).
+    defender: Option<DefenderSummary>,
     /// Вклад брандмауэра и метка его сбора: побеждает более свежая.
     firewall: Option<(u64, ReportPart)>,
     report: Option<Arc<ScanReport>>,
@@ -49,6 +53,7 @@ impl Default for LiveReport {
 fn assemble(
     other: &[ReportPart],
     firewall: Option<&ReportPart>,
+    defender: Option<&DefenderSummary>,
     now: &str,
     report_id: String,
 ) -> Result<ScanReport, Error> {
@@ -66,6 +71,7 @@ fn assemble(
             events,
             checked,
             incomplete,
+            defender_summary: defender.cloned(),
         },
     )
 }
@@ -109,10 +115,12 @@ impl LiveReport {
         let report = Arc::new(assemble(
             &parts.other,
             firewall.as_ref().map(|(_, p)| p),
+            parts.defender.as_ref(),
             now,
             new_id(),
         )?);
         g.other = Some(parts.other);
+        g.defender = parts.defender;
         g.scanned_at = now.to_owned();
         g.firewall = firewall;
         g.report = Some(report.clone());
@@ -136,6 +144,7 @@ impl LiveReport {
             Some(other) => Some(Arc::new(assemble(
                 other,
                 Some(&part),
+                g.defender.as_ref(),
                 &g.scanned_at,
                 new_id(),
             )?)),
@@ -181,6 +190,7 @@ mod tests {
                 checked: Some(Component::Defender),
                 ..ReportPart::default()
             }],
+            defender: None,
         }
     }
 
@@ -196,6 +206,23 @@ mod tests {
         // Запомненный вклад войдёт в первый отчёт.
         let r = s.complete(scan(None), NOW, id).unwrap();
         assert!(firewall_checked(&r));
+    }
+
+    /// T-0137: сводка Defender полной проверки — в отчёте; перепроверка брандмауэра её не теряет; проверка без
+    /// сводки даёт отчёт без поля.
+    #[test]
+    fn defender_summary_goes_into_report_and_survives_firewall_recheck() {
+        use guardian_shared_types::{DefenderSummary, RealtimeState};
+        let s = LiveReport::new();
+        let sum = DefenderSummary::new(RealtimeState::Off, Some(3)).unwrap();
+        let mut parts = scan(None);
+        parts.defender = Some(sum.clone());
+        let r = s.complete(parts, NOW, id).unwrap();
+        assert_eq!(r.defender_summary(), Some(&sum));
+        let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
+        assert_eq!(fresh.defender_summary(), Some(&sum));
+        let next = s.complete(scan(None), NOW, id).unwrap();
+        assert_eq!(next.defender_summary(), None);
     }
 
     #[test]
