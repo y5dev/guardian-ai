@@ -312,8 +312,11 @@ pub fn run(
     let mut code = 1;
     // SAFETY: процесс завершён (сторож дождался), дескриптор открыт.
     check(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })?;
-    if code != 0 || killed.load(Ordering::Relaxed) {
-        return Err(io::Error::other("процесс разбора не завершился успешно"));
+    if killed.load(Ordering::Relaxed) {
+        return Err(io::Error::other("процесс разбора прерван"));
+    }
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32)); // код выхода: в журнал идёт числом
     }
     Ok(())
 }
