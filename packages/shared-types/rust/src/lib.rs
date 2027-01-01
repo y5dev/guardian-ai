@@ -87,6 +87,8 @@ mod tests {
             "batch" => parse_event_batch(json).is_ok(),
             "report" => parse_scan_report(json).is_ok(),
             "advice" => parse_model_advice(json).is_ok(),
+            "airequest" => parse_report_request(json).is_ok(),
+            "aireport" => parse_ai_report(json).is_ok(),
             "program" => parse_installed_program(json).is_ok(),
             "hello" => parse_ipc_hello(json).is_ok(),
             "request" => parse_ipc_request(json).is_ok(),
