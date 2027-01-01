@@ -13,6 +13,7 @@ $name = 'GuardianAI'
 
 $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
 if ($OnlyIfInstalled -and -not $svc) { return }
+if (-not $svc) { Write-Host "Службы $name нет." }
 if ($svc) {
     if ($svc.Status -ne 'Stopped') {
         Stop-Service -Name $name -Force
@@ -81,12 +82,28 @@ if ($PurgeLogs) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         if ($dir -eq $l) { Remove-Item -LiteralPath (Join-Path $l 'agent.log'), (Join-Path $l 'agent.log.old'), (Join-Path $l 'actions.log'), (Join-Path $l 'actions.log.old') -Force -ErrorAction SilentlyContinue }
-        # Учётные данные облака (T-0030, ADR 0004): удаляются вместе с приложением; при обновлении (без -PurgeLogs) остаются.
-        if ($dir -eq $d) { Get-ChildItem -LiteralPath $d -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^cloud-device\.bin(\.tmp)?$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
+        # Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): удаляются вместе с приложением; при обновлении (без -PurgeLogs) остаются.
+        if ($dir -eq $d) { Get-ChildItem -LiteralPath $d -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud-device|access-status)\.bin(\.tmp)?$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         $pattern = @{ $r = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $u = $updatesFiles }[$dir]
         if ($pattern) { Get-ChildItem -LiteralPath $dir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Remove-Item -Force -ErrorAction SilentlyContinue }
         # Непустой каталог (посторонний файл) остаётся: Directory.Delete без рекурсии, ошибку глотаем — это не сбой удаления.
         try { [IO.Directory]::Delete($dir, $false) } catch { Write-Warning "$dir не удалён: $($_.Exception.Message)" }
     }
 }
-Write-Host "Служба $name удалена."
+# Проверка итога: остатки — сбой, а не предупреждение. SCM убирает запись службы, когда закрыты все её дескрипторы,
+# exe только что остановленной службы может быть ещё занят — до 10 с на то и другое.
+$eventKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
+for ($i = 0; $i -lt 20; $i++) {
+    $left = @()
+    # Get-Service, а не sc.exe query: код 1060 остался бы в $LASTEXITCODE, и шаг pwsh в CI завершился бы с ним.
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { $left += "служба $name" }
+    if (-not $KeepFiles -and (Test-Path -LiteralPath $progDir)) {
+        Remove-Item -LiteralPath $progDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $progDir) { $left += $progDir }
+    }
+    if (Test-Path -LiteralPath $eventKey) { $left += $eventKey }
+    if (-not $left) { break }
+    Start-Sleep -Milliseconds 500
+}
+if ($left) { throw "Удаление не завершено, остались: $($left -join '; ')" }
+if ($svc) { Write-Host "Служба $name удалена." }
