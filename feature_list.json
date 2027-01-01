@@ -127,8 +127,8 @@
       ],
       "depends_on": ["F002"],
       "status": "not_started",
-      "evidence": "",
-      "notes": "Задачи #39, #170, #260. passing — только после прогона S3 на ВМ. В issue указан id F008, но он уже занят (риск-движок v2) — взят следующий свободный F009."
+      "evidence": "Частично (статус не меняется). 2027-01-01 @d9d87b0, PR #331 (T-0140): CI на windows-latest зелёный — https://github.com/y5dev/guardian-ai/actions/runs/53202145057 (agent-windows 6 мин 13 с, в т. ч. agent/tests/service_lifecycle.rs: допуск «Model=Virtual Machine, Manufacturer=Microsoft Corporation, runneradmin, повышен → допущен», install_start_stop_uninstall ok; installer 6 мин 11 с). Предыдущий прогон отменён во время теста, когда служба была установлена и запущена (https://github.com/y5dev/guardian-ai/actions/runs/53201809211); следующий шёл на другом одноразовом раннере и прошёл с чистого состояния. S3 и S5 на ВМ не выполнялись.",
+      "notes": "Задачи #39, #170, #260. passing — только после прогона S3 на ВМ. В issue указан id F008, но он уже занят (риск-движок v2) — взят следующий свободный F009. T-0140 (issue #266): тест службы (agent/tests/service_lifecycle.rs) идёт в CI на одноразовом windows-latest; допуск — переменные CI/RUNNER_ENVIRONMENT и признаки машины (ВМ Azure, runneradmin, повышенный токен), вне раннера падает до установки (service_test_refuses_outside_runner). Статус не меняется: S3 и S5 на ВМ впереди."
     },
     {
       "id": "F010",
