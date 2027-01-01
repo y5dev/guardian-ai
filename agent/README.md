@@ -187,6 +187,15 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
 модели.
 Запись каталога данных — DI-016.
 
+**Под токеном службы** ([TEST_LAB S2](../docs/TEST_LAB.md), #95): прогона в ВМ ещё не было.
+
+| Что | Результат (ВМ, сборка Windows, коммит) |
+|---|---|
+| Открытие процессов интерактивного пользователя | не проверено |
+| PID, родитель, имя | не проверено |
+| Путь образа: сеанс пользователя | не проверено |
+| Путь образа: SYSTEM и PPL | не проверено |
+
 ## Проверка Microsoft Defender (`agent/src/defender.rs`)
 
 Только чтение: WMI-класс `MSFT_MpComputerStatus` (`ROOT\Microsoft\Windows\Defender`) через COM, крейт `wmi`; PowerShell и
@@ -202,6 +211,13 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
 ([TEST_POLICY](../docs/TEST_POLICY.md)).
 
 Запись каталога данных — DI-001.
+
+**Под токеном службы** ([TEST_LAB S2](../docs/TEST_LAB.md), #95): прогона в ВМ ещё не было.
+
+| Что | Результат (ВМ, сборка Windows, коммит) |
+|---|---|
+| `MSFT_MpComputerStatus` (L01) | не проверено |
+| `IsTamperProtected` на самой старой поддерживаемой сборке (L03) | не проверено |
 
 ## Сборщик: хеш и подпись файлов (T-0007, T-0078, T-0083)
 
@@ -344,6 +360,14 @@ medium; включён, но входящие по умолчанию разре
 фикстурах; брандмауэр на машине не выключают ([TEST_POLICY](../docs/TEST_POLICY.md)).
 
 Запись каталога данных — DI-002.
+
+**Под токеном службы** ([TEST_LAB S2](../docs/TEST_LAB.md), #95): прогона в ВМ ещё не было.
+
+| Что | Результат (ВМ, сборка Windows, коммит) |
+|---|---|
+| Профили `MSFT_NetFirewallProfile` (домен / частная / публичная) | не проверено |
+| `MSFT_NetConnectionProfile` | не проверено |
+| Правила `FirewallRules` в реестре | не проверено |
 
 ## Отчёт и Security Score v0 (T-0011)
 
