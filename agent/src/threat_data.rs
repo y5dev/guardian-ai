@@ -383,7 +383,7 @@ impl Updater<'_> {
     /// Текущая версия файла у источника: прежняя (SHA-256 из `.meta` не изменился) или скачанная. `None` — файла ещё
     /// нет (404 у года, который только начался).
     fn current(&self, s: Source, old: Option<&Entry>, now: u64) -> Result<Option<Entry>, Fail> {
-        let mut expected = None;
+        let (mut expected, mut have) = (None, None);
         if let Some(path) = s.meta_path() {
             let mut meta = Vec::new();
             match self.fetch(s, &path, MAX_META, &mut meta)? {
@@ -393,13 +393,14 @@ impl Updater<'_> {
             }
             let sha = meta_sha(&meta).ok_or(Fail::Data)?;
             // Файл с этим SHA-256 уже есть: действующий или скачанный до сбоя прошлой попытки.
-            let have = self.dir.join(set_name(&s.name(), &sha));
-            if let Some(e) = self.entry(&have, now).ok().filter(|e| e.sha256 == sha) {
-                return Ok(Some(e));
-            }
+            let set = self.dir.join(set_name(&s.name(), &sha));
+            have = self.entry(&set, now).ok().filter(|e| e.sha256 == sha);
             expected = Some(sha);
         }
-        let new = self.download(s, expected.as_deref(), now)?;
+        let new = match have {
+            Some(e) => e,
+            None => self.download(s, expected.as_deref(), now)?,
+        };
         // Дата «из будущего» в списке — не точка отсчёта: иначе настоящий файл не приняли бы до этой даты.
         if old.is_some_and(|o| new.content < o.content && o.content <= now + FUTURE_SLACK_SECS) {
             return Err(Fail::Data);
@@ -983,7 +984,9 @@ mod tests {
         ] {
             set(&meta, m);
             set(&data, f);
+            // Второй раз — файл прошлой попытки уже на диске: правила те же.
             assert_eq!(pass(&d, &site, later), Err(why), "{what}");
+            assert_eq!(pass(&d, &site, later), Err(why), "{what}, повтор");
             assert_eq!(
                 cves(&d, later),
                 [
