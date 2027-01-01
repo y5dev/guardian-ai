@@ -118,7 +118,8 @@ Check ($before -eq $after) "жёсткая ссылка в каталоге: п�
 Check (Marked $hl) 'жёсткая ссылка в каталоге: права самому каталогу заданы'
 Check ((Marked $ownhl) -and @(Rules $ownhl | Where-Object { -not $_.IsInherited }).Count -eq 0) 'свой файл после Protect-DataDir и сброса наследует новые права каталога'
 
-# 5. Сброс прав файлов: наш обычный файл — только унаследованные права; жёсткая ссылка, junction и чужое имя не тронуты.
+# 5. Сброс прав файлов: наш обычный файл — только унаследованные права; жёсткая ссылка и junction с нашими именами удалены
+# (цели и их права прежние), чужое имя не тронуто.
 $files = Join-Path $Work 'files'
 New-Dir $files
 $mark = New-Object Security.AccessControl.FileSystemAccessRule($guests, 'Read', 'Allow')
@@ -131,9 +132,48 @@ $foreign = Join-Path $files 'other.txt'; Set-Content -LiteralPath $foreign -Valu
 Reset-DataFiles $files '^(agent|actions)\.log(\.old)?$' 3>$null
 $r = Rules $own
 Check ((-not (Marked $own)) -and @($r | Where-Object { -not $_.IsInherited }).Count -eq 0 -and @($r | Where-Object { $_.IsInherited }).Count -gt 0) 'наш файл: явные права сняты, унаследованные на месте'
-Check (Marked $outside) 'жёсткая ссылка наружу: права цели не тронуты'
+Check ((Marked $outside) -and (Get-Content -LiteralPath $outside) -eq 'x') 'жёсткая ссылка наружу: цель и её права не тронуты'
+Check (-not (Get-Item -LiteralPath (Join-Path $files 'actions.log') -Force -ErrorAction SilentlyContinue)) 'жёсткая ссылка с нашим именем: запись удалена'
+Check (-not (Get-Item -LiteralPath (Join-Path $files 'agent.log.old') -Force -ErrorAction SilentlyContinue)) 'junction с нашим именем: запись удалена'
+Check ((Test-Path -LiteralPath $outside) -and (Test-Path -LiteralPath $ext)) 'junction с нашим именем: содержимое цели цело'
 Check (Marked $foreign) 'чужое имя: права не тронуты'
-cmd.exe /c rmdir (Join-Path $files 'agent.log.old')
+
+# 5а. Остальные записи с нашими именами: жёсткая ссылка на файл «только чтение», пустой каталог и символьные ссылки (если
+# есть право их создать; в CI есть) удаляются, цели и их права прежние.
+$entries = Join-Path $Work 'entries'
+New-Dir $entries
+$target = Join-Path $outer 'target.txt'; Set-Content -LiteralPath $target -Value keep; Add-Mark $target
+(Get-Item -LiteralPath $target).IsReadOnly = $true
+$sddl = (New-Object IO.FileInfo $target).GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+$outerSddl = (New-Object IO.DirectoryInfo $outer).GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+New-Item -ItemType HardLink -Path (Join-Path $entries 'hard.log') -Target $target | Out-Null
+New-Dir (Join-Path $entries 'empty.log')
+# mklink, а не New-Item: в Windows PowerShell 5.1 тот требует администратора и в режиме разработчика.
+cmd.exe /c mklink (Join-Path $entries 'file.log') $target | Out-Null
+$linked = $LASTEXITCODE -eq 0
+cmd.exe /c mklink /D (Join-Path $entries 'dir.log') $outer | Out-Null
+if (-not ($linked -and $LASTEXITCODE -eq 0)) {
+    if ($env:CI) { Check $false 'символьные ссылки созданы' } else { Write-Host '     символьные ссылки не проверены: нет права' }
+}
+$threw = $false
+try { Reset-DataFiles $entries '^(hard|empty|file|dir)\.log$' 3>$null } catch { $threw = $true; Write-Host "     Reset-DataFiles: $_" }
+Check (-not $threw) 'записи с нашими именами, не обычные файлы: обновление идёт'
+Check (@(Get-ChildItem -LiteralPath $entries -Force).Count -eq 0) 'записи с нашими именами, не обычные файлы: удалены'
+Check ((Get-Content -LiteralPath $target) -eq 'keep' -and (Get-Item -LiteralPath $target).IsReadOnly) 'цель ссылок не изменена'
+Check ($sddl -eq (New-Object IO.FileInfo $target).GetAccessControl().GetSecurityDescriptorSddlForm('Access')) 'права цели ссылок не изменены'
+Check ($outerSddl -eq (New-Object IO.DirectoryInfo $outer).GetAccessControl().GetSecurityDescriptorSddlForm('Access')) 'права каталога-цели не изменены'
+(Get-Item -LiteralPath $target).IsReadOnly = $false
+
+# 5б. Непустой каталог с нашим именем: отказ (установщик откатывает обновление), содержимое цело.
+$full = Join-Path $Work 'full'
+New-Dir $full
+$inner = Join-Path $full 'agent.log'
+New-Dir $inner
+Set-Content -LiteralPath (Join-Path $inner 'a.txt') -Value keep
+$threw = $false
+try { Reset-DataFiles $full '^agent\.log$' 3>$null } catch { $threw = $true; Write-Host "     Reset-DataFiles: $_" }
+Check $threw 'непустой каталог с нашим именем: отказ'
+Check ((Get-Content -LiteralPath (Join-Path $inner 'a.txt')) -eq 'keep') 'непустой каталог с нашим именем: содержимое цело'
 
 # 6. После перечисления на месте каталога junction на другой каталог с файлом того же имени —
 # права того файла не меняются (icacls /L не переходит только по последнему элементу пути).
@@ -181,7 +221,7 @@ $outerLog = Join-Path $outer 'agent.log'
 if (-not (Test-Path -LiteralPath $outerLog)) { Set-Content -LiteralPath $outerLog -Value x }
 New-Item -ItemType Junction -Path $jdir -Target $outer | Out-Null
 $threw = $false
-try { [GuardianPin]::Remove((Join-Path $jdir 'agent.log')) } catch { $threw = $true }
+try { [GuardianPin]::Remove((Join-Path $jdir 'agent.log'), $false) } catch { $threw = $true }
 Check ($threw -and (Test-Path -LiteralPath $outerLog)) 'удаление записи через junction в пути: отказ, файл в другом каталоге цел'
 cmd.exe /c rmdir "$jdir"
 

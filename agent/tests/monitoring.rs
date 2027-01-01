@@ -404,6 +404,71 @@ fn unreadable_baseline_is_reported_as_reset() {
     cleanup(&path);
 }
 
+/// База с одной записью `a` вне каталога отчётов: цель ссылки, которую служба не должна ни принять, ни изменить.
+fn outside_baseline(path: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
+    let target = path.with_file_name("outside.json");
+    autostart_at(&Baseline::load(&target), &snap(&["a"], vec![]), DAY0);
+    let bytes = std::fs::read(&target).unwrap();
+    (target, bytes)
+}
+
+/// На месте базы ссылка на `target`: сброс с записью в журнале, база по ссылке не принята, цель не изменена, а новая
+/// база — свой обычный файл, который читается после перезапуска.
+fn assert_link_is_replaced(path: &std::path::Path, target: &std::path::Path, bytes: &[u8]) {
+    let (b, journal) = load_journaled(path);
+    assert_reset(&b);
+    assert_eq!(journal, ["baseline: unreadable, starting over"]);
+    // Источник снимается заново: `b` — часть новой базы, а не изменение относительно базы по ссылке.
+    assert!(autostart_at(&b, &snap(&["a", "b"], vec![]), DAY0 + 1).is_empty());
+    assert_eq!(std::fs::read(target).unwrap(), bytes);
+    assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+
+    let (b, journal) = load_journaled(path);
+    assert!(journal.is_empty(), "{journal:?}");
+    let ev = autostart_at(&b, &snap(&["a", "b", "c"], vec![]), DAY0 + 2);
+    assert_eq!(names(&ev), ["c"]);
+    assert_eq!(std::fs::read(target).unwrap(), bytes);
+}
+
+#[test]
+fn hard_linked_baseline_is_reset_and_target_is_untouched() {
+    let path = file("hardlink");
+    let (target, bytes) = outside_baseline(&path);
+    std::fs::hard_link(&target, &path).unwrap();
+    assert_link_is_replaced(&path, &target, &bytes);
+    cleanup(&path);
+}
+
+#[test]
+fn symlinked_baseline_is_reset_and_target_is_untouched() {
+    let path = file("symlink");
+    let (target, bytes) = outside_baseline(&path);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &path);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &path);
+    // На Windows без права SeCreateSymbolicLink ссылку не создать; в CI и на Linux тест обязателен.
+    if cfg!(windows) && std::env::var_os("CI").is_none() && made.is_err() {
+        eprintln!("нет права на символьные ссылки — проверка пропущена");
+        return cleanup(&path);
+    }
+    made.unwrap();
+    assert_link_is_replaced(&path, &target, &bytes);
+
+    // Ссылка в никуда — тоже ссылка, а не «файла нет» (первый запуск).
+    std::fs::remove_file(&path).unwrap();
+    let nowhere = path.with_file_name("nowhere.json");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&nowhere, &path).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nowhere, &path).unwrap();
+    let (b, journal) = load_journaled(&path);
+    assert_reset(&b);
+    assert_eq!(journal, ["baseline: unreadable, starting over"]);
+    assert!(!nowhere.exists());
+    cleanup(&path);
+}
+
 #[test]
 fn first_start_after_install_is_not_a_reset() {
     let path = file("first");

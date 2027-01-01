@@ -180,12 +180,15 @@ public static class GuardianPin {
     // Удаляет саму запись path (ссылку, а не её цель; у жёсткой ссылки — только это имя): DELETE, без перехода по ссылке.
     // POSIX-семантика — имя исчезает сразу, даже если объект держат открытым другие (с общим доступом на удаление).
     // Удаление ставится, только если конечный путь открытого объекта — ровно path (DELETE | FILE_READ_ATTRIBUTES).
-    // Только файл: OPEN_REPARSE_POINT без BACKUP_SEMANTICS, чтобы режим совместного доступа действовал (см. Open).
-    public static void Remove(string path) {
-        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+    // Файл — OPEN_REPARSE_POINT без BACKUP_SEMANTICS, чтобы режим совместного доступа действовал (см. Open); dir — каталог
+    // или ссылка на каталог: без BACKUP_SEMANTICS не открыть. Непустой каталог система не удаляет — исключение.
+    public static void Remove(string path, bool dir) {
+        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, dir ? 0x02200000u : 0x00200000u, IntPtr.Zero)) {
             if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
             if (!PathIs(h, path)) throw new InvalidOperationException(path + ": путь ведёт в другое место, запись не удалена.");
-            uint posix = 3;  // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS (Windows 10 1709+)
+            // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS (Windows 10 1709+) | IGNORE_READONLY_ATTRIBUTE (1809+). Атрибут
+            // «только чтение» у жёсткой ссылки общий с целью: снять его перед удалением — изменить цель.
+            uint posix = 0x13;
             uint plain = 1;  // FileDispositionInfo: DeleteFile
             if (!SetFileInformationByHandle(h, 21, ref posix, 4) && !SetFileInformationByHandle(h, 4, ref plain, 1))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), path);
@@ -205,31 +208,38 @@ function Open-Pinned([string]$p, [switch]$Write, [switch]$File) { Initialize-Gua
 # Внутри каталога права сбрасываем только у обычных файлов с нашими именами на верхнем уровне. icacls /L не переходит
 # по ссылке лишь в последнем элементе пути, поэтому каталог и файл держим открытыми (Open-Pinned) до конца icacls: путь
 # ведёт к проверенным объектам до конца сброса.
+# Запись с нашим именем, которая не обычный файл с одной ссылкой (ссылка, жёсткая ссылка, пустой каталог), удаляется сама,
+# без изменения цели: служба такой файл не читает (agent/src/log.rs, open_checked). Непустой каталог — отказ и откат.
+function Remove-DataEntry($f, [string]$why) {
+    try { [GuardianPin]::Remove($f.FullName, $f.PSIsContainer) } catch { throw "$($f.FullName): $why, удалить не удалось (занят или непустой каталог). $_" }
+    if (Get-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue) { throw "$($f.FullName): $why, не удалён." }
+    Write-Warning "Удалён ($why): $($f.FullName)"
+}
 function Reset-DataFiles([string]$d, [string]$pattern) {
     $dh = Open-Pinned $d
     try {
         if (-not [GuardianPin]::Is($dh, $d, $true)) { throw "$d изменился во время установки." }
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
-            $fh = $null
-            if ($f.Name -match $pattern) {
-                try { $fh = Open-Pinned $f.FullName -File:(-not $f.PSIsContainer) } catch {
-                    # Наш файл не открылся (держат открытым без общего доступа на чтение или его права не дают чтения):
-                    # удаляем саму запись в удерживаемом каталоге — пропуск оставил бы ему прежние права. Данные служба
-                    # создаст заново. Не удалилась — отказ и откат.
-                    [GuardianPin]::Remove($f.FullName)
-                    if (Get-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue) { throw "$($f.FullName): не открылся и не удалён." }
-                    Write-Warning "Удалён (не открылся для сброса прав): $($f.FullName)"
-                    continue
-                }
+            if ($f.Name -notmatch $pattern) {
+                Write-Warning "Права не сброшены (не наш файл): $($f.FullName)"
+                continue
+            }
+            try { $fh = Open-Pinned $f.FullName -File:(-not $f.PSIsContainer) } catch {
+                # Наш файл не открылся (держат открытым без общего доступа на чтение или его права не дают чтения):
+                # удаляем саму запись в удерживаемом каталоге — пропуск оставил бы ему прежние права. Данные служба
+                # создаст заново. Не удалилась — отказ и откат.
+                Remove-DataEntry $f 'не открылся для сброса прав'
+                continue
             }
             try {
-                if ($fh -and [GuardianPin]::Is($fh, $f.FullName, $false)) {
+                $plain = [GuardianPin]::Is($fh, $f.FullName, $false)
+                if ($plain) {
                     & icacls.exe $f.FullName /reset /L | Out-Null
                     if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $($f.FullName)" }
-                } else {
-                    Write-Warning "Права не сброшены (не наш обычный файл с одной ссылкой): $($f.FullName)"
                 }
-            } finally { if ($fh) { $fh.Dispose() } }
+            } finally { $fh.Dispose() }
+            # После Dispose: наш дескриптор открыт без FILE_SHARE_DELETE и не дал бы удалить запись.
+            if (-not $plain) { Remove-DataEntry $f 'не обычный файл с одной ссылкой' }
         }
     } finally { $dh.Dispose() }
 }

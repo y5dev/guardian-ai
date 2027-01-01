@@ -723,6 +723,25 @@ fn install_start_stop_uninstall() {
             .unwrap();
         assert!(st.success(), "icacls grant {p:?}");
     };
+    // Непустой каталог с именем нашего файла: отказ и откат, содержимое и история целы. До выдачи прав ниже:
+    // отказ наступает уже после сброса прав каталогов.
+    let base_dir = data.join("reports").join("baseline.json");
+    let _ = std::fs::remove_file(&base_dir);
+    std::fs::create_dir(&base_dir).unwrap();
+    std::fs::write(base_dir.join("a.txt"), "x").unwrap();
+    assert!(
+        !ps_ok(
+            "install-service.ps1",
+            &["-Exe", env!("CARGO_BIN_EXE_guardian-agent"), "-KeepData"]
+        ),
+        "непустой каталог на месте baseline.json — отказ"
+    );
+    assert!(
+        sc(&["query", NAME]).contains("1060"),
+        "отказ не оставляет службу"
+    );
+    assert!(base_dir.join("a.txt").exists() && marker.exists());
+    std::fs::remove_dir_all(&base_dir).unwrap();
     for d in [data.to_path_buf(), data.join("logs"), data.join("reports")] {
         grant(&d, &[]);
     }
@@ -838,7 +857,11 @@ fn install_start_stop_uninstall() {
     );
     // Убираем ссылки и учётную запись: дальше обычная очистка.
     std::fs::remove_dir(&junction).expect("убрать junction");
-    std::fs::remove_file(&hl).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&hl).is_err(),
+        "жёсткая ссылка с именем журнала должна быть удалена"
+    );
+    assert_eq!(std::fs::read_to_string(&outside[1]).unwrap(), "x");
     cmd(&["net", "user", "guardianit", "/delete"]);
     let _ = std::fs::remove_dir_all(&tmp);
     for p in [
