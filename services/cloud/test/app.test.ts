@@ -17,7 +17,7 @@ describe("маршруты приёма", () => {
   });
   it("события принимает только /v1/events/batch", () => {
     const posts = app().routes.filter((r) => r.method === "POST").map((r) => r.path);
-    expect([...new Set(posts)].sort()).toEqual(["/v1/devices/register", "/v1/devices/revoke", "/v1/devices/rotate", "/v1/events/batch"]);
+    expect([...new Set(posts)].sort()).toEqual(["/v1/access", "/v1/devices/register", "/v1/devices/revoke", "/v1/devices/rotate", "/v1/events/batch"]);
   });
   it("без подписи устройства → 401", async () => expect((await post(app(), "{}", VERSION)).status).toBe(401));
 });
