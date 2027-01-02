@@ -416,7 +416,8 @@ impl Updater<'_> {
             threat_set::merge(new, was, &mut out).map_err(|_| Fail::Data)?;
             let out = out.into_inner().map_err(|_| Fail::Disk)?;
             out.sync_all().map_err(disk)?;
-            // Результат — по тем же правилам, что и файл источника, в том числе предел числа записей.
+            drop(out);
+            // Файл закрыт (иначе `entry` его не откроет) и проверяется, как файл источника: схема, число записей.
             let merged = self.entry(&self.dir.join(ready), now)?;
             entry.sha256 = chain(&old.sha256, &merged.sha256);
         }
