@@ -804,8 +804,7 @@ fn held_handle_checks() {
     // Переменная ProgramData в настройках службы не уводит её журнал: он там же, и чужого каталога нет.
     const FAKE: &str = r"C:\guardian-it-program-data";
     let started = || agent_log().matches("service: started").count();
-    sc_ok(&["stop", NAME]);
-    wait_state("STOPPED");
+    wait_state("STOPPED"); // остановил прерванный uninstall выше
     let before = started();
     let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{NAME}");
     let env = format!("ProgramData={FAKE}");
