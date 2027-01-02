@@ -19,8 +19,9 @@
 // data-inventory: DI-020 (docs/DATA_INVENTORY.md)
 
 use crate::anonymize::{self, Identity, RawSubject};
+use crate::owner::Sessions;
 use crate::part::{self, ReportPart};
-use crate::process::ProcessInfo;
+use crate::process::{Marks, ProcessInfo};
 use guardian_shared_types::{
     Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity,
     SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
@@ -88,6 +89,8 @@ pub struct Connection {
     pub pid: u32,
     /// `None` — процесса с таким PID нет в списке (завершился между снимками).
     pub process: Option<ProcessInfo>,
+    /// Процесс другого сеанса или неизвестно чей (УГ-13); до [`attribute`] — да.
+    pub foreign: bool,
 }
 
 pub fn scope(ip: IpAddr) -> Scope {
@@ -143,8 +146,27 @@ pub fn join(raw: Vec<RawConn>, procs: &[ProcessInfo]) -> Vec<Connection> {
             }),
             pid: r.pid,
             process: by_pid.get(&r.pid).map(|p| (*p).clone()),
+            foreign: true,
         })
         .collect()
+}
+
+/// Чьи соединения: по сеансу процесса ([`Sessions`]), а не по тому, кто за консолью. `after` — сеансы после чтения
+/// таблицы соединений: процесс за это время завершился или PID достался другому — сеанс не определён.
+pub fn attribute(
+    conns: &mut [Connection],
+    procs: &[ProcessInfo],
+    after: &Marks,
+    console: Option<u32>,
+) {
+    let before = procs.iter().filter_map(|p| Some(p.mark?.session)).collect();
+    let after_all = after.values().map(|m| m.session).collect();
+    let sessions = Sessions::new(console, &[before, after_all]);
+    for c in conns {
+        let mark = c.process.as_ref().and_then(|p| p.mark);
+        let same = mark.filter(|m| after.get(&c.pid) == Some(m));
+        c.foreign = sessions.is_foreign(same.map(|m| m.session));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +198,8 @@ pub struct Unusual {
     pub path: Option<String>,
     /// Стабильный ключ «то же самое необычное соединение» между снимками: метка, путь, порт, класс адреса.
     pub key: String,
+    /// Соединение другого сеанса или неизвестно чьё ([`Connection::foreign`]).
+    pub foreign: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -334,23 +358,26 @@ fn analyze_uncapped(
         // Один процесс и один признак — одно событие, сколько бы портов и соединений ни было (иначе программа
         // раздует отчёт сверх схемы). Процессы с отброшенным путём различаются по PID.
         let who = path.map_or_else(|| format!("<pid:{}>", c.pid), str::to_lowercase);
-        let key = format!("{label:?}|{who}");
+        // Та же программа в двух сеансах — два события: своё и чужое.
+        let key = format!("{label:?}|{who}{}", if c.foreign { "|foreign" } else { "" });
         if seen.insert(key.clone()) {
             out.unusual.push(Unusual {
                 label,
                 path: path.map(str::to_owned),
                 key,
+                foreign: c.foreign,
             });
         }
     }
     out
 }
 
-/// Верхний предел событий модуля: серьёзные признаки не вытесняются менее серьёзными; при обрезке — «неполно».
+/// Верхний предел событий модуля: серьёзные признаки не вытесняются менее серьёзными, свои — чужими; при обрезке —
+/// «неполно».
 fn cap(mut a: Analysis) -> Analysis {
     if a.unusual.len() > MAX_UNUSUAL {
         a.unusual
-            .sort_by_key(|u| std::cmp::Reverse(rank(u.label.severity())));
+            .sort_by_key(|u| (u.foreign, std::cmp::Reverse(rank(u.label.severity()))));
         a.unusual.truncate(MAX_UNUSUAL);
         a.unverified = true;
     }
@@ -426,22 +453,26 @@ impl Analysis {
     ) -> Result<Vec<SecurityEvent>, Error> {
         self.unusual
             .iter()
-            .map(|u| {
-                anonymize::event(
-                    new_id(),
-                    now.to_owned(),
-                    EventKind::UnusualConnection,
-                    Component::Network,
-                    u.label.severity(),
-                    Some(RawSubject {
-                        name: u.label.subject().to_owned(),
-                        publisher: None,
-                        path: u.path.clone(),
-                    }),
-                    id,
-                )
-            })
+            .map(|u| u.to_event(now, id, new_id()))
             .collect()
+    }
+}
+
+impl Unusual {
+    fn to_event(&self, now: &str, id: &Identity, event_id: String) -> Result<SecurityEvent, Error> {
+        anonymize::event(
+            event_id,
+            now.to_owned(),
+            EventKind::UnusualConnection,
+            Component::Network,
+            self.label.severity(),
+            Some(RawSubject {
+                name: self.label.subject().to_owned(),
+                publisher: None,
+                path: self.path.clone(),
+            }),
+            id,
+        )
     }
 }
 
@@ -457,15 +488,25 @@ pub fn report_part<E>(
 ) -> Result<ReportPart, Error> {
     match result {
         Err(_) => part::failed(Component::Network, now, new_id()),
-        Ok(a) => Ok(ReportPart {
-            foreign: vec![],
-            events: a.to_events(now, id, new_id)?,
-            checked: Some(Component::Network),
-            incomplete: (processes_incomplete || a.unverified)
-                .then_some((Component::Network, IncompleteReason::SourceUnread))
-                .into_iter()
-                .collect(),
-        }),
+        Ok(a) => {
+            let (mut events, mut foreign) = (vec![], vec![]);
+            for u in &a.unusual {
+                let e = u.to_event(now, id, new_id())?;
+                if u.foreign {
+                    foreign.push(e.event_id().to_owned());
+                }
+                events.push(e);
+            }
+            Ok(ReportPart {
+                foreign,
+                events,
+                checked: Some(Component::Network),
+                incomplete: (processes_incomplete || a.unverified)
+                    .then_some((Component::Network, IncompleteReason::SourceUnread))
+                    .into_iter()
+                    .collect(),
+            })
+        }
     }
 }
 
@@ -604,14 +645,25 @@ mod win {
         Ok(out)
     }
 
-    /// Снимок соединений, привязанный к списку процессов.
-    pub fn collect(procs: &[ProcessInfo]) -> io::Result<Vec<Connection>> {
-        raw_table().map(|raw| join(raw, procs))
+    /// Снимок соединений, привязанный к списку процессов и к сеансам. `console` — сеанс пользователя за консолью.
+    pub fn collect(procs: &[ProcessInfo], console: Option<u32>) -> io::Result<Vec<Connection>> {
+        let mut conns = join(raw_table()?, procs);
+        attribute(
+            &mut conns,
+            procs,
+            &process::marks().unwrap_or_default(),
+            console,
+        );
+        Ok(conns)
     }
 
     /// Снимок → необычные соединения (подпись — `signature::inspect`), оставляя только новые относительно `seen`.
-    pub fn scan(procs: &[ProcessInfo], seen: &mut HashSet<String>) -> io::Result<Analysis> {
-        let conns = collect(procs)?;
+    pub fn scan(
+        procs: &[ProcessInfo],
+        seen: &mut HashSet<String>,
+        console: Option<u32>,
+    ) -> io::Result<Analysis> {
+        let conns = collect(procs, console)?;
         let mut cache = TrustCache::default();
         let id = Identity::from_system();
         let started = std::time::Instant::now();
@@ -1206,7 +1258,7 @@ mod tests {
     fn live_snapshot() {
         let id = Identity::from_system();
         let procs = crate::process::collect(&id).expect("процессы");
-        let conns = collect(&procs).expect("соединения");
+        let conns = collect(&procs, None).expect("соединения");
         assert!(!conns.is_empty());
         for c in &conns {
             let d = format!("{c:?}");
@@ -1235,13 +1287,13 @@ mod tests {
         let procs = crate::process::collect(&id).expect("процессы");
         let before = peak_ws();
         let t = Instant::now();
-        let conns = collect(&procs).expect("соединения");
+        let conns = collect(&procs, None).expect("соединения");
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let grow = peak_ws().saturating_sub(before) as f64 / 1048576.0;
         // Подпись не считается: она нужна только кандидатам и измеряется отдельно (scan).
         let mut seen = HashSet::new();
         let t2 = Instant::now();
-        let a = scan(&procs, &mut seen).expect("анализ");
+        let a = scan(&procs, &mut seen, None).expect("анализ");
         let ms2 = t2.elapsed().as_secs_f64() * 1000.0;
         println!(
             "network snapshot: {} conns, collect {ms:.1} ms, scan(+signatures) {ms2:.1} ms, peak working set growth {grow:.1} MiB, unusual {}",

@@ -20,12 +20,17 @@ const ALLOWED = new Set([
 export function allowed(expression) {
   const tokens = (expression ?? "").replaceAll("/", " OR ").match(/\(|\)|[^\s()]+/g) ?? [];
   let i = 0;
+  // Ошибка разбора бросается, а не считается «не разрешено»: иначе внешняя альтернатива OR перекрыла бы её.
+  const broken = new SyntaxError("SPDX");
   const atom = () => {
-    if (tokens[i] !== "(") return ALLOWED.has(tokens[i++]);
-    i++;
-    const value = or();
-    if (tokens[i++] !== ")") return false;
-    return value;
+    const token = tokens[i++];
+    if (token === "(") {
+      const value = or();
+      if (tokens[i++] !== ")") throw broken;
+      return value;
+    }
+    if ([undefined, ")", "AND", "OR", "WITH"].includes(token)) throw broken;
+    return ALLOWED.has(token);
   };
   const and = () => {
     let value = atom();
@@ -37,7 +42,12 @@ export function allowed(expression) {
     while (tokens[i] === "OR") (i++, (value = and() || value));
     return value;
   };
-  return or() && i === tokens.length;
+  try {
+    return or() && i === tokens.length;
+  } catch (error) {
+    if (error !== broken) throw error;
+    return false;
+  }
 }
 
 /** Крейты, которые попадают в бинарник: обычные зависимости (без dev и build) для Windows x64. */
