@@ -286,8 +286,10 @@ mod tests {
         for bad in [
             "HKEY_CURRENT_USER",
             "HKEY_USERS",
+            "HKEY_CLASSES_ROOT",
             "RegOpenCurrentUser",
             "RegOpenKeyExW",
+            "RegGetValueW",
         ] {
             assert!(!code.contains(bad), "{bad}");
         }
