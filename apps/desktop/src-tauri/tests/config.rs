@@ -16,6 +16,7 @@ const PERMISSIONS: [&str; 11] = [
     "allow-clear-history",
     "allow-export-data",
     "allow-forget-device",
+    "allow-cloud-status",
 ];
 // Полный набор ключей: новое поле (devCsp, assetProtocol, capabilities, remote, webviews…) роняет проверку.
 const SECURITY_KEYS: [&str; 3] = ["csp", "freezePrototype", "pattern"];
