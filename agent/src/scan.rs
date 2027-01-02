@@ -86,6 +86,10 @@ pub enum Stage {
     Vulnerabilities,
 }
 
+/// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
+/// порядка не зависят — они у каждого этапа по его ключу.
+pub const STAGES: usize = 10;
+
 /// Ключи мест перепроверки при смене сети — отдельный набор, не пересекающийся с [`Stage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Recheck {
@@ -762,10 +766,6 @@ mod win {
         }
     }
 
-    /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
-    /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 9;
-
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
     /// `&ComSecurity` — доказательство, что безопасность COM процесса уже задана (`com::init`); потоки этапов входят
@@ -935,6 +935,16 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    /// Два PR, добавившие по этапу, сливаются без конфликта: число должно совпадать с перечнем, иначе прогресс врёт.
+    #[test]
+    fn stages_counts_every_stage() {
+        let src = include_str!("scan.rs");
+        let body = src.split("pub enum Stage {").nth(1).unwrap();
+        let body = body.split('}').next().unwrap();
+        let variants = body.lines().filter(|l| l.trim().ends_with(',')).count();
+        assert_eq!(variants, STAGES, "{body}");
     }
 
     #[test]
