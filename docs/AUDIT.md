@@ -114,6 +114,7 @@
 |---|---|---|
 | WMI | `ROOT\Microsoft\Windows\Defender`, `ROOT\SecurityCenter2`, `ROOT\StandardCimv2` | [defender.rs](../agent/src/defender.rs), [security_center.rs](../agent/src/security_center.rs), [firewall.rs](../agent/src/firewall.rs) |
 | Реестр HKLM: обновления Windows | Политики и настройки `WindowsUpdate`, `Component Based Servicing`, разделы служб обновления, `Tcpip\Parameters`, правила брандмауэра | [windows_update.rs](../agent/src/windows_update.rs) |
+| Служба лицензирования Windows | Только на Windows 10 22H2: активированы ли три лицензии расширенных обновлений (ESU); ключ продукта не читается | [windows_update.rs](../agent/src/windows_update.rs) |
 | Реестр HKLM: программы и автозагрузка | `...\CurrentVersion\Uninstall`, `Run`, `RunOnce` (64 и 32 бита) | [programs.rs](../agent/src/programs.rs), [autostart.rs](../agent/src/autostart.rs) |
 | Реестр: учётные записи | HKLM `ProfileList`; `User Shell Folders` и список загруженных кустов в `HKEY_USERS` | [identity.rs](../agent/src/identity.rs), [pipe.rs](../packages/ipc/src/pipe.rs) |
 | Файлы Windows | Общая папка «Автозагрузка» (имена), `System32\Tasks` (XML задач) | [autostart.rs](../agent/src/autostart.rs) |

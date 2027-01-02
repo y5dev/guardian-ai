@@ -1,5 +1,6 @@
-//! Проверка состояния Windows Update. Только чтение: реестр и `RtlGetVersion` — без COM, без запуска поиска и
-//! установки обновлений, без сети и сторонних процессов. Модуль ничего не меняет в настройках.
+//! Проверка состояния Windows Update. Только чтение: реестр, `RtlGetVersion` и (только на Windows 10 22H2) статус
+//! лицензий ESU через `slc.dll` — без COM, без запуска поиска и установки обновлений, без сети и сторонних процессов.
+//! Модуль ничего не меняет в настройках.
 //! Результат ложится в схему отчёта (T-0004) как `SecurityEvent` с компонентом `windows_update`.
 //! Версию Windows и конец её поддержки определяем по номеру сборки из ядра (`RtlGetVersion`), а не по строке
 //! `ProductName` (её можно подделать); редакция из реестра лишь выбирает срок и никогда не «ужесточает» вердикт.
@@ -7,8 +8,9 @@
 
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
-    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
-    SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
+    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_ESU_2027,
+    SUBJECT_OS_ESU_2028, SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+    SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
     SUBJECT_UPDATES_BLOCKED_HOSTS, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
     SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVER_MISSING,
     SUBJECT_UPDATE_SERVICE_DISABLED,
@@ -68,6 +70,30 @@ struct Support {
     home_pro: i64,
     enterprise: i64,
     ltsc: Option<i64>,
+    /// Расширенные обновления безопасности (ESU) для этой сборки.
+    esu: Option<Esu>,
+}
+
+/// Год корпоративной программы ESU.
+struct EsuYear {
+    /// Последний день обновлений по лицензии этого года.
+    end: i64,
+    /// Activation ID лицензии этого года ([ESU-ID]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    sku: u128,
+    /// Метка события «ESU подтверждены»: дату пользователю называет правило с этой меткой. `None` — год закончился до
+    /// выпуска Guardian, подтверждать им нечего.
+    label: Option<&'static str>,
+}
+
+struct Esu {
+    /// Ревизия (UBR) первого обновления, вышедшего только по ESU. Ревизия ниже — после окончания поддержки ни одного
+    /// исправления безопасности не установлено.
+    first_ubr: u32,
+    /// Последний день домашней программы: для редакции Home другой программы нет.
+    home_end: i64,
+    /// Корпоративная программа, год 1, 2, 3.
+    years: [EsuYear; 3],
 }
 
 const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Support {
@@ -76,8 +102,39 @@ const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Sup
         home_pro,
         enterprise,
         ltsc,
+        esu: None,
     }
 }
+
+/// ESU для Windows 10 22H2. Сверено 2027-01-02:
+/// - [ESU-HOME] www.microsoft.com/windows/extended-security-updates: домашняя программа — до 2027-10-12;
+/// - [ESU-FAQ] learn.microsoft.com/lifecycle/faq/extended-security-updates: корпоративная — 2026-10-13, 2027-10-12,
+///   2028-10-10 (годы 1, 2, 3);
+/// - [ESU-ID] learn.microsoft.com/windows/whats-new/enable-extended-security-updates: Activation ID лицензий по годам;
+/// - [W10-RI] learn.microsoft.com/windows/release-health/release-information: октябрь 2025 (19045.6456) — последнее
+///   ежемесячное обновление для всех; 19045.6466 (KB5071959, вне графика) — для не подключённых к ESU; 19045.6575
+///   (KB5068781, 2025-11-11) — первое обновление ESU.
+const ESU_22H2: Esu = Esu {
+    first_ubr: 6575,
+    home_end: ymd(2027, 10, 12),
+    years: [
+        EsuYear {
+            end: ymd(2026, 10, 13),
+            sku: 0xf520e45e_7413_4a34_a497_d2765967d094,
+            label: None,
+        },
+        EsuYear {
+            end: ymd(2027, 10, 12),
+            sku: 0x1043add5_23b1_4afb_9a0f_64343c8f3f8d,
+            label: Some(SUBJECT_OS_ESU_2027),
+        },
+        EsuYear {
+            end: ymd(2028, 10, 10),
+            sku: 0x83d49986_add3_41d7_ba33_87c7bfb5c0fb,
+            label: Some(SUBJECT_OS_ESU_2028),
+        },
+    ],
+};
 
 /// Окончание обычной поддержки по номеру сборки: **последний день**, когда выходят обновления безопасности
 /// (вторник обновлений); со следующего дня сборка не поддерживается. Сверено 2026-12-20 с официальными страницами:
@@ -93,7 +150,7 @@ const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Sup
 ///
 /// Страницы Lifecycle отдают конец суток как «следующий день 06:59:59 UTC» (полночь по тихоокеанскому времени), поэтому
 /// в таблице стоит предыдущая календарная дата. Столбцы: Home/Pro, Enterprise/Education, LTSC/LTSB. Расширенные
-/// обновления (ESU) здесь не учитываются: их наличие службой не определяется. Сборки вне таблицы не считаются ни
+/// обновления (ESU) — отдельно, [`ESU_22H2`]. Сборки вне таблицы не считаются ни
 /// поддерживаемыми, ни нет — вердикт «срок неизвестен» (`check_failed`); новую сборку добавляют только вместе со
 /// ссылкой на первоисточник.
 const SUPPORT: &[Support] = &[
@@ -144,7 +201,10 @@ const SUPPORT: &[Support] = &[
         Some(ymd(2027, 1, 12)),
     ),
     // 22H2: W10-HP 2025-10-14, W10-EE 2025-10-14.
-    s(19045, ymd(2025, 10, 14), ymd(2025, 10, 14), None),
+    Support {
+        esu: Some(ESU_22H2),
+        ..s(19045, ymd(2025, 10, 14), ymd(2025, 10, 14), None)
+    },
     // Windows 11 21H2: W11-HP 2023-10-10, W11-EE 2024-10-08.
     s(22000, ymd(2023, 10, 10), ymd(2024, 10, 8), None),
     // 22H2: W11-HP 2024-10-08, W11-EE 2025-10-14.
@@ -219,6 +279,12 @@ pub struct RawUpdate {
     pub major: Option<u32>,
     pub build: Option<u32>,
     pub edition: Option<String>,
+    /// Ревизия сборки (`UBR`, HKLM): какое накопительное обновление установлено.
+    pub ubr: Val<u32>,
+    /// Последний год корпоративной ESU (1, 2, 3), лицензия которого активирована. `Unset` — таких лицензий нет (это не
+    /// «ESU нет»: домашняя программа и облачные подписки здесь не видны) или сборке ESU не положены. `Unknown` — служба
+    /// лицензирования не ответила.
+    pub esu_year: Val<u32>,
     /// Политика `NoAutoUpdate` = 1.
     pub policy_no_auto_update: Option<u32>,
     /// Политика `AUOptions` (1 — «никогда не проверять»).
@@ -576,6 +642,10 @@ fn mdm_pause(v: Val<u32>) -> Val<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OsSupport {
     Supported,
+    /// Обычная поддержка закончилась, действует лицензия ESU; внутри — метка события с датой окончания.
+    Esu(&'static str),
+    /// Обычная поддержка закончилась, есть ли ESU — определить не удалось.
+    EsuUnknown,
     Unsupported,
     Unknown,
 }
@@ -597,10 +667,41 @@ fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
         Edition::Ltsc => row.ltsc.unwrap_or(row.enterprise),
         Edition::Unknown => row.ltsc.unwrap_or(0).max(row.enterprise).max(row.home_pro),
     };
+    if today <= end {
+        return OsSupport::Supported;
+    }
+    row.esu
+        .as_ref()
+        .map_or(OsSupport::Unsupported, |e| esu_support(raw, e, today))
+}
+
+/// Обычная поддержка закончилась: есть ли ESU. Решают установленные обновления: ревизия ниже первой ESU — исправления не
+/// приходят, даже если лицензия активирована, остаётся `os_unsupported`. Подтверждает ESU только такая ревизия вместе с
+/// действующей лицензией корпоративной программы из службы лицензирования Windows. Домашнюю программу документированно
+/// узнать нельзя, а её следы в HKCU меняет сам пользователь, поэтому их не читаем. Одно обновление ESU без лицензии
+/// подписку не доказывает (его можно поставить вручную) — это «не удалось определить», как и непрочитанная ревизия.
+fn esu_support(raw: &RawUpdate, esu: &Esu, today: i64) -> OsSupport {
+    let year = match raw.esu_year {
+        Val::Set(n @ 1..=3) => Some(&esu.years[n as usize - 1]),
+        _ => None,
+    };
+    let home = raw
+        .edition
+        .as_deref()
+        .is_some_and(|e| e.starts_with("Core"));
+    // Последний день: по лицензии последнего оплаченного года, без неё — последней возможной программы.
+    let end = match year {
+        Some(y) => y.end,
+        None if home => esu.home_end,
+        None => esu.years[2].end,
+    };
     if today > end {
-        OsSupport::Unsupported
-    } else {
-        OsSupport::Supported
+        return OsSupport::Unsupported;
+    }
+    match (raw.ubr, year.and_then(|y| y.label)) {
+        (Val::Set(u), _) if u < esu.first_ubr => OsSupport::Unsupported,
+        (Val::Set(_), Some(label)) => OsSupport::Esu(label),
+        _ => OsSupport::EsuUnknown,
     }
 }
 
@@ -631,7 +732,7 @@ fn policy_pause_end(flag: Val<u32>, start: Val<i64>, today: Option<i64>) -> Val<
     }
 }
 
-/// Какое поле [`RawUpdate`] дало «неизвестно» и тем самым `check_failed`. Только фиксированное имя варианта: значения,
+/// Какое поле [`RawUpdate`] дало «неизвестно» и тем самым `check_failed` (кроме [`Self::EsuLicense`]). Только фиксированное имя варианта: значения,
 /// пути и тексты ОС в причину не попадают (журнал службы публичен для локальных администраторов, DI-004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnknownField {
@@ -655,6 +756,9 @@ pub enum UnknownField {
     HostsBlocksUpdates,
     LastInstallDay,
     RebootPending,
+    /// Служба лицензирования не ответила про ESU. Не `check_failed`, а «неполно» ([`RawUpdate::is_incomplete`]): так в
+    /// журнале и отчёте сбой отличается от «подписку определить нельзя».
+    EsuLicense,
 }
 
 impl UnknownField {
@@ -681,6 +785,7 @@ impl UnknownField {
             Self::HostsBlocksUpdates => "windows_update: unknown HostsBlocksUpdates",
             Self::LastInstallDay => "windows_update: unknown LastInstallDay",
             Self::RebootPending => "windows_update: unknown RebootPending",
+            Self::EsuLicense => "windows_update: unknown EsuLicense",
         }
     }
 }
@@ -696,10 +801,11 @@ pub fn journal_lines(last: &mut Vec<UnknownField>, now: &[UnknownField]) -> Vec<
 }
 
 impl RawUpdate {
-    /// Результат неполон: правила брандмауэра не прочитались, признак «серверы закрыты брандмауэром» не проверен.
+    /// Результат неполон: правила брандмауэра не прочитались (признак «серверы закрыты брандмауэром» не проверен) или
+    /// служба лицензирования не ответила про ESU.
     /// Это не «здорово»: компонент не отмечается проверенным, а находки по остальным признакам сохраняются.
     pub fn is_incomplete(&self) -> bool {
-        self.firewall_blocks_updates == Val::Unknown
+        self.firewall_blocks_updates == Val::Unknown || self.esu_year == Val::Unknown
     }
 
     /// Находки в формате схемы. Исправное состояние — пустой список. `now` — метка `…Z`; `new_id` даёт UUID
@@ -721,7 +827,7 @@ impl RawUpdate {
         self.analyze(now, new_id, mdm_verified).map(|(e, _)| e)
     }
 
-    /// Находки и поля, давшие «неизвестно» (причина `check_failed`; пусто — события без `check_failed`).
+    /// Находки и поля, давшие «неизвестно»: причины `check_failed` и, отдельно от него, [`UnknownField::EsuLicense`].
     fn analyze(
         &self,
         now: &str,
@@ -739,6 +845,17 @@ impl RawUpdate {
                 EventKind::ProtectionStateChanged,
                 Severity::High,
                 Some(SUBJECT_OS_UNSUPPORTED),
+            )),
+            OsSupport::Esu(label) => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Info,
+                Some(label),
+            )),
+            // Не `check_failed`: остальные признаки обновлений проверены, неизвестно только наличие ESU.
+            OsSupport::EsuUnknown => found.push((
+                EventKind::ProtectionStateChanged,
+                Severity::Medium,
+                Some(SUBJECT_OS_ESU_UNKNOWN),
             )),
             OsSupport::Unknown => unknown.push(UnknownField::OsSupport),
             OsSupport::Supported => {}
@@ -928,6 +1045,10 @@ impl RawUpdate {
         if !unknown.is_empty() {
             found.push((EventKind::CheckFailed, Severity::Info, None));
         }
+        // После `check_failed`: сбой службы лицензирования его не вызывает.
+        if self.esu_year == Val::Unknown {
+            unknown.push(UnknownField::EsuLicense);
+        }
         let events = found
             .into_iter()
             .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
@@ -991,7 +1112,7 @@ pub fn report_part<E>(
     report_part_noting(result, now, new_id, |_| {})
 }
 
-/// То же, что [`report_part`]; `note` получает поля, давшие `check_failed` (пусто — их нет). `Err` сборщика
+/// То же, что [`report_part`]; `note` получает непрочитанные поля ([`UnknownField`]; пусто — их нет). `Err` сборщика
 /// полей не даёт: `check_failed` там от сбоя чтения целиком, а не от одного поля.
 pub fn report_part_noting<E>(
     result: Result<RawUpdate, E>,
@@ -1030,9 +1151,14 @@ mod win {
     use super::*;
     use std::io::{self, Read};
     use std::mem::zeroed;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::GUID;
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authentication::Identity::{
+        SLClose, SLGetLicensingStatusInformation, SLOpen, SL_E_PRODUCT_SKU_NOT_INSTALLED,
+        SL_LICENSING_STATUS, SL_LICENSING_STATUS_LICENSED,
+    };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
         HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
@@ -1427,6 +1553,67 @@ mod win {
         best.map(|t| (t / 864_000_000_000) as i64 - FILETIME_DAYS_TO_UNIX)
     }
 
+    /// Application ID Windows (`ApplicationID` её лицензий в `SoftwareLicensingProduct`).
+    const WINDOWS_APP: GUID = GUID::from_u128(0x55c92734_d682_4d71_983e_d6ec3f16059f);
+
+    /// Активирована ли лицензия `sku`. Служба вместе с нужной записью отдаёт и другие лицензии Windows, в том числе
+    /// активированную основную, поэтому смотрим только свою. Своей записи нет — `None`.
+    pub(super) fn licensed(all: &[SL_LICENSING_STATUS], sku: u128) -> Option<bool> {
+        let g = GUID::from_u128(sku);
+        let key = |g: &GUID| (g.data1, g.data2, g.data3, g.data4);
+        all.iter()
+            .find(|s| key(&s.SkuId) == key(&g))
+            .map(|s| s.eStatus == SL_LICENSING_STATUS_LICENSED)
+    }
+
+    /// Последний год ESU с активированной лицензией — статус лицензий из службы лицензирования Windows (`sppsvc`, локально;
+    /// запрос может её запустить, она «по требованию»). Ключ продукта не читается. Активированная лицензия важнее
+    /// нечитаемой соседней; иначе любой сбой — `Unknown`.
+    fn esu_year(esu: &Esu) -> Val<u32> {
+        let mut h = null_mut();
+        // SAFETY: h — выходной параметр; закрывается ниже.
+        if unsafe { SLOpen(&mut h) } < 0 {
+            return Val::Unknown;
+        }
+        let mut res = Val::Unset;
+        for (n, y) in (1u32..).zip(&esu.years) {
+            let sku = GUID::from_u128(y.sku);
+            let (mut count, mut list) = (0u32, null_mut::<SL_LICENSING_STATUS>());
+            // SAFETY: h открыт выше; WINDOWS_APP, sku, count и list живут до конца вызова, имя права должно быть NULL.
+            let hr = unsafe {
+                SLGetLicensingStatusInformation(
+                    h,
+                    &WINDOWS_APP,
+                    &sku,
+                    null(),
+                    &mut count,
+                    &mut list,
+                )
+            };
+            let on = if hr == SL_E_PRODUCT_SKU_NOT_INSTALLED {
+                Some(false)
+            } else if hr >= 0 && !list.is_null() {
+                // SAFETY: при успехе list указывает на count записей.
+                licensed(
+                    unsafe { std::slice::from_raw_parts(list, count as usize) },
+                    y.sku,
+                )
+            } else {
+                None
+            };
+            // SAFETY: list — null (допустимо) или память, выделенная функцией; освобождаем один раз.
+            unsafe { LocalFree(list.cast()) };
+            match on {
+                Some(true) => res = Val::Set(n),
+                None if res == Val::Unset => res = Val::Unknown,
+                _ => {}
+            }
+        }
+        // SAFETY: h открыт выше.
+        unsafe { SLClose(h) };
+        res
+    }
+
     /// Читает состояние Windows Update. Ошибка — только если не прочиталось вообще ничего осмысленного;
     /// отдельные нечитаемые поля остаются `None` и дают событие «не удалось проверить».
     pub fn collect() -> io::Result<RawUpdate> {
@@ -1451,6 +1638,10 @@ mod win {
             major: version.map(|v| v.0),
             build: version.map(|v| v.1),
             edition,
+            ubr: read_dword(NT_CURRENT, "UBR"),
+            esu_year: version
+                .and_then(|v| SUPPORT.iter().find(|r| r.build == v.1)?.esu.as_ref())
+                .map_or(Val::Unset, esu_year),
             policy_no_auto_update: no_auto.unwrap_or(None),
             policy_au_options: au_options.unwrap_or(None),
             policy_unknown: no_auto.is_err() || au_options.is_err(),
@@ -1506,6 +1697,8 @@ mod tests {
             major: Some(10),
             build: Some(26200),
             edition: Some("Professional".into()),
+            ubr: Val::Set(6456),
+            esu_year: Val::Unset,
             policy_no_auto_update: None,
             policy_au_options: None,
             policy_unknown: false,
@@ -1910,6 +2103,8 @@ mod tests {
         r.build = Some(19045);
         let at = |r: &RawUpdate, day: i64| os_support(r, day);
         assert_eq!(at(&r, ymd(2025, 10, 14)), OsSupport::Supported);
+        assert_eq!(at(&r, ymd(2025, 10, 15)), OsSupport::Unsupported);
+        r.edition = Some("Enterprise".into());
         assert_eq!(at(&r, ymd(2025, 10, 15)), OsSupport::Unsupported);
         // Новейшие сборки из release health поддерживаются, а не «неизвестны».
         for b in [26200, 26300, 28000] {
@@ -2390,6 +2585,175 @@ mod tests {
         assert!(healthy().to_events("вчера", || "x".into()).is_err());
     }
 
+    fn win10(edition: &str, ubr: Val<u32>, esu_year: Val<u32>) -> RawUpdate {
+        RawUpdate {
+            build: Some(19045),
+            edition: Some(edition.into()),
+            ubr,
+            esu_year,
+            ..healthy()
+        }
+    }
+
+    #[test]
+    fn esu_license_is_confirmed_until_its_last_day() {
+        for (year, end, label) in [
+            (2, ymd(2027, 10, 12), SUBJECT_OS_ESU_2027),
+            (3, ymd(2028, 10, 10), SUBJECT_OS_ESU_2028),
+        ] {
+            // Лицензия подтверждает ESU только вместе с установленным обновлением ESU.
+            for (ubr, last_day) in [
+                (Val::Set(6575), OsSupport::Esu(label)),
+                (Val::Set(7943), OsSupport::Esu(label)),
+                (Val::Set(6574), OsSupport::Unsupported),
+                (Val::Set(6456), OsSupport::Unsupported),
+                (Val::Unknown, OsSupport::EsuUnknown),
+                (Val::Unset, OsSupport::EsuUnknown),
+            ] {
+                let r = win10("Professional", ubr, Val::Set(year));
+                assert_eq!(os_support(&r, end), last_day, "{ubr:?}");
+                assert_eq!(os_support(&r, end + 1), OsSupport::Unsupported, "{ubr:?}");
+            }
+        }
+        let r = win10("Professional", Val::Set(7943), Val::Set(2));
+        assert_eq!(
+            events(&r),
+            [(
+                EventKind::ProtectionStateChanged,
+                Severity::Info,
+                Some(SUBJECT_OS_ESU_2027.into())
+            )]
+        );
+        // Оплачен только первый год: он закончился 2026-10-13.
+        let r = win10("Professional", Val::Set(7943), Val::Set(1));
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+        // Другим сборкам лицензия ESU ничего не даёт.
+        let r = RawUpdate {
+            build: Some(19044),
+            ..win10("Professional", Val::Set(7943), Val::Set(3))
+        };
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+    }
+
+    #[test]
+    fn esu_absent_when_no_fix_after_end_of_support() {
+        for ubr in [5000, 6456, 6466, 6574] {
+            for lic in [Val::Unset, Val::Unknown] {
+                let r = win10("Core", Val::Set(ubr), lic);
+                assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED], "{ubr}");
+            }
+        }
+    }
+
+    #[test]
+    fn esu_unknown_is_neither_high_nor_silent_and_ends_with_the_program() {
+        for (ubr, lic) in [
+            (Val::Set(6575), Val::Unset),
+            (Val::Set(7943), Val::Unknown),
+            (Val::Unknown, Val::Unset),
+            (Val::Unset, Val::Unset),
+            (Val::Set(7943), Val::Set(4)), // такого года нет
+        ] {
+            let r = win10("Core", ubr, lic);
+            assert_eq!(
+                events(&r),
+                [(
+                    EventKind::ProtectionStateChanged,
+                    Severity::Medium,
+                    Some(SUBJECT_OS_ESU_UNKNOWN.into())
+                )]
+            );
+        }
+        // Домашняя программа — до 2027-10-12, у остальных редакций возможна корпоративная до 2028-10-10.
+        for (edition, end) in [
+            ("Core", ymd(2027, 10, 12)),
+            ("CoreSingleLanguage", ymd(2027, 10, 12)),
+            ("Professional", ymd(2028, 10, 10)),
+            ("Enterprise", ymd(2028, 10, 10)),
+        ] {
+            let r = win10(edition, Val::Set(7943), Val::Unset);
+            assert_eq!(os_support(&r, end), OsSupport::EsuUnknown, "{edition}");
+            assert_eq!(os_support(&r, end + 1), OsSupport::Unsupported, "{edition}");
+        }
+    }
+
+    /// Сбой службы лицензирования и домашняя ESU дают одну находку, но сбой виден как «неполно» и в журнале.
+    #[test]
+    fn licensing_failure_is_incomplete_and_journaled() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        for (lic, failed) in [(Val::Unknown, true), (Val::Unset, false)] {
+            let r = win10("Core", Val::Set(7943), lic);
+            assert_eq!(subjects(&r), [SUBJECT_OS_ESU_UNKNOWN]);
+            let mut fields = None;
+            let p =
+                report_part_noting::<()>(Ok(r), NOW, id, |f| fields = Some(f.to_vec())).unwrap();
+            let gap = (Component::WindowsUpdate, IncompleteReason::SourceUnread);
+            assert_eq!(p.incomplete, if failed { vec![gap] } else { vec![] });
+            assert_eq!(p.checked, (!failed).then_some(Component::WindowsUpdate));
+            let want = if failed {
+                vec![UnknownField::EsuLicense]
+            } else {
+                vec![]
+            };
+            assert_eq!(fields, Some(want));
+        }
+    }
+
+    #[test]
+    fn esu_does_not_hide_other_findings() {
+        let mut r = win10("Professional", Val::Set(7943), Val::Set(2));
+        r.service_start = Some(4);
+        r.pause_end_day = Val::Set(today() + 7);
+        r.last_install_day = Some(today() - STALE_UPDATE_DAYS);
+        let ev = events(&r);
+        assert!(ev.iter().any(|e| e.0 == EventKind::UpdateMissing));
+        let names: Vec<_> = ev.into_iter().filter_map(|e| e.2).collect();
+        assert_eq!(
+            names,
+            [
+                SUBJECT_OS_ESU_2027,
+                SUBJECT_UPDATES_DISABLED,
+                SUBJECT_UPDATES_PAUSED
+            ]
+        );
+    }
+
+    /// Служба лицензирования отдаёт список: активированная Windows в нём не должна сойти за лицензию ESU.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_esu_license_itself_counts() {
+        use windows_sys::core::GUID;
+        use windows_sys::Win32::Security::Authentication::Identity::SL_LICENSING_STATUS;
+        let item = |id, status| SL_LICENSING_STATUS {
+            SkuId: GUID::from_u128(id),
+            eStatus: status,
+            ..Default::default()
+        };
+        let sku = ESU_22H2.years[1].sku;
+        assert_eq!(win::licensed(&[item(1, 1), item(sku, 0)], sku), Some(false));
+        assert_eq!(win::licensed(&[item(1, 0), item(sku, 1)], sku), Some(true));
+        // Льготный период и «уведомление» — не активирована.
+        for st in [2, 3] {
+            assert_eq!(win::licensed(&[item(sku, st)], sku), Some(false));
+        }
+        assert_eq!(win::licensed(&[item(1, 1)], sku), None);
+        assert_eq!(win::licensed(&[], sku), None);
+    }
+
+    /// Следы домашней ESU в профиле пользователя меняет сам пользователь. Модуль читает реестр одной функцией `open` и
+    /// только из HKLM, поэтому такое значение до вердикта не доходит, и без лицензии `os_unsupported` остаётся.
+    #[test]
+    fn user_writable_values_never_confirm_esu() {
+        let src = include_str!("windows_update.rs");
+        let code = src.split("\nmod tests {").next().unwrap();
+        for bad in ["HKEY_CURRENT_USER", "HKEY_USERS", "RegOpenCurrentUser"] {
+            assert!(!code.contains(bad), "{bad}");
+        }
+        assert_eq!(code.matches("RegOpenKeyExW(").count(), 1);
+        let r = win10("Core", Val::Set(6466), Val::Unset);
+        assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED]);
+    }
+
     /// Живое чтение только на чтение; ничего не меняет и не обращается к сети.
     #[cfg(windows)]
     #[test]
@@ -2397,5 +2761,8 @@ mod tests {
         let r = super::collect().expect("чтение состояния Windows Update");
         assert!(r.build.is_some_and(|b| b >= 10240));
         assert!(r.service_start.is_some());
+        assert!(matches!(r.ubr, Val::Set(_)));
+        // Видно с `--nocapture`: так проверяют ESU на настоящей Windows 10.
+        eprintln!("ESU: {:?} {:?} {:?}", r.build, r.ubr, r.esu_year);
     }
 }

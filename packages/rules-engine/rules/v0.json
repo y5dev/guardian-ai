@@ -132,7 +132,7 @@
     "id": "WU-004",
     "title": "Версия Windows больше не поддерживается",
     "severity": "high",
-    "reason": "Для этой версии Windows закончилась обычная поддержка: новые исправления безопасности не выходят. Если вы подключены к программе расширенных обновлений (ESU), предупреждение может быть избыточным: Guardian это не определяет. Защитить компьютер полностью помогает переход на поддерживаемую версию.",
+    "reason": "Для этой версии Windows закончилась обычная поддержка: обычные исправления безопасности больше не выходят. Действующих расширенных обновлений (ESU) Guardian не нашёл. Нужно перейти на поддерживаемую версию или подключить ESU, если это возможно.",
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["high"], "subject_name": "os_unsupported" }
   },
   {
@@ -183,6 +183,27 @@
     "severity": "medium",
     "reason": "Файл hosts направляет адреса Windows Update в никуда, либо правило брандмауэра запрещает исходящие подключения службы обновлений. Так останавливают обновления, не трогая их настройки. Содержимое hosts и правил Guardian не передаёт.",
     "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_names": ["updates_blocked_hosts", "updates_blocked_firewall"] }
+  },
+  {
+    "id": "WU-012",
+    "title": "Windows получает расширенные обновления до 12 октября 2027 года",
+    "severity": "info",
+    "reason": "Обычная поддержка этой версии Windows закончилась, но на компьютере активирована лицензия расширенных обновлений безопасности (ESU). Исправления безопасности по ней выходят до 12 октября 2027 года. К этому дню нужна поддерживаемая версия Windows или лицензия ESU на следующий год.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["info"], "subject_name": "os_esu_2027" }
+  },
+  {
+    "id": "WU-013",
+    "title": "Windows получает расширенные обновления до 10 октября 2028 года",
+    "severity": "info",
+    "reason": "Обычная поддержка этой версии Windows закончилась, но на компьютере активирована лицензия расширенных обновлений безопасности (ESU). Исправления безопасности по ней выходят до 10 октября 2028 года. К этому дню нужна поддерживаемая версия Windows.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["info"], "subject_name": "os_esu_2028" }
+  },
+  {
+    "id": "WU-014",
+    "title": "Не удалось проверить, есть ли расширенные обновления Windows",
+    "severity": "medium",
+    "reason": "Обычная поддержка этой версии Windows закончилась. Исправления безопасности приходят, только если подключены расширенные обновления (ESU), а определить это Guardian не смог. Это не значит, что всё в порядке.",
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "os_esu_unknown" }
   },
   {
     "id": "CHK-004",
