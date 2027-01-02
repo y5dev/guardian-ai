@@ -253,6 +253,7 @@ describe("отметка снимается, когда находка проп�
     const gone = report([], []);
     expect(expire(marks, { ...gone, checked_components: ["firewall"] })).toEqual(marks);
     expect(expire(marks, { ...gone, truncated: true })).toEqual(marks);
+    expect(expire(marks, { ...gone, other_account_data: true })).toEqual(marks);
     expect(expire(marks, gone)).toEqual([]);
   });
 });

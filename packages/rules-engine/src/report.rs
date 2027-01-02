@@ -16,9 +16,9 @@
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
-    Component, DefenderSummary, Error, EventKind, IncompleteGap, IncompleteReason,
-    InfectionAssessment, ReportFinding, ReportStatus, ScanReport, SchemaVersion, SecurityEvent,
-    Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
+    data_scope, Component, DataScope, DefenderSummary, Error, EventKind, IncompleteGap,
+    IncompleteReason, InfectionAssessment, ReportFinding, ReportStatus, ScanReport, SchemaVersion,
+    SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
     SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE,
     SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_ESU_2027, SUBJECT_OS_ESU_2028,
     SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
@@ -315,6 +315,37 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     let score = 100u32.saturating_sub(lost);
     let unverified =
         !incomplete.is_empty() || w.required_components.iter().any(|c| !checked.contains(c));
+    let (infection, status) = assess(w, score, &findings, &events, unverified);
+    // Урезание — после расчёта оценки, статуса и признака заражения: они считаются по всем событиям и находкам.
+    let (mut events, mut findings) = (events, findings);
+    let truncated = cut_to_schema(&mut events, &mut findings);
+    ScanReport::new(
+        SchemaVersion::V20,
+        report_id,
+        generated_at,
+        score,
+        status,
+        events,
+        checked,
+        incomplete,
+        reasons,
+        findings,
+        infection,
+        None,
+        truncated.then_some(true),
+        defender_summary,
+        None,
+    )
+}
+
+/// Признак заражения и статус по находкам и событиям. `unverified` — проверено не всё: «Ok» не бывает.
+fn assess(
+    w: &Weights,
+    score: u32,
+    findings: &[ReportFinding],
+    events: &[SecurityEvent],
+    unverified: bool,
+) -> (InfectionAssessment, ReportStatus) {
     let infection = if events.iter().any(|e| e.kind() == EventKind::ThreatDetected) {
         InfectionAssessment::IndicatorsFound
     } else {
@@ -342,25 +373,66 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     } else {
         ReportStatus::Ok
     };
-    // Урезание — после расчёта оценки, статуса и признака заражения: они считаются по всем событиям и находкам.
-    let (mut events, mut findings) = (events, findings);
-    let truncated = cut_to_schema(&mut events, &mut findings);
+    (infection, status)
+}
+
+/// Отчёт для учётной записи, которой видны не все данные пользователя (УГ-13): `sees` отвечает, видно ли ей событие
+/// пользователя с этим id (`None` — данные пользователя без события). Данные компьютера остаются всегда
+/// ([`data_scope`]; находки без события — только «не проверен» и «неполный результат»).
+/// Скрыто хоть что-то — оценка, статус и признак заражения считаются заново по оставшемуся (по прежним числам было бы
+/// видно, что находки есть), статус не лучше «внимание», и стоит `other_account_data`: что и сколько скрыто, не сказано.
+pub fn visible_report(r: &ScanReport, sees: impl Fn(Option<&str>) -> bool) -> ScanReport {
+    let events: Vec<SecurityEvent> = r
+        .events()
+        .iter()
+        .filter(|e| data_scope(e) == DataScope::Machine || sees(Some(e.event_id())))
+        .cloned()
+        .collect();
+    let machine: HashSet<&str> = r
+        .events()
+        .iter()
+        .filter(|e| data_scope(e) == DataScope::Machine)
+        .map(SecurityEvent::event_id)
+        .collect();
+    let findings: Vec<ReportFinding> = r
+        .findings()
+        .iter()
+        .filter(|f| match f.event_id() {
+            // События нет в отчёте (урезан) — чьё оно, неизвестно: данные пользователя.
+            Some(id) => machine.contains(id) || sees(Some(id)),
+            None => matches!(f.rule_id(), RULE_NOT_CHECKED | RULE_INCOMPLETE) || sees(None),
+        })
+        .cloned()
+        .collect();
+    // Имена программ пользователя могут быть и в сопоставлении с уязвимостями.
+    let vulnerabilities = r.vulnerabilities().filter(|_| sees(None)).cloned();
+    if events.len() == r.events().len()
+        && findings.len() == r.findings().len()
+        && vulnerabilities.is_some() == r.vulnerabilities().is_some()
+    {
+        return r.clone();
+    }
+    let lost: u32 = findings.iter().map(|f| f.points()).sum();
+    let score = 100u32.saturating_sub(lost);
+    let (infection, status) = assess(&Weights::builtin(), score, &findings, &events, true);
     ScanReport::new(
-        SchemaVersion::V20,
-        report_id,
-        generated_at,
+        r.schema_version(),
+        r.report_id().to_owned(),
+        r.generated_at().to_owned(),
         score,
         status,
         events,
-        checked,
-        incomplete,
-        reasons,
+        r.checked_components().to_vec(),
+        r.incomplete_components().to_vec(),
+        r.incomplete_reasons().to_vec(),
         findings,
         infection,
-        None,
-        truncated.then_some(true),
-        defender_summary,
+        vulnerabilities,
+        r.truncated(),
+        r.defender_summary().cloned(),
+        Some(true),
     )
+    .expect("части проверенного отчёта проходят схему")
 }
 
 #[cfg(test)]
