@@ -69,11 +69,11 @@ fn assumed_active_mode_is_not_a_full_check() {
         r.running_mode = mode;
         assert_eq!(ids(Some(r)), ["CHK-001"]);
     }
-    // Выключенная защита — только DEF-001: проверка остаётся полной, иначе уведомления о ней не было бы
-    // (packages/notify не читает «выключено» из неполной проверки Defender).
+    // Выключенная защита остаётся находкой, а проверка — тоже неполной.
     let mut r = raw(false, "Normal", 0);
     r.running_mode = None;
-    assert_eq!(ids(Some(r)), ["DEF-001"]);
+    let found = ids(Some(r));
+    assert!(found.contains(&"DEF-001".to_string()) && found.contains(&"CHK-001".to_string()));
 }
 
 #[test]
@@ -187,7 +187,8 @@ fn incomplete_check_gives_high_only_from_read_values() {
     assert!(incomplete > 0 && high_seen > 0 && on_seen > 0);
 }
 
-/// T-0205: защита от подделки неизвестна, а выключение прочитано — проверка неполная, но предупреждение приходит.
+/// T-0205, T-0222: защита от подделки или режим неизвестны, а выключение прочитано — проверка неполная, но
+/// предупреждение приходит.
 /// Весь путь: прочитанное → отчёт → уведомление.
 #[test]
 fn off_is_warned_about_when_tamper_protection_is_unknown() {
@@ -217,15 +218,18 @@ fn off_is_warned_about_when_tamper_protection_is_unknown() {
     };
     let healthy = report(raw(true, "Normal", 0));
     assert!(healthy.checked_components().contains(&Component::Defender));
-    for (antivirus, realtime) in [
-        (Some(true), Some(false)),
-        (Some(false), Some(false)),
-        (None, Some(false)),
+    for (antivirus, realtime, mode, tamper) in [
+        (Some(true), Some(false), Some("Normal"), None),
+        (Some(false), Some(false), Some("Normal"), None),
+        (None, Some(false), Some("Normal"), None),
+        (Some(true), Some(false), None, Some(true)),
+        (Some(false), Some(false), None, Some(true)),
     ] {
         let off = report(RawDefender {
             antivirus_enabled: antivirus,
             realtime_enabled: realtime,
-            tamper_protected: None,
+            running_mode: mode.map(Into::into),
+            tamper_protected: tamper,
             ..raw(false, "Normal", 0)
         });
         assert!(!off.checked_components().contains(&Component::Defender));
