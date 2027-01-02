@@ -23,10 +23,15 @@ fn other_tokens_are_refused_with_own_text() {
     for (rights, part) in [
         (Rights::Elevated, "запущен с правами администратора"),
         (Rights::ElevatedWithoutUac, "контроль учётных записей (UAC)"),
-        (Rights::Unknown, "не смог определить"),
+        (Rights::Service, "только с обычными правами"),
+        (Rights::Unknown, "только с обычными правами"),
     ] {
         let (shown, opened) = run(rights);
         assert!(!opened, "{rights:?}");
-        assert!(shown.unwrap().contains(part), "{rights:?}");
+        let shown = shown.unwrap();
+        assert!(shown.contains(part), "{rights:?}");
+        // Совет про UAC — только там, где он поможет.
+        let uac = rights == Rights::ElevatedWithoutUac;
+        assert_eq!(shown.contains("UAC"), uac, "{rights:?}");
     }
 }

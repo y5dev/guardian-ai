@@ -631,6 +631,7 @@ fn elevation_gate(rights: Rights) -> Option<(i32, &'static str)> {
         Rights::Standard => None,
         Rights::Elevated => Some((EXIT_ELEVATED, "запущено с правами администратора. Диагностике они не нужны и отчёт получился бы не таким, как у обычного пользователя. Запустите её в обычном окне.")),
         Rights::ElevatedWithoutUac => Some((EXIT_ELEVATED, "запущено с правами администратора: контроль учётных записей (UAC) выключен, или это встроенная учётная запись администратора. Диагностике эти права не нужны. Включите UAC и перезагрузите компьютер или войдите под обычной учётной записью.")),
+        Rights::Service => Some((EXIT_ELEVATED, "запущено от имени системы или службы с правами администратора. Диагностике эти права не нужны. Запустите её из своей учётной записи.")),
         Rights::Unknown => Some((EXIT_ERROR, "не удалось определить, с какими правами запущена программа.")),
     }
 }
@@ -884,7 +885,11 @@ mod tests {
     #[test]
     fn elevated_token_is_refused_with_own_code() {
         assert!(elevation_gate(Rights::Standard).is_none());
-        for rights in [Rights::Elevated, Rights::ElevatedWithoutUac] {
+        for rights in [
+            Rights::Elevated,
+            Rights::ElevatedWithoutUac,
+            Rights::Service,
+        ] {
             assert_eq!(elevation_gate(rights).unwrap().0, EXIT_ELEVATED);
         }
         assert_eq!(elevation_gate(Rights::Unknown).unwrap().0, EXIT_ERROR);

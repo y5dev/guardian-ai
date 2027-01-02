@@ -124,6 +124,9 @@ fn check_start(lib: &str, main: &str) -> Result<(), String> {
     if refuse.contains("guardian_ipc") || refuse.contains("WindowBuilder") {
         return Err("отказ не только показывает сообщение".into());
     }
+    if !refuse.contains(".show();std::process::exit(1);}") {
+        return Err("отказ не завершает процесс с ненулевым кодом".into());
+    }
     Ok(())
 }
 
@@ -154,6 +157,10 @@ fn rights_are_checked_before_window_and_service() {
                 "    rfd::MessageDialog",
                 "    guardian_ipc::pipe::rescan(); rfd::MessageDialog",
             ),
+        ),
+        (
+            "код выхода 0",
+            lib.replace("std::process::exit(1)", "std::process::exit(0)"),
         ),
         ("второй вход", format!("{lib}\npub fn run2() {{ open(); }}")),
     ] {

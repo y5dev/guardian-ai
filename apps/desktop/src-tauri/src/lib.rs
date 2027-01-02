@@ -355,6 +355,7 @@ pub fn run() {
     open();
 }
 
+/// Сообщение и выход с ненулевым кодом.
 #[cfg(windows)]
 fn refuse(text: &str) {
     rfd::MessageDialog::new()
@@ -362,6 +363,7 @@ fn refuse(text: &str) {
         .set_title("Guardian AI")
         .set_description(text)
         .show();
+    std::process::exit(1);
 }
 
 fn open() {
