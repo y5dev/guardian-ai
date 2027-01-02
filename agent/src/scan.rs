@@ -541,6 +541,22 @@ pub fn vulnerabilities(
         .transpose()
 }
 
+/// Этап «Уязвимости» полной проверки. Сбой `matching` (ошибка, паника, предел времени) портит только этот раздел:
+/// при согласии источники «недоступны», без него поля нет. Отмена останавливает всю проверку, как на любом этапе.
+pub fn vulnerability_stage(
+    st: &mut Steps<'_>,
+    dir: &Path,
+    now: u64,
+    matching: impl FnOnce() -> Result<Option<VulnerabilityCheck>, Error> + Send + 'static,
+) -> Result<Option<VulnerabilityCheck>, Stop> {
+    Ok(
+        match st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, matching)? {
+            Some(v) => v,
+            None => vulnerabilities(dir, None, now)?,
+        },
+    )
+}
+
 type Job = dyn Fn(&Run) -> Outcome + Send + Sync;
 type OnReport = dyn Fn(&OwnedReport) + Send + Sync;
 
@@ -889,13 +905,9 @@ mod win {
             let clean = listed.map(|i| programs::redacted(&i.programs, &ident));
             if let Some(dir) = threat_data::default_dir() {
                 let threats = dir.clone();
-                let found = st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, move || {
+                parts.vulnerabilities = vulnerability_stage(st, &dir, secs, move || {
                     vulnerabilities(&threats, clean.as_deref(), secs)
                 })?;
-                parts.vulnerabilities = match found {
-                    Some(v) => v,
-                    None => vulnerabilities(&dir, None, secs)?,
-                };
             }
             let foreign = parts.other.iter().flat_map(|p| p.foreign.clone()).collect();
             parts.owner = Owner::new(Owner::of_session(before, console()), foreign);
@@ -911,6 +923,29 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    #[test]
+    fn failed_matching_spoils_only_its_own_section() {
+        let dir = std::env::temp_dir().join(format!("guardian-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(threat_data::CONSENT), threat_data::CONSENT_TEXT).unwrap();
+        let mut found = None;
+        let mut next = None;
+        let outcome = run_stages(&Run::default(), 2, |st| {
+            found = vulnerability_stage(st, &dir, 0, || panic!("сбой сопоставления"))?;
+            next = st.run(Stage::Network, STAGE_TIMEOUT, || Ok(1))?;
+            Ok(Parts::default())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(outcome, Outcome::Done(_)));
+        assert_eq!(next, Some(1));
+        let found = found.expect("раздел есть: согласие дано");
+        assert!(found.items().is_empty());
+        assert!(found
+            .sources()
+            .iter()
+            .all(|s| s.state() == guardian_shared_types::ThreatSourceState::Unavailable));
     }
 
     #[test]
