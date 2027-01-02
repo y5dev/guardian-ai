@@ -492,7 +492,7 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
         # пользователь.
         foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir, $threatsDir) { Protect-DataDir $d }
         Remove-CloudDevice $dataDir
-        $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles; $threatsDir = $ThreatsFiles }
+        $ours = @{ $logDir = '^(agent|actions|notifications)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline|notifications)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles; $threatsDir = $ThreatsFiles }
         foreach ($d in $logDir, $reportDir, $updatesDir, $threatsDir) { Reset-DataFiles $d $ours[$d] }
     } finally { $dataPin.Dispose() }
 } else {

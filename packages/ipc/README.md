@@ -14,12 +14,18 @@
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
    `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `export_history`, `forget_device`,
-   `threat_data`). Параметров у команд нет, кроме `offset` у `export_history` (целое 0–5000, номер файла истории; у других команд — `bad_request`).
+   `threat_data`, `notifications`, `set_notifications`). Параметров у команд нет, кроме `offset` у `export_history` (целое 0–5000, номер файла истории)
+   и `notifications` у `set_notifications` (`category` из перечня или `all` и `enabled`); у других команд — `bad_request`.
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
    и `scan_progress`; `action_log` у `action_log`; `history` у `history`; `export_reports` + `export_total` и `export_next` у
    `export_history`;
-   `cloud_device` у `forget_device`; `threat_data` у `threat_data`) или фиксированный код
-   (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
+   `cloud_device` у `forget_device`; `threat_data` у `threat_data`; `notifications_off` у `notifications` и `set_notifications`) или фиксированный код
+   (`bad_request`, `bad_token`, `stale_snapshot`; у `set_notifications` ещё `not_saved` и `too_often`) без входных данных.
+
+**Уведомления (T-0196, УГ-11).** `notifications` отдаёт, что выключено у учётной записи подключения; `set_notifications`
+меняет это — только у неё: SID берётся из токена, поля для него нет. Отказ — настройка прежняя (`not_saved` — не удалась
+запись в журнал). Записи журнала через IPC не удалить и не изменить. Подтверждение — дело десктопа: служба его не видит,
+поэтому это обнаружение, а не предотвращение.
 
 **Приватность (T-0044).** `export_history` — страница истории для выгрузки (`LocalData`, в службе —
 `ReportStore::page`): отчёты от старых к новым, начиная с файла `offset`, не больше `HISTORY_BUDGET` байт файлов;
@@ -35,8 +41,8 @@
 в отчёте и истории, без числа и подробностей.
 
 **Исправления (T-0033).** Служба исправлений не выполняет: команды действия в протоколе нет. `action_log` отдаёт
-последние `MAX_LOG` (20) записей журнала действий (`ActionJournal`, в службе — чтение файла `actions.log`, который
-пишет помощник); ответ укладывается в `MAX_MESSAGE` (тест на худший размер записи), клиент принимает его, только если
+последние `MAX_LOG` (20) записей журнала действий (`ActionJournal`, в службе — чтение файлов `actions.log`, который
+пишет помощник, и `notifications.log`, который пишет служба); ответ укладывается в `MAX_MESSAGE` (тест на худший размер записи), клиент принимает его, только если
 в нём нет других полей. Сами исправления — модуль `fix`: коды выхода помощника `guardian-fix.exe`, разбор его
 единственного аргумента (код `ActionId`) и запуск из десктопа через `ShellExecuteExW` `runas` (окно UAC — подтверждение
 вне WebView, отказ — `Launch::Cancelled`, итог — код выхода).

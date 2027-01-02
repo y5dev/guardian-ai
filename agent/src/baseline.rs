@@ -251,7 +251,7 @@ impl Baseline {
 
 /// Та же проверка файла, что у журналов (`log::open_checked`): не ссылка, ровно одна жёсткая ссылка.
 /// `NotFound` — только если нет самой записи: ссылка в никуда — нечитаемый файл, а не первый запуск.
-fn read(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     fs::symlink_metadata(path)?;
     let mut f = log::open_checked(path, false).ok_or(io::ErrorKind::InvalidData)?;
     let mut bytes = Vec::new();
@@ -260,7 +260,7 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Атомарно, как отчёты: временный файл (`create_new` — по ссылке не пишет) и переименование.
-fn save(path: &Path, state: &State) -> io::Result<()> {
+pub(crate) fn save(path: &Path, state: &impl Serialize) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let m = fs::symlink_metadata(dir)?;
     if m.file_type().is_symlink() || !m.is_dir() {

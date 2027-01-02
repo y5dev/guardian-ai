@@ -47,6 +47,7 @@ New-Symlink (Join-Path $data 'logs\agent.log.old') $target
 New-Junction (Join-Path $data 'logs\actions.log') $outer
 New-File (Join-Path $data 'logs\actions.log.old\a\b.txt')
 New-Dir (Join-Path $data 'reports\baseline.json')
+foreach ($f in 'logs\notifications.log', 'logs\notifications.log.old', 'reports\notifications.json', 'reports\notifications.json.tmp') { New-File (Join-Path $data $f) }
 New-Symlink (Join-Path $data 'reports\baseline.json.tmp') $outer -Dir
 New-Item -ItemType HardLink -Path (Join-Path $data "reports\report-$([guid]::NewGuid()).json") -Target $target | Out-Null
 New-File (Join-Path $data "reports\report-$([guid]::NewGuid()).json.tmp\x.txt")

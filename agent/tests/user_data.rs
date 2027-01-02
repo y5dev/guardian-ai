@@ -7,6 +7,7 @@ use guardian_agent::autostart::{self, RawEntry, Snapshot, Source};
 use guardian_agent::baseline::Baseline;
 use guardian_agent::cloud_events;
 use guardian_agent::history::Reader;
+use guardian_agent::notifications::Notifications;
 use guardian_agent::owner::{OwnedReport, Owner};
 use guardian_agent::part::ReportPart;
 use guardian_agent::report_journal::Journal;
@@ -17,8 +18,9 @@ use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, NoJournal, ReportBa
 use guardian_rules_engine::vulns;
 use guardian_shared_types::{
     parse_ipc_response, Component, Confidence, DataScope, EventKind, InfectionAssessment, IpcError,
-    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity, ThreatSourceId,
-    VulnerabilityCheck, VulnerabilityMatch, SUBJECT_LISTENS_ALL_INTERFACES,
+    IpcResponse, NotificationChange, NotificationOff, ReportState, ReportStatus, ScanReport,
+    SecurityEvent, Severity, ThreatSourceId, VulnerabilityCheck, VulnerabilityMatch,
+    SUBJECT_LISTENS_ALL_INTERFACES,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -170,6 +172,16 @@ impl LocalData for Files {
     }
     fn forget_device(&self) -> CloudDeviceState {
         CloudDeviceState::None
+    }
+    fn notifications_off(&self, sid: &str) -> Vec<NotificationOff> {
+        Notifications::new(&self.0, &self.0).off(sid)
+    }
+    fn set_notifications(
+        &self,
+        sid: &str,
+        change: &NotificationChange,
+    ) -> Result<Vec<NotificationOff>, IpcError> {
+        Notifications::new(&self.0, &self.0).set_now(sid, change)
     }
 }
 
@@ -386,6 +398,36 @@ fn sid_or_name_in_the_request_is_rejected() {
             "{c}"
         );
     }
+}
+
+/// T-0196: настройка уведомлений — той учётной записи, чей токен у подключения; чужую не видно и не изменить.
+#[test]
+fn notifications_belong_to_the_connected_account() {
+    let s = Service::new();
+    let change = |enabled| format!(r#","notifications":{{"category":"all","enabled":{enabled}}}"#);
+    let off = |sid: &str| {
+        s.ask(sid, "notifications", "")
+            .notifications_off()
+            .unwrap()
+            .len()
+    };
+    let r = s.ask(A, "set_notifications", &change(false));
+    assert_eq!(r.notifications_off().unwrap().len(), 6);
+    assert_eq!((off(A), off(B)), (6, 0));
+    let r = s.ask(B, "set_notifications", &change(true));
+    assert!(r.notifications_off().unwrap().is_empty());
+    assert_eq!((off(A), off(B)), (6, 0));
+    for extra in [
+        format!(r#"{},"user_sid":"{A}""#, change(true)),
+        format!(r#","notifications":{{"category":"all","enabled":true,"sid":"{A}"}}"#),
+    ] {
+        let r = s.ask(B, "set_notifications", &extra);
+        assert_eq!(r.error(), Some(IpcError::BadRequest), "{extra}");
+    }
+    assert_eq!((off(A), off(B)), (6, 0));
+    // Учётная запись не определена — менять нечего.
+    let r = s.ask("", "set_notifications", &change(false));
+    assert_eq!(r.error(), Some(IpcError::NotSaved));
 }
 
 /// Владелец неизвестен (в памяти и в файле) и файл прежнего формата: данных пользователя не получает никто.

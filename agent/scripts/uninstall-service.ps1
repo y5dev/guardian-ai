@@ -210,8 +210,8 @@ public static class GuardianPurge {
 # (T-0160, ADR 0005) удаляются вместе с приложением; при обновлении (без -PurgeLogs) скрипт данные не трогает.
 function Clear-DataDir([string]$d) {
     $names = [ordered]@{
-        logs    = '(agent|actions)\.log(\.old)?'
-        reports = '(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?'
+        logs    = '(agent|actions|notifications)\.log(\.old)?'
+        reports = '(report-[0-9a-f-]{36}|baseline|notifications)\.json(\.tmp)?'
         updates = '(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?'
         threats = 'consent|index\.(json|tmp)|(download|parsed)\.tmp|(kev|modified|[0-9]{4})-[0-9a-f]{64}\.jsonl'
     }

@@ -20,8 +20,8 @@ use crate::{
     IO_TIMEOUT, MAX_MESSAGE, MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
 };
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, ActionRecord, CloudDevice, History, IpcCommand,
-    IpcRequest, IpcResponse, SchemaVersion, ServiceState,
+    parse_ipc_hello, parse_ipc_response, ActionRecord, CloudDevice, History, IpcCommand, IpcError,
+    IpcRequest, IpcResponse, NotificationChange, NotificationOff, SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -902,14 +902,16 @@ pub fn request(
     command: IpcCommand,
     server_ok: impl Fn(u32) -> bool,
 ) -> io::Result<IpcResponse> {
-    request_at(name, command, None, server_ok)
+    request_at(name, command, None, None, server_ok)
 }
 
-/// Как [`request`], с номером страницы `offset` (только `export_history`).
+/// Как [`request`], с номером страницы `offset` (только `export_history`) или объектом `change` (только
+/// `set_notifications`).
 pub fn request_at(
     name: &str,
     command: IpcCommand,
     offset: Option<u32>,
+    change: Option<NotificationChange>,
     server_ok: impl Fn(u32) -> bool,
 ) -> io::Result<IpcResponse> {
     let c = Conn::open(name, server_ok)?;
@@ -921,6 +923,7 @@ pub fn request_at(
         hello.snapshot_id().to_owned(),
         command,
         offset,
+        change,
     )
     .map_err(bad)?;
     c.send(&serde_json::to_vec(&req).map_err(bad)?)?;
@@ -1064,12 +1067,13 @@ impl<T> ServiceReply<T> {
 fn service_request<T>(
     command: IpcCommand,
     offset: Option<u32>,
+    change: Option<NotificationChange>,
     pick: impl FnOnce(&IpcResponse) -> Option<T>,
 ) -> ServiceReply<T> {
     match service_link() {
         Link::Foreign => ServiceReply::Foreign,
         Link::Unavailable => ServiceReply::Unavailable,
-        Link::Running => match request_at(PIPE_NAME, command, offset, |pid| {
+        Link::Running => match request_at(PIPE_NAME, command, offset, change, |pid| {
             pid != 0 && service_pid() == Some(pid)
         }) {
             Ok(r) => pick(&r).map_or(ServiceReply::Unavailable, ServiceReply::Answer),
@@ -1080,29 +1084,48 @@ fn service_request<T>(
 
 /// Журнал действий (`action_log`) — его читает служба, пишет помощник исправлений; от старых записей к новым.
 pub fn action_log() -> ServiceReply<Vec<ActionRecord>> {
-    service_request(IpcCommand::ActionLog, None, crate::action_log)
+    service_request(IpcCommand::ActionLog, None, None, crate::action_log)
 }
 
 /// Страница истории для экспорта (`export_history`), начиная с файла `offset`.
 pub fn export_history(offset: u32) -> ServiceReply<HistoryReply> {
-    service_request(IpcCommand::ExportHistory, Some(offset), |r| {
+    service_request(IpcCommand::ExportHistory, Some(offset), None, |r| {
         crate::history_reply(r, offset)
     })
 }
 
 /// Удалить учётные данные облака с устройства (`forget_device`). Только локально: в облако служба не обращается.
 pub fn forget_device() -> ServiceReply<CloudDevice> {
-    service_request(IpcCommand::ForgetDevice, None, crate::cloud_device)
+    service_request(IpcCommand::ForgetDevice, None, None, crate::cloud_device)
 }
 
 /// История находок (`history`): служба строит её по своим отчётам.
 pub fn history() -> ServiceReply<History> {
-    service_request(IpcCommand::History, None, crate::history)
+    service_request(IpcCommand::History, None, None, crate::history)
 }
 
 /// Согласие на загрузку данных об уязвимостях (`threat_data`): дано ли оно, по словам службы.
 pub fn threat_data() -> ServiceReply<bool> {
-    service_request(IpcCommand::ThreatData, None, crate::threat_data)
+    service_request(IpcCommand::ThreatData, None, None, crate::threat_data)
+}
+
+/// Какие уведомления выключены у учётной записи этого процесса (`notifications`): служба узнаёт её по токену подключения.
+pub fn notifications_off() -> ServiceReply<Vec<NotificationOff>> {
+    service_request(IpcCommand::Notifications, None, None, |r| {
+        crate::notifications_off(r)?.ok()
+    })
+}
+
+/// Выключить или включить уведомления (`set_notifications`); `Err` — код отказа, настройка прежняя.
+pub fn set_notifications(
+    change: NotificationChange,
+) -> ServiceReply<Result<Vec<NotificationOff>, IpcError>> {
+    service_request(
+        IpcCommand::SetNotifications,
+        None,
+        Some(change),
+        crate::notifications_off,
+    )
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
@@ -1604,6 +1627,7 @@ mod tests {
             h1.token().into(),
             h1.snapshot_id().into(),
             IpcCommand::ServiceStatus,
+            None,
             None,
         )
         .unwrap();
