@@ -20,7 +20,7 @@ pub const FILE: &str = "actions.log";
 /// Предел файла; больше — уходит в `.old` (один предыдущий файл).
 const MAX_BYTES: u64 = 256 * 1024;
 #[cfg(windows)]
-const GUARD: &str = "actions.lock";
+pub(crate) const GUARD: &str = "actions.lock";
 /// Сколько байт с конца читает служба: с запасом больше `MAX_LOG` самых длинных строк.
 const TAIL: u64 = 8 * 1024;
 /// Не чаще одного действия за это время (по времени последней записи журнала).
@@ -120,12 +120,12 @@ pub(crate) fn child_of(child: &File, parent: &File) -> bool {
         .is_some_and(|(c, d)| c.parent().is_some_and(|p| same_path(p, &d)))
 }
 
-/// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал. Служебный файл (исчезает при закрытии, никому не
+/// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал (и `threats` — пока помощник пишет согласие). Служебный файл (исчезает при закрытии, никому не
 /// открыть и не удалить) делает `logs` непустым — на месте его уже не превратить в junction. Только после этой
 /// проверки помощник переименовывает и создаёт файлы журнала. На удаление файл помечается тоже только после неё:
 /// до проверки имя может вести в чужой каталог или на чужой файл.
 #[cfg(windows)]
-fn hold(dir: &Path) -> Option<[File; 3]> {
+pub(crate) fn hold(dir: &Path) -> Option<[File; 3]> {
     use std::os::windows::fs::OpenOptionsExt;
     let (data, logs) = (pin(dir.parent()?)?, pin(dir)?);
     let guard = fs::OpenOptions::new()
@@ -162,7 +162,7 @@ pub(crate) fn delete_on_close(f: &File) -> bool {
 }
 
 #[cfg(unix)]
-fn hold(dir: &Path) -> Option<[File; 2]> {
+pub(crate) fn hold(dir: &Path) -> Option<[File; 2]> {
     Some([pin(dir.parent()?)?, pin(dir)?])
 }
 

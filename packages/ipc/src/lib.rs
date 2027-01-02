@@ -6,8 +6,9 @@
 //! Канал Windows (DACL, проверка сторон, таймауты) — модуль [`pipe`].
 
 use guardian_shared_types::{
-    parse_ipc_request, Error, IpcCommand, IpcError, IpcHello, IpcResponse, ReportState, ScanReport,
-    SchemaVersion, SecurityEvent, ServiceState, Severity, VulnerabilityCheck, MAX_DOCUMENT_BYTES,
+    parse_ipc_request, CloudDevice, Error, IpcCommand, IpcError, IpcHello, IpcResponse,
+    ReportState, ScanReport, SchemaVersion, SecurityEvent, ServiceState, Severity,
+    VulnerabilityCheck, MAX_DOCUMENT_BYTES,
 };
 use std::collections::HashSet;
 use std::io;
@@ -18,7 +19,9 @@ pub mod fix;
 pub mod pipe;
 
 /// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
-pub use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, History};
+pub use guardian_shared_types::{
+    ActionId, ActionOutcome, ActionRecord, CloudDevice as CloudDeviceState, History,
+};
 
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
 pub const SERVICE_NAME: &str = "GuardianAI";
@@ -106,6 +109,42 @@ impl ActionJournal for NoJournal {
 /// Сколько последних записей журнала уходит в ответе `action_log` (предел схемы): ответ не больше `MAX_MESSAGE`.
 pub const MAX_LOG: usize = 20;
 
+/// Данные на устройстве для экрана «Приватность» (T-0044): страницы истории отчётов для экспорта и удаление
+/// учётных данных облака с этого устройства. Только локальные файлы службы, без сети.
+pub trait LocalData: Sync {
+    /// Отчёты истории от старых к новым, начиная с файла номер `offset`, пока сумма размеров прочитанных файлов не
+    /// больше `budget` (хотя бы один файл). Файл, который не прошёл разбор схемой, пропускается. `None` — историю
+    /// прочитать не удалось (нет каталога и т. п.): клиент скажет «не удалось», а не «история пуста».
+    fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage>;
+    fn forget_device(&self) -> CloudDevice;
+}
+
+/// Страница истории: отчёты с номерами их файлов, всего файлов, номер следующего файла (`None` — дальше нет).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HistoryPage {
+    pub reports: Vec<(usize, ScanReport)>,
+    pub total: usize,
+    pub next: Option<usize>,
+}
+
+/// Нет ни истории, ни учётных данных облака (тесты протокола).
+pub struct NoLocalData;
+
+impl LocalData for NoLocalData {
+    fn export_page(&self, _offset: usize, _budget: usize) -> Option<HistoryPage> {
+        Some(HistoryPage::default())
+    }
+    fn forget_device(&self) -> CloudDevice {
+        CloudDevice::None
+    }
+}
+
+/// Сколько байт файлов служба читает на одну страницу `export_history`: половина `MAX_REPORT_MESSAGE` — запас на
+/// конверт; файл (с отступами) не меньше своей компактной записи в ответе.
+pub const HISTORY_BUDGET: usize = MAX_REPORT_MESSAGE / 2;
+/// Предел `offset`, `export_total` и `export_next` в схеме.
+const MAX_HISTORY: usize = 5000;
+
 /// Серверная сторона одного соединения. Токен одноразовый по построению: [`Session::answer`] поглощает `self`,
 /// а токен действителен только в своём соединении — перехваченный запрос нельзя повторить ни здесь, ни в другом.
 pub struct Session {
@@ -137,7 +176,7 @@ impl Session {
         current_snapshot: &str,
         reports: &dyn ReportBackend,
     ) -> IpcResponse {
-        self.answer_with(request, current_snapshot, reports, &NoJournal)
+        self.answer_with(request, current_snapshot, reports, &NoJournal, &NoLocalData)
     }
 
     /// Ответ на запрос клиента. `current_snapshot` — снимок службы на момент исполнения: если состояние изменилось
@@ -148,8 +187,9 @@ impl Session {
         current_snapshot: &str,
         reports: &dyn ReportBackend,
         journal: &dyn ActionJournal,
+        local: &dyn LocalData,
     ) -> IpcResponse {
-        let full = |state, report, error, log| {
+        let full = |state, report, error, log, cloud| {
             IpcResponse::new(
                 SchemaVersion::V20,
                 current_snapshot.to_owned(),
@@ -161,10 +201,14 @@ impl Session {
                 None,
                 log,
                 None,
+                None,
+                None,
+                cloud,
+                None,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
-        let reply = |state, report, error| full(state, report, error, None);
+        let reply = |state, report, error| full(state, report, error, None, None);
         let req = match std::str::from_utf8(request) {
             Ok(s) if s.len() <= MAX_MESSAGE => parse_ipc_request(s),
             _ => return reply(None, None, Some(IpcError::BadRequest)),
@@ -178,6 +222,10 @@ impl Session {
         if req.snapshot_id() != self.snapshot || self.snapshot != current_snapshot {
             return reply(None, None, Some(IpcError::StaleSnapshot));
         }
+        // Номер страницы — только у экспорта истории; у остальных команд параметров нет.
+        if req.offset().is_some() && req.command() != IpcCommand::ExportHistory {
+            return reply(None, None, Some(IpcError::BadRequest));
+        }
         match req.command() {
             IpcCommand::History => {
                 history_response(current_snapshot, reports.history(), MAX_REPORT_MESSAGE)
@@ -185,11 +233,24 @@ impl Session {
             IpcCommand::ActionLog => {
                 let mut log = journal.log();
                 log.drain(..log.len().saturating_sub(MAX_LOG));
-                full(None, None, None, Some(log))
+                full(None, None, None, Some(log), None)
             }
+            IpcCommand::ExportHistory => {
+                let offset = req.offset().unwrap_or(0) as usize;
+                match local.export_page(offset, HISTORY_BUDGET) {
+                    Some(page) => export_response(current_snapshot, page, MAX_REPORT_MESSAGE),
+                    // Пустой ответ: клиент не примет его за страницу и скажет «не удалось получить историю».
+                    None => reply(None, None, None),
+                }
+            }
+            IpcCommand::ForgetDevice => full(None, None, None, None, Some(local.forget_device())),
             IpcCommand::ThreatData => IpcResponse::new(
                 SchemaVersion::V20,
                 current_snapshot.to_owned(),
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -234,17 +295,29 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             None,
             None,
             None,
+            None,
+            None,
+            None,
+            None,
         )
         .expect("снимок службы — валидный UUID, прогресс не больше 100")
     };
-    let fits = |r: &IpcResponse| serde_json::to_vec(r).is_ok_and(|v| v.len() <= limit);
     let Some(report) = &a.report else {
         return make(None);
     };
     let full = make(Some(report.clone()));
-    if fits(&full) {
+    if fits(&full, limit) {
         return full;
     }
+    shrink(report, limit, |r| make(Some(r))).unwrap_or_else(|| make(None))
+}
+
+/// Ответ с отчётом, урезанным до `limit`: сначала события, потом совпадения с уязвимостями; `None` — не помещается и так.
+fn shrink(
+    report: &ScanReport,
+    limit: usize,
+    make: impl Fn(ScanReport) -> IpcResponse,
+) -> Option<IpcResponse> {
     let mut keep = report.events().len();
     let mut matches = report.vulnerabilities().map_or(0, |v| v.items().len());
     while keep > 0 || matches > 0 {
@@ -253,12 +326,16 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
         } else {
             matches /= 2;
         }
-        let cut = make(Some(cut_report(report, keep, matches)));
-        if fits(&cut) {
-            return cut;
+        let cut = make(cut_report(report, keep, matches));
+        if fits(&cut, limit) {
+            return Some(cut);
         }
     }
-    make(None)
+    None
+}
+
+fn fits(r: &IpcResponse, limit: usize) -> bool {
+    serde_json::to_vec(r).is_ok_and(|v| v.len() <= limit)
 }
 
 /// История целиком; не помещается в `limit` — остаются самые новые пункты и выставлен `truncated`.
@@ -282,12 +359,64 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             Some(cut),
             None,
             None,
+            None,
+            None,
+            None,
+            None,
         )
         .expect("снимок службы — валидный UUID");
-        if keep == 0 || serde_json::to_vec(&r).is_ok_and(|v| v.len() <= limit) {
+        if keep == 0 || fits(&r, limit) {
             return r;
         }
         keep /= 2;
+    }
+}
+
+/// Страница выгрузки в пределах `limit`: не помещается — последние отчёты уходят на следующую страницу; один отчёт
+/// не помещается — урезаются его события, затем совпадения с уязвимостями (как у `latest_report`, с `truncated`). Молча ничего не пропадает: клиент
+/// видит `export_total` и сколько файлов просмотрено.
+fn export_response(snapshot: &str, mut page: HistoryPage, limit: usize) -> IpcResponse {
+    let total = page.total.min(MAX_HISTORY) as u32;
+    let make = |reports: Vec<ScanReport>, next: Option<usize>| {
+        IpcResponse::new(
+            SchemaVersion::V20,
+            snapshot.to_owned(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(reports),
+            Some(total),
+            next.filter(|n| (1..=MAX_HISTORY).contains(n))
+                .map(|n| n as u32),
+            None,
+            None,
+        )
+        .expect("снимок службы — валидный UUID, страница в пределах схемы")
+    };
+    page.reports.truncate(MAX_HISTORY);
+    loop {
+        let resp = make(
+            page.reports.iter().map(|r| r.1.clone()).collect(),
+            page.next,
+        );
+        if fits(&resp, limit) {
+            return resp;
+        }
+        let (i, r) = page
+            .reports
+            .pop()
+            .expect("пустая страница помещается всегда");
+        if !page.reports.is_empty() {
+            page.next = Some(i);
+            continue;
+        }
+        // Не помещается даже без событий и совпадений (по схеме невозможно) — файл пропущен, страница пустая.
+        return shrink(&r, limit, |r| make(vec![r], page.next))
+            .unwrap_or_else(|| make(vec![], page.next));
     }
 }
 
@@ -375,6 +504,7 @@ pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
         || resp.action_log().is_some()
         || resp.history().is_some()
         || resp.threat_data().is_some()
+        || privacy_fields(resp)
     {
         return None;
     }
@@ -403,7 +533,8 @@ pub fn action_log(resp: &IpcResponse) -> Option<Vec<ActionRecord>> {
         && resp.report().is_none()
         && resp.scan_progress().is_none()
         && resp.history().is_none()
-        && resp.threat_data().is_none();
+        && resp.threat_data().is_none()
+        && !privacy_fields(resp);
     resp.action_log().filter(|_| alone).map(<[_]>::to_vec)
 }
 
@@ -415,8 +546,61 @@ pub fn history(resp: &IpcResponse) -> Option<History> {
         && resp.report().is_none()
         && resp.scan_progress().is_none()
         && resp.action_log().is_none()
-        && resp.threat_data().is_none();
+        && resp.threat_data().is_none()
+        && !privacy_fields(resp);
     resp.history().filter(|_| alone).cloned()
+}
+
+/// Есть ли в ответе поля `export_history` или `forget_device`.
+fn privacy_fields(r: &IpcResponse) -> bool {
+    r.export_reports().is_some()
+        || r.export_total().is_some()
+        || r.export_next().is_some()
+        || r.cloud_device().is_some()
+}
+
+/// Ответ без полей отчёта, состояния, журнала, истории находок и отказа.
+fn no_other_fields(r: &IpcResponse) -> bool {
+    r.error().is_none()
+        && r.history().is_none()
+        && r.threat_data().is_none()
+        && r.service_state().is_none()
+        && r.report_state().is_none()
+        && r.report().is_none()
+        && r.scan_progress().is_none()
+        && r.action_log().is_none()
+}
+
+/// Страница истории из ответа `export_history` (клиент).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryReply {
+    pub reports: Vec<ScanReport>,
+    pub total: u32,
+    /// `offset` следующей страницы; `None` — страница последняя.
+    pub next: Option<u32>,
+}
+
+/// Ответ `export_history` → страница; `None`, если ответ не про историю или противоречив (нет `export_reports` или
+/// `export_total`, лишние поля, следующая страница не дальше этой).
+pub fn history_reply(resp: &IpcResponse, offset: u32) -> Option<HistoryReply> {
+    let ok = no_other_fields(resp)
+        && resp.cloud_device().is_none()
+        && resp.export_next().is_none_or(|n| n > offset);
+    let (reports, total) = (resp.export_reports()?, resp.export_total()?);
+    ok.then(|| HistoryReply {
+        reports: reports.to_vec(),
+        total,
+        next: resp.export_next(),
+    })
+}
+
+/// Ответ `forget_device` → итог; `None`, если ответ не про это или с лишними полями.
+pub fn cloud_device(resp: &IpcResponse) -> Option<CloudDevice> {
+    let alone = no_other_fields(resp)
+        && resp.export_reports().is_none()
+        && resp.export_total().is_none()
+        && resp.export_next().is_none();
+    resp.cloud_device().filter(|_| alone)
 }
 
 /// Согласие из ответа `threat_data` (клиент): только `threat_data`, без прочего; иначе `None`.
@@ -427,7 +611,8 @@ pub fn threat_data(resp: &IpcResponse) -> Option<bool> {
         && resp.report().is_none()
         && resp.scan_progress().is_none()
         && resp.action_log().is_none()
-        && resp.history().is_none();
+        && resp.history().is_none()
+        && !privacy_fields(resp);
     resp.threat_data().filter(|_| alone)
 }
 
@@ -507,6 +692,7 @@ mod tests {
             hello.token().into(),
             hello.snapshot_id().into(),
             IpcCommand::ServiceStatus,
+            None,
         )
         .unwrap();
         serde_json::to_vec(&r).unwrap()
@@ -551,6 +737,7 @@ mod tests {
                 hello.token().into(),
                 hello.snapshot_id().into(),
                 c,
+                None,
             )
             .unwrap();
             let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &NoReports);
@@ -710,7 +897,7 @@ mod tests {
         let limit = 40_000;
         let r = report_response(
             &snap(),
-            answer_with(ReportState::Report, Some(report)),
+            answer_with(ReportState::Report, Some(report.clone())),
             limit,
         );
         assert!(serde_json::to_vec(&r).unwrap().len() <= limit);
@@ -719,6 +906,18 @@ mod tests {
         assert!(!v.items().is_empty() && v.items().len() < 200);
         assert_eq!(v.items().len() + v.omitted() as usize, 203);
         assert_eq!(got.truncated(), Some(true));
+        // Выгрузка истории (T-0044) режет так же, а не пропускает отчёт.
+        let page = HistoryPage {
+            reports: vec![(0, report)],
+            total: 1,
+            next: None,
+        };
+        let r = export_response(&snap(), page, limit);
+        assert!(serde_json::to_vec(&r).unwrap().len() <= limit);
+        let page = history_reply(&r, 0).unwrap();
+        let v = page.reports[0].vulnerabilities().unwrap();
+        assert!(!v.items().is_empty() && v.items().len() < 200);
+        assert_eq!(v.items().len() + v.omitted() as usize, 203);
     }
 
     #[test]
@@ -944,6 +1143,10 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap()
         };
@@ -977,6 +1180,10 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -991,6 +1198,10 @@ mod tests {
             None,
             Some(vec![]),
             None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(report_info(&action).is_none());
@@ -1002,6 +1213,10 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -1038,6 +1253,7 @@ mod tests {
                 hello.token().into(),
                 hello.snapshot_id().into(),
                 c,
+                None,
             )
             .unwrap();
             let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &Fixed);
@@ -1096,7 +1312,217 @@ mod tests {
             hello.token(),
             hello.snapshot_id()
         );
-        session.answer_with(req.as_bytes(), &s, &NoReports, journal)
+        session.answer_with(req.as_bytes(), &s, &NoReports, journal, &NoLocalData)
+    }
+
+    fn ask_local(local: &dyn LocalData, body: &str) -> IpcResponse {
+        let s = snap();
+        let (session, hello) = Session::new(&s).unwrap();
+        let req = format!(
+            r#"{{"schema_version":"2.0","token":"{}","snapshot_id":"{}",{body}}}"#,
+            hello.token(),
+            hello.snapshot_id()
+        );
+        let r = session.answer_with(req.as_bytes(), &s, &NoReports, &NoJournal, local);
+        // Каждый ответ проходит разбор клиента.
+        assert_eq!(
+            parse_ipc_response(&serde_json::to_string(&r).unwrap()).unwrap(),
+            r
+        );
+        r
+    }
+
+    /// История из `n` отчётов по `events` событий; каждый третий файл «не разобрался». Бюджет — в отчётах.
+    struct Files {
+        n: usize,
+        events: usize,
+        per_page: usize,
+        forget: CloudDevice,
+    }
+    impl LocalData for Files {
+        fn export_page(&self, offset: usize, _budget: usize) -> Option<HistoryPage> {
+            let end = (offset + self.per_page).min(self.n);
+            Some(HistoryPage {
+                reports: (offset..end)
+                    .filter(|i| i % 3 != 2)
+                    .map(|i| {
+                        let ev = (0..self.events)
+                            .map(|k| event_json(k, &"x".repeat(200)))
+                            .collect();
+                        (i, report_from(ev, vec![]))
+                    })
+                    .collect(),
+                total: self.n,
+                next: (end < self.n).then_some(end),
+            })
+        }
+        fn forget_device(&self) -> CloudDevice {
+            self.forget
+        }
+    }
+
+    #[test]
+    fn offset_is_accepted_only_with_export_history() {
+        let h = Files {
+            n: 0,
+            events: 0,
+            per_page: 1,
+            forget: CloudDevice::None,
+        };
+        for c in [
+            "service_status",
+            "latest_report",
+            "rescan",
+            "cancel_scan",
+            "action_log",
+            "forget_device",
+        ] {
+            let r = ask_local(&h, &format!(r#""command":"{c}","offset":1"#));
+            assert_eq!(r.error(), Some(IpcError::BadRequest), "{c}");
+        }
+        for body in [
+            r#""command":"export_history","offset":"C:\x""#,
+            r#""command":"export_history","offset":-1"#,
+        ] {
+            assert_eq!(
+                ask_local(&h, body).error(),
+                Some(IpcError::BadRequest),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_history_pages_cover_all_files_and_say_what_was_skipped() {
+        let h = Files {
+            n: 7,
+            events: 3,
+            per_page: 3,
+            forget: CloudDevice::None,
+        };
+        let (mut offset, mut got, mut pages) = (0u32, 0, 0);
+        loop {
+            let r = ask_local(
+                &h,
+                &format!(r#""command":"export_history","offset":{offset}"#),
+            );
+            let page = history_reply(&r, offset).expect("страница истории");
+            assert!(
+                report_info(&r).is_none() && action_log(&r).is_none() && cloud_device(&r).is_none()
+            );
+            assert_eq!(page.total, 7);
+            got += page.reports.len();
+            pages += 1;
+            match page.next {
+                Some(n) => offset = n,
+                None => break,
+            }
+        }
+        // 7 файлов: номера 2 и 5 не разобрались — их нет, но номера страниц идут по файлам, а не по отчётам.
+        assert_eq!((got, pages), (5, 3));
+        // Без offset — первая страница.
+        assert_eq!(
+            history_reply(&ask_local(&h, r#""command":"export_history""#), 0)
+                .unwrap()
+                .next,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn export_history_page_fits_message_limit() {
+        // Отчёты по ~1000 событий: в бюджет MAX_REPORT_MESSAGE страница из 100 не помещается — хвост уходит дальше.
+        let h = Files {
+            n: 100,
+            events: 1000,
+            per_page: 100,
+            forget: CloudDevice::None,
+        };
+        let r = ask_local(&h, r#""command":"export_history""#);
+        assert!(serde_json::to_vec(&r).unwrap().len() <= MAX_REPORT_MESSAGE);
+        let page = history_reply(&r, 0).unwrap();
+        let next = page.next.expect("остаток — на следующей странице") as usize;
+        assert!(next < 100 && !page.reports.is_empty());
+        assert!(page.reports.iter().all(|r| r.truncated().is_none()));
+    }
+
+    #[test]
+    fn history_reply_rejects_inconsistent_answers() {
+        let mk = |history: Option<Vec<ScanReport>>, total, next, cloud| {
+            IpcResponse::new(
+                SchemaVersion::V20,
+                "11111111-1111-4111-8111-111111111111".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                history,
+                total,
+                next,
+                cloud,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(history_reply(&mk(Some(vec![]), Some(0), None, None), 0).is_some());
+        assert!(history_reply(&mk(None, Some(0), None, None), 0).is_none());
+        assert!(history_reply(&mk(Some(vec![]), None, None, None), 0).is_none());
+        // Следующая страница не дальше этой — зацикливание клиента.
+        assert!(history_reply(&mk(Some(vec![]), Some(9), Some(4), None), 4).is_none());
+        assert!(history_reply(&mk(Some(vec![]), Some(9), Some(5), None), 4).is_some());
+        assert!(
+            history_reply(&mk(Some(vec![]), Some(0), None, Some(CloudDevice::None)), 0).is_none()
+        );
+        assert!(cloud_device(&mk(Some(vec![]), Some(0), None, Some(CloudDevice::None))).is_none());
+        assert_eq!(
+            cloud_device(&mk(None, None, None, Some(CloudDevice::Forgotten))),
+            Some(CloudDevice::Forgotten)
+        );
+    }
+
+    #[test]
+    fn unreadable_history_is_not_an_empty_page() {
+        struct Broken;
+        impl LocalData for Broken {
+            fn export_page(&self, _: usize, _: usize) -> Option<HistoryPage> {
+                None
+            }
+            fn forget_device(&self) -> CloudDevice {
+                CloudDevice::Failed
+            }
+        }
+        let r = ask_local(&Broken, r#""command":"export_history""#);
+        assert_eq!(r.error(), None);
+        assert!(
+            history_reply(&r, 0).is_none(),
+            "клиент скажет «не удалось», а не «история пуста»"
+        );
+    }
+
+    #[test]
+    fn forget_device_reaches_backend_and_nothing_else() {
+        for f in [
+            CloudDevice::Forgotten,
+            CloudDevice::None,
+            CloudDevice::Failed,
+        ] {
+            let h = Files {
+                n: 3,
+                events: 1,
+                per_page: 3,
+                forget: f,
+            };
+            let r = ask_local(&h, r#""command":"forget_device""#);
+            assert_eq!(cloud_device(&r), Some(f));
+            assert!(
+                r.export_reports().is_none()
+                    && report_info(&r).is_none()
+                    && action_log(&r).is_none()
+            );
+        }
     }
 
     #[test]

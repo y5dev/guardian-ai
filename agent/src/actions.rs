@@ -352,6 +352,11 @@ pub fn run_threat_data(on: bool, log_dir: Option<&Path>, threats: &Path, now: Sy
     if consented(threats) {
         return code(ActionOutcome::AlreadyDone);
     }
+    // У службы есть запись в `threats`: пустой каталог она могла бы превратить в junction прямо перед созданием файла.
+    // Служебный файл внутри не даёт этого, пока согласие не записано (как у журнала).
+    let Some(_guard) = journal::hold(threats) else {
+        return code(ActionOutcome::Failed);
+    };
     // Файл есть, но согласием не считается (обрыв записи прошлого раза) — заменяется.
     if exists && !report_store::remove_in(&held, &file) || !note(ActionOutcome::Done) {
         return code(ActionOutcome::Failed);
@@ -965,6 +970,36 @@ mod tests {
             code(ActionOutcome::Done)
         );
         assert!(!consented(&threats));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Без служебного файла, который не даёт подменить пустой каталог на junction, согласие не пишется; после записи он
+    /// исчезает.
+    #[cfg(windows)]
+    #[test]
+    fn threat_consent_is_written_only_under_the_guard() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp("threat-guard");
+        let (logs, threats) = (d.join("logs"), d.join("threats"));
+        for p in [&logs, &threats] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let set = || {
+            fix::outcome(run_threat_data(
+                true,
+                Some(&logs),
+                &threats,
+                SystemTime::now(),
+            ))
+        };
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false).share_mode(0);
+        let taken = o.open(threats.join(journal::GUARD)).unwrap();
+        assert_eq!(set(), Some(ActionOutcome::Failed));
+        assert!(!threats.join(CONSENT).exists());
+        drop(taken);
+        assert_eq!(set(), Some(ActionOutcome::Done));
+        assert!(consented(&threats) && !threats.join(journal::GUARD).exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -103,6 +103,15 @@ pub fn history_answer(reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::Hist
     })
 }
 
+/// Ответ UI на `forget_device`: `{"state": "forgotten" | "none" | "failed"}` (код `CloudDevice`) либо
+/// `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn forget_answer(
+    reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::CloudDeviceState>,
+) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| v.as_str().map(only))
+}
+
 /// Ответ UI на `threat_data`: `{"state": "on" | "off"}` либо `unavailable`/`foreign`.
 #[cfg(windows)]
 pub fn threat_data_answer(reply: guardian_ipc::pipe::ServiceReply<bool>) -> Answer {
