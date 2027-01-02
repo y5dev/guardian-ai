@@ -363,7 +363,7 @@ fn msi_update_actions_are_as_tested() {
         (
             "RemoveServiceKeepData",
             uninst,
-            &["-KeepFiles"][..],
+            &["-KeepFiles", "-KeepService"][..],
             "deferred",
         ),
         (
@@ -375,7 +375,7 @@ fn msi_update_actions_are_as_tested() {
         (
             "RollbackUpgrade",
             uninst,
-            &["-KeepFiles", "-OnlyIfInstalled"],
+            &["-KeepFiles", "-KeepService", "-OnlyIfInstalled"],
             "rollback",
         ),
         (
@@ -396,7 +396,8 @@ fn msi_update_actions_are_as_tested() {
 
 /// T-0116: неудачное обновление возвращает прежнюю версию. Действия MSI при обновлении (ключи — из Package.wxs) на
 /// настоящей службе: новая версия не запускается, после действий отката снова работает прежняя, её данные и ответ
-/// пользователя целы. Файлы вместо Windows Installer меняет тест; весь MSI проверяет S3 на ВМ (#170).
+/// пользователя целы. Не вернулась (RestoreService не смог) — служба остаётся остановленной и отключённой, данные целы, а
+/// повторная настройка её чинит. Файлы вместо Windows Installer меняет тест; весь MSI проверяет S3 на ВМ (#170).
 fn failed_update_returns_previous_version() {
     let exe = Path::new(r"C:\Program Files\GuardianAI\guardian-agent.exe");
     let consent = Path::new(r"C:\ProgramData\GuardianAI\updates\consent");
@@ -438,15 +439,30 @@ fn failed_update_returns_previous_version() {
     wait_state("RUNNING");
     wait_log(ALIVE);
 
-    assert!(run("RemoveServiceKeepData"), "прежняя версия снята");
+    // Служба не удаляется (T-0166), но и не работает: остановлена и отключена, данные и ответ на месте.
+    let parked = |step: &str| {
+        wait_state("STOPPED");
+        start_type("DISABLED");
+        assert_eq!(std::fs::read(consent).unwrap(), answer, "{step}: ответ");
+        let now = reports();
+        assert!(history.iter().all(|f| now.contains(f)), "{step}: отчёты");
+    };
+    assert!(run("RemoveServiceKeepData"), "прежняя версия остановлена");
+    parked("RemoveServiceKeepData");
     put(&std::fs::read(r"C:\Windows\System32\whoami.exe").unwrap());
     assert!(!run("UpgradeService"), "негодная новая версия не ставится");
+    parked("UpgradeService");
     assert!(run("RollbackUpgrade"));
-    assert!(sc(&["query", NAME]).contains("1060"), "новой службы нет");
-    put(&old);
+    parked("RollbackUpgrade");
+    // Откат не вернул прежний файл: RestoreService не может запустить службу.
     let before = alive();
+    assert!(!run("RestoreService"), "негодный файл службой не станет");
+    parked("RestoreService");
+    assert_eq!(alive(), before, "служба не запускалась");
+    put(&old);
     assert!(run("RestoreService"), "прежняя версия вернулась");
     wait_state("RUNNING");
+    start_type("AUTO_START");
     let end = Instant::now() + Duration::from_secs(15);
     while alive() == before {
         assert!(
@@ -651,6 +667,12 @@ fn wait_state(state: &str) {
         sleep(Duration::from_millis(300));
     }
     panic!("служба не перешла в {state}: {}", sc(&["query", NAME]));
+}
+
+/// Тип запуска службы: `AUTO_START` или `DISABLED`.
+fn start_type(t: &str) {
+    let qc = sc(&["qc", NAME]);
+    assert!(qc.contains(t), "{qc}");
 }
 
 /// Убирает ссылки, которые тест ставит в каталоге данных (ссылки с чужими именами `uninstall-service.ps1` оставляет, а с
@@ -1158,10 +1180,6 @@ fn held_handle_checks() {
     const PENDING: &str = "помечена к удалению";
     let exe = env!("CARGO_BIN_EXE_guardian-agent");
     let data = Path::new(r"C:\ProgramData\GuardianAI");
-    let start_type = |t: &str| {
-        let qc = sc(&["qc", NAME]);
-        assert!(qc.contains(t), "{qc}");
-    };
 
     // Удаление: предупреждение, код 0; дескриптор закрыт — службы нет.
     ps("install-service.ps1", &["-Exe", exe, "-Start"]);
