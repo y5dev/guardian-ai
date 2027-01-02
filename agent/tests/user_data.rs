@@ -226,6 +226,15 @@ impl Service {
         self.dir.join(format!("report-{}.json", latest.report_id()))
     }
 
+    /// Подставить время последней сохранённой проверки: соседние проверки теста укладываются в одну секунду.
+    fn set_time(&self, at: &str) {
+        let file = self.file();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        v["report"]["generated_at"] = at.into();
+        fs::write(file, v.to_string()).unwrap();
+    }
+
     /// Ответ клиенту с этим SID подключения; `extra` — добавка к запросу.
     fn ask(&self, sid: &str, command: &str, extra: &str) -> IpcResponse {
         let snap = id();
@@ -482,20 +491,26 @@ fn after_console_user_change_memory_is_filtered_like_files() {
 /// Кэш истории одной учётной записи не отдаётся другой; находку пользователя отчёт чужого сеанса не «закрывает».
 #[test]
 fn history_is_built_for_each_account() {
+    const OF_A: &str = "2026-12-20T10:00:00Z";
+    const OF_B: &str = "2026-12-21T10:00:00Z";
     let s = Service::new();
     s.scan(parts(events(), Some(A)));
+    s.set_time(OF_A);
     for _ in 0..2 {
-        assert_sees(&s.ask(A, "history", ""), shown("history"), &[], "A");
+        let own = s.ask(A, "history", "");
+        assert_sees(&own, shown("history"), &[], "A");
+        assert_eq!(own.history().unwrap().earliest_report_at(), Some(OF_A));
         let other = s.ask(B, "history", "");
         assert_sees(&other, &MACHINE, &USER, "B");
         // Проверок в сеансе B не было: время проверки A ей не сообщаем.
         assert_eq!(other.history().unwrap().earliest_report_at(), None);
     }
     s.scan(parts(vec![], Some(B)));
+    s.set_time(OF_B);
     let own = s.ask(B, "history", "").history().unwrap().clone();
-    assert!(own.earliest_report_at().is_some());
+    assert_eq!(own.earliest_report_at(), Some(OF_B));
     let h = s.ask(A, "history", "").history().unwrap().clone();
-    assert!(h.earliest_report_at().is_some());
+    assert_eq!(h.earliest_report_at(), Some(OF_A));
     let find = |name: &str| {
         h.items()
             .iter()
