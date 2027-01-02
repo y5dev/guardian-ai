@@ -127,5 +127,7 @@ try {
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
+    try { & (Join-Path $PSScriptRoot 'check-shortcut.ps1') -Msi $msi -WithDesktop:$WithDesktop }
+    catch { Remove-Item -LiteralPath $msi; throw }
     Write-Host "Готово: $msi"
 } finally { Pop-Location }

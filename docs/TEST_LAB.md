@@ -658,7 +658,9 @@ public static class Scm {
 Проверка перед первым выпуском установщика; прогон делает владелец. **Все команды для гостя — только здесь**; в
 [installer/README.md](../installer/README.md) (раздел «Проверка на чистых ВМ») — что установщик делает и какие ожидания
 у шагов, а также команды сборки на хосте. Скрипты службы в CI проверяются автоматически, сам MSI в CI только собирается;
-здесь он впервые запускается. Установщик **не подписан**: SmartScreen предупредит — это ожидаемо. Десктоп не проверяется.
+здесь он впервые запускается. Установщик **не подписан**: SmartScreen предупредит — это ожидаемо. У десктопа проверяются
+только ярлык и открытие окна: связи со службой у неподписанной сборки нет (см. README, «Подписи нет»), а окну нужен
+WebView2 Runtime в госте.
 
 **Защита от запуска не там.** Каждый блок для гостя — один `& { ... }` и начинается с трёх одинаковых строк: `Stop` для
 ошибок и проверка, что компьютер — виртуальная машина (Hyper-V «Virtual Machine», VirtualBox, VMware, QEMU/KVM). На обычном
@@ -667,9 +669,10 @@ public static class Scm {
 
 **Подготовка (хост).**
 1. Соберите два MSI из одного коммита (0.2.0 — с временной правкой номера). Номер версии один — `version` в `agent/Cargo.toml` (README, «Сборка»), сейчас
-   0.1.0: `pwsh installer\build.ps1 -Version 0.1.0`. Для 0.2.0 поменяйте там `version` на `0.2.0`, выполните
-   `cargo update -w --offline`, затем `pwsh installer\build.ps1 -Version 0.2.0` и верните файлы:
-   `git checkout -- agent/Cargo.toml Cargo.lock` (файлы `installer\out\GuardianAI-<версия>-unsigned.msi`; `-Version`
+   0.1.0: `pwsh installer\build.ps1 -Version 0.1.0 -WithDesktop`. Для 0.2.0 поменяйте `version` на `0.2.0` там и в
+   `apps/desktop/src-tauri/tauri.conf.json`, выполните `cargo update -w --offline`, затем
+   `pwsh installer\build.ps1 -Version 0.2.0 -WithDesktop` и верните файлы:
+   `git checkout -- agent/Cargo.toml Cargo.lock apps/desktop/src-tauri/tauri.conf.json` (файлы `installer\out\GuardianAI-<версия>-unsigned.msi`; `-Version`
    здесь — сверка: не совпал с exe — сборка падает). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
    `GuardianAI-0.2.0-fail.msi`).
 2. Запишите SHA-256 каждого (`Get-FileHash <файл> -Algorithm SHA256`) и `git rev-parse HEAD`.
@@ -724,8 +727,13 @@ public static class Scm {
       Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
       Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
       Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
+      Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter 'Guardian AI*.lnk' |
+        ForEach-Object { $l = (New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName); "$($_.Name): $($l.TargetPath) [$($l.Arguments)] в $($l.WorkingDirectory)" }
    }
    ```
+   Ярлык (T-0173): блок печатает ровно одну строку `Guardian AI.lnk` с целью `C:\Program Files\GuardianAI\guardian-desktop.exe`,
+   пустыми аргументами и каталогом установки. Затем (после снимка `s3-installed`) войдите в гостя **обычным пользователем**
+   и откройте «Пуск» → «Guardian AI». Ожидание: окно открывается, запроса UAC нет.
 3. **5б** (откат не нужен — состояние сразу после снимка): «негодный» 0.2.0 поверх. Ожидание: `msiexec` 1603, служба 0.1.0 `Running`, файлы 0.1.0 и отчёт на месте, второй службы нет. Если службы нет, а файлы на месте — это расхождение: служба прежней версии возвращается только при `RestoreService` в 0.1.0.
    ```powershell
    & {
@@ -774,8 +782,10 @@ public static class Scm {
       (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
       "HKLM Update: $(Test-Path HKLM:\SOFTWARE\GuardianAI\Update); staging: $(Test-Path 'C:\Program Files\GuardianAI\staging\lab')"
+      "ярлыков: $(@(Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter 'Guardian AI*.lnk').Count)"
    }
    ```
+   Ожидание: «ярлыков: 1»; у обычного пользователя в меню «Пуск» один пункт «Guardian AI», и он открывает окно.
 6. **Удаление** (после шага 5, без отката). Перед удалением блок кладёт в `staging` junction на каталог с файлом и файлы в `updates`. Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` (вместе со `staging`) и `%ProgramData%\GuardianAI` (вместе с `updates`), `HKLM\SOFTWARE\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет; файл `C:\guardian-outside\keep.txt` цел (уборка не прошла по ссылке). Затем сохранение журналов и вывода и откат на `golden`.
    ```powershell
    & {
@@ -796,8 +806,10 @@ public static class Scm {
       Test-Path HKLM:\SOFTWARE\GuardianAI
       Test-Path C:\guardian-outside\keep.txt
       (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'GuardianAI'
+      "ярлыков: $(@(Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter 'Guardian AI*.lnk').Count)"
    }
    ```
+   Ожидание: «ярлыков: 0», в меню «Пуск» пункта «Guardian AI» нет.
 
 7. **Откат выключен** (README, шаг 4б; T-0139). Две части, каждая — со своего снимка; после каждой — сохранение журналов и
    вывода и откат на тот же снимок. Политика `DisableRollback` задаётся только на ВМ и уходит вместе со снимком.
