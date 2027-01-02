@@ -15,7 +15,7 @@ afterEach(() => clearMocks());
 
 const PHRASE =
   "Guardian не просит скачать или запустить файл по ссылке, с сайта или из уведомления: такое сообщение поддельное. " +
-  "Исправления запускаются только из окна Guardian, а обновление — только установщиком, который вы сами скачали из " +
+  "Исправления запускаются только из окна Guardian, а обновление — только из окна Guardian или установщиком, который вы сами скачали из " +
   "официального источника.";
 
 async function open() {
@@ -75,7 +75,7 @@ it("загрузка данных об уязвимостях: что уходи
   let on = false;
   const sent: string[] = [];
   mockIPC((cmd) => {
-    if (cmd === "notify_prefs") return 0;
+    if (cmd === "notify_prefs" || cmd === "update_status") return null;
     sent.push(cmd);
     if (cmd === "threat_data") return { state: on ? "on" : "off" };
     on = cmd === "threat_data_on";

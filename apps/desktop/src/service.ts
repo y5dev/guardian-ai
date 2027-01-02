@@ -415,3 +415,33 @@ export async function exportData(): Promise<ExportReply> {
     return { state: "failed" };
   }
 }
+
+/** Обновления по словам службы: разрешена ли проверка, итог и версия (только при `available`). */
+export type Updates = { on: boolean; result: "unconfirmed" | "up_to_date" | "available"; version?: string };
+
+/** Ответ ядра на `update_status`; не по форме или службы нет — `null`: состояние неизвестно. */
+export function parseUpdates(raw: unknown): Updates | null {
+  const { state, result, version } = (raw ?? {}) as Record<string, unknown>;
+  if (state !== "on" && state !== "off") return null;
+  if (result !== "unconfirmed" && result !== "up_to_date" && result !== "available") return null;
+  const versioned = typeof version === "string" && /^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$/.test(version);
+  if (result === "available" ? !versioned : version !== undefined) return null;
+  return { on: state === "on", result, ...(versioned && { version }) };
+}
+
+export async function updateStatus(): Promise<Updates | null> {
+  try {
+    return parseUpdates(await invoke<unknown>("update_status"));
+  } catch {
+    return null;
+  }
+}
+
+/** Действия с обновлениями: каждое проходит через окно UAC Windows. Параметров у команд нет. */
+export async function updateAction(cmd: "update_checks_on" | "update_checks_off" | "update_install"): Promise<FixReply> {
+  try {
+    return parseFix(await invoke<unknown>(cmd));
+  } catch {
+    return "unknown";
+  }
+}

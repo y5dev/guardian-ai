@@ -5,6 +5,7 @@ import { expireByHistory, loadNormal, NORMAL_CHANGED, normalKey, saveNormal, syn
 import { syncPrefs } from "./notify";
 import { ActionLog, Dashboard, HistoryPage, Report, Settings } from "./pages";
 import { Privacy } from "./privacy";
+import { UpdateNotice } from "./updates";
 import {
   cancelScan,
   exchange,
@@ -156,6 +157,7 @@ export function App() {
       </div>
       {/* key: новый раздел открывается сверху, а не с прокруткой прежнего. */}
       <main key={page}>
+        {page === "dashboard" && <UpdateNotice />}
         {page === "dashboard" && (
           <Dashboard
             service={status}

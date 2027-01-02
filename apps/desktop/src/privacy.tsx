@@ -81,7 +81,7 @@ function exportText(r: ExportReply): string {
 type Step<R> = { kind: "idle" } | { kind: "confirm" } | { kind: "running" } | { kind: "done"; result: R };
 
 /** Действие с подтверждением на экране: кнопка → что произойдёт → «Да» или «Отмена» → итог. */
-function Confirmed<R>({
+export function Confirmed<R>({
   button,
   label,
   confirm,

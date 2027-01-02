@@ -85,7 +85,8 @@
 ### Команды окна ядру десктопа
 
 `service_status`, `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `forget_device`, `enable_firewall`,
-`clear_history`, `export_data`, `threat_data`, `threat_data_on`, `threat_data_off` — без аргументов. `notify_prefs` — с одним: настройки уведомлений заданной формы.
+`clear_history`, `export_data`, `threat_data`, `threat_data_on`, `threat_data_off`, `update_status`, `update_checks_on`,
+`update_checks_off`, `update_install` — без аргументов. `notify_prefs` — с одним: настройки уведомлений заданной формы.
 
 - Перечень один в хуке изоляции, `build.rs` и capabilities; остальное отклоняется —
   [isolation.test.ts](../apps/desktop/src/isolation.test.ts): `перечень совпадает с build.rs и capabilities`,
@@ -99,7 +100,7 @@
 
 | Кто | Что принимает |
 |---|---|
-| `guardian-agent.exe` | `service`; `update` (других аргументов быть не должно); `parse-threat-data kev` или `nvd` — для процесса разбора; иначе печатает версию. В отладочной сборке служба понимает ещё `--dev-any-client` и `--dev-check-threat-parser`, в выпуске этого кода нет |
+| `guardian-agent.exe` | `service`; `update` (других аргументов быть не должно; десктоп запускает его через `runas` по кнопке пользователя — `launch_update` в [fix.rs](../packages/ipc/src/fix.rs)); `parse-threat-data kev` или `nvd` — для процесса разбора; иначе печатает версию. В отладочной сборке служба понимает ещё `--dev-any-client` и `--dev-check-threat-parser`, в выпуске этого кода нет |
 | `guardian-fix.exe` | Ровно один аргумент: `enable_firewall`, `clear_history`, `threat_data_on`, `threat_data_off`, `update_checks_on` или `update_checks_off`; остальное — код 50 без обращения к системе |
 | `guardian` (CLI) | `--out <каталог>`, `--threat-data <каталог>`, `--help`; переменная `LOCALAPPDATA` |
 | `install-service.ps1` | `-Exe`, `-Start`, `-KeepData`, `-KeepFiles` |
@@ -255,7 +256,7 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 | Что | Состояние | Где видно |
 |---|---|---|
 | Подпись exe и MSI | Нет сертификата (#47). Из-за этого в сборке выпуска десктоп не подключается к службе, а помощник не запускается | [installer/README](../installer/README.md) |
-| Обновления | Списки ключей выпуска и издатель пусты, отвергается любой выпуск (#46). Скачивания службой (#229) и вопроса в приложении нет | [update_manifest.rs](../agent/src/update_manifest.rs), [release_pins.rs](../agent/src/release_pins.rs) |
+| Обновления | Списки ключей выпуска и издатель пусты, отвергается любой выпуск (#46). Скачивание службой и вопрос в приложении есть, но без ключей выпуска запросов нет | [update_manifest.rs](../agent/src/update_manifest.rs), [release_pins.rs](../agent/src/release_pins.rs) |
 | Облако | Выключено в сборке, не развёрнуто, адрес и базы — заглушки. Согласие и отзыв устройства — #372, #330 | [cloud_client.rs](../agent/src/cloud_client.rs), [wrangler.jsonc](../services/cloud/wrangler.jsonc), [config.test.ts](../services/cloud/test/config.test.ts): `в репо нет идентификатора аккаунта и настоящих баз` |
 | Отправка событий и ИИ-отчёт | Служба событий не отправляет и ответа модели не получает; поставщик модели не выбран | [index.ts](../services/cloud/src/platform/index.ts) |
 | Статус доступа | Проверка и хранение есть, запроса к облаку нет (#351), ключей нет | [access.rs](../agent/src/access.rs) |

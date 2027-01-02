@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const PERMISSIONS: [&str; 14] = [
+const PERMISSIONS: [&str; 18] = [
     "allow-service-status",
     "allow-latest-report",
     "allow-rescan",
@@ -19,6 +19,10 @@ const PERMISSIONS: [&str; 14] = [
     "allow-threat-data",
     "allow-threat-data-on",
     "allow-threat-data-off",
+    "allow-update-status",
+    "allow-update-checks-on",
+    "allow-update-checks-off",
+    "allow-update-install",
 ];
 // Полный набор ключей: новое поле (devCsp, assetProtocol, capabilities, remote, webviews…) роняет проверку.
 const SECURITY_KEYS: [&str; 3] = ["csp", "freezePrototype", "pattern"];
@@ -249,6 +253,6 @@ fn isolation_feature_and_hook() {
     let hook = include_str!("../../isolation/index.js");
     assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
     assert!(hook.contains(
-        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history", "export_data", "forget_device", "threat_data", "threat_data_on", "threat_data_off"])"#
+        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history", "export_data", "forget_device", "threat_data", "threat_data_on", "threat_data_off", "update_status", "update_checks_on", "update_checks_off", "update_install"])"#
     ));
 }
