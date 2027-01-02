@@ -1,10 +1,11 @@
 // Гейт статической страницы site/ (T-0178): без внешних запросов, сбора данных и скачивания; картинки с alt;
 // контраст WCAG AA в светлой и тёмной темах.
+// Лежит здесь, а не рядом со страницей: `npm test` этого пакета уже входит в init.sh.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 
-const site = new URL('../site/', import.meta.url);
+const site = new URL('../../../site/', import.meta.url);
 const html = readFileSync(new URL('index.html', site), 'utf8');
 const css = readFileSync(new URL('style.css', site), 'utf8');
 
