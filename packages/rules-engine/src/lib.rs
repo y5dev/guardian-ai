@@ -11,7 +11,8 @@
 #![forbid(unsafe_code)]
 
 use guardian_shared_types::{
-    ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity, SubjectLabel,
+    threat_state, ActionId, Component, EventKind, ScanReport, SecurityEvent, Severity,
+    SubjectLabel, ThreatState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -62,6 +63,8 @@ pub struct When {
     /// (разрешающий список `subject_is_our_label`: defender, firewall, smartscreen, windows_update; всё остальное, включая новые компоненты, запрещено, пока не добавлено осознанно), и только со значениями из `SubjectLabel`. Иначе программа или
     /// процесс с именем, равным метке, вышла бы из-под правила.
     pub not_subject_names: Option<Vec<String>>,
+    /// Состояние угрозы Defender (T-0199); нет сведений в событии — «неизвестно».
+    pub threat_state: Option<ThreatState>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,6 +73,9 @@ pub struct Rule {
     pub id: String,
     pub title: String,
     pub severity: Severity,
+    /// Серьёзность находки — как у события (уровень угрозы по Defender), а не `severity` правила.
+    #[serde(default)]
+    pub severity_from_event: bool,
     pub reason: String,
     pub when: When,
     pub action: Option<ActionId>,
@@ -200,6 +206,7 @@ impl Engine {
             && w.not_subject_names
                 .as_ref()
                 .is_none_or(|l| !e.subject().is_some_and(|s| l.iter().any(|n| n == s.name())))
+            && w.threat_state.is_none_or(|s| s == threat_state(e))
             && match w.subject {
                 SubjectCond::Any => true,
                 SubjectCond::NoPath => e.subject().is_some_and(|s| s.path().is_none()),
@@ -218,7 +225,11 @@ impl Engine {
                     .map(move |r| Finding {
                         rule_id: r.id.clone(),
                         title: r.title.clone(),
-                        severity: r.severity,
+                        severity: if r.severity_from_event {
+                            e.severity()
+                        } else {
+                            r.severity
+                        },
                         reason: r.reason.clone(),
                         event_id: e.event_id().to_owned(),
                         action_id: r.action,

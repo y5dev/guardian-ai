@@ -21,7 +21,7 @@
 //! Брошенные потоки не копятся без предела: у каждого этапа одно место на службу, и этап узнаётся по ключу
 //! ([`Stage`]), а не по номеру в проверке — условный этап не сдвинет чужие места. Если поток этапа от прошлой
 //! проверки ещё жив, этап сразу даёт `check_failed` своему компоненту и второй поток не запускает; остальные этапы
-//! это не задевает. Живых потоков этапов не больше, чем ключей [`Stage`] (8). Отменённая проверка отчёта не заменяет.
+//! это не задевает. Живых потоков этапов не больше, чем ключей [`Stage`] (10). Отменённая проверка отчёта не заменяет.
 //!
 //! Перепроверка брандмауэра при смене сети (T-0100, `network_watch`) делает то же тем же механизмом, но со своими
 //! местами ([`Recheck`], [`Rechecks`]): они не делятся с этапами проверки. Живых потоков перепроверки не больше
@@ -76,6 +76,7 @@ const POLL: Duration = Duration::from_millis(20);
 pub enum Stage {
     SecurityCenter,
     Defender,
+    Threats,
     Firewall,
     WindowsUpdate,
     Autostart,
@@ -737,8 +738,8 @@ mod win {
     use crate::com::ComSecurity;
     use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
-    use crate::{autostart, defender, firewall, windows_update};
-    use guardian_shared_types::IncompleteReason;
+    use crate::{autostart, defender, firewall, threats, windows_update};
+    use guardian_shared_types::EventKind;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
     /// изменился с прошлой проверки (журнал не растёт от повторов).
@@ -751,9 +752,53 @@ mod win {
         }
     }
 
+    /// Читается ли источник под токеном службы → журнал службы: фиксированная строка без данных и только при изменении.
+    fn note(last: &Mutex<Option<bool>>, read: bool, yes: &'static str, no: &'static str) {
+        if lock(last).replace(read) != Some(read) {
+            crate::log::Log::new(&crate::service::log_dir()).line(if read { yes } else { no });
+        }
+    }
+
+    /// Сеансы процессов (УГ-13).
+    fn note_sessions(read: bool) {
+        static LAST: Mutex<Option<bool>> = Mutex::new(None);
+        note(
+            &LAST,
+            read,
+            "process: sessions read",
+            "process: sessions not read",
+        );
+    }
+
+    /// Почему состояние Defender не прочитано: только код ошибки WMI и только при изменении.
+    fn note_defender(e: Option<&wmi::WMIError>) {
+        static LAST: Mutex<Option<i32>> = Mutex::new(None);
+        let code = e.map(|e| match e {
+            wmi::WMIError::HResultError { hres } => *hres,
+            _ => 0, // не код Windows: ответ не разобран
+        });
+        if std::mem::replace(&mut *lock(&LAST), code) != code {
+            if let Some(c) = code {
+                crate::log::Log::new(&crate::service::log_dir())
+                    .line_code("defender: status not read", c);
+            }
+        }
+    }
+
+    /// Угрозы Defender (T-0199).
+    fn note_threats(read: bool) {
+        static LAST: Mutex<Option<bool>> = Mutex::new(None);
+        note(
+            &LAST,
+            read,
+            "defender: threats read",
+            "defender: threats not read",
+        );
+    }
+
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 9;
+    const STAGES: usize = 10;
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
@@ -768,9 +813,13 @@ mod win {
         let now = clock::now();
         let secs = clock::now_secs();
         let ident = Arc::new(Identity::from_system());
-        // Чей это сеанс (УГ-13): SID пользователя консоли до и после сбора.
-        let console = || guardian_ipc::pipe::console_user().ok().map(|p| p.user_sid);
+        // Чей это сеанс (УГ-13): номер и SID пользователя консоли до и после сбора.
+        let console = || {
+            let p = guardian_ipc::pipe::console_user().ok()?;
+            Some((p.session, p.user_sid))
+        };
         let before = console();
+        let session = before.as_ref().map(|(n, _)| *n);
         run_stages(run, STAGES, |st| {
             let mut parts = Parts::default();
             // У Центра безопасности нет своего компонента: не прочитан — сторонние продукты «неизвестно» (строже).
@@ -790,7 +839,9 @@ mod win {
             let t = now.clone();
             let d = st.run(Stage::Defender, WMI_TIMEOUT, move || {
                 let d = defender::collect(com);
+                note_defender(d.as_ref().err());
                 let summary = defender::summary_from_check(&d, av)?;
+                let active = d.as_ref().is_ok_and(|s| s.mode == defender::Mode::Active);
                 let checked = d.is_ok().then_some(Component::Defender);
                 let events = match d {
                     Ok(s) => s.to_events_with(av, security_center::host(), &t, new_id),
@@ -802,17 +853,53 @@ mod win {
                     checked,
                     incomplete: vec![],
                 };
-                Ok((part, summary))
+                Ok((part, summary, active))
             })?;
-            let (part, summary) = match d {
+            let (part, summary, active) = match d {
                 Some(v) => v,
                 None => (
                     part::failed(Component::Defender, &now, new_id())?,
                     defender::unknown_summary()?,
+                    false,
                 ),
             };
+            let failed = part
+                .events
+                .iter()
+                .any(|e| e.kind() == EventKind::CheckFailed);
             parts.other.push(part);
             parts.defender = Some(summary);
+
+            // Угрозы — только у активного Defender: при стороннем антивирусе они не собираются (об этом говорят тексты
+            // DEF-*), а непрочитанное состояние уже дало «не удалось проверить».
+            let (id, who) = (ident.clone(), before.clone().map(|(_, sid)| sid));
+            let threats = st.part(
+                Stage::Threats,
+                Component::Defender,
+                WMI_TIMEOUT,
+                &now,
+                move || {
+                    if !active {
+                        return Ok(ReportPart::default());
+                    }
+                    let found = threats::collect(com);
+                    note_threats(found.is_ok());
+                    let acc = threats::Accounts {
+                        profiles: crate::identity::profiles(),
+                        sid_of: &crate::identity::sid_of,
+                    };
+                    threats::report_part(found, who.as_deref(), &acc, secs, &id, new_id)
+                },
+            )?;
+            // Одно «не удалось проверить» на компонент.
+            if !(failed
+                && threats
+                    .events
+                    .iter()
+                    .any(|e| e.kind() == EventKind::CheckFailed))
+            {
+                parts.other.push(threats);
+            }
 
             let t = now.clone();
             let f = st.part(
@@ -840,7 +927,11 @@ mod win {
                 },
             )?);
 
-            let (id, base, who) = (ident.clone(), baseline.clone(), before.clone());
+            let (id, base, who) = (
+                ident.clone(),
+                baseline.clone(),
+                before.clone().map(|(_, sid)| sid),
+            );
             parts.other.push(st.part(
                 Stage::Autostart,
                 Component::Autostart,
@@ -870,7 +961,12 @@ mod win {
                     r
                 },
                 move || process::collect(&id),
-                network::scan,
+                move |list, seen| {
+                    if let Some(n) = session {
+                        note_sessions(list.iter().any(|p| p.mark.is_some_and(|m| m.session == n)));
+                    }
+                    network::scan(list, seen, session)
+                },
                 &now,
                 ident.clone(),
             )?;

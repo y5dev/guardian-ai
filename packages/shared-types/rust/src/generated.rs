@@ -138,7 +138,7 @@ pub enum Component {
     Network,
 }
 
-/// Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.
+/// Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — machine, только если нет subject (владелец не определён: видны лишь уровень, состояние и категория), отметка scope здесь не действует; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataScope {
     #[serde(rename = "machine")]
@@ -400,6 +400,8 @@ pub struct SecurityEvent {
     anonymized: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<DataScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threat: Option<ThreatInfo>,
 }
 
 #[derive(Deserialize)]
@@ -416,6 +418,8 @@ struct SecurityEventRaw {
     anonymized: bool,
     #[serde(default)]
     scope: Option<DataScope>,
+    #[serde(default)]
+    threat: Option<ThreatInfo>,
 }
 
 impl TryFrom<SecurityEventRaw> for SecurityEvent {
@@ -432,6 +436,7 @@ impl TryFrom<SecurityEventRaw> for SecurityEvent {
             subject: r.subject,
             anonymized: r.anonymized,
             scope: r.scope,
+            threat: r.threat,
         };
         v.validate()?;
         Ok(v)
@@ -440,8 +445,8 @@ impl TryFrom<SecurityEventRaw> for SecurityEvent {
 
 impl SecurityEvent {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool, scope: Option<DataScope>) -> Result<Self, Error> {
-        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized, scope };
+    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool, scope: Option<DataScope>, threat: Option<ThreatInfo>) -> Result<Self, Error> {
+        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized, scope, threat };
         v.validate()?;
         Ok(v)
     }
@@ -495,10 +500,112 @@ if !check_timestamp(v) { return Err(err("occurred_at", "не соответст�
     pub fn scope(&self) -> Option<DataScope> {
         self.scope
     }
+
+    pub fn threat(&self) -> Option<&ThreatInfo> {
+        self.threat.as_ref()
+    }
 }
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
 pub fn parse_security_event(s: &str) -> Result<SecurityEvent, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Что с угрозой по данным Defender. active — требует действия (найдена, разрешена пользователем или действие не удалось); resolved — Defender подтвердил устранение; unknown — состояние неизвестно или данные противоречат друг другу.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreatState {
+    #[serde(rename = "active")]
+    Active,
+    #[serde(rename = "resolved")]
+    Resolved,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+/// Категория угрозы: группы кодов CategoryID Defender (закрытый перечень). other — код новый, неизвестный или не указан.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThreatCategory {
+    #[serde(rename = "adware")]
+    Adware,
+    #[serde(rename = "spyware")]
+    Spyware,
+    #[serde(rename = "trojan")]
+    Trojan,
+    #[serde(rename = "worm")]
+    Worm,
+    #[serde(rename = "backdoor")]
+    Backdoor,
+    #[serde(rename = "virus")]
+    Virus,
+    #[serde(rename = "exploit")]
+    Exploit,
+    #[serde(rename = "ransomware")]
+    Ransomware,
+    #[serde(rename = "unwanted")]
+    Unwanted,
+    #[serde(rename = "tool")]
+    Tool,
+    #[serde(rename = "behavior")]
+    Behavior,
+    #[serde(rename = "other")]
+    Other,
+}
+
+/// Угроза, которую нашёл Defender: состояние и категория. Уровень — severity события, имя и путь — subject; нет subject — владелец угрозы не определён.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "ThreatInfoRaw")]
+pub struct ThreatInfo {
+    state: ThreatState,
+    category: ThreatCategory,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreatInfoRaw {
+    state: ThreatState,
+    category: ThreatCategory,
+}
+
+impl TryFrom<ThreatInfoRaw> for ThreatInfo {
+    type Error = Error;
+
+    fn try_from(r: ThreatInfoRaw) -> Result<Self, Error> {
+        let v = Self {
+            state: r.state,
+            category: r.category,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl ThreatInfo {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(state: ThreatState, category: ThreatCategory) -> Result<Self, Error> {
+        let v = Self { state, category };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    pub fn state(&self) -> ThreatState {
+        self.state
+    }
+
+    pub fn category(&self) -> ThreatCategory {
+        self.category
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_threat_info(s: &str) -> Result<ThreatInfo, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }

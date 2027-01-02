@@ -20,7 +20,7 @@
       "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "process", "network"]
     },
     "DataScope": {
-      "description": "Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.",
+      "description": "Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — machine, только если нет subject (владелец не определён: видны лишь уровень, состояние и категория), отметка scope здесь не действует; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.",
       "type": "string",
       "enum": ["machine", "user"]
     },
@@ -104,7 +104,28 @@
         "severity": { "$ref": "#/$defs/Severity" },
         "subject": { "$ref": "#/$defs/Subject" },
         "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" },
-        "scope": { "description": "Отметка службы, чьи это данные; ставит только сборщик службы. Нет поля — решает вид события (см. DataScope), а где он не решает — данные пользователя. Учётной записи здесь нет: SID служба хранит отдельно от отчёта и никому не передаёт.", "$ref": "#/$defs/DataScope" }
+        "scope": { "description": "Отметка службы, чьи это данные; ставит только сборщик службы. Нет поля — решает вид события (см. DataScope), а где он не решает — данные пользователя. Учётной записи здесь нет: SID служба хранит отдельно от отчёта и никому не передаёт.", "$ref": "#/$defs/DataScope" },
+        "threat": { "description": "Состояние и категория угрозы (T-0199); есть только у threat_detected. Поле необязательное: прежние отчёты читаются без миграции. Нет поля у threat_detected — состояние неизвестно, а не «устранена».", "$ref": "#/$defs/ThreatInfo" }
+      }
+    },
+    "ThreatState": {
+      "description": "Что с угрозой по данным Defender. active — требует действия (найдена, разрешена пользователем или действие не удалось); resolved — Defender подтвердил устранение; unknown — состояние неизвестно или данные противоречат друг другу.",
+      "type": "string",
+      "enum": ["active", "resolved", "unknown"]
+    },
+    "ThreatCategory": {
+      "description": "Категория угрозы: группы кодов CategoryID Defender (закрытый перечень). other — код новый, неизвестный или не указан.",
+      "type": "string",
+      "enum": ["adware", "spyware", "trojan", "worm", "backdoor", "virus", "exploit", "ransomware", "unwanted", "tool", "behavior", "other"]
+    },
+    "ThreatInfo": {
+      "description": "Угроза, которую нашёл Defender: состояние и категория. Уровень — severity события, имя и путь — subject; нет subject — владелец угрозы не определён.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "category"],
+      "properties": {
+        "state": { "$ref": "#/$defs/ThreatState" },
+        "category": { "$ref": "#/$defs/ThreatCategory" }
       }
     },
     "EventBatch": {

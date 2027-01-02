@@ -7,18 +7,21 @@ use guardian_agent::autostart::{self, RawEntry, Snapshot, Source};
 use guardian_agent::baseline::Baseline;
 use guardian_agent::cloud_events;
 use guardian_agent::history::Reader;
+use guardian_agent::network::{self, Proto, RawConn, State};
 use guardian_agent::owner::{OwnedReport, Owner};
 use guardian_agent::part::ReportPart;
+use guardian_agent::process::{self, Mark, Marks, RawProcess};
 use guardian_agent::report_journal::Journal;
 use guardian_agent::report_state::{LiveReport, Parts};
 use guardian_agent::report_store::{read_report, ReportStore};
 use guardian_agent::scan::{Outcome, Scanner};
+use guardian_agent::threats::{self, Accounts, Found, RawDetection, RawThreat};
 use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, NoJournal, ReportBackend, Session};
 use guardian_rules_engine::vulns;
 use guardian_shared_types::{
     parse_ipc_response, Component, DataScope, EventKind, InfectionAssessment, IpcError,
-    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity,
-    SUBJECT_LISTENS_ALL_INTERFACES,
+    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity, ThreatCategory,
+    ThreatInfo, ThreatState, SUBJECT_LISTENS_ALL_INTERFACES,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -78,6 +81,23 @@ fn event(
     }
 }
 
+/// Угроза Defender: с именем и путём (владелец известен) или без них.
+fn threat(name: Option<&str>, state: ThreatState) -> SecurityEvent {
+    anonymize::threat(
+        id(),
+        "2026-12-20T10:00:00Z".into(),
+        Severity::High,
+        name.map(|n| RawSubject {
+            name: n.into(),
+            publisher: None,
+            path: Some(format!(r"D:\{n}.exe")),
+        }),
+        ThreatInfo::new(state, ThreatCategory::Trojan).unwrap(),
+        &Identity::default(),
+    )
+    .unwrap()
+}
+
 /// События проверки: первые три — данные компьютера, остальные — данные пользователя.
 fn events() -> Vec<SecurityEvent> {
     use DataScope::{Machine, User};
@@ -127,13 +147,7 @@ fn events() -> Vec<SecurityEvent> {
             Some(USER[2]),
             None,
         ),
-        event(
-            ThreatDetected,
-            Component::Defender,
-            high,
-            Some(USER[3]),
-            None,
-        ),
+        threat(Some(USER[3]), ThreatState::Active),
     ]
 }
 
@@ -276,11 +290,6 @@ fn assert_sees(r: &IpcResponse, names: &[&str], not: &[&str], what: &str) {
     }
 }
 
-/// Что из [`USER`] видит владелец: история состоит из находок, а по угрозе Defender правила (и находки) нет.
-fn shown(command: &str) -> &'static [&'static str] {
-    &USER[..if command == "history" { 3 } else { 4 }]
-}
-
 #[test]
 fn user_data_goes_only_to_its_account_in_every_command() {
     let s = Service::new();
@@ -288,7 +297,7 @@ fn user_data_goes_only_to_its_account_in_every_command() {
     for c in COMMANDS {
         let own = s.ask(A, c, "");
         assert_sees(&own, &MACHINE, &[], c);
-        assert_sees(&own, shown(c), &[], c);
+        assert_sees(&own, &USER, &[], c);
         assert!(!says_hidden(&own), "{c}");
         // Другая учётная запись и неизвестная.
         for other in [B, ""] {
@@ -474,7 +483,7 @@ fn history_is_built_for_each_account() {
     let s = Service::new();
     s.scan(parts(events(), Some(A)));
     for _ in 0..2 {
-        assert_sees(&s.ask(A, "history", ""), shown("history"), &[], "A");
+        assert_sees(&s.ask(A, "history", ""), &USER, &[], "A");
         assert_sees(&s.ask(B, "history", ""), &MACHINE, &USER, "B");
     }
     s.scan(parts(vec![], Some(B)));
@@ -594,4 +603,314 @@ fn task_is_seen_only_by_the_account_it_runs_as() {
             c,
         );
     }
+}
+
+/// Номера сеансов, которые нигде больше не встретятся: их поиск в тексте — проверка, что номер наружу не вышел.
+const SESSION_A: u32 = 71_301;
+const SESSION_B: u32 = 71_302;
+
+fn mark(session: u32) -> Option<Mark> {
+    Some(Mark {
+        session,
+        created: 5,
+    })
+}
+
+/// Вклад соединений тем же путём, что у службы: процесс `C:\Apps\<имя>.exe` слушает порт. `after` — сеанс и время
+/// создания того же PID после чтения таблицы соединений (`None` — процесс завершился).
+fn listeners(list: &[(&str, Option<Mark>, Option<Mark>)], console: u32) -> ReportPart {
+    let (mut procs, mut raws, mut after) = (vec![], vec![], Marks::new());
+    for (pid, (name, before, later)) in (100..).zip(list) {
+        let mut p = process::normalize(
+            RawProcess {
+                pid,
+                parent_pid: 1,
+                name: format!("{name}.exe"),
+                image_path: Some(format!(r"C:\Apps\{name}.exe")),
+            },
+            &Identity::default(),
+        );
+        p.mark = *before;
+        procs.push(p);
+        after.extend(later.map(|m| (pid, m)));
+        raws.push(RawConn {
+            proto: Proto::Tcp,
+            state: State::Listen,
+            local: "0.0.0.0".parse().unwrap(),
+            local_port: 5000,
+            remote: None,
+            pid,
+        });
+    }
+    let mut conns = network::join(raws, &procs);
+    network::attribute(&mut conns, &procs, &after, Some(console));
+    let found = network::analyze(&conns, 'C', |_| None);
+    let now = "2026-12-20T10:00:00Z";
+    network::report_part::<()>(Ok(found), false, now, &Identity::default(), id).unwrap()
+}
+
+/// Проверка, где из данных пользователя есть только соединения `part`; за консолью — `owner`.
+fn scan_listeners(s: &Service, part: ReportPart, owner: &str) {
+    let mut p = parts(vec![], None);
+    p.owner = Owner::new(Some(owner.into()), part.foreign.clone());
+    p.other.retain(|o| o.checked != Some(Component::Network));
+    p.other.push(part);
+    s.scan(p);
+}
+
+/// Соединение принадлежит учётной записи своего сеанса, а не тому, кто за консолью; одна программа в двух сеансах —
+/// два соединения. Сеанс 0 (службы) — как прочие данные проверки.
+#[test]
+fn connections_are_seen_only_by_the_account_of_their_session() {
+    let s = Service::new();
+    let (a, b) = (mark(SESSION_A), mark(SESSION_B));
+    let all = [
+        ("AppOfA", a, a),
+        ("AppOfB", b, b),
+        ("Shared", a, a),
+        ("Shared", b, b),
+        ("Service", mark(0), mark(0)),
+    ];
+    for (sid, session, own, other) in [
+        (A, SESSION_A, "AppOfA", "AppOfB"),
+        (B, SESSION_B, "AppOfB", "AppOfA"),
+    ] {
+        let part = listeners(&all, session);
+        assert_eq!((part.events.len(), part.foreign.len()), (5, 2));
+        scan_listeners(&s, part, sid);
+        let r = s.ask(sid, "latest_report", "");
+        assert_sees(&r, &[own, "Shared", "Service"], &[other], sid);
+        assert_eq!(r.report().unwrap().events().len(), 3);
+        assert!(says_hidden(&r));
+        // Номера сеанса нет ни в файле службы, ни в отладочном выводе; ответы проверены ниже.
+        let stored = fs::read_to_string(s.file()).unwrap();
+        let latest = s.scanner.live().latest().unwrap();
+        for text in [stored, format!("{latest:?}")] {
+            assert!(!text.contains("7130"), "{text}");
+        }
+        assert!(cloud_events::batches(true, latest.for_viewer(sid).events()).is_empty());
+    }
+    // Отчёт сеанса B: у A своих соединений в нём нет, но о скрытом сказано — без числа и подробностей.
+    let r = s.ask(A, "latest_report", "");
+    assert_sees(&r, &[], &["AppOf", "Shared", "Service"], "A");
+    assert!(says_hidden(&r));
+    for (sid, own, other) in [(A, "AppOfA", "AppOfB"), (B, "AppOfB", "AppOfA")] {
+        for c in COMMANDS {
+            let r = s.ask(sid, c, "");
+            let text = serde_json::to_string(&r).unwrap();
+            assert!(!text.contains("7130") && !text.contains("session"), "{c}");
+            assert_sees(&r, &[], &[other], c);
+            if c != "latest_report" {
+                assert_sees(&r, &[own], &[], c);
+            }
+        }
+    }
+    assert!(s.log.lock().unwrap().is_empty());
+}
+
+/// Открыто несколько сеансов: сеанс процесса не определён, процесс завершился или его PID достался другому за время
+/// сбора — соединения не видит никто.
+#[test]
+fn connection_of_unknown_session_is_shown_to_nobody() {
+    let s = Service::new();
+    let (a, b) = (mark(SESSION_A), mark(SESSION_B));
+    let reused = Some(Mark {
+        session: SESSION_A,
+        created: 6,
+    });
+    let list = [
+        ("Known", a, a),
+        ("Other", b, b),
+        ("Unread", None, a),
+        ("Exited", a, None),
+        ("Reused", a, reused),
+        ("Moved", a, b),
+    ];
+    for (sid, session) in [(B, SESSION_B), (A, SESSION_A)] {
+        scan_listeners(&s, listeners(&list, session), sid);
+    }
+    let lost = ["Unread", "Exited", "Reused", "Moved"];
+    for c in COMMANDS {
+        for sid in [A, B, ""] {
+            let r = s.ask(sid, c, "");
+            assert_sees(&r, &[], &lost, c);
+            assert!(says_hidden(&r), "{c}");
+        }
+    }
+    assert_sees(&s.ask(A, "latest_report", ""), &["Known"], &["Other"], "A");
+}
+
+/// Открыт один сеанс (кроме служб) — отчёт как до разделения по сеансам: всё у пользователя за консолью, пометки нет.
+#[test]
+fn single_session_report_is_unchanged() {
+    let s = Service::new();
+    let a = mark(SESSION_A);
+    let list = [
+        ("Known", a, a),
+        ("Unread", None, a),
+        ("Exited", a, None),
+        ("Service", mark(0), mark(0)),
+    ];
+    let part = listeners(&list, SESSION_A);
+    assert!(part.foreign.is_empty());
+    scan_listeners(&s, part, A);
+    let r = s.ask(A, "latest_report", "");
+    assert_sees(&r, &["Known", "Unread", "Exited", "Service"], &[], "A");
+    assert!(!says_hidden(&r));
+    // Ответ — отчёт службы без изменений.
+    let stored: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(s.file()).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(r.report().unwrap()).unwrap(),
+        stored["report"]
+    );
+}
+
+/// Оценка и статус не строятся на скрытых соединениях молча: находок и «обратить внимание» от них нет, но итог не «в
+/// порядке», и сказано, что показано не всё.
+#[test]
+fn hidden_connections_do_not_change_the_result_silently() {
+    let s = Service::new();
+    let (a, b) = (mark(SESSION_A), mark(SESSION_B));
+    scan_listeners(&s, listeners(&[("AppOfB", b, b)], SESSION_A), A);
+    let hidden = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert!(hidden.events().is_empty() && hidden.findings().is_empty());
+    assert_eq!(hidden.status(), ReportStatus::Attention);
+    assert_eq!(
+        hidden.infection_assessment(),
+        InfectionAssessment::NotAssessed
+    );
+    assert_eq!(hidden.other_account_data(), Some(true));
+    // Своё соединение рядом с чужим: оценка — по своему.
+    scan_listeners(
+        &s,
+        listeners(&[("AppOfA", a, a), ("AppOfB", b, b)], SESSION_A),
+        A,
+    );
+    let r = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert_eq!((r.events().len(), r.findings().len()), (1, 1));
+    assert_eq!(r.other_account_data(), Some(true));
+}
+
+/// Вклад угроз тем же путём, что у службы: (имя, пользователь по Defender, состояние `ThreatStatusID`). Уровень — high.
+fn defender(list: &[(&str, &str, u8)], console: &str) -> ReportPart {
+    let found = Found {
+        threats: (1..)
+            .zip(list)
+            .map(|(id, (name, ..))| RawThreat {
+                id,
+                name: Some((*name).into()),
+                severity: Some(4),
+                category: Some(8),
+                active: None,
+            })
+            .collect(),
+        detections: (1..)
+            .zip(list)
+            .map(|(threat_id, (name, user, status))| RawDetection {
+                threat_id,
+                status: Some(*status),
+                success: Some(true),
+                user: Some((*user).into()),
+                resources: vec![format!(r"file:_D:\{name}.exe")],
+                at: Some(1),
+            })
+            .collect(),
+    };
+    let accounts = Accounts {
+        profiles: vec![],
+        sid_of: &|u| match u {
+            r"PC\a" => Some(A.into()),
+            r"PC\b" => Some(B.into()),
+            _ => None,
+        },
+    };
+    let now = 1_790_000_000;
+    threats::report_part::<()>(
+        Ok(found),
+        Some(console),
+        &accounts,
+        now,
+        &Identity::default(),
+        id,
+    )
+    .unwrap()
+}
+
+fn scan_threats(s: &Service, part: ReportPart, owner: &str) {
+    let mut p = parts(vec![], None);
+    p.owner = Owner::new(Some(owner.into()), part.foreign.clone());
+    p.other.push(part);
+    s.scan(p);
+}
+
+/// Имя и путь угрозы видит только её владелец, кто бы ни был за консолью; владелец не определён — их не видит никто, а
+/// что угроза есть, её уровень и состояние видят оба.
+#[test]
+fn threat_name_is_seen_only_by_its_owner() {
+    let s = Service::new();
+    let all = [
+        ("ThreatOfA", r"PC\a", 1),
+        ("ThreatOfB", r"PC\b", 1),
+        ("ThreatOfSystem", r"NT AUTHORITY\SYSTEM", 1),
+    ];
+    for (sid, own, other) in [(A, "ThreatOfA", "ThreatOfB"), (B, "ThreatOfB", "ThreatOfA")] {
+        scan_threats(&s, defender(&all, sid), sid);
+        for c in COMMANDS {
+            let r = s.ask(sid, c, "");
+            assert_sees(&r, &[own, "THR-001"], &[other, "ThreatOfSystem"], c);
+            assert!(says_hidden(&r), "{c}");
+        }
+    }
+    // Последний отчёт собран в сеансе B: A видит в нём только угрозу без владельца.
+    for sid in [A, ""] {
+        let r = s.ask(sid, "latest_report", "").report().unwrap().clone();
+        let [e] = r.events() else { panic!("{sid}") };
+        assert!(e.subject().is_none());
+        assert_eq!(e.severity(), Severity::High);
+        assert_eq!(e.threat().unwrap().state(), ThreatState::Active);
+        assert_eq!(r.findings()[0].severity(), Severity::High);
+        assert_eq!(
+            r.infection_assessment(),
+            InfectionAssessment::IndicatorsFound
+        );
+    }
+    assert!(s.log.lock().unwrap().is_empty());
+}
+
+/// Угроза появляется в «Истории» и остаётся там после устранения; устранённая на итог не влияет.
+#[test]
+fn threat_stays_in_history_after_it_is_resolved() {
+    let s = Service::new();
+    let found = |status| defender(&[("Threat", r"PC\a", status)], A);
+    let rules = |s: &Service| -> Vec<(String, bool)> {
+        let h = s.ask(A, "history", "");
+        let mut v: Vec<_> = h
+            .history()
+            .unwrap()
+            .items()
+            .iter()
+            .map(|i| (i.finding().rule_id().to_owned(), i.gone_at().is_some()))
+            .collect();
+        v.sort();
+        v
+    };
+    scan_threats(&s, found(1), A);
+    assert_eq!(rules(&s), [("THR-001".to_owned(), false)]);
+    let r = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert_eq!(r.status(), ReportStatus::Attention);
+    scan_threats(&s, found(3), A);
+    let r = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert_eq!(
+        (r.status(), r.score(), r.infection_assessment()),
+        (ReportStatus::Ok, 100, InfectionAssessment::NotAssessed)
+    );
+    assert_eq!(rules(&s).len(), 2);
+    // Defender забыл об угрозе — история помнит.
+    scan_threats(&s, defender(&[], A), A);
+    let h = rules(&s);
+    assert_eq!(
+        h.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+        ["THR-001", "THR-003"]
+    );
 }

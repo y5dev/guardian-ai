@@ -662,14 +662,14 @@ fn scan_checks() {
     // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
     // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
     wait_log("threat data: parser sandbox ok");
-    let log = wait_log("threat data: no consent, nothing is downloaded");
-    assert!(!log.contains("threat data: update"), "{log}");
+    let journal = wait_log("threat data: no consent, nothing is downloaded");
+    assert!(!journal.contains("threat data: update"), "{journal}");
     // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
     // закрыты.
     for probe in guardian_agent::threat_sandbox::PROBES {
         assert!(
-            log.contains(&format!("{probe} (code 5)")),
-            "{probe}:\n{log}"
+            journal.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{journal}"
         );
     }
     assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
@@ -728,6 +728,80 @@ fn scan_checks() {
         "согласия на загрузку нет"
     );
     perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
+
+    // УГ-13 (T-0201): сеансы процессов читаются под токеном службы (LocalService, restricted SID).
+    let text = wait_log("process: sessions read");
+    assert!(!text.contains("process: sessions not read"), "{text}");
+    for line in text.lines().filter(|l| l.contains("process: sessions")) {
+        log(&format!("журнал службы: {line}"));
+    }
+
+    // Состояние Defender на раннере: что сказала служба и что видит администратор (от него зависит, собираются ли угрозы).
+    let defender: Vec<String> = report
+        .events()
+        .iter()
+        .filter(|e| e.component() == Component::Defender && e.kind() != EventKind::ThreatDetected)
+        .map(|e| format!("{:?}/{}", e.kind(), e.subject().map_or("-", |s| s.name())))
+        .collect();
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg(
+            "$n='root/Microsoft/Windows/Defender'; \"WinDefend=$((Get-Service WinDefend -ErrorAction SilentlyContinue).Status)\"; \
+             foreach ($c in 'MSFT_MpComputerStatus','MSFT_MpThreat') { \
+             try { $r=@(Get-CimInstance -Namespace $n $c -ErrorAction Stop); \"$c=$($r.Count) $($r[0].AMRunningMode)\" } \
+             catch { \"$c=$($_.Exception.HResult) $($_.FullyQualifiedErrorId)\" } }",
+        )
+        .output()
+        .expect("powershell");
+    for line in text.lines().filter(|l| l.contains("defender: status")) {
+        log(&format!("журнал службы: {line}"));
+    }
+    log(&format!(
+        "проверено: {:?}; не удалось: {:?}",
+        report.checked_components(),
+        report
+            .events()
+            .iter()
+            .filter(|e| e.kind() == EventKind::CheckFailed)
+            .map(|e| e.component())
+            .collect::<Vec<_>>()
+    ));
+    log(&format!(
+        "Defender: служба {defender:?}; администратор {:?}",
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>()
+    ));
+
+    // T-0199: угрозы Defender читаются под тем же токеном; пустой список сверяется с тем, что видит администратор.
+    let text = wait_log("defender: threats read");
+    assert!(!text.contains("defender: threats not read"), "{text}");
+    for line in text.lines().filter(|l| l.contains("defender: threats")) {
+        log(&format!("журнал службы: {line}"));
+    }
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg("@(Get-CimInstance -Namespace root/Microsoft/Windows/Defender MSFT_MpThreat -ErrorAction Stop).Count")
+        .output()
+        .expect("powershell");
+    assert!(o.status.success(), "администратор не прочитал угрозы");
+    let admin: usize = String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .parse()
+        .expect("число");
+    let seen = report
+        .events()
+        .iter()
+        .filter(|e| e.kind() == EventKind::ThreatDetected)
+        .count();
+    log(&format!(
+        "угрозы Defender: у администратора {admin}, в отчёте службы {seen}"
+    ));
+    assert!(
+        (admin == 0) == (seen == 0) || report.other_account_data() == Some(true),
+        "служба видит не то же, что администратор"
+    );
+
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(

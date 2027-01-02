@@ -16,12 +16,12 @@
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
-    data_scope, Component, DataScope, DefenderSummary, Error, EventKind, IncompleteGap,
-    IncompleteReason, InfectionAssessment, ReportFinding, ReportStatus, ScanReport, SchemaVersion,
-    SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
-    SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE,
-    SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_ESU_2027, SUBJECT_OS_ESU_2028,
-    SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+    data_scope, is_open_threat, Component, DataScope, DefenderSummary, Error, EventKind,
+    IncompleteGap, IncompleteReason, InfectionAssessment, ReportFinding, ReportStatus, ScanReport,
+    SchemaVersion, SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT,
+    SUBJECT_DEFENDER_PASSIVE, SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE,
+    SUBJECT_FW_PUBLIC_INACTIVE, SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_ESU_2027,
+    SUBJECT_OS_ESU_2028, SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
     SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
     SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
     SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED,
@@ -346,7 +346,8 @@ fn assess(
     events: &[SecurityEvent],
     unverified: bool,
 ) -> (InfectionAssessment, ReportStatus) {
-    let infection = if events.iter().any(|e| e.kind() == EventKind::ThreatDetected) {
+    // Устранённая угроза (Defender подтвердил) остаётся в истории, но на итог не влияет (T-0199).
+    let infection = if events.iter().any(is_open_threat) {
         InfectionAssessment::IndicatorsFound
     } else {
         InfectionAssessment::NotAssessed

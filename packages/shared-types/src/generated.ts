@@ -9,7 +9,7 @@ export type EventKind = "protection_state_changed" | "update_missing" | "autosta
 /** Встроенный компонент защиты Windows, к которому относится событие. */
 export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program" | "process" | "network";
 
-/** Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types. */
+/** Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — machine, только если нет subject (владелец не определён: видны лишь уровень, состояние и категория), отметка scope здесь не действует; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types. */
 export type DataScope = "machine" | "user";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
@@ -51,6 +51,19 @@ export interface SecurityEvent {
   subject?: Subject;
   anonymized: boolean;
   scope?: DataScope;
+  threat?: ThreatInfo;
+}
+
+/** Что с угрозой по данным Defender. active — требует действия (найдена, разрешена пользователем или действие не удалось); resolved — Defender подтвердил устранение; unknown — состояние неизвестно или данные противоречат друг другу. */
+export type ThreatState = "active" | "resolved" | "unknown";
+
+/** Категория угрозы: группы кодов CategoryID Defender (закрытый перечень). other — код новый, неизвестный или не указан. */
+export type ThreatCategory = "adware" | "spyware" | "trojan" | "worm" | "backdoor" | "virus" | "exploit" | "ransomware" | "unwanted" | "tool" | "behavior" | "other";
+
+/** Угроза, которую нашёл Defender: состояние и категория. Уровень — severity события, имя и путь — subject; нет subject — владелец угрозы не определён. */
+export interface ThreatInfo {
+  state: ThreatState;
+  category: ThreatCategory;
 }
 
 /** Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004). */
