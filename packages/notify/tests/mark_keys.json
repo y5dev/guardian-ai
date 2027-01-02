@@ -18,5 +18,10 @@
     "finding": { "rule_id": "AUT-002", "severity": "info", "points": 0, "component": "autostart", "event_id": "11111111-1111-4111-8111-000000000004" },
     "event": { "event_id": "11111111-1111-4111-8111-000000000004", "kind": "autostart_added", "component": "autostart", "severity": "info", "subject": { "name": "Updater", "path": "C:\\Apps\\Up.exe" } },
     "key": "[\"autostart\",\"AUT-002\",\"info\",\"Updater\",\"c:\\\\apps\\\\up.exe\",\"11111111-1111-4111-8111-000000000004\"]"
+  },
+  {
+    "finding": { "rule_id": "SS-003", "severity": "medium", "points": 10, "component": "smartscreen", "event_id": "11111111-1111-4111-8111-000000000005" },
+    "event": { "event_id": "11111111-1111-4111-8111-000000000005", "kind": "protection_state_changed", "component": "smartscreen", "severity": "medium", "subject": { "name": "smartscreen_edge_off_policy" } },
+    "key": "[\"smartscreen\",\"SS-003\",\"medium\",\"smartscreen_edge_off_policy\",\"\",\"\"]"
   }
 ]

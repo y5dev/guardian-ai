@@ -34,15 +34,26 @@ test("проверка совместимости: OR — любая из раз
   for (const ok of ["MIT", "MIT/Apache-2.0", "(MIT OR Apache-2.0) AND Unicode-3.0", "GPL-3.0-only OR MIT"])
     assert.equal(allowed(ok), true, ok);
   for (const bad of ["GPL-3.0-only", "MIT AND GPL-2.0-only", "(MIT GPL-3.0-only", "SSPL-1.0", "", undefined]) assert.equal(allowed(bad), false, String(bad));
+  // Ошибка разбора внутри скобок отклоняет всё выражение, разрешённая альтернатива OR её не перекрывает.
+  for (const broken of ["(MIT GPL-3.0-only OR MIT", "(MIT GPL-3.0-only) OR MIT", "(AND) OR MIT", "() OR MIT", "(MIT OR) OR MIT", "(MIT AND) OR MIT"])
+    assert.equal(allowed(broken), false, broken);
 });
 
 // cargo в CI есть всегда (init.sh это проверяет); локально без cargo Rust-часть пропускается.
 const noCargo = !process.env.CI && spawnSync("cargo", ["--version"]).status !== 0;
 
-test("список сторонних компонентов соответствует lock-файлам, лицензии совместимы", { skip: noCargo }, () => {
-  // components() в сеть не ходит (--frozen), поэтому крейты скачиваются здесь — без --target: на Linux нужны и крейты хоста.
-  for (const manifest of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"])
-    execFileSync("cargo", ["fetch", "--locked", "--manifest-path", manifest], { cwd: root });
+test("список сторонних компонентов соответствует lock-файлам, лицензии совместимы", { skip: noCargo }, (t) => {
+  // components() в сеть не ходит (--frozen), поэтому крейты скачиваются здесь. В CI — без --target: на Linux нужны и
+  // крейты хоста. Вне CI в сеть не ходим: нет крейтов в кеше cargo — пропуск.
+  const offline = process.env.CI
+    ? []
+    : ["--offline", "--target", "x86_64-pc-windows-msvc", "--target", execFileSync("rustc", ["--print", "host-tuple"], { encoding: "utf8" }).trim()];
+  for (const manifest of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"]) {
+    const fetch = spawnSync("cargo", ["fetch", "--locked", ...offline, "--manifest-path", manifest], { cwd: root, encoding: "utf8" });
+    if (fetch.status !== 0 && !process.env.CI)
+      return t.skip(`крейты ${manifest} не в кеше cargo — выполните cargo fetch при сети (в CI проверка обязательна): ${fetch.stderr.trim()}`);
+    assert.equal(fetch.status, 0, fetch.stderr);
+  }
   const list = components({ desktop: true }); // бросает на несовместимой лицензии
   const locked = read("Cargo.lock") + read("apps/desktop/src-tauri/Cargo.lock");
   const npmLock = JSON.parse(read("apps/desktop/package-lock.json")).packages;

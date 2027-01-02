@@ -19,7 +19,7 @@ const COMPONENTS: readonly string[] = [
   "network",
 ] satisfies Component[];
 const MARKABLE = ["info", "low", "medium"];
-const unmarkableRule = (id: string) => id.startsWith("CHK-") || id.startsWith("FW-") || id.startsWith("SS-");
+const unmarkableRule = (id: string) => id.startsWith("CHK-") || id.startsWith("FW-") || (id.startsWith("SS-") && id !== "SS-003");
 
 /** `at` — когда отмечено (по нему история службы снимает отметку с пропадавшей находки). */
 export type Mark = { key: string; title: string; object?: string; at?: string };
@@ -31,7 +31,8 @@ export const eventOf = (r: ScanReport, f: ReportFinding): SecurityEvent | undefi
  * Ключ отметки или `null`, если отмечать нельзя: важное (high/critical), непроверенное, угроза, брандмауэр (одна
  * находка `FW-*` значит и «профиль выключен», и «входящие разрешены» — отметка скрыла бы худшее), а также то, про что
  * неизвестно, к чему оно относится. Серьёзность в ключе: ставшее серьёзнее появится снова.
- * SmartScreen (`SS-*`) отметить тоже нельзя: «проверен» он не бывает, и [`expire`] не снял бы отметку никогда.
+ * Из SmartScreen можно отметить только `SS-003` (политика Edge: на рабочем компьютере бывает намеренной); `SS-001` и
+ * `SS-002` — нет.
  * Запись автозапуска и программа отмечаются по `event_id`: служба держит его, пока запись новая, а смена команды или
  * повторное появление дают новый — имя и путь (общий интерпретатор) для этого мало.
  * Компонент в ключе нужен, чтобы [`expire`] знал, чей отчёт должен подтвердить, что находка пропала.
@@ -73,14 +74,18 @@ function parseKey(key: string): string[] | null {
 /**
  * Отметка живёт, пока находка есть: пропала из неурезанного отчёта, где её компонент проверен полностью, — снимается,
  * и повторное ослабление снова видно. Неполная проверка ничего не доказывает — отметка остаётся. Как и
- * отчёт, где скрыты данные другой учётной записи.
+ * отчёт, где скрыты данные другой учётной записи. SmartScreen «проверен» не бывает: его находки — по HKLM, поэтому
+ * пропажу доказывает причина `user_profile_unread` (HKLM прочитан целиком), как `proves_gone` в службе.
  * ponytail: пропажу и возврат, пока окно закрыто, не заметить — для этого нужна история службы.
  */
 export function expire(marks: Mark[], r: ScanReport): Mark[] {
   const present = new Set(r.findings.map((f) => normalKey(r, f)));
+  const proves = (c: Component) =>
+    r.checked_components.includes(c) ||
+    (c === "smartscreen" && r.incomplete_reasons.some((g) => g.component === c && g.reason === "user_profile_unread"));
   return marks.filter((m) => {
     const component = parseKey(m.key)?.[0] as Component;
-    return present.has(m.key) || r.truncated === true || r.other_account_data === true || !r.checked_components.includes(component);
+    return present.has(m.key) || r.truncated === true || r.other_account_data === true || !proves(component);
   });
 }
 
