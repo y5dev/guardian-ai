@@ -7,6 +7,8 @@
 - TypeScript — `src/generated.ts`;
 - Rust (serde, `deny_unknown_fields`) — `rust/src/generated.rs`, крейт `guardian-shared-types`.
 
+Там же, `rust/src/path.rs`, — общий разбор путей Windows для обезличивания в агенте и ключа объекта в движке правил.
+
 Менять схему: правка JSON → `node packages/shared-types/gen.mjs` → коммит схемы и сгенерированных файлов. CI (`bash init.sh`)
 запускает `gen.mjs --check` и падает, если сгенерированное устарело.
 
@@ -25,6 +27,9 @@
   сводки принимаются схемой, службой, ядром (`parse_ipc_response`/`report_info`) и UI; отсутствие поля — «сводки нет», а
   не «выключено». Обратное не так: потребитель старше поля отклонит отчёт с ним (`additionalProperties: false`), поэтому
   служба и десктоп обновляются вместе.
+  Так же добавлены `SecurityEvent.scope` и `other_account_data` у отчёта и истории (T-0191, УГ-13). `scope` — отметка
+  сборщика, чьи это данные; решает `data_scope`: нет отметки или вид не внесён в перечень — данные пользователя.
+  Поля для SID в схеме нет.
 - Неизвестные поля отклоняются на всех уровнях (`additionalProperties: false`).
 - `event_id` / `report_id` — UUID для дедупликации.
 - Обезличивание перед отправкой в облако: в `Subject.path` нельзя (без учёта регистра) `…\Users\…` и

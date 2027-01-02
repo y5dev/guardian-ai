@@ -25,6 +25,8 @@ tauri-plugin-notification = "2"
 [target."cfg(windows)".dependencies]
 guardian-ipc = { path = "../../../packages/ipc" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+# Окно сохранения файла экспорта (T-0044) — нативный диалог Windows, вызывается из ядра; окну прав не даётся.
+rfd = { version = "0.18", default-features = false }
 
 [target."cfg(windows)".dev-dependencies]
 guardian-shared-types = { path = "../../../packages/shared-types/rust" }

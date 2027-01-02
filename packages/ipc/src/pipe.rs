@@ -16,12 +16,12 @@
 //! памяти, для выбора пользователя консоли).
 
 use crate::{
-    report_info, ActionJournal, ReportBackend, ReportInfo, Session, IO_TIMEOUT, MAX_MESSAGE,
-    MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
+    report_info, ActionJournal, HistoryReply, LocalData, ReportBackend, ReportInfo, Session,
+    IO_TIMEOUT, MAX_MESSAGE, MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
 };
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, ActionRecord, History, IpcCommand, IpcRequest,
-    IpcResponse, SchemaVersion, ServiceState,
+    parse_ipc_hello, parse_ipc_response, ActionRecord, CloudDevice, History, IpcCommand,
+    IpcRequest, IpcResponse, SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -596,7 +596,8 @@ impl Server {
     /// Цикл обслуживания до `stop`. `expect` — кого пускать (в службе — [`console_user`]); перечитывается,
     /// пока сервер ждёт клиента, DACL канала меняется вслед за пользователем консоли; не определён — DACL только
     /// SYSTEM, причина пишется в журнал при каждой её смене. `snapshot` — текущий снимок состояния службы. `log`
-    /// получает только фиксированные строки (без данных клиента). `journal` — журнал действий помощника исправлений (T-0033), только чтение.
+    /// получает только фиксированные строки (без данных клиента). `journal` — журнал действий помощника исправлений (T-0033), только чтение. `local` — история для
+    /// экспорта и учётные данные облака на устройстве (T-0044).
     #[allow(clippy::too_many_arguments)]
     pub fn serve(
         &self,
@@ -605,6 +606,7 @@ impl Server {
         snapshot: &dyn Fn() -> String,
         reports: &dyn ReportBackend,
         journal: &dyn ActionJournal,
+        local: &dyn LocalData,
         stop: &AtomicBool,
         log: &dyn Fn(&'static str),
     ) -> io::Result<()> {
@@ -638,7 +640,7 @@ impl Server {
                 }
             }
             let r = match &peer {
-                Ok(p) => serve_one(h, p, policy, snapshot, reports, journal),
+                Ok(p) => serve_one(h, p, policy, snapshot, reports, journal, local),
                 Err(_) => Err("ipc: client rejected: no console user"),
             };
             if let Err(reason) = r {
@@ -657,6 +659,7 @@ fn serve_one(
     snapshot: &dyn Fn() -> String,
     reports: &dyn ReportBackend,
     journal: &dyn ActionJournal,
+    local: &dyn LocalData,
 ) -> Result<(), &'static str> {
     // Общий срок на одного клиента: каждая операция — не дольше остатка срока (и не дольше `IO_TIMEOUT`), поэтому
     // медленный клиент не держит сервер дольше `CLIENT_DEADLINE` (плюс проверка клиента, она внутри срока).
@@ -669,9 +672,10 @@ fn serve_one(
     if unsafe { GetNamedPipeClientSessionId(h, &mut session) } == 0 || session != peer.session {
         return Err("ipc: client rejected: session");
     }
-    if client_user(h).as_deref() != Some(peer.user_sid.as_str()) {
-        return Err("ipc: client rejected: user");
-    }
+    // Дальше данные пользователя отдаются по этому SID — из токена подключения (УГ-13).
+    let client_sid = client_user(h)
+        .filter(|sid| *sid == peer.user_sid)
+        .ok_or("ipc: client rejected: user")?;
     if unsafe { GetNamedPipeClientProcessId(h, &mut pid) } == 0 || pid == 0 {
         return Err("ipc: client rejected: pid");
     }
@@ -683,14 +687,16 @@ fn serve_one(
     send_within(h, &hello, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io")?;
     let req =
         recv_within(h, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io or oversized")?;
-    let resp = s.answer_with(&req, &snapshot(), reports, journal);
+    let resp = s.answer_with(&req, &snapshot(), &client_sid, reports, journal, local);
     let out = serde_json::to_vec(&resp).map_err(|_| "ipc: client rejected: internal")?;
-    // Увеличенный предел — только у ответа с отчётом или историей; все остальные сообщения ≤ MAX_MESSAGE.
-    let max = if resp.report().is_some() || resp.history().is_some() {
-        MAX_REPORT_MESSAGE
-    } else {
-        MAX_MESSAGE
-    };
+    // Увеличенный предел — только у ответа с отчётом, историей или страницей выгрузки; все остальные сообщения ≤
+    // MAX_MESSAGE.
+    let max =
+        if resp.report().is_some() || resp.history().is_some() || resp.export_reports().is_some() {
+            MAX_REPORT_MESSAGE
+        } else {
+            MAX_MESSAGE
+        };
     send_within(h, &out, max, left()).map_err(|_| "ipc: client rejected: io")?;
     if let Some(report) = resp.report() {
         reports.delivered(report);
@@ -896,6 +902,16 @@ pub fn request(
     command: IpcCommand,
     server_ok: impl Fn(u32) -> bool,
 ) -> io::Result<IpcResponse> {
+    request_at(name, command, None, server_ok)
+}
+
+/// Как [`request`], с номером страницы `offset` (только `export_history`).
+pub fn request_at(
+    name: &str,
+    command: IpcCommand,
+    offset: Option<u32>,
+    server_ok: impl Fn(u32) -> bool,
+) -> io::Result<IpcResponse> {
     let c = Conn::open(name, server_ok)?;
     let hello = c.recv()?;
     let hello = parse_ipc_hello(std::str::from_utf8(&hello).map_err(bad)?).map_err(bad)?;
@@ -904,11 +920,15 @@ pub fn request(
         hello.token().to_owned(),
         hello.snapshot_id().to_owned(),
         command,
+        offset,
     )
     .map_err(bad)?;
     c.send(&serde_json::to_vec(&req).map_err(bad)?)?;
-    // Увеличенный предел — только для `latest_report` и `history`: только они несут отчёты.
-    let resp = if matches!(command, IpcCommand::LatestReport | IpcCommand::History) {
+    // Увеличенный предел — только для `latest_report`, `history` и `export_history`: только они несут отчёты.
+    let resp = if matches!(
+        command,
+        IpcCommand::LatestReport | IpcCommand::History | IpcCommand::ExportHistory
+    ) {
         c.recv_report()?
     } else {
         c.recv()?
@@ -1041,11 +1061,15 @@ impl<T> ServiceReply<T> {
     }
 }
 
-fn service_request<T>(command: IpcCommand, pick: fn(&IpcResponse) -> Option<T>) -> ServiceReply<T> {
+fn service_request<T>(
+    command: IpcCommand,
+    offset: Option<u32>,
+    pick: impl FnOnce(&IpcResponse) -> Option<T>,
+) -> ServiceReply<T> {
     match service_link() {
         Link::Foreign => ServiceReply::Foreign,
         Link::Unavailable => ServiceReply::Unavailable,
-        Link::Running => match request(PIPE_NAME, command, |pid| {
+        Link::Running => match request_at(PIPE_NAME, command, offset, |pid| {
             pid != 0 && service_pid() == Some(pid)
         }) {
             Ok(r) => pick(&r).map_or(ServiceReply::Unavailable, ServiceReply::Answer),
@@ -1056,17 +1080,34 @@ fn service_request<T>(command: IpcCommand, pick: fn(&IpcResponse) -> Option<T>) 
 
 /// Журнал действий (`action_log`) — его читает служба, пишет помощник исправлений; от старых записей к новым.
 pub fn action_log() -> ServiceReply<Vec<ActionRecord>> {
-    service_request(IpcCommand::ActionLog, crate::action_log)
+    service_request(IpcCommand::ActionLog, None, crate::action_log)
+}
+
+/// Страница истории для экспорта (`export_history`), начиная с файла `offset`.
+pub fn export_history(offset: u32) -> ServiceReply<HistoryReply> {
+    service_request(IpcCommand::ExportHistory, Some(offset), |r| {
+        crate::history_reply(r, offset)
+    })
+}
+
+/// Удалить учётные данные облака с устройства (`forget_device`). Только локально: в облако служба не обращается.
+pub fn forget_device() -> ServiceReply<CloudDevice> {
+    service_request(IpcCommand::ForgetDevice, None, crate::cloud_device)
 }
 
 /// История находок (`history`): служба строит её по своим отчётам.
 pub fn history() -> ServiceReply<History> {
-    service_request(IpcCommand::History, crate::history)
+    service_request(IpcCommand::History, None, crate::history)
+}
+
+/// Согласие на загрузку данных об уязвимостях (`threat_data`): дано ли оно, по словам службы.
+pub fn threat_data() -> ServiceReply<bool> {
+    service_request(IpcCommand::ThreatData, None, crate::threat_data)
 }
 
 /// Состояние обновлений программы (`update_status`).
 pub fn update_status() -> ServiceReply<crate::UpdateStatus> {
-    service_request(IpcCommand::UpdateStatus, crate::update_status)
+    service_request(IpcCommand::UpdateStatus, None, crate::update_status)
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
@@ -1175,6 +1216,7 @@ mod tests {
                     &|| snap.clone(),
                     &*reports,
                     &crate::NoJournal,
+                    &crate::NoLocalData,
                     &s,
                     &|m| l.lock().unwrap().push(m.to_owned()),
                 )
@@ -1459,8 +1501,29 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_service_admits_nobody() {
+    fn unsigned_service_has_no_own_signer() {
         assert_eq!(own_signer(), None, "тестовый exe не подписан");
+    }
+
+    /// Клиент по нужному пути, служба (тестовый exe) не подписана: отказ именно по этой причине.
+    #[test]
+    fn unsigned_service_rejects_installed_desktop() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+        let exe = std::env::current_exe().unwrap();
+        let desktop = exe.with_file_name(DESKTOP_EXE);
+        std::fs::copy(&exe, &desktop).unwrap();
+        // Приостановлен: нужен только путь образа процесса, код копии не выполняется.
+        let mut child = std::process::Command::new(&desktop)
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let result = check_installed(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::fs::remove_file(&desktop);
+        assert_eq!(result, Err("ipc: client rejected: service unsigned"));
     }
 
     #[test]
@@ -1546,6 +1609,7 @@ mod tests {
             h1.token().into(),
             h1.snapshot_id().into(),
             IpcCommand::ServiceStatus,
+            None,
         )
         .unwrap();
         c2.send(&serde_json::to_vec(&replay).unwrap()).unwrap();
@@ -1580,7 +1644,9 @@ mod tests {
                 assert_eq!(report, &self.0);
                 self.1.fetch_add(1, Ordering::Relaxed);
             }
-            fn latest_report(&self) -> crate::ReportAnswer {
+            fn latest_report(&self, sid: &str) -> crate::ReportAnswer {
+                // УГ-13: учётная запись — из токена подключения.
+                assert_eq!(sid, current_user().unwrap().user_sid);
                 crate::ReportAnswer {
                     state: guardian_shared_types::ReportState::Report,
                     report: Some(self.0.clone()),
@@ -1651,17 +1717,18 @@ mod tests {
     fn large_history_travels_whole_over_the_pipe() {
         struct Long(guardian_shared_types::History);
         impl ReportBackend for Long {
-            fn history(&self) -> guardian_shared_types::History {
+            fn history(&self, sid: &str) -> guardian_shared_types::History {
+                assert_eq!(sid, current_user().unwrap().user_sid);
                 self.0.clone()
             }
-            fn latest_report(&self) -> crate::ReportAnswer {
+            fn latest_report(&self, _: &str) -> crate::ReportAnswer {
                 crate::ReportAnswer::state(guardian_shared_types::ReportState::NoReport)
             }
             fn rescan(&self) -> crate::ReportAnswer {
-                self.latest_report()
+                self.latest_report("")
             }
             fn cancel_scan(&self) -> crate::ReportAnswer {
-                self.latest_report()
+                self.latest_report("")
             }
         }
         let items = (0..200)
@@ -1674,7 +1741,7 @@ mod tests {
                 guardian_shared_types::HistoryItem::new(f, None, at.clone(), at, None).unwrap()
             })
             .collect();
-        let h = guardian_shared_types::History::new(items, vec![], false).unwrap();
+        let h = guardian_shared_types::History::new(items, vec![], false, None).unwrap();
         assert!(serde_json::to_vec(&h).unwrap().len() > MAX_MESSAGE * 2);
         let n = name();
         let srv = spawn_with(

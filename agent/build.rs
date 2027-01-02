@@ -8,25 +8,28 @@
 //!
 //! Время сборки `GUARDIAN_BUILD_TIME` — нижняя граница доверенного времени (`update_manifest::MIN_TRUSTED_TIME`, ADR 0003,
 //! «Часы»): `SOURCE_DATE_EPOCH` (сборка выпуска задаёт его), иначе часы машины при первой сборке в этом каталоге `target`;
-//! не раньше 2026-12-24.
+//! не раньше 2026-12-24. Негодное значение переменной — сборка падает (правила — src/build_time.rs).
+use std::env::VarError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const FLOOR: u64 = 1_798_070_400; // 2026-12-24T00:00:00Z
+#[path = "src/build_time.rs"]
+mod build_time;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    // `--cfg guardian_lab` — лабораторная сборка S5 (release_pins.rs); задаётся только через RUSTFLAGS.
+    println!("cargo:rustc-check-cfg=cfg(guardian_lab)");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("часы машины сборки раньше 1970 года")
+        .as_secs();
     let built = match std::env::var("SOURCE_DATE_EPOCH") {
-        Ok(s) => s
-            .trim()
-            .parse::<u64>()
-            .expect("SOURCE_DATE_EPOCH — секунды Unix"),
-        Err(_) => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("часы машины сборки раньше 1970 года")
-            .as_secs(),
+        Ok(s) => build_time::from_epoch(&s, now).unwrap_or_else(|e| panic!("{e}")),
+        Err(VarError::NotPresent) => now.max(build_time::FLOOR),
+        Err(e) => panic!("SOURCE_DATE_EPOCH: {e}"),
     };
-    println!("cargo:rustc-env=GUARDIAN_BUILD_TIME={}", built.max(FLOOR));
+    println!("cargo:rustc-env=GUARDIAN_BUILD_TIME={built}");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         for (bin, level) in [
             ("guardian-fix", "requireAdministrator"),
@@ -40,5 +43,12 @@ fn main() {
                 println!("cargo:rustc-link-arg-bin={bin}={a}");
             }
         }
+        // Процесс разбора (T-0155) — этот же exe в контейнере: user32.dll при загрузке открывает оконную станцию службы,
+        // куда контейнеру нельзя, и процесс не стартует (0xC0000142). Тянут её эти DLL; разбору они не нужны и
+        // загружаются при первом вызове — только из System32: `restrict_dll_search` первой строкой `main`.
+        for dll in ["shell32", "ole32", "msi"] {
+            println!("cargo:rustc-link-arg-bin=guardian-agent=/DELAYLOAD:{dll}.dll");
+        }
+        println!("cargo:rustc-link-arg-bin=guardian-agent=delayimp.lib");
     }
 }

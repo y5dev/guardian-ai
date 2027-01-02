@@ -1,7 +1,8 @@
 // Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { historyOf, report } from "./fixtures";
+import { AiReportPage, type AiLoad } from "./ai";
+import { AI_REPLY, aiSample, historyOf, report, vulnerabilitiesOf } from "./fixtures";
 import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
 import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
@@ -11,7 +12,8 @@ type State =
   | { title: string; log: LogLoad }
   | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
   | { title: string; history: HistoryLoad }
-  | { title: string; settings: true };
+  | { title: string; settings: true }
+  | { title: string; ai: AiLoad };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
 const RISK = {
@@ -54,6 +56,7 @@ export const STATES = {
     load: show({ checked_components: ["defender"], incomplete_components: ["firewall", "process"] }),
   },
   unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
+  otherAccount: { title: "Данные другой учётной записи", load: show({ ...RISK, other_account_data: true }) },
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
   severity: {
     title: "Много находок по важности",
@@ -66,8 +69,33 @@ export const STATES = {
   },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
+  defOn: { title: "Defender: вкл", load: show({ defender_summary: { realtime: "on", signature_age_days: 1 } }) },
+  defOff: {
+    title: "Defender: выкл, базы устарели",
+    load: show({
+      ...RISK,
+      findings: [RISK.findings[0], { rule_id: "DEF-003", severity: "medium", points: 5 }],
+      defender_summary: { realtime: "off", signature_age_days: 30 },
+    }),
+  },
+  defUnknown: { title: "Defender: неизвестно", load: show({ defender_summary: { realtime: "unknown" } }) },
+  defThird: {
+    title: "Сторонний антивирус подтверждён",
+    load: show({ findings: [{ rule_id: "DEF-006", severity: "info", points: 0 }], defender_summary: { realtime: "not_applicable" } }),
+  },
+  defPartial: {
+    title: "Сторонний антивирус подтверждён частично",
+    load: show({
+      score: 97,
+      status: "attention",
+      findings: [{ rule_id: "DEF-007", severity: "low", points: 3 }],
+      defender_summary: { realtime: "not_applicable" },
+    }),
+  },
+  defNone: { title: "Отчёт без сводки Defender", load: show() },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
+  reportVulnerable: { title: "Отчёт: уязвимые программы", report: show({ status: "attention", vulnerabilities: vulnerabilitiesOf(25, 3) }) },
   reportNone: { title: "Отчёт: проверки не было", report: { kind: "none" } },
   reportForeign: { title: "Отчёт: тревога связи", report: { kind: "foreign" }, service: describeService("foreign") },
   reportLoading: { title: "Отчёт: загрузка", report: { kind: "loading" } },
@@ -96,6 +124,16 @@ export const STATES = {
   historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
   historyLoading: { title: "История: загрузка", history: { kind: "loading" } },
   settings: { title: "Настройки", settings: true },
+  aiReply: { title: "ИИ-отчёт: ответ", ai: { kind: "reply", reply: AI_REPLY } },
+  aiOff: { title: "ИИ-отчёт: выключен", ai: { kind: "off" } },
+  aiLoading: { title: "ИИ-отчёт: загрузка", ai: { kind: "loading" } },
+  aiLimit: { title: "ИИ-отчёт: лимит", ai: { kind: "limit" } },
+  aiUnavailable: { title: "ИИ-отчёт: сервис недоступен", ai: { kind: "unavailable" } },
+  aiRejected: {
+    title: "ИИ-отчёт: ответ отклонён",
+    // Чужая находка — экран отклоняет ответ сам.
+    ai: { kind: "reply", reply: { ...AI_REPLY, advice: [{ ...AI_REPLY.advice[0], event_id: "99999999-9999-4999-8999-999999999999" }] } },
+  },
 } satisfies Record<string, State>;
 
 type Id = keyof typeof STATES;
@@ -147,6 +185,8 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
           />
         ) : "history" in s ? (
           <HistoryPage key={id} load={s.history} clear={async () => "cancelled"} />
+        ) : "ai" in s ? (
+          <AiReportPage key={id} report={aiSample()} load={s.ai} apply={async () => "cancelled"} />
         ) : "settings" in s ? (
           <Settings />
         ) : (

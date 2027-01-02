@@ -1,5 +1,5 @@
 // Тестовые отчёты для тестов и стенда preview.html. Данные выдуманные; в сборку приложения не попадают.
-import type { History, ScanReport } from "../../../packages/shared-types/src/generated";
+import type { AiReport, Component, History, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
 
 export const ALL_COMPONENTS = ["defender", "firewall", "windows_update", "autostart", "program", "process"] as const;
 
@@ -16,6 +16,24 @@ export const report = (o: Partial<ScanReport> = {}): ScanReport => ({
   findings: [],
   infection_assessment: "not_assessed",
   ...o,
+});
+
+/** `n` совпадений с уязвимостями: первое уже используется в атаках. */
+export const vulnerabilitiesOf = (n: number, omitted = 0): NonNullable<ScanReport["vulnerabilities"]> => ({
+  sources: [
+    { source: "cisa_kev", state: "fresh", as_of: "2026-12-20T00:00:00Z" },
+    { source: "nvd", state: "partial", as_of: "2026-12-20T00:00:00Z" },
+  ],
+  items: Array.from({ length: n }, (_, i) => ({
+    cve: `CVE-2026-${String(i + 1).padStart(4, "0")}`,
+    program: "Example Editor",
+    version: "1.0",
+    source: "nvd" as const,
+    as_of: "2026-12-20T00:00:00Z",
+    confidence: "medium" as const,
+    known_exploited: i === 0,
+  })),
+  omitted,
 });
 
 export const historyOf = (): History => ({
@@ -40,3 +58,46 @@ export const historyOf = (): History => ({
   unread: ["2026-12-01T06:00:00Z"],
   truncated: false,
 });
+
+const aiEvent = (event_id: string, component: Component): SecurityEvent => ({
+  schema_version: "2.0",
+  event_id,
+  occurred_at: "2026-12-20T10:05:00Z",
+  kind: "protection_state_changed",
+  component,
+  severity: "high",
+  anonymized: true,
+});
+const AI_DEF = "11111111-1111-4111-8111-000000000001";
+const AI_FW = "11111111-1111-4111-8111-000000000002";
+
+/** Локальный отчёт, на находки которого ссылается `AI_REPLY`. */
+export const aiSample = (): ScanReport =>
+  report({
+    score: 50,
+    status: "risk",
+    events: [aiEvent(AI_DEF, "defender"), aiEvent(AI_FW, "firewall")],
+    findings: [
+      { rule_id: "DEF-001", severity: "high", component: "defender", event_id: AI_DEF, points: 30 },
+      { rule_id: "FW-001", severity: "high", component: "firewall", event_id: AI_FW, points: 20 },
+    ],
+  });
+
+export const AI_REPLY: AiReport = {
+  schema_version: "2.0",
+  summary: "Две части защиты Windows выключены: антивирус не следит за файлами, а брандмауэр не закрывает входящие подключения.",
+  advice: [
+    {
+      schema_version: "2.0",
+      event_id: AI_DEF,
+      explanation: "Пока защита в реальном времени выключена, вредный файл может запуститься раньше, чем его проверят.",
+      action_id: "enable_defender_realtime",
+    },
+    {
+      schema_version: "2.0",
+      event_id: AI_FW,
+      explanation: "В общей сети, например в кафе, другие устройства смогут обращаться к вашему компьютеру.",
+      action_id: "enable_firewall",
+    },
+  ],
+};

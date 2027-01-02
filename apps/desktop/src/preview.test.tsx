@@ -24,12 +24,20 @@ describe("стенд состояний (только dev)", () => {
       infected: "Найдены признаки заражения",
       partial: "проверено не полностью",
       unsupported: "в режиме диагностики",
+      otherAccount: "Проверено не всё: часть данных относится к другой учётной записи",
       truncated: "Показано не всё",
       severity: "всего 27; критическая — 2",
       running: "Проверка идёт: 40%",
       canceled: "Ниже прежний отчёт",
+      defOn: "обновлены 1 дн. назад",
+      defOff: "обновлены 30 дн. назад — устарели",
+      defUnknown: "<strong>неизвестно</strong>",
+      defThird: "работает другой антивирус",
+      defPartial: "другой антивирус, подтверждён частично",
+      defNone: "Служба Guardian",
       reportAll: "Все проблемы: 7",
       reportStale: "Ниже прежний отчёт",
+      reportVulnerable: "Уязвимые программы: 28",
       reportNone: "Проверка ещё не выполнялась",
       reportForeign: "связь со службой заблокирована",
       reportLoading: 'class="skeleton"',
@@ -44,6 +52,12 @@ describe("стенд состояний (только dev)", () => {
       historyUnavailable: "историю получить не удалось",
       historyLoading: "Загрузка истории…",
       settings: 'type="checkbox"',
+      aiReply: "написан ИИ",
+      aiOff: "выключены или нет согласия",
+      aiLoading: "Ждём объяснение ИИ",
+      aiLimit: "Превышен лимит",
+      aiUnavailable: "Сервис ИИ недоступен",
+      aiRejected: "Ответ ИИ отклонён",
     };
     expect(Object.keys(STATES)).toEqual(Object.keys(expected));
     for (const [id, text] of Object.entries(expected)) expect(view(id as keyof typeof STATES)).toContain(text);
@@ -56,6 +70,6 @@ describe("стенд состояний (только dev)", () => {
     const output = [result].flat().flatMap((r) => ("output" in r ? r.output : []));
     const names = output.flatMap((o) => [o.fileName, ...(o.type === "chunk" ? o.moduleIds : [])]);
     expect(names.some((n) => n.endsWith("main.tsx"))).toBe(true);
-    expect(names.filter((n) => /preview|fixtures/.test(n))).toEqual([]);
+    expect(names.filter((n) => /preview|fixtures|[\\/]ai\.tsx/.test(n))).toEqual([]);
   });
 });

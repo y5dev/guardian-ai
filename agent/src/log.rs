@@ -18,8 +18,17 @@ pub struct Log {
     path: PathBuf,
 }
 
+/// Общий доступ по умолчанию (чтение, запись, удаление): журнал пишут, пока его читают, и переименовывают при ротации.
+pub(crate) const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+
 /// Открывает файл, не следуя ссылкам; `Some` — только если это обычный файл с одной жёсткой ссылкой.
+/// Пока файл открыт на чтение, изменить и удалить его нельзя (`FILE_SHARE_READ`).
 pub(crate) fn open_checked(path: &Path, create: bool) -> Option<File> {
+    open_shared(path, create, if create { SHARE_ALL } else { 0x1 })
+}
+
+/// [`open_checked`] с заданным общим доступом (действует только на Windows).
+pub(crate) fn open_shared(path: &Path, create: bool, share: u32) -> Option<File> {
     let mut o = OpenOptions::new();
     if create {
         o.append(true).create(true);
@@ -29,9 +38,11 @@ pub(crate) fn open_checked(path: &Path, create: bool) -> Option<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        o.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        o.share_mode(share).custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     // ponytail: на Unix (только тесты, продукт — Windows) проверка ссылки не атомарна с open.
+    #[cfg(unix)]
+    let _ = share;
     #[cfg(unix)]
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return None;
@@ -44,11 +55,13 @@ pub(crate) fn open_checked(path: &Path, create: bool) -> Option<File> {
 pub(crate) fn is_plain_file(f: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
     };
     let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut i) };
-    ok != 0 && i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && i.nNumberOfLinks == 1
+    let other = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+    ok != 0 && i.dwFileAttributes & other == 0 && i.nNumberOfLinks == 1
 }
 
 #[cfg(unix)]
@@ -61,7 +74,7 @@ pub(crate) fn is_plain_file(f: &File) -> bool {
 pub(crate) fn is_safe(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Err(_) => true,
-        Ok(_) => open_checked(path, false).is_some(),
+        Ok(_) => open_shared(path, false, SHARE_ALL).is_some(),
     }
 }
 
@@ -167,6 +180,43 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("guardian-log-missing-{}", std::process::id()));
         Log::new(&dir).line("x");
         assert!(!dir.exists());
+    }
+
+    /// Папка данных неизвестна (`service::log_dir` — пустой путь): файла в текущем каталоге не появляется.
+    #[test]
+    fn empty_dir_does_not_mean_current_dir() {
+        Log::new(Path::new("")).line("x");
+        assert!(!Path::new("agent.log").exists());
+    }
+
+    /// Каталог отсекает сама проверка, а не то, что без `BACKUP_SEMANTICS` его не открыть.
+    #[test]
+    fn directory_is_not_a_plain_file() {
+        let dir = tmp("dir");
+        let mut o = OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+        }
+        assert!(!is_plain_file(&o.open(&dir).unwrap()));
+        assert!(open_checked(&dir, false).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_cannot_change_while_it_is_read() {
+        let dir = tmp("share");
+        let p = dir.join("data.json");
+        fs::write(&p, "x").unwrap();
+        let f = open_checked(&p, false).unwrap();
+        assert!(OpenOptions::new().write(true).open(&p).is_err());
+        assert!(fs::remove_file(&p).is_err());
+        drop(f);
+        fs::write(&p, "y").unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

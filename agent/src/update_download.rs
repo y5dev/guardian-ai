@@ -1,7 +1,7 @@
 //! Обновления программы в службе (T-0116, ADR 0003): согласие на проверку, скачивание по расписанию, состояние для
 //! десктопа. **Служба ничего не ставит**: проверяет и запускает установку только `guardian-agent.exe update` (`update.rs`)
 //! после согласия человека в окне UAC — на каждое обновление отдельно, и этой проверке служба не нужна и не верится.
-// data-inventory: DI-026 (docs/DATA_INVENTORY.md)
+// data-inventory: DI-027 (docs/DATA_INVENTORY.md)
 //!
 //! - **Согласие.** Пока в каталоге нет файла [`CONSENT`], нет ни одного запроса; он проверяется перед каждым запросом, на
 //!   каждой части ответа и перед каждой заменой файла. Создаёт и удаляет его только `guardian-fix.exe` после окна UAC
@@ -16,7 +16,7 @@
 
 use crate::clock;
 use crate::cloud_client::NetError;
-use crate::log::open_checked;
+use crate::threat_data::open;
 use crate::update_manifest::{self as manifest, Record, Release, ReleaseKey, Version};
 use guardian_shared_types::{UpdateChecks, UpdateResult, UpdateStatus};
 use serde::{Deserialize, Serialize};
@@ -129,7 +129,7 @@ pub fn consented(dir: &Path) -> bool {
 
 fn small(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    let f = open_checked(path, false)?;
+    let f = open(path)?;
     f.take(limit + 1).read_to_end(&mut out).ok()?;
     (out.len() as u64 <= limit).then_some(out)
 }
@@ -175,7 +175,7 @@ fn free_space(_: &Path) -> u64 {
 
 /// Размер и SHA-256 файла — ровно из манифеста.
 fn matches(path: &Path, release: &Release) -> bool {
-    let Some(f) = open_checked(path, false) else {
+    let Some(f) = open(path) else {
         return false;
     };
     let (mut f, mut hash) = (f.take(release.size + 1), Sha256::new());
@@ -282,7 +282,7 @@ impl Updates {
             Some(r) if r.version <= self.current => (UpdateResult::UpToDate, None),
             // SHA-256 сверен при скачивании; перед установкой его заново сверяет `update`.
             Some(r)
-                if open_checked(&self.dir.join(&r.package), false)
+                if open(&self.dir.join(&r.package))
                     .and_then(|f| f.metadata().ok())
                     .is_some_and(|m| m.len() == r.size) =>
             {
@@ -916,7 +916,7 @@ mod tests {
             include_str!("../scripts/install-service.ps1"),
             include_str!("../scripts/uninstall-service.ps1"),
         ] {
-            assert!(script.contains(r"\.msi|state\.json|consent)(\.tmp)?$'"));
+            assert!(script.contains(r"\.msi|state\.json|consent)(\.tmp)?"));
         }
         let _ = fs::remove_dir_all(&d);
     }

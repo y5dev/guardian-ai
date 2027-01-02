@@ -176,7 +176,7 @@ powershell -ExecutionPolicy Bypass -File tools\make-lab-iso.ps1 [-Exe <путь\
 | L07 | | — | — | — | — | — |
 | L08 | | — | — | — | — | |
 
-Пустая клетка — «не выполнялось», «—» — не требуется. S3 (установщик, L01–L04), S5 (подписанные обновления) и S12 (подписанный выпуск) — ниже.
+Пустая клетка — «не выполнялось», «—» — не требуется. S3 (установщик, L01–L04), S5 (подписанные обновления), S12 (подписанный выпуск) и S13 (два пользователя) — ниже.
 Чтение сборщиков под токеном службы, включая реальный сторонний антивирус, — сценарий S2 из #95; здесь не повторяется.
 
 **Сборка для S6–S11 (хост).** Служба — как в «Среде сборки»; консольная диагностика —
@@ -250,13 +250,17 @@ S3, шаг 2 (служба установлена из MSI), из повышен
 
 ### S11. Windows 10 без поддержки: режим диагностики (L08)
 
-1. S6 на L08. **Ожидается:** CLI показывает «Версия Windows больше не поддерживается» (WU-004, высокая) с оговоркой про
-   ESU, статус «под риском», код 4; остальные компоненты проверяются как обычно.
+1. S6 на L08. **Ожидается:** CLI показывает «Версия Windows больше не поддерживается» (WU-004, высокая) с советом
+   перейти на поддерживаемую версию, статус «под риском», код 4; остальные компоненты проверяются как обычно.
 2. Выключить в госте брандмауэр для общедоступных сетей и повторить: находка FW-001 есть, система не меняется.
 3. Десктоп на неподдерживаемой версии показывает предупреждение «режим диагностики» и не предлагает кнопку исправления.
    Неподписанную релизную сборку служба по IPC не пускает, поэтому до подписи это проверяется только тестом
    `apps/desktop/src/unsupported.test.tsx` и стендом `preview.html#unsupported`; в ВМ — когда будет подписанная сборка.
 4. L03 (поддерживаемая LTSC): предупреждения WU-004 нет.
+5. ESU (нужна лицензия или подключение к домашней программе). Корпоративная лицензия года 2 или 3: **ожидается** WU-012 или
+   WU-013 с датой, WU-004 нет (до установки первого обновления ESU — WU-004). Домашняя ESU с установленными обновлениями: WU-014, статус не «под риском». Проверять
+   именно отчёт **службы** (LocalService): ответ службы лицензирования под этой учётной записью ещё не проверен.
+   Строка `windows_update: unknown EsuLicense` в журнале службы и CHK-101 для обновлений значат, что она не ответила.
 
 ## Ручные проверки службы
 
@@ -314,12 +318,358 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 Результат записать в журнал прогона (issue или PR): ID ВМ, сборка Windows гостя, коммит Guardian, вывод шага 5 без
 имени машины, «пройдено/не пройдено».
 
+### S2. Чтение сборщиков под токеном службы, ВМ L01 (T-0069, #95)
+
+Что служба (LocalService, sidtype `restricted`, только `SeChangeNotifyPrivilege`) читает без повышения прав. Прогон
+делает **только владелец**; сценарий ещё не выполнялся, поэтому пробник ниже в ВМ не проверялся — ошибку самого пробника
+заводите как расхождение, а вердикт по сборщикам берите из части А (это настоящая служба).
+
+**Подготовка (хост).** Из одного коммита: `cargo build --release --locked -p guardian-agent -p guardian-cli` и
+`cargo test --release --locked -p guardian-agent --test lab_signature --no-run` (cargo напечатает путь к
+`lab_signature-<хеш>.exe`; скопируйте его как `lab_signature.exe`). В один каталог: три exe (`guardian-agent.exe`,
+`guardian.exe`, `lab_signature.exe`), `install-service.ps1`, `uninstall-service.ps1`; ISO — `oscdimg -u2
+-lGUARDIAN_LAB <каталог> <iso>`.
+
+Все блоки — PowerShell **в госте**; «админ» — повышенное окно, «пользователь» — обычное. Блоки, меняющие гостя,
+начинаются с проверки «это ВМ», как в S3. Часть А — с `golden`, дальше без отката, если не сказано иначе.
+
+#### А. Настоящая служба: вердикт по сборщикам
+
+```powershell
+# админ
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   $d = (Get-Volume -FileSystemLabel GUARDIAN_LAB).DriveLetter + ':'
+   New-Item -ItemType Directory C:\lab-probe -Force | Out-Null
+   Copy-Item "$d\*" C:\lab-probe -Force
+   powershell -ExecutionPolicy Bypass -File C:\lab-probe\install-service.ps1 -Exe C:\lab-probe\guardian-agent.exe -Start
+   Start-Sleep 240
+   "служба: $((Get-Service GuardianAI).Status)"
+   $r = Get-ChildItem C:\ProgramData\GuardianAI\reports\report-*.json | Sort-Object LastWriteTime | Select-Object -Last 1
+   $j = Get-Content $r.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+   "checked: $($j.checked_components -join ', ')"
+   "incomplete: $(($j.incomplete_reasons | ConvertTo-Json -Compress))"
+   $j.findings | ForEach-Object { "$($_.rule_id) $($_.component) $($_.subject_label)" }
+}
+```
+```powershell
+# пользователь: отчёты службы ему недоступны — обе команды должны дать отказ в доступе
+Get-ChildItem C:\ProgramData\GuardianAI\reports
+Get-Content C:\ProgramData\GuardianAI\reports\*.json
+```
+
+**Ожидается:** служба `Running` (значит, `com::init` прошёл); отчёт есть; `defender` и `firewall` — в `checked`, находок
+`CHK-001`/`CHK-002` нет; процессы — в `incomplete` (пути чужого сеанса и части системных процессов службе не видны);
+`CHK-003` по автозагрузке **возможна** — это `System32\Tasks` (часть Б покажет, отказ ли это).
+
+#### Б. Пробник под тем же токеном: что именно отказано
+
+Временная служба с той же учётной записью, sidtype и правами запускает скрипт; тот же скрипт потом запускается от
+обычного пользователя. Он только читает и не печатает имён пользователей и компьютера.
+
+```powershell
+# админ
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   # раздел политик на чистой ОС отсутствует — без него не видно, читается ли он
+   reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate /v LabMarker /t REG_DWORD /d 1 /f | Out-Null
+   Set-Content C:\lab-probe\probe.ps1 -Encoding UTF8 -Value @'
+param([string]$Out)
+$env:TEMP = $env:TMP = Split-Path $Out   # Add-Type пишет во временный каталог
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class Lab {
+  [DllImport("kernel32", SetLastError=true)] static extern IntPtr OpenProcess(uint a, bool i, uint pid);
+  [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint f, StringBuilder s, ref uint n);
+  [DllImport("kernel32", SetLastError=true)] static extern bool GetProcessInformation(IntPtr h, int cls, out uint v, uint size);
+  [DllImport("wtsapi32", CharSet=CharSet.Unicode)] static extern bool WTSQuerySessionInformationW(IntPtr s, uint id, int cls, out IntPtr p, out uint n);
+  [DllImport("wtsapi32")] static extern void WTSFreeMemory(IntPtr p);
+  [DllImport("kernel32")] public static extern uint WTSGetActiveConsoleSessionId();
+  public static string Probe(uint pid) {
+    IntPtr h = OpenProcess(0x1000, false, pid);
+    if (h == IntPtr.Zero) return "open=err" + Marshal.GetLastWin32Error();
+    var s = new StringBuilder(32768); uint n = 32768, level;
+    string path = QueryFullProcessImageNameW(h, 0, s, ref n) ? (s.ToString().Contains("~") ? "ok(8.3)" : "ok") : "err" + Marshal.GetLastWin32Error();
+    string ppl = GetProcessInformation(h, 7, out level, 4) ? level.ToString() : "err" + Marshal.GetLastWin32Error();
+    CloseHandle(h);
+    return "path=" + path + " ppl=" + ppl;
+  }
+  public static string Wts(uint id, int cls) {
+    IntPtr p; uint n;
+    if (!WTSQuerySessionInformationW(IntPtr.Zero, id, cls, out p, out n)) return null;
+    string r = Marshal.PtrToStringUni(p); WTSFreeMemory(p); return r;
+  }
+}
+"@
+function step($name, $block) {
+   "== $name"
+   try { & $block } catch { "ОТКАЗ: $($_.Exception.GetType().Name) 0x{0:X8} $($_.FullyQualifiedErrorId)" -f $_.Exception.HResult }
+}
+$report = & {
+   $os = [Environment]::OSVersion.Version
+   step 'токен' { "сборка Windows $os"; whoami /priv | Select-String '^Se' | ForEach-Object { ("$_" -split '\s+')[0..1] -join ' ' } }
+   step 'процессы' {
+      Get-Process | Group-Object SessionId | ForEach-Object {
+         $res = @($_.Group | ForEach-Object { [Lab]::Probe($_.Id) })
+         "сеанс $($_.Name): всего $($res.Count), путь прочитан $(@($res -match 'path=ok').Count), 8.3 $(@($res -match '8\.3').Count)"
+      }
+      # интерактивные, системные и защищённые: по именам видно, что именно закрыто
+      Get-Process explorer, winlogon, services, lsass, csrss, MsMpEng, guardian-agent -ErrorAction SilentlyContinue |
+         ForEach-Object { "$($_.ProcessName) сеанс $($_.SessionId): $([Lab]::Probe($_.Id))" }
+   }
+   step 'Defender' { Get-CimInstance -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpComputerStatus -ErrorAction Stop |
+      Format-List AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureAge, AMProductVersion | Out-String }
+   step 'брандмауэр (действующие профили)' { Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop |
+      ForEach-Object { "$($_.Name): Enabled=$($_.Enabled) Inbound=$($_.DefaultInboundAction)" } }
+   step 'активные сети' { Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetConnectionProfile -ErrorAction Stop |
+      ForEach-Object { "категория $($_.NetworkCategory)" } }
+   foreach ($c in 'AntiVirusProduct', 'FirewallProduct') {
+      step "SecurityCenter2 $c" {
+         $services = Get-CimInstance Win32_Service -ErrorAction Stop
+         foreach ($p in Get-CimInstance -Namespace root/SecurityCenter2 -ClassName $c -ErrorAction Stop) {
+            "$($p.displayName) state=$($p.productState)"
+            foreach ($f in 'pathToSignedProductExe', 'pathToSignedReportingExe') {
+               $exe = [Environment]::ExpandEnvironmentVariables($p.$f)
+               "  $f = $(if ($exe -like "$env:ProgramFiles*" -or $exe -like "${env:ProgramFiles(x86)}*") { $exe } else { Split-Path $exe -Leaf })"
+               $services | Where-Object { $exe -and $_.PathName -and $_.PathName.IndexOf($exe, [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+                  ForEach-Object { "    служба $($_.Name) $($_.State): $(if ($_.ProcessId) { [Lab]::Probe($_.ProcessId) })" }
+            }
+         }
+      }
+   }
+   foreach ($k in 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages',
+                  'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate',
+                  'SOFTWARE\Microsoft\WindowsUpdate\UX\Settings',
+                  'SYSTEM\CurrentControlSet\Services\WaaSMedicSvc',
+                  'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules') {
+      step "реестр $k" {
+         $h = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($k)
+         if ($null -eq $h) { 'раздела нет' } else {
+            $sub = $h.GetSubKeyNames(); "читается: подразделов $($sub.Count), значений $($h.GetValueNames().Count)"
+            if ($sub.Count) { $s = $h.OpenSubKey($sub[0]); "первый подраздел читается: значений $($s.GetValueNames().Count)" }
+         }
+      }
+   }
+   step 'System32\Tasks' { "файлов: $(@(Get-ChildItem $env:SystemRoot\System32\Tasks -Recurse -File -ErrorAction Stop).Count)" }
+   step 'имя пользователя консоли: WTS против LookupAccountSid' {
+      $sid = [Lab]::WTSGetActiveConsoleSessionId()
+      $wts = "$([Lab]::Wts($sid, 7))\$([Lab]::Wts($sid, 5))"
+      $sids = [Microsoft.Win32.Registry]::Users.GetSubKeyNames() | Where-Object { $_ -match '^S-1-(5-21|12-1)-[\d-]+$' }
+      "загружено профилей: $(@($sids).Count)"
+      foreach ($s in $sids) {
+         try {
+            $n = ([Security.Principal.SecurityIdentifier]$s).Translate([Security.Principal.NTAccount]).Value
+            "тип $($s.Substring(0, 6)): совпадает=$($n -ieq $wts) с учётом регистра=$($n -ceq $wts) AzureAD=$($n -like 'AzureAD\*')"
+         } catch { "тип $($s.Substring(0, 6)): имя по SID не разрешается" }
+      }
+   }
+}
+$report | Set-Content $Out -Encoding UTF8
+'@
+   New-Service -Name GuardianProbe -StartupType Manual -BinaryPathName 'cmd.exe /c start powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\lab-probe\probe.ps1 -Out C:\lab-probe\out\service.txt' | Out-Null
+   sc.exe config GuardianProbe obj= 'NT AUTHORITY\LocalService' | Out-Null
+   sc.exe sidtype GuardianProbe restricted | Out-Null
+   sc.exe privs GuardianProbe SeChangeNotifyPrivilege | Out-Null
+   New-Item -ItemType Directory C:\lab-probe\out -Force | Out-Null
+   icacls C:\lab-probe /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-5-19:(OI)(CI)RX' | Out-Null
+   icacls C:\lab-probe\out /grant 'NT SERVICE\GuardianProbe:(OI)(CI)M' | Out-Null
+   sc.exe start GuardianProbe | Out-Null   # ошибка 1053 ожидается: cmd — не служба, скрипт остаётся работать
+   Start-Sleep 90
+   Get-Content C:\lab-probe\out\service.txt -Encoding UTF8
+}
+```
+```powershell
+# пользователь, в том же сеансе, где вошли в систему
+powershell -ExecutionPolicy Bypass -File C:\lab-probe\probe.ps1 -Out "$env:USERPROFILE\user.txt"; Get-Content "$env:USERPROFILE\user.txt" -Encoding UTF8
+```
+
+**Ожидается** (предположения — их и проверяем): в `token` только `SeChangeNotifyPrivilege`; Defender с
+`IsTamperProtected`, профили брандмауэра, `SecurityCenter2`, все разделы реестра читаются; процессы чужого сеанса и
+защищённые (`lsass`, `csrss`, `MsMpEng`) — путь может не читаться; `System32\Tasks` — отказ; `совпадает=True`.
+От пользователя (это то, что видит CLI): пути SYSTEM- и PPL-процессов читаются с
+`PROCESS_QUERY_LIMITED_INFORMATION`.
+
+После обоих запусков убрать временную службу и маркер (или откатить снимок):
+
+```powershell
+# админ
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   sc.exe delete GuardianProbe
+   reg delete HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate /v LabMarker /f
+}
+```
+
+#### В. Варианты машины
+
+1. **Самая старая поддерживаемая Windows (L03).** Части А и Б: есть ли `IsTamperProtected` (если свойства нет, служба
+   отклоняет весь запрос и даёт `CHK-001`); записать `AMProductVersion`.
+2. **Сторонний антивирус (L05, по прогону на продукт).** Части А и Б: какое из `pathToSignedProductExe` /
+   `pathToSignedReportingExe` указывает на службу; читаются ли её путь и `ppl` (3 — antimalware) под службой **и** под
+   пользователем; встречается ли `8.3`; в отчёте нет ложной `DEF-001`.
+3. **Другие учётные записи.** Повторить блок «пользователь» после входа под учётной записью Microsoft, затем через
+   «Другой пользователь» с именем в другом регистре. Entra ID и домен без связи с контроллером — только если у
+   владельца есть тенант или домен (в матрице их нет); иначе «не проверено». Подключение самого десктопа по IPC — после
+   появления подписанной сборки (неподписанный клиент служба не пускает).
+4. **Профили брандмауэра (L01).** Блок «пользователь» части Б при: общедоступной сети; частной (блок ниже);
+   отключённом адаптере (`Disconnect-VMNetworkAdapter` на хосте). Wi-Fi + VPN и доменный Ethernet в ВМ не
+   воспроизводятся — на железе владельца или «не проверено».
+   ```powershell
+   # админ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      Get-NetConnectionProfile | Set-NetConnectionProfile -NetworkCategory Private
+   }
+   ```
+
+#### Г. Проверка подписи не ходит в сеть (L01, снимок после части А)
+
+```powershell
+# админ: корень, которому никто не доверяет, и подписанный им файл с адресами CRL и AIA в сертификате
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   function tlv([byte]$t, [byte[]]$v) { [byte[]](@($t, $v.Length) + $v) }   # длины < 128
+   function hex([byte[]]$b) { -join ($b | ForEach-Object { $_.ToString('x2') }) }
+   $url = { param($u) tlv 0x86 ([Text.Encoding]::ASCII.GetBytes($u)) }
+   $cdp = tlv 0x30 (tlv 0x30 (tlv 0xA0 (tlv 0xA0 (& $url 'http://crl.lab.test/a.crl'))))
+   $caIssuers = [byte[]](0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02)
+   $aia = tlv 0x30 (tlv 0x30 ($caIssuers + (& $url 'http://aia.lab.test/a.cer')))
+   $root = New-SelfSignedCertificate -Subject 'CN=Guardian Lab Untrusted' -KeyUsage CertSign, CRLSign, DigitalSignature -CertStoreLocation Cert:\LocalMachine\My -TextExtension '2.5.29.19={text}CA=true'
+   $leaf = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Guardian AI Lab' -Signer $root -CertStoreLocation Cert:\LocalMachine\My -TextExtension "2.5.29.31={hex}$(hex $cdp)", "1.3.6.1.5.5.7.1.1={hex}$(hex $aia)"
+   Copy-Item C:\lab-probe\guardian.exe C:\lab-probe\untrusted.exe -Force
+   Set-AuthenticodeSignature C:\lab-probe\untrusted.exe $leaf | Select-Object Status
+   Export-Certificate -Cert $leaf -FilePath C:\lab-probe\leaf.cer | Out-Null
+   # «сеть есть, но никуда не ведёт»: запросы имён видны в журнале DNS-клиента
+   $if = (Get-NetAdapter | Select-Object -First 1).ifIndex
+   New-NetIPAddress -InterfaceIndex $if -IPAddress 192.0.2.10 -PrefixLength 24 -DefaultGateway 192.0.2.1 | Out-Null
+   Set-DnsClientServerAddress -InterfaceIndex $if -ServerAddresses 192.0.2.1
+   wevtutil sl Microsoft-Windows-DNS-Client/Operational /e:true
+   function queries($since) {
+      @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-DNS-Client/Operational'; StartTime=$since} -ErrorAction SilentlyContinue |
+         Where-Object { $_.ToXml() -match 'lab\.test|windowsupdate' }).Count
+   }
+   $t = Get-Date
+   $env:GUARDIAN_SIG_FILE = 'C:\lab-probe\untrusted.exe'
+   $env:GUARDIAN_SIG_EXPECT = 'Invalid'
+   C:\lab-probe\lab_signature.exe --ignored --nocapture
+   Start-Sleep 10; "обращений к сети при проверке Guardian: $(queries $t)"
+   $t = Get-Date
+   certutil -verify -urlfetch C:\lab-probe\leaf.cer | Out-Null
+   Start-Sleep 10; "контроль (certutil ходит в сеть): $(queries $t)"
+}
+```
+
+**Ожидается:** тест `ok`, `signature=Invalid` (не `Signed` и не «отзыв не проверен»); обращений при проверке Guardian — 0, в
+контроле — больше 0 (иначе монитор ничего не видит, и ноль ничего не доказывает). `windowsupdate` в фильтре —
+автообновление корневых сертификатов. Затем откат снимка.
+
+#### Д. CLI при повышенном токене: код 5 (L01, каждый случай — со своего снимка, сделанного после части А)
+
+1. UAC выключен. Гость перезагрузится; войти обычным входом администратора и выполнить
+   `C:\lab-probe\guardian.exe; $LASTEXITCODE`.
+   ```powershell
+   # админ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 0 /f
+      Restart-Computer
+   }
+   ```
+2. Встроенный Administrator (Admin Approval Mode для него по умолчанию выключен). После блока войти под ним и
+   выполнить ту же команду.
+   ```powershell
+   # админ; пароль только для ВМ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      net user Administrator /active:yes
+      net user Administrator *
+   }
+   ```
+3. SYSTEM:
+   ```powershell
+   # админ
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -Command "& C:\lab-probe\guardian.exe; Set-Content C:\lab-probe\system-code.txt $LASTEXITCODE"'
+      try {
+         Register-ScheduledTask -TaskName lab-cli -Action $a -User SYSTEM -Force | Start-ScheduledTask
+         Start-Sleep 30
+         Get-Content C:\lab-probe\system-code.txt
+      } finally { Unregister-ScheduledTask -TaskName lab-cli -Confirm:$false -ErrorAction SilentlyContinue }
+   }
+   ```
+
+**Ожидается:** во всех трёх случаях `5`. Это изменения только гостя; после каждого случая откатить снимок.
+
+**Окно (T-0192, УГ-21).** Если в госте установлена сборка с окном, в случаях 1 и 2 откройте и `guardian-desktop.exe`.
+**Ожидается:** вместо окна — сообщение, что все программы в этой учётной записи запускаются с правами администратора, после
+«ОК» процесса нет, код выхода 1. На снимке с включённым UAC «Запуск от имени администратора» даёт сообщение «Guardian AI запущен с
+правами администратора», обычный запуск из меню «Пуск» — окно.
+
+#### Е. Можно ли подделать launch-protected (L01, после части А; бинарник службы без ELAM-подписи)
+
+```powershell
+# админ, в ВМ
+& {
+   $ErrorActionPreference = 'Stop'
+   $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+   if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+   Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Scm {
+  [DllImport("advapi32", SetLastError=true, CharSet=CharSet.Unicode)] static extern IntPtr OpenSCManagerW(string m, string d, uint a);
+  [DllImport("advapi32", SetLastError=true, CharSet=CharSet.Unicode)] static extern IntPtr OpenServiceW(IntPtr s, string n, uint a);
+  [DllImport("advapi32", SetLastError=true)] static extern bool ChangeServiceConfig2W(IntPtr s, uint level, ref uint v);
+  [DllImport("advapi32", SetLastError=true)] static extern bool QueryServiceConfig2W(IntPtr s, uint level, out uint v, uint size, out uint need);
+  static IntPtr Open(string n) { return OpenServiceW(OpenSCManagerW(null, null, 1), n, 3); }
+  public static string Set(string n) { uint v = 3; return ChangeServiceConfig2W(Open(n), 12, ref v) ? "принято" : "отказ " + Marshal.GetLastWin32Error(); }
+  public static string Get(string n) { uint v, need; return QueryServiceConfig2W(Open(n), 12, out v, 4, out need) ? v.ToString() : "ошибка " + Marshal.GetLastWin32Error(); }
+}
+"@
+   "служба: $((Get-Service GuardianAI).Status); до: $([Scm]::Get('GuardianAI'))"
+   reg add HKLM\SYSTEM\CurrentControlSet\Services\GuardianAI /v LaunchProtected /t REG_DWORD /d 3 /f | Out-Null
+   "после записи в реестр при запущенной службе: $([Scm]::Get('GuardianAI'))"
+   reg delete HKLM\SYSTEM\CurrentControlSet\Services\GuardianAI /v LaunchProtected /f | Out-Null
+   "ChangeServiceConfig2: $([Scm]::Set('GuardianAI')); после: $([Scm]::Get('GuardianAI'))"
+}
+```
+
+Записать обе строки как есть и откатить снимок (защищённую службу обычным способом не остановить). Подделка невозможна,
+если `ChangeServiceConfig2` даёт отказ **и** после записи в реестр `QueryServiceConfig2W` возвращает `0`: тогда
+запасной вариант берётся без отдельного решения. Хотя бы один путь дал `3` — решает владелец проекта.
+
+#### Что записать
+
+По каждому пункту — «читается / не читается / что отказано» (код из пробника), ID ВМ, сборка Windows, коммит — в таблицы
+[agent/README.md](../agent/README.md) («Под токеном службы») и комментарием в #95, без имён пользователей и компьютера.
+На каждое «не читается» — тикет на обход через PM; отдельно тикет на запасной вариант для launch-protected, если по
+частям В.2 и Е он нужен.
+
 ### S3. Установщик MSI, ВМ L01–L04 (#170)
 
 Проверка перед первым выпуском установщика; прогон делает владелец. **Все команды для гостя — только здесь**; в
 [installer/README.md](../installer/README.md) (раздел «Проверка на чистых ВМ») — что установщик делает и какие ожидания
 у шагов, а также команды сборки на хосте. Скрипты службы в CI проверяются автоматически, сам MSI в CI только собирается;
-здесь он впервые запускается. Установщик **не подписан**: SmartScreen предупредит — это ожидаемо. Десктоп не проверяется.
+здесь он впервые запускается. Установщик **не подписан**: SmartScreen предупредит — это ожидаемо. У десктопа проверяются
+только ярлык и открытие окна: связи со службой у неподписанной сборки нет (см. README, «Подписи нет»), а окну нужен
+WebView2 Runtime в госте.
 
 **Защита от запуска не там.** Каждый блок для гостя — один `& { ... }` и начинается с трёх одинаковых строк: `Stop` для
 ошибок и проверка, что компьютер — виртуальная машина (Hyper-V «Virtual Machine», VirtualBox, VMware, QEMU/KVM). На обычном
@@ -328,9 +678,10 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 
 **Подготовка (хост).**
 1. Соберите два MSI из одного коммита (0.2.0 — с временной правкой номера). Номер версии один — `version` в `agent/Cargo.toml` (README, «Сборка»), сейчас
-   0.1.0: `pwsh installer\build.ps1 -Version 0.1.0`. Для 0.2.0 поменяйте там `version` на `0.2.0`, выполните
-   `cargo update -w --offline`, затем `pwsh installer\build.ps1 -Version 0.2.0` и верните файлы:
-   `git checkout -- agent/Cargo.toml Cargo.lock` (файлы `installer\out\GuardianAI-<версия>-unsigned.msi`; `-Version`
+   0.1.0: `pwsh installer\build.ps1 -Version 0.1.0 -WithDesktop`. Для 0.2.0 поменяйте `version` на `0.2.0` там и в
+   `apps/desktop/src-tauri/tauri.conf.json`, выполните `cargo update -w --offline`, затем
+   `pwsh installer\build.ps1 -Version 0.2.0 -WithDesktop` и верните файлы:
+   `git checkout -- agent/Cargo.toml Cargo.lock apps/desktop/src-tauri/tauri.conf.json` (файлы `installer\out\GuardianAI-<версия>-unsigned.msi`; `-Version`
    здесь — сверка: не совпал с exe — сборка падает). Третий, «негодный» 0.2.0 — командой из README (шаг 5б; файл
    `GuardianAI-0.2.0-fail.msi`).
 2. Запишите SHA-256 каждого (`Get-FileHash <файл> -Algorithm SHA256`) и `git rev-parse HEAD`.
@@ -351,7 +702,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Get-FileHash C:\lab-msi\*.msi -Algorithm SHA256 | Select-Object Hash, @{n='File';e={Split-Path $_.Path -Leaf}}
    }
    ```
-**Перед каждым откатом** (после шагов 1, 3, 4, 6 и 7) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
+**Перед каждым откатом** (после шагов 1, 3, 4, 6, 7 и 8) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
 
 1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока — сохранение журналов и вывода (см. «Перед каждым откатом»), затем откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
    ```powershell
@@ -385,8 +736,13 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Get-FileHash 'C:\Program Files\GuardianAI\guardian-agent.exe' -Algorithm SHA256 -ErrorAction SilentlyContinue | Select-Object Hash
       Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
       Set-Content -Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json -Value '{}'
+      Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter 'Guardian AI*.lnk' |
+        ForEach-Object { $l = (New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName); "$($_.Name): $($l.TargetPath) [$($l.Arguments)] в $($l.WorkingDirectory)" }
    }
    ```
+   Ярлык (T-0173): блок печатает ровно одну строку `Guardian AI.lnk` с целью `C:\Program Files\GuardianAI\guardian-desktop.exe`,
+   пустыми аргументами и каталогом установки. Затем (после снимка `s3-installed`) войдите в гостя **обычным пользователем**
+   и откройте «Пуск» → «Guardian AI». Ожидание: окно открывается, запроса UAC нет.
 3. **5б** (откат не нужен — состояние сразу после снимка): «негодный» 0.2.0 поверх. Ожидание: `msiexec` 1603, служба 0.1.0 `Running`, файлы 0.1.0 и отчёт на месте, второй службы нет. Если службы нет, а файлы на месте — это расхождение: служба прежней версии возвращается только при `RestoreService` в 0.1.0.
    ```powershell
    & {
@@ -402,7 +758,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
    }
    ```
-4. **Обязательный откат на `s3-installed` перед 5в** (после 5б состояние другое). **5в**: служба пишет `agent.log` в `logs`, поэтому её останавливают, `logs` заменяют junction на пустой каталог и ставят настоящий 0.2.0. Остановленная служба обновлению не мешает: старая версия сама останавливает и удаляет службу, а скрипт новой версии отвергает junction вместо `logs`. Ожидание: 1603, файлы 0.1.0 на месте, **службы нет**.
+4. **Обязательный откат на `s3-installed` перед 5в** (после 5б состояние другое). **5в**: служба пишет `agent.log` в `logs`, поэтому её останавливают, `logs` заменяют junction на пустой каталог и ставят настоящий 0.2.0. Остановленная служба обновлению не мешает: старая версия сама останавливает и отключает службу, а скрипт новой версии отвергает junction вместо `logs`. Ожидание: 1603, файлы 0.1.0 на месте, служба **`Stopped`** и отключена.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
@@ -435,9 +791,32 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       (Get-Service GuardianAI -ErrorAction SilentlyContinue).Status
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
       "HKLM Update: $(Test-Path HKLM:\SOFTWARE\GuardianAI\Update); staging: $(Test-Path 'C:\Program Files\GuardianAI\staging\lab')"
+      "ярлыков: $(@(Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter 'Guardian AI*.lnk').Count)"
    }
    ```
-6. **Удаление** (после шага 5, без отката). Перед удалением блок кладёт в `staging` junction на каталог с файлом и файлы в `updates`. Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` (вместе со `staging`) и `%ProgramData%\GuardianAI` (вместе с `updates`), `HKLM\SOFTWARE\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет; файл `C:\guardian-outside\keep.txt` цел (уборка не прошла по ссылке). Затем сохранение журналов и вывода и откат на `golden`.
+   Ожидание: «ярлыков: 1»; у обычного пользователя в меню «Пуск» один пункт «Guardian AI», и он открывает окно.
+   **5г. Ремонт от обычного пользователя** (после шага 5, без отката). Окно PowerShell — **обычного** пользователя гостя, не
+   от администратора. Запишите в результаты, появился ли запрос UAC. Ожидание: `msiexec` 0 в обоих прогонах, в журналах нет
+   запуска действий службы (`InstallService`, `RemoveService`, `UpgradeService`, `RemoveServiceKeepData`, `RestoreService`,
+   `RollbackInstall`, `RollbackUpgrade`; строк «запущено» — 0), служба `Running`. Другой код выхода — ремонт не выполнялся,
+   шаг не пройден.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $actions = 'InstallService|RemoveService|UpgradeService|RemoveServiceKeepData|RestoreService|RollbackInstall|RollbackUpgrade'
+      foreach ($mode in 'fa', 'fu') {
+         $log = "$env:TEMP\repair-$mode.log"
+         $p = Start-Process msiexec -ArgumentList "/$mode",'C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qb','/l*v',$log -Wait -PassThru
+         $ran = @(Select-String -Path $log -Pattern "Action=($actions),|Action start .*: ($actions)\.")
+         "/$mode msiexec: $($p.ExitCode); запущено: $($ran.Count)"
+         Select-String -Path $log -Pattern "Skipping action: ($actions) " | ForEach-Object { $_.Line }
+      }
+      (Get-Service GuardianAI).Status
+   }
+   ```
+6. **Удаление** (после шага 5, без отката). Перед удалением блок кладёт в `staging` junction на каталог с файлом и файлы в `updates`. Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` (вместе со `staging`) и `%ProgramData%\GuardianAI` (вместе с `updates`), `HKLM\SOFTWARE\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет; у той же учётной записи, что ставила (блок выполняется под ней), `HKCU:\SOFTWARE\GuardianAI` нет (`False`); файл `C:\guardian-outside\keep.txt` цел (уборка не прошла по ссылке). Затем сохранение журналов и вывода и откат на `golden`.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
@@ -455,10 +834,13 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
       Test-Path C:\ProgramData\GuardianAI
       Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
       Test-Path HKLM:\SOFTWARE\GuardianAI
+      "HKCU GuardianAI: $(Test-Path HKCU:\SOFTWARE\GuardianAI)"
       Test-Path C:\guardian-outside\keep.txt
       (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'GuardianAI'
+      "ярлыков: $(@(Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter 'Guardian AI*.lnk').Count)"
    }
    ```
+   Ожидание: «ярлыков: 0», в меню «Пуск» пункта «Guardian AI» нет.
 
 7. **Откат выключен** (README, шаг 4б; T-0139). Две части, каждая — со своего снимка; после каждой — сохранение журналов и
    вывода и откат на тот же снимок. Политика `DisableRollback` задаётся только на ВМ и уходит вместе со снимком.
@@ -481,8 +863,42 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    }
    ```
 
+8. **Дескриптор службы держит другой процесс** (README, шаг 6б; T-0166). Две части, каждая — со своего отката на
+   `s3-installed`; дескриптор держит сам блок (`ServiceHandle`).
+   а) Обновление и удаление. Ожидание: обновление 0, служба `Running`; удаление 0, служба ещё видна; после закрытия
+   дескриптора её нет.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $s = Get-Service GuardianAI; $h = $s.ServiceHandle
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\held-upgrade.log' -Wait -PassThru
+      "обновление: $($p.ExitCode); служба: $((Get-Service GuardianAI -ErrorAction SilentlyContinue).Status)"
+      $p = Start-Process msiexec -ArgumentList '/x','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\held-remove.log' -Wait -PassThru
+      "удаление: $($p.ExitCode); служба видна: $([bool](Get-Service GuardianAI -ErrorAction SilentlyContinue))"
+      $h.Close(); $s.Close(); Start-Sleep 5
+      "после закрытия: $([bool](Get-Service GuardianAI -ErrorAction SilentlyContinue))"
+   }
+   ```
+   б) Служба помечена к удалению до обновления. Ожидание: `msiexec` 1603, в журнале — «Служба GuardianAI помечена к
+   удалению…», установлена 0.1.0, служба `Running`.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $s = Get-Service GuardianAI; $h = $s.ServiceHandle
+      sc.exe delete GuardianAI
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\pending.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode); служба: $((Get-Service GuardianAI -ErrorAction SilentlyContinue).Status)"
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+      $h.Close(); $s.Close()
+   }
+   ```
+
 **Что записать** (в комментарий к #170; имя машины и пользователей не писать): ID ВМ и строку матрицы, сборку Windows гостя
-(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б, 5в и шага 7 (а, б) — «пройдено/не пройдено», код выхода
+(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б, 5в и шагов 7 и 8 (а, б) — «пройдено/не пройдено», код выхода
 `msiexec` и вывод блоков без имён машины и пользователей. Журналы `C:\lab-logs\*.log` (`/l*v`) содержат имя машины, имя
 пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только код
 выхода и нужные строки журнала, из которых имена вычищены. Каждое расхождение с ожиданием — отдельный тикет через PM со
@@ -508,7 +924,7 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
 7. Заодно (под обычным пользователем и под LocalService): читается ли
    `HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules` — иначе проверка
    правил брандмауэра даст `check_failed`; добавить правило `Block / Out / Svc=wuauserv` и запись `0.0.0.0
-   download.windowsupdate.com` в `hosts` — ожидается находка WU-011 и ничего лишнего с посторонними правилами и записями.
+   download.windowsupdate.com` в `hosts` — ожидаются две находки WU-011 (по одной на способ) и ничего лишнего с посторонними правилами и записями.
 
 ### S5. Подкоманда `update`: враждебные HKCU, корень пользователя, подложенные DLL, ВМ L01 (T-0115, #228)
 
@@ -523,13 +939,18 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем `Guardian AI Lab`; ещё два
    сертификата `Guardian AI Lab` от `Guardian Lab Root`: один с прошедшим сроком (`-NotAfter` в прошлом), другой
    (`$revoked`) отзывается после подписи в шаге 3.
-2. В локальной копии (не коммитить): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
+2. В локальной копии (не коммитить; `agent/src/release_pins.rs` — боевой allowlist, его **не трогать**): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
    `lab.pub`; `PUBLISHER` в `agent/src/update.rs` — `name: "Guardian AI Lab"` и отпечаток корня:
    `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7). С ключами
    при версии крейта `0.0.0` сборка не компилируется (ADR 0003, «До вставки настоящих ключей и издателя»): перед каждой
    сборкой шага 3 `version` в `agent/Cargo.toml` — та же, что `-Version`, затем `cargo check -p guardian-agent`
-   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт).
-3. `installer\build.ps1 -Version 0.1.0` (ставится как прошлая версия) и `-Version 0.2.0` (обновление). Подписать
+   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт). Лабораторные pins (и ключ статуса доступа
+   `STATUS_KEYS` в `agent/src/access.rs`, если он нужен стенду; для S5 не нужен) компилируются только с
+   `--cfg guardian_lab` — задайте в окне сборки **до** `cargo check` (`+crt-static` обязателен: `RUSTFLAGS` заменяет
+   флаги из `.cargo/config.toml`), а после сборки уберите (`Remove-Item Env:RUSTFLAGS`):
+   `$env:RUSTFLAGS = '--cfg guardian_lab -C target-feature=+crt-static'`.
+3. `installer\build.ps1 -Lab -Version 0.1.0` (ставится как прошлая версия) и `-Lab -Version 0.2.0` (обновление); файлы —
+   `installer\out\GuardianAI-<версия>-lab-unsigned.msi`, exe печатает `<версия>-lab`. Подписать
    0.2.0 **пять раз** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
    оговорённого: `good` (`Guardian AI Lab` от `Guardian Lab Root`), `evil` (от `Guardian Lab Evil`), `expired`
    (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине), `revoked`
@@ -615,3 +1036,49 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    общедоступной сети может остаться выключенным.
 
 Результат — в журнал прогона (#287): ID ВМ, сборка Windows, коммит и тег, версия, итог шагов 1–5.
+
+### S13. Два пользователя: данные каждого — только ему, ВМ L01 (T-0191, #401)
+
+Прогон делает **только владелец** и **только в ВМ**, перед выпуском. Проверяется мера УГ-13 с двумя настоящими сеансами
+Windows; автотесты (`agent/tests/user_data.rs`) вместо сеансов берут два SID. В журнал и тикет имена пользователей и
+компьютера не писать: учётные записи называются A и B.
+
+**Подготовка.** Снимок `golden`. Две обычные локальные учётные записи A и B, обе хотя бы раз вошли в систему. Служба и
+десктоп — подписанная сборка либо отладочные: неподписанный десктоп служба пускает только с `--dev-any-client`
+([agent/README](../agent/README.md)). Служба `Running`, первая проверка прошла: она снимает базу, и новым считается лишь
+то, что появилось позже. Затем A и B, каждый в своём сеансе и в обычном PowerShell (букву в первой строке заменить):
+```powershell
+$who = 'A'
+schtasks /Create /TN "S13-$who" /TR notepad.exe /SC DAILY /ST 03:00
+$exe = "$env:LOCALAPPDATA\s13-$who.exe"
+Copy-Item "$PSHOME\powershell.exe" $exe
+$port = if ($who -eq 'A') { 50131 } else { 50132 }
+Start-Process $exe "-NoProfile -Command `"`$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, $port); `$l.Start(); Start-Sleep 7200`""
+```
+Окно брандмауэра закрыть кнопкой «Отмена». Данные пользователя здесь — задача `S13-A` или `S13-B` и соединение программы
+`s13-A.exe` или `s13-B.exe`. До шага 5 программу у B не запускать.
+
+Между проверками — не меньше 60 с. Служба проверяет и сама (раз в 30 минут): если между шагами появился новый отчёт с
+другим временем, шаг повторить.
+
+1. **За консолью A.** Запустить проверку. **Ожидается:** в отчёте есть `S13-A` и находка о `s13-A.exe`, `S13-B` нет.
+   Если автозапуск «не проверено» (служба не прочитала задачи, см. S2) — записать и судить по соединению.
+2. **Быстрое переключение на B** («Пуск» → значок пользователя; A не выходит), проверку не запускать. Открыть приложение.
+   **Ожидается:** в последнем отчёте, в «Истории» и в файле выгрузки («Приватность» → «Выгрузить данные») — только данные
+   компьютера и пометка, что часть относится к другой учётной записи. Строк `S13-A`, `s13-A` и `S-1-5-21-` в файле нет.
+   Даты проверок A в выгрузке видны — это известный остаточный риск.
+3. **Переключение во время проверки.** Вернуться к A, запустить проверку и, пока она идёт, переключиться на B; дождаться
+   конца. **Ожидается:** в этом отчёте ни B, ни A (после возврата) данных пользователя не видят, пометка есть. Проверка
+   закончилась раньше переключения — повторить.
+4. **Снова A.** До новой проверки: в «Истории» A есть его находки из шага 1. После новой проверки: `S13-A` и `s13-A.exe`
+   снова в последнем отчёте.
+5. **Соединение B, пока за консолью A.** В сеансе B запустить `s13-B.exe` (последние строки блока), переключиться на A,
+   запустить проверку. **Ожидается сейчас:** задачи `S13-B` у A нет; соединение `s13-B.exe` относится к сеансу консоли, то
+   есть видно A, — известный остаточный риск УГ-13 (#415). Записать, что получилось на самом деле.
+6. **Отметки и уведомления.** A отмечает одну находку о состоянии защиты или другую общую «это нормально» и меняет
+   настройку уведомлений. **Ожидается:** у B эта находка не отмечена, настройка прежняя; отметка B не появляется у A;
+   уведомления о `S13-A` и `s13-A.exe` у B не приходят.
+
+**Не пройдено:** данные пользователя A видны B в шагах 2–3 или наоборот; SID в файле выгрузки; нет пометки о скрытом.
+Результат — в журнал прогона (#401): ID ВМ, сборка Windows, коммит, итог шагов 1–6. Затем вернуть ВМ на `golden`, файлы
+выгрузки удалить.

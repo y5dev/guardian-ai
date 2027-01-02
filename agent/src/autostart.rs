@@ -11,17 +11,21 @@
 //! Служба сравнивает снимок с сохранённой базой ([`report_part`], T-0037). События — только через `anonymize::event`.
 // data-inventory: DI-005 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::scoped;
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::baseline::Baseline;
 use crate::clock;
+use crate::owner::is_user_sid;
 use crate::part::ReportPart;
 use guardian_shared_types::{
-    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
+    Component, DataScope, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const BAD_NAME: &str = "<invalid>";
+/// Вместо имени задачи, владелец которой не определён (УГ-13).
+const UNKNOWN_OWNER: &str = "<unknown owner>";
 const MAX_NAME_CHARS: usize = 256;
 /// Расширения, по которым в неэкранированной команде отделяется путь от аргументов.
 const EXTS: &[&str] = &[
@@ -86,6 +90,8 @@ pub struct Entry {
     key: String,
     name: String,
     path: Option<String>,
+    /// SID владельца задачи пользователя (УГ-13, [`task_owner`]); `None` — запись компьютера.
+    account: Option<String>,
 }
 
 impl Entry {
@@ -158,12 +164,22 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
             BAD_NAME.to_owned()
         };
         let path = r.command.as_deref().and_then(exe_of).map(clip);
+        let (name, path, account) = match r.source {
+            Source::Tasks => match task_owner(content) {
+                TaskOwner::Machine => (name, path, None),
+                TaskOwner::User(sid) => (name, path, Some(sid)),
+                // О записи узнают все, имя и путь не получает никто: чьи они, неизвестно.
+                TaskOwner::Unknown => (UNKNOWN_OWNER.to_owned(), None, None),
+            },
+            _ => (name, path, None),
+        };
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
             entries.push(Entry {
                 source: r.source,
                 key,
                 name,
                 path,
+                account,
             });
         }
     }
@@ -216,11 +232,13 @@ pub fn diff_events(
 
 /// Вклад автозагрузки относительно сохранённой базы (фоновый мониторинг, T-0037): события о записях, ещё новых
 /// по базе ([`crate::baseline`]), в том числе появившихся, пока служба не работала. Остальные правила — как у
-/// [`diff_events`]; событие о той же записи повторяется с тем же id и временем.
+/// [`diff_events`]; событие о той же записи повторяется с тем же id и временем. `session` — SID пользователя консоли:
+/// задачи других учётных записей попадают в [`ReportPart::foreign`].
 pub fn report_part(
     baseline: &Baseline,
     cur: &Snapshot,
     now: u64,
+    session: Option<&str>,
     ident: &Identity,
     mut new_id: impl FnMut() -> String,
 ) -> Result<ReportPart, Error> {
@@ -245,7 +263,14 @@ pub fn report_part(
             .find(|(s, k, _)| *s == e.source && *k == e.key)
             .map(|(_, _, seen)| Some(seen.clone()))
     };
-    Ok(part_of(emit(cur, added, &clock::utc(now), ident, new_id)?))
+    let mut part = part_of(emit(cur, added, &clock::utc(now), ident, new_id)?);
+    part.foreign = cur
+        .entries
+        .iter()
+        .filter(|e| e.account.is_some() && e.account.as_deref() != session)
+        .filter_map(|e| added(e).flatten().map(|(_, id)| id))
+        .collect();
+    Ok(part)
 }
 
 fn part_of((events, over): (Vec<SecurityEvent>, bool)) -> ReportPart {
@@ -258,6 +283,7 @@ fn part_of((events, over): (Vec<SecurityEvent>, bool)) -> ReportPart {
             .chain(incomplete())
             .map(|r| (Component::Autostart, r))
             .collect(),
+        ..ReportPart::default()
     }
 }
 
@@ -308,7 +334,15 @@ fn emit(
         let (k, s) = (EventKind::AutostartAdded, Severity::Info);
         // Путь не прошёл схему (управляющие символы и т. п.) — событие без пути, запись не теряется.
         let ev = event(k, s, subject(e.path.clone()), &at, id.clone(), ident)
-            .or_else(|_| event(k, s, subject(None), &at, id, ident))?;
+            .or_else(|_| event(k, s, subject(None), &at, id, ident))
+            .and_then(|ev| {
+                let scope = if e.account.is_some() {
+                    DataScope::User
+                } else {
+                    DataScope::Machine
+                };
+                scoped(&ev, scope)
+            })?;
         out.push(ev);
     }
     if !cur.failed.is_empty() {
@@ -393,6 +427,40 @@ pub fn task_actions(xml: &str) -> Option<String> {
             .replace("&gt;", ">")
             .replace("&amp;", "&"),
     )
+}
+
+/// Чья задача (УГ-13) — по учётной записи, от которой она выполняется (`<Principals>`), а не по сеансу проверки.
+#[derive(Debug, PartialEq)]
+enum TaskOwner {
+    /// Системная учётная запись или группа (если пользователь не назван и в триггерах).
+    Machine,
+    /// SID пользователя.
+    User(String),
+    /// Не разобрано, задано именем или задача группы для названного пользователя.
+    Unknown,
+}
+
+fn task_owner(xml: &str) -> TaskOwner {
+    const SYSTEM: [&str; 4] = ["S-1-5-18", "S-1-5-19", "S-1-5-20", "SYSTEM"];
+    let Some(s) = structural(xml) else {
+        return TaskOwner::Unknown;
+    };
+    let principals = s
+        .split_once("<Principals>")
+        .and_then(|(_, r)| r.split_once("</Principals>"))
+        .map_or("", |(block, _)| block);
+    // `None` — `<UserId>` с атрибутом или без конца.
+    let users: Vec<Option<&str>> = principals
+        .split("<UserId")
+        .skip(1)
+        .map(|r| Some(r.strip_prefix('>')?.split_once("</UserId>")?.0.trim()))
+        .collect();
+    match users.as_slice() {
+        [Some(id)] if SYSTEM.contains(id) => TaskOwner::Machine,
+        [Some(id)] if is_user_sid(id) => TaskOwner::User((*id).to_owned()),
+        [] if principals.contains("<GroupId>") && !s.contains("<UserId") => TaskOwner::Machine,
+        _ => TaskOwner::Unknown,
+    }
 }
 
 /// Текст файла задачи: UTF-16LE с BOM (как пишет планировщик) или UTF-8.
@@ -501,7 +569,6 @@ pub use win::collect;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::path::PathBuf;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
@@ -510,6 +577,7 @@ mod win {
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
         KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
     };
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
 
     const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     const RUN_ONCE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
@@ -620,15 +688,15 @@ mod win {
         for (view, sub, src) in reg {
             note(read_run(view, sub, src, &lim, r), src);
         }
-        let common = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(STARTUP));
+        // По известной папке, а не по переменной окружения: её можно подменить в настройках службы.
+        let common = crate::update::known_folder(&FOLDERID_ProgramData).map(|p| p.join(STARTUP));
         note(
             common.map_or(Err(()), |d| {
                 read_startup_dir(&d, Source::StartupCommon, &lim, r)
             }),
             Source::StartupCommon,
         );
-        let tasks =
-            std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join(r"System32\Tasks"));
+        let tasks = crate::update::windows_dir().map(|p| p.join(r"System32\Tasks"));
         note(
             tasks.map_or(Err(()), |t| read_tasks_dir(&t, &lim, r)),
             Source::Tasks,
@@ -648,6 +716,53 @@ mod tests {
             command: cmd.map(Into::into),
             content: None,
         }
+    }
+
+    /// УГ-13: HKLM и общая папка — данные компьютера; задача пользователя и непонятная задача — данные пользователя.
+    #[test]
+    fn task_of_a_user_account_is_user_data() {
+        let task = |who: &str, trigger: &str| {
+            format!("<Task><Triggers>{trigger}</Triggers><Principals><Principal id=\"A\">{who}</Principal></Principals><Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions></Task>")
+        };
+        let uid = |v: &str| format!("<UserId>{v}</UserId>");
+        const ME: &str = "S-1-5-21-1-2-3-1001";
+        let group = "<GroupId>S-1-5-32-545</GroupId>";
+        for (xml, shared) in [
+            (task(&uid("S-1-5-18"), ""), true),
+            (task(&uid("SYSTEM"), ""), true),
+            (task(&uid("S-1-5-18"), &uid("PC\\user")), true),
+            (task(group, ""), true),
+            (task(group, &uid("PC\\user")), false),
+            (task(&uid(ME), ""), false),
+            (task(&uid(ME), &uid("PC\\user")), false),
+            (task(&uid("PC\\user"), ""), false),
+            (task(&(uid("S-1-5-18") + &uid(ME)), ""), false),
+            (task("<UserId x=\"1\">S-1-5-18</UserId>", ""), false),
+            (task("", ""), false),
+            (task("<!--<GroupId>S-1-5-32-545</GroupId>-->", ""), false),
+            ("".into(), false),
+            (format!("<!--{}", task(&uid("S-1-5-18"), "")), false),
+        ] {
+            let own = xml.contains(&format!("<Principal id=\"A\">{}</Principal>", uid(ME)));
+            let entry = RawEntry {
+                content: Some(xml.clone()),
+                ..raw(Source::Tasks, "t", Some("C:\\a.exe"))
+            };
+            let ev = run(Some(&snap(vec![])), &snap(vec![entry]));
+            // Владелец неизвестен — запись видна всем, но без имени и пути.
+            let (scope, name) = match (own, shared) {
+                (true, _) => (DataScope::User, "t"),
+                (_, true) => (DataScope::Machine, "t"),
+                _ => (DataScope::Machine, UNKNOWN_OWNER),
+            };
+            assert_eq!(ev[0].scope(), Some(scope), "{xml}");
+            let subject = ev[0].subject().unwrap();
+            assert_eq!(subject.name(), name, "{xml}");
+            assert_eq!(subject.path().is_some(), name == "t", "{xml}");
+        }
+        let machine = snap(vec![raw(Source::RunHklm, "r", Some("a.exe"))]);
+        let ev = run(Some(&snap(vec![])), &machine);
+        assert_eq!(ev[0].scope(), Some(DataScope::Machine));
     }
 
     fn snap(v: Vec<RawEntry>) -> Snapshot {

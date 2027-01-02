@@ -8,7 +8,7 @@
 
 // data-inventory: DI-012 (docs/DATA_INVENTORY.md)
 
-use crate::log::{is_safe, open_checked};
+use crate::log::{is_safe, open_checked, open_shared, SHARE_ALL};
 use guardian_ipc::MAX_LOG;
 use guardian_shared_types::ActionRecord;
 use std::fs::{self, File};
@@ -59,7 +59,8 @@ pub fn parse(line: &str) -> Option<ActionRecord> {
 
 /// Последние записи (не больше `MAX_LOG`), от старых к новым. Нет файла или он небезопасен — пусто.
 pub fn read(dir: &Path) -> Vec<ActionRecord> {
-    let Some(mut f) = open_checked(&path(dir), false) else {
+    // Общий доступ на запись: помощник держит журнал открытым всё действие, и чтение не должно мешать ни ему, ни себе.
+    let Some(mut f) = open_shared(&path(dir), false, SHARE_ALL) else {
         return Vec::new();
     };
     let len = f.metadata().map_or(0, |m| m.len());
@@ -120,7 +121,7 @@ pub(crate) fn child_of(child: &File, parent: &File) -> bool {
         .is_some_and(|(c, d)| c.parent().is_some_and(|p| same_path(p, &d)))
 }
 
-/// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал (и `updates` — пока помощник пишет согласие). Служебный файл (исчезает при закрытии, никому не
+/// Держит `GuardianAI` и `logs` настоящими, пока открыт журнал (и `threats` или `updates` — пока помощник пишет согласие). Служебный файл (исчезает при закрытии, никому не
 /// открыть и не удалить) делает `logs` непустым — на месте его уже не превратить в junction. Только после этой
 /// проверки помощник переименовывает и создаёт файлы журнала. На удаление файл помечается тоже только после неё:
 /// до проверки имя может вести в чужой каталог или на чужой файл.
@@ -141,23 +142,44 @@ pub(crate) fn hold(dir: &Path) -> Option<[File; 3]> {
         .then_some([data, logs, guard])
 }
 
-/// Пометить открытый файл на удаление: в каталоге он остаётся, пока не закрыт дескриптор.
+/// Пометить открытый файл на удаление: в каталоге он остаётся, пока не закрыт этот дескриптор. Если файл открыт ещё
+/// и другим процессом, имя всё равно исчезает сразу (POSIX-семантика).
 #[cfg(windows)]
 pub(crate) fn delete_on_close(f: &File) -> bool {
+    mark_deleted(
+        f,
+        windows_sys::Win32::Storage::FileSystem::FileDispositionInfoEx,
+    )
+}
+
+/// `ex` — класс с POSIX-семантикой. Система или файловая система его не поддерживает — прежний `FileDispositionInfo`:
+/// имя исчезает, когда файл закроют все. Запасной путь — при любой ошибке: прав и проверок он не обходит.
+#[cfg(windows)]
+fn mark_deleted(f: &File, ex: i32) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     };
-    let i = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let size = std::mem::size_of_val(&i) as u32;
-    // SAFETY: дескриптор открыт, структура и её размер соответствуют классу FileDispositionInfo.
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let h = f.as_raw_handle() as _;
+    // SAFETY: дескриптор открыт, каждая структура и её размер соответствуют своему классу.
     unsafe {
         SetFileInformationByHandle(
-            f.as_raw_handle() as _,
-            FileDispositionInfo,
-            std::ptr::from_ref(&i).cast(),
-            size,
+            h,
+            ex,
+            std::ptr::from_ref(&posix).cast(),
+            std::mem::size_of_val(&posix) as u32,
         ) != 0
+            || SetFileInformationByHandle(
+                h,
+                FileDispositionInfo,
+                std::ptr::from_ref(&old).cast(),
+                std::mem::size_of_val(&old) as u32,
+            ) != 0
     }
 }
 
@@ -262,6 +284,7 @@ pub(crate) mod tests {
             ))
             .unwrap();
         }
+        assert_eq!(read(&dir).len(), MAX_LOG, "читается и при открытом журнале");
         drop(j);
         let mut f = fs::OpenOptions::new()
             .append(true)
@@ -378,6 +401,38 @@ pub(crate) mod tests {
         drop(j);
         assert!(!listed());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Файл открыт ещё одним дескриптором с разрешённым удалением (антивирус, индексатор). Новый класс убирает имя
+    /// при закрытии нашего дескриптора; без его поддержки (несуществующий класс — та же ошибка, что на старой
+    /// системе) срабатывает прежний: имя держится, пока файл не закроют все.
+    #[cfg(windows)]
+    #[test]
+    fn deleted_name_disappears_even_if_file_is_open_elsewhere() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FileDispositionInfoEx;
+        for (name, class, stays) in [
+            ("posix", FileDispositionInfoEx, false),
+            ("old", i32::MAX, true),
+        ] {
+            let dir = tmp(&format!("delete-{name}"));
+            let p = dir.join("x.txt");
+            fs::write(&p, "x").unwrap();
+            let listed = || fs::read_dir(&dir).unwrap().count() == 1;
+            let other = File::open(&p).unwrap(); // по умолчанию с FILE_SHARE_DELETE
+            let ours = fs::OpenOptions::new()
+                .access_mode(0x0001_0000) // DELETE
+                .share_mode(SHARE_ALL)
+                .open(&p)
+                .unwrap();
+            assert!(mark_deleted(&ours, class), "{name}");
+            assert!(listed(), "{name}: до закрытия имя на месте");
+            drop(ours);
+            assert_eq!(listed(), stays, "{name}: наш дескриптор закрыт");
+            drop(other);
+            assert!(!listed(), "{name}: закрыты все");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ import type {
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
 import { eventOf, isMarked, normalKey } from "./normal";
+import type { ServiceView } from "./service";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
 import rules from "../../../packages/rules-engine/rules/v0.json";
 
@@ -78,6 +79,9 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   updates_disabled: "обновления выключены",
   reboot_pending: "нужна перезагрузка",
   os_unsupported: "версия Windows не поддерживается",
+  os_esu_2027: "расширенные обновления (ESU) до 12 октября 2027 года",
+  os_esu_2028: "расширенные обновления (ESU) до 10 октября 2028 года",
+  os_esu_unknown: "есть ли расширенные обновления (ESU), проверить не удалось",
   updates_redirected: "обновления идут не от Microsoft",
   updates_access_disabled: "доступ к Windows Update закрыт политикой",
   update_service_disabled: "служба обновлений отключена",
@@ -85,6 +89,8 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   updates_internet_blocked: "связь с интернет-адресами Windows Update запрещена политикой",
   updates_server_missing: "сервер обновлений в политике не указан",
   updates_servers_blocked: "доступ к серверам обновлений закрыт (hosts или брандмауэр)",
+  updates_blocked_hosts: "доступ к серверам обновлений закрыт файлом hosts",
+  updates_blocked_firewall: "доступ к серверам обновлений закрыт правилом брандмауэра",
   third_party_av_active: "работает сторонний антивирус",
   third_party_firewall_active: "работает сторонний брандмауэр",
   fw_profile_inactive: "ослаблен неиспользуемый профиль брандмауэра",
@@ -172,12 +178,35 @@ export const CLEAR_RESULT: Record<ActionOutcome | "cancelled" | "not_started" | 
   unknown: "Неизвестно, удалена ли история. Обновите список.",
 };
 
+/** Итог согласия на загрузку данных об уязвимостях; успех — `done` и `already_done` — зависит от того, что просили. */
+export const consentResult = (on: boolean, r: ActionOutcome | "cancelled" | "not_started" | "unknown"): string => {
+  switch (r) {
+    case "done":
+    case "already_done":
+      return on
+        ? "Загрузка разрешена. Первые данные появятся через несколько минут и войдут в следующую проверку."
+        : "Загрузка запрещена: новых запросов не будет, загруженные данные удаляются в течение минуты.";
+    case "cancelled":
+      return "Вы отказали в окне Windows — ничего не изменено.";
+    case "not_started":
+      return "Помощник Guardian не запустился (возможно, установка повреждена). Ничего не изменено.";
+    case "no_permission":
+      return "Не хватило прав администратора. Ничего не изменено.";
+    case "too_often":
+      return `${on ? "Не чаще раза в минуту." : "Слишком часто."} Ничего не изменено — попробуйте чуть позже.`;
+    default:
+      return "Неизвестно, изменилась ли настройка. Откройте настройки ещё раз и проверьте.";
+  }
+};
+
 /** Журнал действий: только наши тексты по кодам из перечней схемы. */
 export const ACTION_NAME: Record<RecordedAction, string> = {
   enable_defender_realtime: "включить защиту Defender в реальном времени",
   update_defender_signatures: "обновить базы Defender",
   enable_firewall: "включить брандмауэр",
   clear_history: "удалить историю проверок",
+  threat_data_on: "разрешить загрузку данных об уязвимостях",
+  threat_data_off: "запретить загрузку данных об уязвимостях",
   update_checks_on: "разрешить проверку обновлений программы",
   update_checks_off: "запретить проверку обновлений программы",
 };
@@ -186,6 +215,7 @@ export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_private: "частный профиль",
   firewall_public: "публичный профиль",
   history: "сохранённые отчёты",
+  threat_data: "сайты CISA и NVD",
   updates: "обновления Guardian AI",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
@@ -318,6 +348,8 @@ export type DashboardView = {
   generatedAt: string;
   /** Служба урезала отчёт по размеру: показано не всё. */
   truncated: boolean;
+  /** Часть данных относится к другой учётной записи и не показана (УГ-13). */
+  otherAccount: boolean;
   /** Следующий шаг: совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
   next: { text: string; from?: string };
 };
@@ -332,9 +364,15 @@ const NEXT_PARTIAL =
   "Часть данных службе недоступна (например, программы и автозагрузка вашей учётной записи, пути программ других пользователей), и повторная проверка этого не изменит. Посмотрите состояние сами: откройте «Безопасность Windows» (защита от вирусов, брандмауэр, обновления) и автозагрузку в «Диспетчере задач».";
 const NEXT_TRUNCATED =
   "Показано не всё: отчёт урезан по размеру, часть событий или находок не видна. Откройте «Безопасность Windows» и посмотрите состояние там.";
+/** Служба скрыла данные другой учётной записи: что именно и сколько, она не сообщает. */
+export const OTHER_ACCOUNT =
+  "Проверено не всё: часть данных относится к другой учётной записи этого компьютера и не показана. Итог посчитан только по показанному.";
+const NEXT_OTHER_ACCOUNT = `${OTHER_ACCOUNT} Запустите проверку ещё раз из своей учётной записи.`;
 const NEXT_STALE =
   "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
 const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
+const NEXT_VULNERABLE =
+  "Обновите программы из раздела «Уязвимые программы» в отчёте: сначала те, уязвимости которых уже используют в атаках.";
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 
@@ -344,6 +382,61 @@ const NEXT_CLEAN =
  */
 const unsupportedOs = (r: ScanReport): boolean =>
   r.events.some((e) => e.component === "windows_update" && e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
+
+export type Tile = {
+  id: "realtime" | "bases" | "service";
+  label: string;
+  value: string;
+  tone: "ok" | "warn" | "unknown";
+};
+
+const REALTIME_LABEL = "Защита в реальном времени";
+
+/** `not_applicable` служба ставит и при частично подтверждённом антивирусе: «в порядке» — только с DEF-006 без DEF-007. */
+function realtimeTile(state: string, has: (rule: string) => boolean): Tile {
+  const t = (value: string, tone: Tile["tone"]): Tile => ({ id: "realtime", label: REALTIME_LABEL, value, tone });
+  if (state === "on") return t("вкл", "ok");
+  if (state === "off") return t("выкл", "warn");
+  if (state !== "not_applicable") return t("неизвестно", "unknown");
+  if (has("DEF-007")) return t("другой антивирус, подтверждён частично", "unknown");
+  return has("DEF-006") ? t("работает другой антивирус", "ok") : t("другой антивирус, не подтверждён", "unknown");
+}
+
+/**
+ * Плашки блока итога (T-0138). Без сводки (старый отчёт) плашек Defender нет; прежний отчёт (`stale`) и урезанный (для
+ * баз: DEF-003 мог выпасть) зелёным не показываем. `note` — находка DEF-007 рядом: в топ проблем она может не попасть.
+ */
+export function buildTiles(r: ScanReport | null, stale: boolean, service: ServiceView): { tiles: Tile[]; note?: string } {
+  const tiles: Tile[] = [];
+  let note: string | undefined;
+  const d = r?.defender_summary;
+  if (r && d) {
+    const has = (rule: string) => r.findings.some((f) => f.rule_id === rule);
+    tiles.push(realtimeTile(d.realtime, has));
+    const age = d.signature_age_days;
+    // Возраста нет при стороннем антивирусе — плашку баз не показываем.
+    if (age !== undefined || d.realtime !== "not_applicable") {
+      const old = has("DEF-003");
+      const days = age === 0 ? "обновлены меньше суток назад" : `обновлены ${age} дн. назад`;
+      tiles.push({
+        id: "bases",
+        label: "Базы Defender",
+        value: age === undefined ? (old ? "устарели" : "неизвестно") : old ? `${days} — устарели` : days,
+        tone: old ? "warn" : age === undefined || r.truncated === true ? "unknown" : "ok",
+      });
+    }
+    if (d.realtime === "not_applicable" && has("DEF-007")) note = `DEF-007: ${TEXTS["DEF-007"]?.what ?? FALLBACK.what}`;
+  }
+  const running = service.text === "работает" && !service.alarm;
+  const checking = service.text === "проверка…";
+  tiles.push({
+    id: "service",
+    label: "Служба Guardian",
+    value: running ? "работает" : checking ? "проверка…" : "недоступна",
+    tone: running ? "ok" : checking ? "unknown" : "warn",
+  });
+  return { tiles: stale ? tiles.map((t) => (t.tone === "ok" && t.id !== "service" ? { ...t, tone: "unknown" } : t)) : tiles, note };
+}
 
 /**
  * `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим.
@@ -362,7 +455,8 @@ export function buildView(
     const note = id === "network" && state !== "checked" ? NETWORK_NOTE : undefined;
     return { id, name, state, text: STATE_TEXT[state], note };
   });
-  const partial = components.some((c) => c.state !== "checked");
+  const otherAccount = r.other_account_data === true;
+  const partial = otherAccount || components.some((c) => c.state !== "checked");
   const gaps = components.some((c) => ["not_checked", "incomplete", "list_incomplete"].includes(c.state));
   // При признаках заражения итог не лучше «требует внимания», какой бы ни была оценка.
   const st: ReportStatus = r.status;
@@ -391,11 +485,15 @@ export function buildView(
             ? running
               ? NEXT_WAIT
               : NEXT_STALE
-            : gaps
-              ? NEXT_PARTIAL
-              : r.truncated === true
-                ? NEXT_TRUNCATED
-                : NEXT_CLEAN,
+            : r.vulnerabilities?.items.length
+              ? NEXT_VULNERABLE
+              : otherAccount
+                ? NEXT_OTHER_ACCOUNT
+                : gaps
+                  ? NEXT_PARTIAL
+                  : r.truncated === true
+                    ? NEXT_TRUNCATED
+                    : NEXT_CLEAN,
         };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
@@ -413,6 +511,7 @@ export function buildView(
     hidden: all.length - shown.length,
     generatedAt: formatReportTime(r.generated_at),
     truncated: r.truncated === true,
+    otherAccount,
     next,
   };
 }

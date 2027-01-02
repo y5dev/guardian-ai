@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::Security::Cryptography::{CertFreeCertificateContext, CERT_CONTEXT};
 
 /// Ожидание: разрешение имени, соединение, отправка и каждый приём.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,6 +48,25 @@ fn last_error() -> NetError {
     }
 }
 
+/// Ответ пришёл по TLS. Отказ прокси построить туннель (407 — нужен вход, 502 и т. п.) WinHTTP отдаёт как обычный ответ
+/// с кодом, но сертификата сервера у такого запроса нет: за ответ сайта его принимать нельзя.
+fn has_server_cert(req: &Handle) -> bool {
+    let mut cert: *const CERT_CONTEXT = std::ptr::null();
+    let mut len = std::mem::size_of_val(&cert) as u32;
+    // SAFETY: буфер — указатель на стеке, длина его; полученный контекст освобождается один раз (null допустим).
+    unsafe {
+        let ok = WinHttpQueryOption(
+            req.0,
+            WINHTTP_OPTION_SERVER_CERT_CONTEXT,
+            (&mut cert as *mut *const CERT_CONTEXT).cast(),
+            &mut len,
+        );
+        let found = ok != 0 && !cert.is_null();
+        CertFreeCertificateContext(cert);
+        found
+    }
+}
+
 fn set_u32(h: &Handle, option: u32, value: u32) -> bool {
     // SAFETY: буфер — u32 на стеке, длина его.
     unsafe { WinHttpSetOption(h.0, option, (&value as *const u32).cast(), 4) != 0 }
@@ -77,6 +97,27 @@ impl WinHttp {
                 0,
             )
         })?;
+        Self::with_session(session, ep, timeout)
+    }
+
+    /// Только тесты: прокси-заглушка вместо системного.
+    #[cfg(test)]
+    fn open_via(ep: &Endpoint, timeout: Duration, proxy: &str) -> Result<Self, NetError> {
+        let (agent, proxy) = (wide("GuardianAI"), wide(proxy));
+        // SAFETY: строки живут до конца вызова.
+        let session = open(unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                proxy.as_ptr(),
+                std::ptr::null(),
+                0,
+            )
+        })?;
+        Self::with_session(session, ep, timeout)
+    }
+
+    fn with_session(session: Handle, ep: &Endpoint, timeout: Duration) -> Result<Self, NetError> {
         let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: дескриптор сессии открыт.
         if unsafe { WinHttpSetTimeouts(session.0, ms, ms, ms, ms) } == 0 {
@@ -186,6 +227,9 @@ impl WinHttp {
         };
         if !sent {
             return Err(last_error());
+        }
+        if !has_server_cert(&req) {
+            return Err(NetError::Network);
         }
         let status = query_number(&req, WINHTTP_QUERY_STATUS_CODE).ok_or_else(last_error)?;
         let status = u16::try_from(status).map_err(|_| NetError::Network)?;
@@ -588,6 +632,36 @@ mod tests {
             )
         };
         assert_eq!((ok, policy), (1, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH));
+    }
+
+    /// Клиент через заданный прокси (в рабочем коде прокси только системный).
+    fn through_proxy(proxy: &Endpoint) -> WinHttp {
+        let site = Endpoint {
+            host: "site.invalid".into(),
+            port: 443,
+        };
+        let proxy = format!("{}:{}", proxy.host, proxy.port);
+        WinHttp::open_via(&site, TIMEOUT, &proxy).unwrap()
+    }
+
+    /// Прокси требует вход (407) или не строит туннель: связи нет, учётная запись не уходит, а ответ прокси не выдаётся
+    /// за ответ сайта — он пришёл без проверенного TLS (по `Date` облака поправляются часы).
+    #[test]
+    fn proxy_asking_for_login_means_no_connection_and_no_credentials() {
+        let ask = "proxy-authenticate: NTLM\r\nproxy-authenticate: Negotiate\r\ndate: Fri, 01 Jan 2027 00:00:00 GMT\r\n";
+        for status in ["407 Proxy Authentication Required", "502 Bad Gateway"] {
+            let (proxy, seen) = server(None, Some(http(status, ask, b"{}")));
+            let c = through_proxy(&proxy);
+            assert_eq!(get(&c, 9), Err(NetError::Network), "{status}");
+            assert!(post(&c).is_err(), "{status}");
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2, "{status}: по одному запросу, без повтора");
+            for req in seen {
+                let req = String::from_utf8_lossy(&req).to_lowercase();
+                assert!(req.starts_with("connect site.invalid:443 "), "{req}");
+                assert!(!req.contains("authorization"), "{req}");
+            }
+        }
     }
 
     #[test]

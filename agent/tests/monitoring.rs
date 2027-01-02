@@ -53,7 +53,7 @@ fn inv(names: &[&str], missing: Vec<MissingSource>) -> Inventory {
 }
 
 fn autostart_at(b: &Baseline, s: &Snapshot, at: u64) -> Vec<SecurityEvent> {
-    autostart::report_part(b, s, at, &Identity::default(), ids())
+    autostart::report_part(b, s, at, None, &Identity::default(), ids())
         .unwrap()
         .events
 }
@@ -271,6 +271,8 @@ fn offline_network_stage_failure_does_not_hide_changes() {
             firewall: None,
             other: parts,
             defender: None,
+            vulnerabilities: None,
+            owner: Default::default(),
         })
     });
     let Outcome::Done(parts) = out else {
@@ -353,12 +355,15 @@ fn gaps(b: &Baseline) -> Vec<(Component, IncompleteReason)> {
                 firewall: None,
                 other: vec![b.reset_part()],
                 defender: None,
+                vulnerabilities: None,
+                owner: Default::default(),
             },
             "2026-12-24T10:00:00Z",
             ids(),
         )
         .unwrap();
     report
+        .for_viewer("")
         .incomplete_reasons()
         .iter()
         .map(|g| (g.component(), g.reason()))
@@ -400,7 +405,159 @@ fn unreadable_baseline_is_reported_as_reset() {
     std::fs::create_dir(&path).unwrap(); // вместо файла каталог: не читается и не NotFound
     let (b, journal) = load_journaled(&path);
     assert_reset(&b);
+    assert_eq!(
+        journal,
+        ["baseline: unreadable, starting over", "baseline: not saved"]
+    );
+    assert!(path.is_dir());
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    cleanup(&path);
+}
+
+/// Ссылка на каталог: на Windows — junction (без прав администратора), на Unix — symlink.
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, target])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// Каталог с одним файлом вне базы: цель junction, в которую служба ничего не пишет.
+fn outside_dir(path: &std::path::Path) -> std::path::PathBuf {
+    let d = path.with_file_name("outside");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("keep.txt"), b"keep").unwrap();
+    d
+}
+
+fn assert_outside_untouched(d: &std::path::Path) {
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 1);
+    assert_eq!(std::fs::read(d.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn junction_instead_of_baseline_is_reset_and_target_is_untouched() {
+    let path = file("junction");
+    let outside = outside_dir(&path);
+    link_dir(&outside, &path);
+    let (b, journal) = load_journaled(&path);
+    assert_reset(&b);
     assert_eq!(journal[0], "baseline: unreadable, starting over");
+    // Мониторинг работает и с базой в памяти.
+    assert!(autostart_at(&b, &snap(&["a"], vec![]), DAY0).is_empty());
+    assert_eq!(
+        autostart_at(&b, &snap(&["a", "b"], vec![]), DAY0 + 1).len(),
+        1
+    );
+    assert_outside_untouched(&outside);
+    cleanup(&path);
+}
+
+/// Временный файл базы — ссылка: служба пишет не по ней, а в свой новый файл.
+#[test]
+fn linked_temporary_file_is_not_written_through() {
+    for kind in ["hard", "symlink", "junction"] {
+        let path = file(&format!("tmp-{kind}"));
+        let tmp = path.with_file_name("baseline.json.tmp");
+        let outside = outside_dir(&path);
+        let keep = outside.join("keep.txt");
+        match kind {
+            "hard" => std::fs::hard_link(&keep, &tmp).unwrap(),
+            "junction" => link_dir(&outside, &tmp),
+            _ => {
+                #[cfg(windows)]
+                let made = std::os::windows::fs::symlink_file(&keep, &tmp);
+                #[cfg(unix)]
+                let made = std::os::unix::fs::symlink(&keep, &tmp);
+                if cfg!(windows) && std::env::var_os("CI").is_none() && made.is_err() {
+                    eprintln!("нет права на символьные ссылки — проверка пропущена");
+                    cleanup(&path);
+                    continue;
+                }
+                made.unwrap();
+            }
+        }
+        let (_, journal) = load_journaled(&path);
+        assert_outside_untouched(&outside);
+        if kind == "junction" && cfg!(windows) {
+            assert_eq!(journal, ["baseline: not saved"]);
+        } else {
+            assert!(journal.is_empty(), "{kind}: {journal:?}");
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+            assert!(std::fs::symlink_metadata(&tmp).is_err());
+        }
+        cleanup(&path);
+    }
+}
+
+/// База с одной записью `a` вне каталога отчётов: цель ссылки, которую служба не должна ни принять, ни изменить.
+fn outside_baseline(path: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
+    let target = path.with_file_name("outside.json");
+    autostart_at(&Baseline::load(&target), &snap(&["a"], vec![]), DAY0);
+    let bytes = std::fs::read(&target).unwrap();
+    (target, bytes)
+}
+
+/// На месте базы ссылка на `target`: сброс с записью в журнале, база по ссылке не принята, цель не изменена, а новая
+/// база — свой обычный файл, который читается после перезапуска.
+fn assert_link_is_replaced(path: &std::path::Path, target: &std::path::Path, bytes: &[u8]) {
+    let (b, journal) = load_journaled(path);
+    assert_reset(&b);
+    assert_eq!(journal, ["baseline: unreadable, starting over"]);
+    // Источник снимается заново: `b` — часть новой базы, а не изменение относительно базы по ссылке.
+    assert!(autostart_at(&b, &snap(&["a", "b"], vec![]), DAY0 + 1).is_empty());
+    assert_eq!(std::fs::read(target).unwrap(), bytes);
+    assert!(std::fs::symlink_metadata(path).unwrap().is_file());
+
+    let (b, journal) = load_journaled(path);
+    assert!(journal.is_empty(), "{journal:?}");
+    let ev = autostart_at(&b, &snap(&["a", "b", "c"], vec![]), DAY0 + 2);
+    assert_eq!(names(&ev), ["c"]);
+    assert_eq!(std::fs::read(target).unwrap(), bytes);
+}
+
+#[test]
+fn hard_linked_baseline_is_reset_and_target_is_untouched() {
+    let path = file("hardlink");
+    let (target, bytes) = outside_baseline(&path);
+    std::fs::hard_link(&target, &path).unwrap();
+    assert_link_is_replaced(&path, &target, &bytes);
+    cleanup(&path);
+}
+
+#[test]
+fn symlinked_baseline_is_reset_and_target_is_untouched() {
+    let path = file("symlink");
+    let (target, bytes) = outside_baseline(&path);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &path);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &path);
+    // На Windows без права SeCreateSymbolicLink ссылку не создать; в CI и на Linux тест обязателен.
+    if cfg!(windows) && std::env::var_os("CI").is_none() && made.is_err() {
+        eprintln!("нет права на символьные ссылки — проверка пропущена");
+        return cleanup(&path);
+    }
+    made.unwrap();
+    assert_link_is_replaced(&path, &target, &bytes);
+
+    // Ссылка в никуда — тоже ссылка, а не «файла нет» (первый запуск).
+    std::fs::remove_file(&path).unwrap();
+    let nowhere = path.with_file_name("nowhere.json");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&nowhere, &path).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nowhere, &path).unwrap();
+    let (b, journal) = load_journaled(&path);
+    assert_reset(&b);
+    assert_eq!(journal, ["baseline: unreadable, starting over"]);
+    assert!(!nowhere.exists());
     cleanup(&path);
 }
 
@@ -441,6 +598,8 @@ fn reset_mark_survives_restart_until_delivered_to_the_app() {
                 firewall: None,
                 other: vec![job.reset_part()],
                 defender: None,
+                vulnerabilities: None,
+                owner: Default::default(),
             })
         }),
         Box::new(|_| {}),
@@ -449,7 +608,7 @@ fn reset_mark_survives_restart_until_delivered_to_the_app() {
     scanner.rescan();
     assert!(scanner.wait_idle(Duration::from_secs(10)));
     // Отчёт собран и прочитан из службы, но до приложения не дошёл — отметка на месте.
-    let report = scanner.latest_report().report.unwrap();
+    let report = scanner.latest_report("").report.unwrap();
     assert_reset(&base);
     assert_reset(&Baseline::load(&path));
 
@@ -561,6 +720,7 @@ fn delivering_the_report_starts_the_day() {
                 &job,
                 &snap(&["a", "new"], vec![]),
                 found,
+                None,
                 &Identity::default(),
                 ids(),
             )
@@ -569,6 +729,8 @@ fn delivering_the_report_starts_the_day() {
                 firewall: None,
                 other: vec![part],
                 defender: None,
+                vulnerabilities: None,
+                owner: Default::default(),
             })
         }),
         Box::new(|_| {}),
@@ -576,7 +738,7 @@ fn delivering_the_report_starts_the_day() {
     scanner.watch_baseline(base.clone());
     scanner.rescan();
     assert!(scanner.wait_idle(Duration::from_secs(10)));
-    let report = scanner.latest_report().report.unwrap();
+    let report = scanner.latest_report("").report.unwrap();
     assert_eq!(now_names(&base, now + 2 * RECENT_SECS), ["new"]);
 
     scanner.delivered(&report);

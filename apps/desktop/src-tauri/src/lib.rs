@@ -1,5 +1,8 @@
 mod answer;
+mod export;
 mod nav;
+#[cfg(windows)]
+mod startup;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -222,6 +225,21 @@ fn action_log() -> Answer {
     }
 }
 
+/// Удалить учётные данные облака с этого устройства (T-0044), без параметров. Только локально: служба удаляет свой
+/// файл учётных данных; в облако запрос не уходит (отзыв — #330, T-0159). Ответ — `forgotten`, `none`, `failed`,
+/// `unavailable` или `foreign`.
+#[tauri::command(async)]
+fn forget_device() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::forget_answer(guardian_ipc::pipe::forget_device())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
 /// История находок за срок хранения (служба строит по своим отчётам), без параметров.
 #[tauri::command(async)]
 fn history() -> Answer {
@@ -232,6 +250,74 @@ fn history() -> Answer {
     #[cfg(not(windows))]
     {
         only("unavailable")
+    }
+}
+
+/// Экспорт истории отчётов, журнала действий и настроек в файл (T-0044), без аргументов. Путь выбирает пользователь
+/// в окне сохранения ядра; настройки уведомлений — те, что хранит ядро (`notify.json`). Ответ —
+/// `{"state": "saved", "reports", "files", "unreadable"}`, `cancelled`, `unavailable`, `foreign` или `failed`
+/// (прежний файл цел, временный удалён).
+#[tauri::command(async)]
+fn export_data(app: tauri::AppHandle) -> Answer {
+    let settings = {
+        let notices = app.state::<Notices>();
+        let state = notices.state.lock().unwrap_or_else(|e| e.into_inner());
+        export::settings(serde_json::to_value(state.prefs()).unwrap_or_default())
+    };
+    #[cfg(windows)]
+    {
+        export_to_file(&app, &settings)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, settings);
+        only("unavailable")
+    }
+}
+
+#[cfg(windows)]
+fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answer {
+    use guardian_ipc::pipe::{action_log, export_history, ServiceReply};
+    use tauri::Manager;
+    // Журнал — до окна сохранения: службы нет — не спрашиваем путь зря.
+    let log = match action_log() {
+        ServiceReply::Answer(l) => serde_json::to_value(l).unwrap_or_default(),
+        ServiceReply::Unavailable => return only("unavailable"),
+        ServiceReply::Foreign => return only("foreign"),
+    };
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Сохранить данные Guardian AI")
+        .set_file_name("guardian-ai-export.json")
+        .add_filter("JSON", &["json"]);
+    if let Some(w) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&w);
+    }
+    let Some(path) = dialog.save_file() else {
+        return only("cancelled");
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let fetch = |o| match export_history(o) {
+        ServiceReply::Answer(p) => export::Fetch::Page(export::Page {
+            reports: p
+                .reports
+                .iter()
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect(),
+            total: p.total,
+            next: p.next,
+        }),
+        ServiceReply::Unavailable => export::Fetch::Unavailable,
+        ServiceReply::Foreign => export::Fetch::Foreign,
+    };
+    match export::save(&path, |mut out| {
+        export::write(&mut out, fetch, &log, settings, now)
+    }) {
+        Ok(s) => {
+            serde_json::json!({ "state": "saved", "reports": s.reports, "files": s.files, "unreadable": s.unreadable })
+        }
+        Err(code) => only(code),
     }
 }
 
@@ -257,7 +343,81 @@ fn clear_history() -> Answer {
     }
 }
 
+/// Согласие на загрузку данных об уязвимостях с CISA и NVD (T-0155), по словам службы: `on`, `off`, `unavailable`,
+/// `foreign`. Без параметров.
+#[tauri::command(async)]
+fn threat_data() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::threat_data_answer(guardian_ipc::pipe::threat_data())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+static CONSENT_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Дать согласие: помощник `guardian-fix.exe` и окно UAC (УГ-03: подтверждение вне WebView), без параметров.
+#[tauri::command(async)]
+fn threat_data_on() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut CONSENT_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
+    set_threat_data(true)
+}
+
+/// Отозвать согласие: тем же путём, но без минутного ограничения — только общая для обеих команд пауза между окнами UAC.
+#[tauri::command(async)]
+fn threat_data_off() -> Answer {
+    set_threat_data(false)
+}
+
+static CONSENT_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn set_threat_data(on: bool) -> Answer {
+    #[cfg(windows)]
+    {
+        answer::one_prompt(&CONSENT_PROMPT, answer::PROMPT_GAP, || {
+            answer::action_answer(guardian_ipc::fix::launch_threat_data(on))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        only("not_started")
+    }
+}
+
+/// Единственный вход. Сначала права процесса (УГ-21), и только потом окно и связь со службой: порядок проверяет
+/// tests/wiring.rs.
+#[cfg(windows)]
 pub fn run() {
+    startup::start(guardian_ipc::elevation::current(), refuse, open);
+}
+
+#[cfg(not(windows))]
+pub fn run() {
+    open();
+}
+
+/// Сообщение и выход с ненулевым кодом.
+#[cfg(windows)]
+fn refuse(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Guardian AI")
+        .set_description(text)
+        .show();
+    std::process::exit(1);
+}
+
+fn open() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -296,7 +456,12 @@ pub fn run() {
             enable_firewall,
             action_log,
             history,
-            clear_history
+            clear_history,
+            export_data,
+            forget_device,
+            threat_data,
+            threat_data_on,
+            threat_data_off
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

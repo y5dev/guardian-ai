@@ -3,9 +3,10 @@
 //! исправляет: подсказки — только текстом. JSON-отчёт сохраняется в каталог пользователя, не в каталог службы.
 // data-inventory: DI-011, DI-024 (docs/DATA_INVENTORY.md)
 
-use guardian_agent::anonymize::{redact, Identity};
+use guardian_agent::anonymize::Identity;
 use guardian_agent::clock::{now, now_secs};
 use guardian_agent::report_store::ReportStore;
+use guardian_ipc::elevation::{self, Rights};
 use guardian_rules_engine::report::{
     build_report, ReportInput, Weights, RULE_INCOMPLETE, RULE_NOT_CHECKED,
 };
@@ -423,19 +424,7 @@ fn with_vulnerabilities(
 ) -> Result<ScanReport, String> {
     let (kev, nvd) = load_feeds(dir).map_err(|_| "каталог --threat-data не читается".to_owned())?;
     let ident = identity();
-    let clean: Vec<_> = programs
-        .iter()
-        .filter_map(|p| {
-            InstalledProgram::new(
-                redact(p.name(), &ident),
-                p.publisher().map(|s| redact(s, &ident)),
-                p.source(),
-                p.hidden(),
-                p.version().map(|s| redact(s, &ident)),
-            )
-            .ok()
-        })
-        .collect();
+    let clean = guardian_agent::programs::redacted(programs, &ident);
     vulns::check(&clean, kev.as_ref(), &nvd, now)
         .and_then(|c| vulns::attach(&report, c))
         .map_err(|_| "отчёт не прошёл проверку схемы".to_owned())
@@ -540,7 +529,8 @@ fn out_dir(arg: Option<String>) -> Result<PathBuf, String> {
             .trim_end_matches(['\\', '/'])
             .to_lowercase()
     };
-    if norm(&dir) == norm(&ReportStore::default_dir()) {
+    // На Windows каталог службы узнать не удалось — отказ: сверить не с чем.
+    if ReportStore::default_dir().map_or(cfg!(windows), |d| norm(&dir) == norm(&d)) {
         return Err("каталог службы для CLI закрыт: укажите другой --out".into());
     }
     Ok(dir)
@@ -566,7 +556,7 @@ fn run(args: &[String]) -> i32 {
             _ => return usage(),
         }
     }
-    if let Some((code, msg)) = elevation_gate(is_elevated()) {
+    if let Some((code, msg)) = elevation_gate(elevation::current()) {
         eprintln!("Ошибка: {msg}");
         return code;
     }
@@ -623,45 +613,15 @@ fn exit_code(r: &ScanReport) -> i32 {
     }
 }
 
-/// Решение по токену: `None` — не удалось определить (отказ, как и при повышенном).
-fn elevation_gate(elevated: Option<bool>) -> Option<(i32, &'static str)> {
-    match elevated {
-        Some(false) => None,
-        Some(true) => Some((EXIT_ELEVATED, "запущено с правами администратора. Диагностике они не нужны и отчёт получился бы не таким, как у обычного пользователя. Запустите её в обычном окне.")),
-        None => Some((EXIT_ERROR, "не удалось определить, с какими правами запущена программа.")),
+/// Отказ по правам процесса (УГ-21): работать можно только с обычными.
+fn elevation_gate(rights: Rights) -> Option<(i32, &'static str)> {
+    match rights {
+        Rights::Standard => None,
+        Rights::Elevated => Some((EXIT_ELEVATED, "запущено с правами администратора. Диагностике они не нужны и отчёт получился бы не таким, как у обычного пользователя. Запустите её в обычном окне.")),
+        Rights::ElevatedWithoutUac => Some((EXIT_ELEVATED, "запущено с правами администратора: контроль учётных записей (UAC) выключен, или это встроенная учётная запись администратора. Диагностике эти права не нужны. Включите UAC и перезагрузите компьютер или войдите под обычной учётной записью.")),
+        Rights::Service => Some((EXIT_ELEVATED, "запущено от имени системы или службы с правами администратора. Диагностике эти права не нужны. Запустите её из своей учётной записи.")),
+        Rights::Unknown => Some((EXIT_ERROR, "не удалось определить, с какими правами запущена программа.")),
     }
-}
-
-#[cfg(windows)]
-fn is_elevated() -> Option<bool> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    // SAFETY: токен открывается на чтение для своего процесса и закрывается; буфер — структура нужного размера.
-    unsafe {
-        let mut tok = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
-            return None;
-        }
-        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            tok,
-            TokenElevation,
-            (&mut e as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        );
-        CloseHandle(tok);
-        (ok != 0).then_some(e.TokenIsElevated != 0)
-    }
-}
-
-#[cfg(not(windows))]
-fn is_elevated() -> Option<bool> {
-    Some(false)
 }
 
 const HELP: &str = "guardian [--out <каталог>] [--threat-data <каталог>]\n  Диагностика защиты Windows; ничего не изменяет.\n  --out  куда сохранить JSON (по умолчанию %LOCALAPPDATA%\\GuardianAI\\cli)\n  --threat-data  каталог со скачанными файлами CISA KEV и NVD: сопоставить с установленными программами\nКоды возврата: 0 — готово, 1 — ошибка, 2 — частичный результат, 3 — неверные аргументы, 4 — риск, признаки заражения или найденные уязвимости программ, 5 — запущено с правами администратора.";
@@ -902,16 +862,25 @@ mod tests {
 
     #[test]
     fn service_dir_is_refused() {
-        let svc = ReportStore::default_dir().to_string_lossy().to_uppercase() + "\\";
-        assert!(out_dir(Some(svc)).is_err());
+        #[cfg(windows)]
+        {
+            let svc = ReportStore::default_dir().expect("ProgramData");
+            assert!(out_dir(Some(svc.to_string_lossy().to_uppercase() + "\\")).is_err());
+        }
         assert!(out_dir(Some("C:\\tmp\\x".into())).is_ok());
     }
 
     #[test]
     fn elevated_token_is_refused_with_own_code() {
-        assert!(elevation_gate(Some(false)).is_none());
-        assert_eq!(elevation_gate(Some(true)).unwrap().0, EXIT_ELEVATED);
-        assert_eq!(elevation_gate(None).unwrap().0, EXIT_ERROR);
+        assert!(elevation_gate(Rights::Standard).is_none());
+        for rights in [
+            Rights::Elevated,
+            Rights::ElevatedWithoutUac,
+            Rights::Service,
+        ] {
+            assert_eq!(elevation_gate(rights).unwrap().0, EXIT_ELEVATED);
+        }
+        assert_eq!(elevation_gate(Rights::Unknown).unwrap().0, EXIT_ERROR);
     }
 
     #[test]

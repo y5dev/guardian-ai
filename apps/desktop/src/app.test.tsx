@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { Dashboard, Report, Settings } from "./pages";
@@ -44,8 +44,11 @@ describe("состояние службы", () => {
 
 describe("УГ-18: исходники фронтенда", () => {
   it("не используют dangerouslySetInnerHTML, innerHTML и eval", () => {
-    for (const f of ["App.tsx", "pages.tsx", "icons.tsx", "service.ts", "main.tsx", "report.ts"]) {
-      const src = readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
+    const files = readdirSync(new URL(".", import.meta.url), { recursive: true, encoding: "utf8" })
+      .filter((f) => /\.[cm]?[jt]sx?$/.test(f) && !/\.test\.tsx?$/.test(f));
+    expect(files).toContain("App.tsx");
+    for (const f of files) {
+      const src = readFileSync(new URL(`./${f.replaceAll("\\", "/")}`, import.meta.url), "utf8");
       expect(src).not.toMatch(/dangerouslySetInnerHTML|innerHTML|\beval\(|new Function/);
     }
   });

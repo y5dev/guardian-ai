@@ -36,6 +36,130 @@ fn ps(script: &str, args: &[&str]) {
     assert!(ps_ok(script, args), "{script} failed");
 }
 
+/// Скрипт с разбираемым выводом: успех и текст вместе с предупреждениями и ошибкой (UTF-8, без переноса строк).
+/// `prelude` — команды PowerShell перед запуском скрипта.
+fn ps_text(prelude: &str, script: &str, args: &str) -> (bool, String) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join(script);
+    let cmd = format!(
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); {prelude}
+try {{ & '{}' {args} 3>&1 | ForEach-Object {{ \"$_\" }} }} catch {{ \"$_\"; exit 1 }}; exit 0",
+        path.display()
+    );
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+        .output()
+        .expect("powershell");
+    let text =
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    (o.status.success(), text)
+}
+
+/// Открытый дескриптор службы: пока он жив, Windows удалённую службу только помечает к удалению.
+fn hold_service() -> windows_service::service::Service {
+    use windows_service::service::ServiceAccess;
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| m.open_service(NAME, ServiceAccess::QUERY_STATUS))
+        .expect("дескриптор службы")
+}
+
+/// После закрытия дескриптора Windows убирает службу, помеченную к удалению, сама.
+fn wait_service_gone() {
+    let end = Instant::now() + Duration::from_secs(15);
+    while !sc(&["query", NAME]).contains("1060") {
+        assert!(Instant::now() < end, "служба осталась");
+        sleep(Duration::from_millis(300));
+    }
+}
+
+/// PowerShell: выдать «Пользователям» право SetValue на раздел службы (без Set-Acl: модули 5.1 не грузятся под PSModulePath
+/// от pwsh 7).
+const GRANT_KEY: &str = r"$k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\GuardianAI', 'ReadWriteSubTree', 'ReadPermissions, ChangePermissions'); $a = $k.GetAccessControl('Access'); $a.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')), 'SetValue', 'Allow'))); $k.SetAccessControl($a); $k.Close()";
+
+/// Ссылка реестра в разделе службы на раздел `UPDATE_KEY`: обновление убирает её саму, а не цель.
+fn link_in_service_key() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_LOCAL_MACHINE, KEY_CREATE_LINK,
+        KEY_WRITE, REG_LINK, REG_OPTION_CREATE_LINK,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let path = wide(r"SYSTEM\CurrentControlSet\Services\GuardianAI\link");
+    let value = wide("SymbolicLinkValue");
+    let target: Vec<u16> = r"\Registry\Machine\SOFTWARE\GuardianAI\Update"
+        .encode_utf16()
+        .collect();
+    let mut key = std::ptr::null_mut();
+    // SAFETY: строки с нулём, длина данных — в байтах, ключ закрывается.
+    unsafe {
+        let r = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_CREATE_LINK,
+            KEY_WRITE | KEY_CREATE_LINK,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(r, 0, "ссылка реестра");
+        let r = RegSetValueExW(
+            key,
+            value.as_ptr(),
+            0,
+            REG_LINK,
+            target.as_ptr().cast(),
+            (target.len() * 2) as u32,
+        );
+        RegCloseKey(key);
+        assert_eq!(r, 0, "цель ссылки реестра");
+    }
+}
+
+/// Все настройки службы: вывод `sc` и значения её ключа реестра. Пустые и нулевые значения опущены: «не задано» Windows
+/// хранит и так, и отсутствием значения. Из подразделов — только имена непустых (`Security`, `TriggerInfo`).
+fn service_config() -> String {
+    let script = r"$ErrorActionPreference = 'Stop'; $k = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\GuardianAI'
+foreach ($n in $k.GetValueNames() | Sort-Object) { $v = $k.GetValue($n) -join ','; if ($v -notin '', '0') { $n + '=' + $v } }
+Get-ChildItem -LiteralPath $k.PSPath -Recurse | Where-Object ValueCount | ForEach-Object { '[' + $_.Name + ']' } | Sort-Object";
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .expect("powershell");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sc_part: String = [
+        "qc",
+        "qdescription",
+        "qfailure",
+        "qfailureflag",
+        "qsidtype",
+        "qprivs",
+        "qtriggerinfo",
+        "sdshow",
+    ]
+    .iter()
+    .map(|q| sc(&[q, NAME]))
+    .collect();
+    sc_part + &String::from_utf8_lossy(&o.stdout)
+}
+
+/// Строка в лог прогона. Прямо в stderr, а не `eprintln!`: вывод макросов у пройденного теста libtest не показывает.
+fn log(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+fn sc_ok(args: &[&str]) {
+    let o = Command::new("sc.exe").args(args).output().expect("sc.exe");
+    assert!(
+        o.status.success(),
+        "sc {args:?}: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}
+
 fn install_sddl() -> String {
     let src = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-service.ps1"),
@@ -50,6 +174,94 @@ fn sid_type(out: &str) -> &str {
     out.lines()
         .find_map(|l| l.trim().strip_prefix("SERVICE_SID_TYPE:"))
         .map_or("", str::trim)
+}
+
+/// Права обычных пользователей в DACL службы: только чтение настроек и состояния. Всё, что вне списка (смена настроек
+/// `DC`, остановка `WP`, запуск `RP`, пауза `DT`, удаление `SD`, смена прав `WD` и владельца `WO`, общие права), — отказ.
+fn check_service_dacl(sddl: &str) -> Result<(), String> {
+    const READ: [&str; 6] = ["CC", "LC", "SW", "LO", "CR", "RC"];
+    let aces = sddl.strip_prefix("D:").ok_or("нет DACL")?;
+    let aces = aces
+        .strip_prefix('(')
+        .and_then(|a| a.strip_suffix(')'))
+        .ok_or("DACL не по форме")?;
+    for ace in aces.split(")(") {
+        let f: Vec<&str> = ace.split(';').collect();
+        let [kind, "", rights, "", "", who] = f[..] else {
+            return Err(format!("запись не по форме: {ace}"));
+        };
+        if kind == "A" && ["SY", "BA"].contains(&who) {
+            continue;
+        }
+        let only_read = rights.len() % 2 == 0
+            && rights
+                .as_bytes()
+                .chunks(2)
+                .all(|r| READ.iter().any(|x| x.as_bytes() == r));
+        if kind != "A" || !only_read {
+            return Err(format!("лишние права: {ace}"));
+        }
+    }
+    Ok(())
+}
+
+/// Владелец и права раздела службы в реестре и его подразделов: строки `O|SID` и `Allow|SID|права|наследование`.
+/// Только чтение.
+fn service_key_acl() -> String {
+    let script = r"$ErrorActionPreference = 'Stop'
+$root = 'HKLM:\SYSTEM\CurrentControlSet\Services\GuardianAI'
+$sid = [Security.Principal.SecurityIdentifier]
+@(Get-Item -LiteralPath $root) + @(Get-ChildItem -LiteralPath $root -Recurse) | ForEach-Object {
+    $acl = $_.GetAccessControl()
+    'O|' + $acl.GetOwner($sid).Value
+    $acl.GetAccessRules($true, $true, $sid) | ForEach-Object {
+        '{0}|{1}|{2}|{3}' -f $_.AccessControlType, $_.IdentityReference.Value, [int]$_.RegistryRights, $_.PropagationFlags
+    }
+}";
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", script])
+        .output()
+        .expect("powershell");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Менять раздел службы могут только SYSTEM, администраторы и TrustedInstaller (УГ-12).
+fn check_service_key(acl: &str) -> Result<(), String> {
+    const TRUSTED: [&str; 3] = [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ];
+    // SetValue, CreateSubKey, CreateLink, Delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
+    const WRITE: u32 =
+        0x2 | 0x4 | 0x20 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+    let (mut owners, mut rules) = (0, 0);
+    for line in acl.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let f: Vec<&str> = line.split('|').collect();
+        let ok = match f[..] {
+            ["O", sid] => {
+                owners += 1;
+                TRUSTED.contains(&sid)
+            }
+            ["Allow", sid, rights, flags] => {
+                rules += 1;
+                let rights = rights.parse::<i32>().map_err(|_| line.to_string())?;
+                // CREATOR OWNER действует только на новые подразделы, а создать их может лишь доверенный.
+                let creator = sid == "S-1-3-0" && flags.contains("InheritOnly");
+                TRUSTED.contains(&sid) || creator || rights as u32 & WRITE == 0
+            }
+            ["Deny", ..] => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("раздел службы: {line}"));
+        }
+    }
+    if owners == 0 || rules == 0 {
+        return Err("раздел службы: права не прочитаны".into());
+    }
+    Ok(())
 }
 
 /// Права из вывода `sc qprivs` (`PRIVILEGES : …` и строки продолжения), по порядку.
@@ -386,6 +598,50 @@ fn sid_type_is_exact() {
     assert_eq!(sid_type("[SC] OpenService FAILED 1060"), "");
 }
 
+#[test]
+fn service_dacl_gives_users_only_read() {
+    let ok = install_sddl();
+    check_service_dacl(&ok).unwrap();
+    // Права, с которыми обычный пользователь подменил бы или остановил службу, — каждому из получателей.
+    for who in ["IU", "SU", "WD", "AU", "BU"] {
+        for right in ["DC", "WD", "WO", "SD", "WP", "RP", "DT", "GA", "GW"] {
+            let bad = format!("{ok}(A;;CCLC{right};;;{who})");
+            assert!(check_service_dacl(&bad).is_err(), "{who} {right}");
+        }
+    }
+    for bad in [
+        "",
+        "D:",
+        "O:SYD:(A;;CC;;;IU)",
+        "D:(A;;0xF01FF;;;WD)",
+        "D:(OA;;CC;;;IU)",
+    ] {
+        assert!(check_service_dacl(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn service_key_check_rejects_foreign_writers() {
+    let ok = "O|S-1-5-18\r\nAllow|S-1-5-18|983103|None\r\nAllow|S-1-5-32-545|131097|None\r\n\
+              Allow|S-1-5-32-545|-2147483648|InheritOnly\r\nAllow|S-1-3-0|268435456|InheritOnly\r\n";
+    check_service_key(ok).unwrap();
+    for bad in [
+        "Allow|S-1-5-32-545|131103|None", // запись значений и подразделов
+        "Allow|S-1-1-0|262144|None",      // WRITE_DAC
+        "Allow|S-1-5-11|524288|None",     // WRITE_OWNER
+        "Allow|S-1-5-4|1073741824|InheritOnly",
+        "Allow|S-1-3-0|983103|None",
+        "O|S-1-5-21-1-2-3-1001",
+        "мусор",
+    ] {
+        assert!(
+            check_service_key(&format!("{ok}{bad}\r\n")).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(check_service_key("").is_err());
+}
+
 fn wait_state(state: &str) {
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
@@ -397,11 +653,55 @@ fn wait_state(state: &str) {
     panic!("служба не перешла в {state}: {}", sc(&["query", NAME]));
 }
 
+/// Убирает ссылки, которые тест ставит в каталоге данных (ссылки с чужими именами `uninstall-service.ps1` оставляет, а с
+/// ними и каталог). Удаляется только сама ссылка, не её цель: `remove_dir` у junction, `remove_file` у жёсткой ссылки.
+fn remove_test_links(data: &Path) {
+    for dir in [data.join("reports").join("jct"), data.join("updates")] {
+        if dir.is_symlink() {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+    let _ = std::fs::remove_file(data.join("logs").join("agent.log"));
+}
+
+#[test]
+fn cleanup_removes_links_not_targets() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("service-test-links");
+    let _ = std::fs::remove_dir_all(&work);
+    let (data, outside) = (work.join("data"), work.join("outside"));
+    for d in [data.join("reports"), data.join("logs"), outside.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (kept, log) = (outside.join("a.txt"), data.join("logs").join("agent.log"));
+    std::fs::write(&kept, "x").unwrap();
+    std::fs::hard_link(&kept, &log).unwrap();
+    let junctions = [data.join("reports").join("jct"), data.join("updates")];
+    for j in &junctions {
+        assert!(Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .args([j, &outside])
+            .status()
+            .unwrap()
+            .success());
+    }
+    remove_test_links(&data);
+    for l in junctions.iter().chain([&log]) {
+        assert!(l.symlink_metadata().is_err(), "ссылка осталась: {l:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "x");
+    // Обычный каталог updates — не ссылка теста: его убирает uninstall-service.ps1.
+    std::fs::create_dir(data.join("updates")).unwrap();
+    remove_test_links(&data);
+    assert!(data.join("updates").is_dir());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Убирает всё, что меняет тест (TEST_POLICY, правило 5), даже при его падении: службу с данными, учётную запись
 /// `guardianit` и каталоги в %TEMP%.
 struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        remove_test_links(Path::new(r"C:\ProgramData\GuardianAI"));
         let _ = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall-service.ps1"))
@@ -528,6 +828,7 @@ fn ipc_checks() {
         h1.token().into(),
         h1.snapshot_id().into(),
         IpcCommand::ServiceStatus,
+        None,
     )
     .unwrap();
     c2.send(&serde_json::to_vec(&replay).unwrap()).unwrap();
@@ -590,7 +891,9 @@ fn scan_checks() {
     use guardian_rules_engine::report::Weights;
     use guardian_shared_types::{Component, EventKind, ReportState};
 
-    set_image_path("service --dev-any-client");
+    // Ключ записи обновлений — с теми же правами, что создаёт `update`: процесс разбора не должен его прочитать.
+    assert!(guardian_agent::update::create_record_key(), "ключ записи");
+    set_image_path("service --dev-any-client --dev-check-threat-parser");
     assert!(Command::new("sc.exe")
         .args(["start", NAME])
         .status()
@@ -598,6 +901,20 @@ fn scan_checks() {
         .success());
     wait_state("RUNNING");
     wait_log("ipc: dev mode");
+    // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
+    // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
+    wait_log("threat data: parser sandbox ok");
+    let log = wait_log("threat data: no consent, nothing is downloaded");
+    assert!(!log.contains("threat data: update"), "{log}");
+    // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
+    // закрыты.
+    for probe in guardian_agent::threat_sandbox::PROBES {
+        assert!(
+            log.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{log}"
+        );
+    }
+    assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
     let end = Instant::now() + Duration::from_secs(15);
     while Conn::open(PIPE_NAME, guardian_ipc::pipe::is_guardian_service).is_err() {
         assert!(Instant::now() < end, "канал службы не появился");
@@ -607,6 +924,10 @@ fn scan_checks() {
         ReportReply::Answer(a) => *a,
         other => panic!("служба не ответила по схеме: {other:?}"),
     };
+    assert_eq!(
+        guardian_ipc::pipe::threat_data(),
+        guardian_ipc::pipe::ServiceReply::Answer(false)
+    );
     // Отчёта до первой проверки нет — это не «в порядке».
     assert_eq!(answer(latest_report()).state, ReportState::NoReport);
     // Журнал действий (T-0033) — по настоящему каналу. Служба действий не выполняет (команды нет в схеме), журнал
@@ -664,6 +985,10 @@ fn scan_checks() {
         sleep(Duration::from_millis(500));
     };
     let report = done.report.expect("отчёт");
+    assert!(
+        report.vulnerabilities().is_none(),
+        "согласия на загрузку нет"
+    );
     perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
@@ -743,9 +1068,12 @@ fn scan_checks() {
     // Файл отчёта записан и разбирается тем же парсером.
     let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join(format!("report-{}.json", report.report_id()));
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("файл отчёта {path:?}: {e}"));
-    let saved = guardian_shared_types::parse_scan_report(&text).expect("файл отчёта разбирается");
+    let saved = guardian_agent::report_store::read_report(&path).expect("файл отчёта разбирается");
+    // УГ-13: владелец данных пользователя — учётная запись этого сеанса; в ответе службы SID нет.
+    let me = guardian_ipc::pipe::current_user().unwrap().user_sid;
+    assert!(saved.owner().is(&me), "владелец отчёта не определён");
+    assert!(!serde_json::to_string(&report).unwrap().contains(&me));
+    let saved = saved.for_viewer(&me);
     assert_eq!(saved.report_id(), report.report_id());
     assert_eq!(
         saved.incomplete_components(),
@@ -762,6 +1090,482 @@ fn scan_checks() {
         .success());
     wait_state("STOPPED");
     set_image_path("service");
+}
+
+/// T-0155: обычный пользователь (настоящая учётная запись) не может ни изменить загруженные данные, ни дать согласие за
+/// владельца компьютера, ни прочитать их. Вход — в этом потоке, олицетворением.
+fn threats_are_closed_to_ordinary_user(user: &str, password: &str, threats: &Path) {
+    use std::fs::{self, File, OpenOptions};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_NETWORK,
+        LOGON32_PROVIDER_DEFAULT,
+    };
+    let set = format!("kev-{}.jsonl", "a".repeat(64));
+    for f in [&set, "index.json"] {
+        fs::write(threats.join(f), "x").unwrap();
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (u, d, p) = (wide(user), wide("."), wide(password));
+    let mut token = std::ptr::null_mut();
+    // SAFETY: строки живут до конца вызова; токен закрывается ниже.
+    let ok = unsafe {
+        LogonUserW(
+            u.as_ptr(),
+            d.as_ptr(),
+            p.as_ptr(),
+            LOGON32_LOGON_NETWORK,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut token,
+        )
+    };
+    assert_ne!(ok, 0, "вход: {}", std::io::Error::last_os_error());
+    // SAFETY: токен открыт; RevertToSelf — до любой проверки, которая может упасть.
+    assert_ne!(unsafe { ImpersonateLoggedOnUser(token) }, 0);
+    let control = File::open(r"C:\Windows\System32\drivers\etc\hosts").is_ok();
+    let write = |n: &str| {
+        OpenOptions::new()
+            .write(true)
+            .open(threats.join(n))
+            .map(drop)
+    };
+    let tried = [
+        ("изменить набор", write(&set)),
+        ("изменить индекс", write("index.json")),
+        ("удалить набор", fs::remove_file(threats.join(&set))),
+        ("дать согласие", fs::write(threats.join("consent"), "x")),
+        ("прочитать набор", File::open(threats.join(&set)).map(drop)),
+        (
+            "переименовать каталог",
+            fs::rename(threats, threats.with_extension("old")),
+        ),
+    ];
+    unsafe {
+        RevertToSelf();
+        CloseHandle(token);
+    }
+    assert!(control, "вход обычного пользователя работает");
+    for (what, r) in tried {
+        let code = r.err().and_then(|e| e.raw_os_error());
+        assert_eq!(code, Some(5), "обычный пользователь: {what}");
+    }
+    assert!(threats.join(&set).exists() && !threats.join("consent").exists());
+}
+
+/// T-0166: удаление и обновление, когда дескриптор службы держит другой процесс (например, открыто `services.msc`), —
+/// с теми же параметрами скриптов, что у MSI (`installer/Package.wxs`).
+fn held_handle_checks() {
+    const PENDING: &str = "помечена к удалению";
+    let exe = env!("CARGO_BIN_EXE_guardian-agent");
+    let data = Path::new(r"C:\ProgramData\GuardianAI");
+    let start_type = |t: &str| {
+        let qc = sc(&["qc", NAME]);
+        assert!(qc.contains(t), "{qc}");
+    };
+
+    // Удаление: предупреждение, код 0; дескриптор закрыт — службы нет.
+    ps("install-service.ps1", &["-Exe", exe, "-Start"]);
+    let held = hold_service();
+    let (ok, text) = ps_text("", "uninstall-service.ps1", "-PurgeLogs -KeepFiles");
+    assert!(
+        ok && text.contains(PENDING),
+        "удаление при открытом дескрипторе:\n{text}"
+    );
+    assert!(!data.exists(), "данные удалены");
+    assert!(!sc(&["query", NAME]).contains("1060"), "дескриптор держит");
+    drop(held);
+    wait_service_gone();
+
+    // Служба осталась и к удалению не помечена (sc.exe подменён и ничего не делает) — ошибка.
+    ps("install-service.ps1", &["-Exe", exe, "-Start"]);
+    let clean = service_config();
+    let clean_acl = service_key_acl();
+    let (ok, text) = ps_text(
+        "function global:sc.exe { $global:LASTEXITCODE = 0 }",
+        "uninstall-service.ps1",
+        "-KeepFiles",
+    );
+    assert!(
+        !ok && text.contains("Удаление не завершено") && !text.contains(PENDING),
+        "оставшаяся служба — ошибка:\n{text}"
+    );
+
+    // Обновление: служба не удаляется, а останавливается и настраивается заново, поэтому дескриптор не мешает.
+    let upgrade = |exe: &str| {
+        ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+        wait_state("STOPPED");
+        start_type("DISABLED");
+        ps_text(
+            "",
+            "install-service.ps1",
+            &format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+        )
+    };
+    // Переменные ProgramData и SystemDrive в настройках службы не уводят её журнал: он там же, и чужого каталога нет. (Путь
+    // ProgramData записан в реестре как %SystemDrive%\ProgramData.)
+    const FAKE: &str = r"C:\guardian-it-program-data";
+    let started = || agent_log().matches("service: started").count();
+    wait_state("STOPPED"); // остановил прерванный uninstall выше
+    let before = started();
+    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{NAME}");
+    let env = format!(r"ProgramData={FAKE}\0SystemDrive=Q:\0SystemRoot=Q:\Windows");
+    assert!(reg_ok(&[
+        "add",
+        &key,
+        "/v",
+        "Environment",
+        "/t",
+        "REG_MULTI_SZ",
+        "/d",
+        &env,
+        "/f"
+    ]));
+    sc_ok(&["start", NAME]);
+    wait_state("RUNNING");
+    assert!(started() > before, "{}", agent_log());
+    assert!(!Path::new(FAKE).exists());
+
+    let held = hold_service();
+    // Прежние настройки службы не сохраняются: установщик задаёт их заново.
+    for args in [
+        &["failureflag", NAME, "1"][..],
+        &["failure", NAME, "command=", "cmd.exe /c rem"],
+        &[
+            "config",
+            NAME,
+            "group=",
+            "guardian-it",
+            "start=",
+            "delayed-auto",
+        ],
+        &["triggerinfo", NAME, "start/networkon"],
+    ] {
+        sc_ok(args);
+    }
+    let params = format!(r"{key}\Parameters\x");
+    for (k, v, t, d) in [
+        (&key, "Foreign", "REG_SZ", "1"),
+        (&params, "y", "REG_SZ", "1"),
+        (&key, "PreshutdownTimeout", "REG_DWORD", "5000"),
+    ] {
+        assert!(reg_ok(&["add", k, "/v", v, "/t", t, "/d", d, "/f"]));
+    }
+    // Ссылка реестра — последней: цель, запись о манифестах, должна уцелеть.
+    assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    link_in_service_key();
+    assert!(
+        reg_ok(&["query", &format!(r"{key}\link"), "/v", "it"]),
+        "ссылка ведёт к цели"
+    );
+    let granted = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", GRANT_KEY])
+        .status()
+        .unwrap();
+    assert!(granted.success());
+    assert!(
+        check_service_key(&service_key_acl()).is_err(),
+        "«Пользователям» выдано право SetValue"
+    );
+    let spoiled = service_config();
+    for want in [
+        "Environment=ProgramData=",
+        "FailureActionsOnNonCrashFailures=1",
+        "FailureCommand=cmd.exe",
+        "Group=guardian-it",
+        "DelayedAutostart=1",
+        r"\TriggerInfo\",
+        "PreshutdownTimeout=5000",
+        "Foreign=1",
+        r"\Parameters\x]",
+    ] {
+        assert!(spoiled.contains(want), "нет «{want}»:\n{spoiled}");
+    }
+    set_image_path("service --dev-any-client");
+    for args in [
+        &["sidtype", NAME, "none"][..],
+        &[
+            "privs",
+            NAME,
+            "SeChangeNotifyPrivilege/SeSystemtimePrivilege",
+        ],
+        &["config", NAME, "obj=", "LocalSystem", "depend=", "EventLog"],
+    ] {
+        assert!(Command::new("sc.exe")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let all = service_config();
+    let diff: Vec<&str> = all.lines().filter(|l| !clean.contains(l)).collect();
+    log(&format!(
+        "испорченные настройки службы:\n{}",
+        diff.join("\n")
+    ));
+    let (ok, text) = upgrade(exe);
+    assert!(ok, "обновление при открытом дескрипторе:\n{text}");
+    wait_state("RUNNING");
+    start_type("AUTO_START");
+    let qc = sc(&["qc", NAME]);
+    assert!(
+        qc.contains("\"C:\\Program Files\\GuardianAI\\guardian-agent.exe\" service\r")
+            && qc.contains("NT AUTHORITY\\LocalService")
+            && !qc.contains("EventLog"),
+        "{qc}"
+    );
+    assert_eq!(sid_type(&sc(&["qsidtype", NAME])), "RESTRICTED");
+    assert_eq!(
+        privileges(&sc(&["qprivs", NAME])),
+        ["SeChangeNotifyPrivilege"]
+    );
+    let sd = sc(&["sdshow", NAME]);
+    assert_eq!(sd.split("S:").next().unwrap().trim(), install_sddl());
+
+    // Настройки и права раздела после обновления — те же, что после чистой установки; цель ссылки реестра цела.
+    assert_eq!(service_config(), clean);
+    assert_eq!(service_key_acl(), clean_acl);
+    check_service_key(&clean_acl).unwrap();
+    assert!(reg_ok(&["query", UPDATE_KEY, "/v", "it"]));
+    assert!(reg_ok(&["delete", UPDATE_KEY, "/f"]));
+
+    // Учётная запись, зависимость, DACL или права раздела реестра после настройки не те (подменённый sc.exe портит их после failureflag, последней настройки) —
+    // ошибка и откат: прежняя служба остановлена и отключена. Следующее обновление её чинит.
+    let spoil = |args: &str| {
+        format!(
+            "function global:sc.exe {{ $real = Join-Path ([Environment]::SystemDirectory) 'sc.exe'; & $real @args
+if ($args[0] -eq 'failureflag') {{ {args} | Out-Null; if ($LASTEXITCODE) {{ throw 'подмена не удалась' }} }} }}"
+        )
+    };
+    let bad_dacl = format!("& $real sdset {NAME} '{}(A;;RP;;;BU)'", install_sddl());
+    let bad = [
+        (
+            format!("& $real config {NAME} obj= LocalSystem"),
+            "Учётная запись службы не та",
+        ),
+        (
+            format!("& $real config {NAME} depend= EventLog"),
+            "У службы есть зависимости",
+        ),
+        (bad_dacl, "DACL службы не тот"),
+        (GRANT_KEY.into(), "Раздел службы могут менять посторонние"),
+        (
+            "[Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\GuardianAI', 'ServiceSidType', 1, 'DWord')".into(),
+            "Значение ServiceSidType службы не то",
+        ),
+        (
+            "[Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\GuardianAI', 'FailureCommand', 'cmd.exe /c rem')".into(),
+            "Значение FailureCommand службы не то",
+        ),
+        (
+            "[Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\GuardianAI', 'FailureActions', [byte[]](@(0) * 44), 'Binary')".into(),
+            "Значение FailureActions службы не то",
+        ),
+    ];
+    for (args, why) in &bad {
+        ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+        let (ok, text) = ps_text(
+            &spoil(args),
+            "install-service.ps1",
+            &format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+        );
+        assert!(!ok && text.contains(why), "{args}:\n{text}");
+        wait_state("STOPPED");
+        start_type("DISABLED");
+    }
+
+    // То же после сверки, перед самым запуском (`sc config start= auto`): раздел открыт до обновления, и сброс прав этот
+    // дескриптор не закрывает. Повторная сверка не даёт службе запуститься: строки о запуске в журнале нет.
+    let late = |change: &str| {
+        format!(
+            "$global:held = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Services\\{NAME}', $true)
+function global:sc.exe {{ $real = Join-Path ([Environment]::SystemDirectory) 'sc.exe'; & $real @args
+if ($args[0] -eq 'config' -and $args -contains 'start=') {{
+if (-not $global:held) {{ $global:held = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Services\\{NAME}', $true) }}
+{change} | Out-Null; Write-Warning 'подмена после сверки'; $global:LASTEXITCODE = 0 }} }}"
+        )
+    };
+    let late_bad = [
+        (
+            r#"$global:held.SetValue('ImagePath', '"C:\Program Files\GuardianAI\guardian-agent.exe" service --it', 'ExpandString')"#.to_string(),
+            "ImagePath службы не тот",
+        ),
+        (
+            "$global:held.SetValue('ObjectName', 'LocalSystem')".into(),
+            "Учётная запись службы не та",
+        ),
+        (
+            "$global:held.SetValue('Environment', [string[]]@('GUARDIAN_IT=1'), 'MultiString')".into(),
+            "В разделе службы лишнее: Environment",
+        ),
+        (
+            "$global:held.CreateSubKey('Parameters')".into(),
+            "В разделе службы лишнее: Parameters",
+        ),
+        (bad[2].0.clone(), "DACL службы не тот"),
+        (
+            "$global:held.SetValue('ServiceSidType', 0, 'DWord')".into(),
+            "Значение ServiceSidType службы не то",
+        ),
+        (
+            "$global:held.SetValue('RequiredPrivileges', [string[]]@('SeChangeNotifyPrivilege', 'SeSystemtimePrivilege'), 'MultiString')".into(),
+            "Значение RequiredPrivileges службы не то",
+        ),
+        (
+            "$global:held.SetValue('FailureCommand', 'cmd.exe /c rem')".into(),
+            "Значение FailureCommand службы не то",
+        ),
+    ];
+    for (change, why) in &late_bad {
+        ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+        let before = started();
+        let (ok, text) = ps_text(
+            &late(change),
+            "install-service.ps1",
+            &format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+        );
+        log(&format!("испорчено после сверки: {change}"));
+        assert!(
+            !ok && text.contains("подмена после сверки") && text.contains(why),
+            "{change}:\n{text}"
+        );
+        wait_state("STOPPED");
+        start_type("DISABLED");
+        assert_eq!(started(), before, "{change}: служба запускалась");
+    }
+    let (ok, text) = upgrade(exe);
+    assert!(ok, "{text}");
+    wait_state("RUNNING");
+    assert_eq!(service_config(), clean);
+
+    // Сбой между сбросом раздела и sdset: у службы прежний DACL (лишняя безобидная запись отличает его от нашего). sdset идёт
+    // сразу после сброса: постороннее значение уже убрано, а прежний ImagePath ещё не перенастроен.
+    let old_dacl = format!("{}(A;;LC;;;BU)", install_sddl());
+    sc_ok(&["sdset", NAME, &old_dacl]);
+    assert!(reg_ok(&[
+        "add", &key, "/v", "Foreign", "/t", "REG_SZ", "/d", "1", "/f"
+    ]));
+    set_image_path("service --it");
+    ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+    let (ok, text) = ps_text(
+        "function global:sc.exe { if ($args[0] -eq 'sdset') { $global:LASTEXITCODE = 5; return }
+& (Join-Path ([Environment]::SystemDirectory) 'sc.exe') @args }",
+        "install-service.ps1",
+        &format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+    );
+    assert!(!ok && text.contains("sc sdset"), "{text}");
+    wait_state("STOPPED");
+    start_type("DISABLED");
+    let sd = sc(&["sdshow", NAME]);
+    assert_eq!(sd.split("S:").next().unwrap().trim(), old_dacl);
+    let left = service_config();
+    assert!(
+        left.contains("service --it") && !left.contains("Foreign="),
+        "sdset не сразу после сброса раздела:\n{left}"
+    );
+    let (ok, text) = upgrade(exe);
+    assert!(ok, "{text}");
+    wait_state("RUNNING");
+    assert_eq!(service_config(), clean);
+
+    // Сорванное обновление (новый exe не служба) прежнюю службу не удаляет, и откат MSI (RollbackUpgrade, RestoreService)
+    // возвращает её в работу, хотя дескриптор всё ещё открыт.
+    let (ok, text) = upgrade(r"C:\Windows\System32\whoami.exe");
+    assert!(!ok, "{text}");
+    wait_state("STOPPED");
+    start_type("DISABLED");
+    ps(
+        "uninstall-service.ps1",
+        &["-KeepFiles", "-KeepService", "-OnlyIfInstalled"],
+    );
+    ps(
+        "install-service.ps1",
+        &["-Exe", exe, "-Start", "-KeepFiles", "-KeepData"],
+    );
+    wait_state("RUNNING");
+    start_type("AUTO_START");
+
+    // Служба помечена к удалению ещё до обновления: отказ до изменений, прежняя служба работает.
+    assert!(Command::new("sc.exe")
+        .args(["delete", NAME])
+        .status()
+        .unwrap()
+        .success());
+    for (script, args) in [
+        ("uninstall-service.ps1", "-KeepFiles -KeepService".into()),
+        (
+            "install-service.ps1",
+            format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+        ),
+    ] {
+        let (ok, text) = ps_text("", script, &args);
+        assert!(!ok && text.contains(PENDING), "{script}:\n{text}");
+        wait_state("RUNNING");
+    }
+    // Удаление уже помеченной службы (sc delete отвечает 1072) — тоже предупреждение. Посторонний файл оставляет каталог
+    // данных на месте, и об этом есть своё предупреждение.
+    let foreign = data.join("foreign.txt");
+    std::fs::write(&foreign, "x").unwrap();
+    let (ok, text) = ps_text("", "uninstall-service.ps1", "-PurgeLogs -KeepFiles");
+    assert!(
+        ok && text.contains(PENDING) && text.contains("Каталог данных остался"),
+        "{text}"
+    );
+    assert!(foreign.exists());
+    drop(held);
+    wait_service_gone();
+    std::fs::remove_file(&foreign).unwrap();
+    let (ok, text) = ps_text("", "uninstall-service.ps1", "-PurgeLogs");
+    assert!(
+        ok && !text.contains("остался") && !data.exists(),
+        "чистая машина — без предупреждения об остатке:\n{text}"
+    );
+
+    // То же при чистой установке: ошибка, службы и данных нет.
+    let fresh = bad.iter().map(|(a, why)| (spoil(a), why));
+    for (args, why) in fresh.chain(late_bad.iter().map(|(a, why)| (late(a), why))) {
+        let (ok, text) = ps_text(
+            &args,
+            "install-service.ps1",
+            &format!("-Exe '{exe}' -Start"),
+        );
+        assert!(!ok && text.contains(why), "{args}:\n{text}");
+        wait_service_gone();
+        assert!(!data.exists(), "{args}: откат убирает данные");
+    }
+
+    // DACL новой службы ещё до sdset (его задаёт Windows): обычный пользователь менять её не может.
+    let (ok, text) = ps_text(
+        "function global:sc.exe { $real = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+if ($args[0] -eq 'sdset') { Write-Warning ('до sdset=' + ((& $real sdshow $args[1]) -join '')) }; & $real @args }",
+        "install-service.ps1",
+        &format!("-Exe '{exe}' -Start"),
+    );
+    assert!(ok, "{text}");
+    let first = text
+        .lines()
+        .find_map(|l| l.split_once("до sdset="))
+        .expect("DACL до sdset")
+        .1;
+    log(&format!("DACL новой службы до sdset: {first}"));
+    check_service_dacl(first.split("S:").next().unwrap().trim()).unwrap();
+
+    // Очистка данных сверх общего предела (он уменьшен до одной записи): предупреждение с путём, код 0, служба удалена.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall-service.ps1");
+    let limit = format!(
+        "$ast = [Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$null)
+$f = $ast.Find({{ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Initialize-GuardianPurge' }}, $true)
+. ([scriptblock]::Create($f.Extent.Text)); Initialize-GuardianPurge; [GuardianPurge]::MaxTotal = 1",
+        script.display()
+    );
+    let (ok, text) = ps_text(&limit, "uninstall-service.ps1", "-PurgeLogs");
+    assert!(
+        ok && text.contains("общий предел") && text.contains(data.to_str().unwrap()),
+        "{text}"
+    );
+    wait_service_gone();
+    assert!(data.exists(), "очистка остановлена");
+    ps("uninstall-service.ps1", &["-PurgeLogs"]);
+    assert!(!data.exists());
 }
 
 const GATE_REFUSED: &str = "не одноразовый раннер GitHub; службу не ставлю";
@@ -1137,7 +1941,7 @@ fn install_start_stop_uninstall() {
     // по IPC (start_stop, ipc_checks, scan_checks).
     let privs = sc(&["qprivs", NAME]);
     assert_eq!(privileges(&privs), ["SeChangeNotifyPrivilege"], "{privs}");
-    // updates: те же права, что у reports (после имени каталога), обычным пользователям доступа нет.
+    // updates и threats: те же права, что у reports (после имени каталога), обычным пользователям доступа нет.
     let data_acl = |d: &str| {
         let p = format!(r"C:\ProgramData\GuardianAI\{d}");
         // Строки продолжения icacls выровнены по длине пути: сравниваем слова.
@@ -1148,6 +1952,7 @@ fn install_start_stop_uninstall() {
             .join(" ")
     };
     assert_eq!(data_acl("updates"), data_acl("reports"));
+    assert_eq!(data_acl("threats"), data_acl("reports"));
     for who in [
         "BUILTIN\\Users",
         "Everyone",
@@ -1171,6 +1976,8 @@ fn install_start_stop_uninstall() {
         install_sddl(),
         "DACL службы должен совпадать с константой установщика"
     );
+    check_service_dacl(sd.trim()).unwrap();
+    check_service_key(&service_key_acl()).unwrap();
     wait_state("STOPPED");
     start_stop();
 
@@ -1206,6 +2013,14 @@ fn install_start_stop_uninstall() {
     let staging_out = std::env::temp_dir().join("guardian-it-staging-outside");
     let staging = staging_with_junction(&staging_out);
     assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    // Данные и каталог, переименованный прошлым обновлением, без -PurgeLogs тоже остаются.
+    let data = Path::new(r"C:\ProgramData\GuardianAI");
+    let device = data.join("cloud-device.bin");
+    let old_dir = data.join("cloud-device.bin.moved-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&old_dir).unwrap();
+    for f in [&device, &old_dir.join("a.txt")] {
+        std::fs::write(f, "x").unwrap();
+    }
     ps("uninstall-service.ps1", &["-KeepFiles"]);
     assert!(staging.join("abc").exists(), "обновление: staging остаётся");
     assert!(
@@ -1213,6 +2028,10 @@ fn install_start_stop_uninstall() {
         "обновление: запись HKLM остаётся"
     );
     ps("uninstall-service.ps1", &[]);
+    assert!(
+        device.is_file() && old_dir.join("a.txt").is_file(),
+        "без -PurgeLogs данные и переименованный каталог остаются"
+    );
     assert!(
         sc(&["query", NAME]).contains("1060"),
         "служба должна быть удалена"
@@ -1240,7 +2059,6 @@ fn install_start_stop_uninstall() {
     std::fs::write(&marker, "{}").expect("файл истории");
     // «Пользователям» (S-1-5-32-545) выдано изменение на три каталога и явное право на файл истории с отключённым
     // наследованием: после -KeepData этих прав быть не должно нигде.
-    let data = Path::new(r"C:\ProgramData\GuardianAI");
     std::fs::create_dir_all(data.join("logs")).expect("logs");
     // Владелец — Администраторы, как у каталога установщика (иначе Assert-Trusted справедливо откажет).
     assert!(Command::new("icacls.exe")
@@ -1265,6 +2083,60 @@ fn install_start_stop_uninstall() {
             .unwrap();
         assert!(st.success(), "icacls grant {p:?}");
     };
+    // Непустой каталог с именем файла данных не останавливает ни обновление, ни восстановление прежней версии.
+    // Команды — как в Package.wxs: UpgradeService и RestoreService, между ними RemoveServiceKeepData.
+    let reports = data.join("reports");
+    let base = reports.join("baseline.json");
+    let install = || {
+        ps(
+            "install-service.ps1",
+            &[
+                "-Exe",
+                env!("CARGO_BIN_EXE_guardian-agent"),
+                "-Start",
+                "-KeepFiles",
+                "-KeepData",
+            ],
+        );
+        wait_state("RUNNING");
+    };
+    let occupy = || {
+        let _ = std::fs::remove_file(&base);
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+    };
+    let moved = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&reports)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir() && *p != base)
+            .collect()
+    };
+    occupy();
+    install();
+    assert!(!base.is_dir(), "каталог должен быть переименован");
+    assert_eq!(moved().len(), 1);
+    ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+    // Переименовать нельзя (внутри открыт файл): каталог остаётся, служба всё равно запускается.
+    occupy();
+    let held = std::fs::File::open(base.join("a.txt")).unwrap();
+    install();
+    assert!(base.join("a.txt").exists());
+    assert_eq!(moved().len(), 1);
+    ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+    drop(held);
+    // Ещё раз: прежний переименованный каталог не мешает.
+    install();
+    assert!(!base.is_dir());
+    let dirs = moved();
+    assert_eq!(dirs.len(), 2);
+    for d in dirs {
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "x");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    assert!(marker.exists(), "история цела");
+    ps("uninstall-service.ps1", &[]);
+    std::fs::remove_file(data.join("logs").join("agent.log")).expect("журнал службы");
     for d in [data.to_path_buf(), data.join("logs"), data.join("reports")] {
         grant(&d, &[]);
     }
@@ -1317,7 +2189,7 @@ fn install_start_stop_uninstall() {
         .join("reports")
         .join("report-11111111-1111-4111-8111-111111111111.json");
     std::fs::write(&owned, "{}").unwrap();
-    // Пароль случайный: PowerShell отдаёт его только этому тесту через перехваченный stdout (нужен для входа, T-0116) —
+    // Пароль случайный: PowerShell отдаёт его только этому тесту через перехваченный stdout (нужен для входа, T-0155) —
     // ни в командной строке, ни в логе его нет. Удаляет учётку Cleanup.
     // ADSI, а не New-LocalUser/ConvertTo-SecureString: модули 5.1 не грузятся под PSModulePath от pwsh 7 (шаг CI).
     let add_user = "$ErrorActionPreference = 'Stop'; $b = [byte[]]::new(18)
@@ -1394,10 +2266,15 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
         acl.contains("OWNER RIGHTS:(I)(OI)(CI)(Rc,S)") && !acl.contains("BUILTIN\\Users"),
         "у файла нет унаследованного OWNER RIGHTS только на чтение прав:\n{acl}"
     );
+    threats_are_closed_to_ordinary_user("guardianit", &password, &data.join("threats"));
     updates_are_closed_to_ordinary_user("guardianit", &password, &updates);
     // Убираем ссылки: дальше обычная очистка (учётную запись guardianit удаляет Cleanup).
     std::fs::remove_dir(&junction).expect("убрать junction");
-    std::fs::remove_file(&hl).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&hl).is_err(),
+        "жёсткая ссылка с именем журнала должна быть удалена"
+    );
+    assert_eq!(std::fs::read_to_string(&outside[1]).unwrap(), "x");
     let _ = std::fs::remove_dir_all(&tmp);
     for p in [
         data.to_path_buf(),
@@ -1423,14 +2300,32 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
     std::fs::write(updates.join("state.json"), "{}").unwrap();
     assert!(updates.join("consent").exists(), "согласие дано выше");
     assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    // Каталог, переименованный обновлением, и junction с именем файла данных убираются, цель junction цела.
+    assert!(old_dir.join("a.txt").is_file(), "обновления его не трогали");
+    let _ = std::fs::remove_file(&device);
+    assert!(Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .args([&device, &staging_out])
+        .status()
+        .unwrap()
+        .success());
     ps("uninstall-service.ps1", &["-PurgeLogs", "-KeepFiles"]);
+    assert!(!old_dir.exists(), "-PurgeLogs убирает <имя>.moved-<guid>");
+    assert!(
+        device.symlink_metadata().is_err(),
+        "-PurgeLogs убирает ссылку с именем файла данных"
+    );
     assert!(foreign.exists(), "чужой файл не удаляется");
     assert!(!marker.exists(), "-PurgeLogs удаляет и отчёты");
     assert!(!updates.exists(), "-PurgeLogs удаляет updates");
+    assert!(
+        !data.join("threats").exists(),
+        "-PurgeLogs удаляет данные об уязвимостях"
+    );
     assert!(!staging.exists(), "полное удаление убирает staging");
     assert!(
         staging_out.join("keep.txt").exists(),
-        "уборка staging прошла по junction наружу"
+        "уборка staging или данных прошла по junction наружу"
     );
     assert!(
         !reg_ok(&["query", UPDATE_KEY]),
@@ -1443,4 +2338,6 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
         !Path::new(r"C:\ProgramData\GuardianAI").exists(),
         "каталог данных должен быть удалён"
     );
+
+    held_handle_checks();
 }

@@ -11,6 +11,8 @@ fn healthy() -> RawUpdate {
         major: Some(10),
         build: Some(26200),
         edition: Some("Core".into()),
+        ubr: Val::Set(6456),
+        esu_year: Val::Unset,
         policy_no_auto_update: None,
         policy_au_options: None,
         policy_unknown: false,
@@ -89,6 +91,26 @@ fn windows_update_fixtures_give_expected_findings() {
 }
 
 #[test]
+fn esu_fixtures_give_expected_findings() {
+    let mut r = healthy();
+    r.build = Some(19045);
+    r.ubr = Val::Set(7943);
+    assert_eq!(ids(&r), ["WU-014"]); // определить не удалось
+    r.esu_year = Val::Set(2);
+    assert_eq!(ids(&r), ["WU-012"]);
+    r.esu_year = Val::Set(3);
+    assert_eq!(ids(&r), ["WU-013"]);
+    // Лицензия есть, обновлений ESU нет: исправления не приходят.
+    r.ubr = Val::Set(6466);
+    assert_eq!(ids(&r), ["WU-004"]);
+    r.ubr = Val::Set(7943);
+    // ESU не отменяет остальные проверки.
+    r.service_start = Some(4);
+    r.last_install_day = Some(TODAY - 90);
+    assert_eq!(ids(&r), ["WU-001", "WU-002", "WU-013"]);
+}
+
+#[test]
 fn read_failure_is_a_finding_not_silence() {
     let ev = events_from_check::<()>(Err(()), NOW, || {
         "00000000-0000-4000-8000-000000000001".into()
@@ -141,6 +163,8 @@ fn indirect_update_blocking_fixtures_give_expected_findings() {
     r = healthy();
     r.firewall_blocks_updates = Val::Set(true);
     assert_eq!(ids(&r), ["WU-011"]);
+    r.hosts_blocks_updates = Val::Set(true);
+    assert_eq!(ids(&r), ["WU-011", "WU-011"]);
     // Неожиданное или нечитаемое значение — «не проверено», а не «здоров».
     for f in [
         |r: &mut RawUpdate| r.use_wu_server = Val::Set(2),

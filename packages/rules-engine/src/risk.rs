@@ -9,7 +9,7 @@
 //!    считает по серьёзности находки — это как раз признаки, на которые нужно обратить внимание.
 //! 2. Score суммирует всё по компьютеру (много слабых мест растут в сумме); общая категория риска — худший инцидент.
 //!
-//! **Инцидент** — все признаки одного объекта (обезличенный путь `subject.path`, без учёта регистра), в том числе из
+//! **Инцидент** — все признаки одного объекта (обезличенный путь `subject.path`, нормализованный), в том числе из
 //! разных компонентов (новая запись автозапуска + соединение той же программы). Признаки без пути — по компоненту
 //! (`Component`; без компонента — отдельная группа). Путь — только ключ равенства: на баллы ни он, ни имя не влияют.
 //! Разные объекты не складываются: три несвязанные программы — три инцидента, а не один «серьёзный».
@@ -38,6 +38,7 @@
 //! Веса и пороги — `rules/risk-v1.json`, встроены в сборку; файла пользователя и переменных окружения нет.
 
 use crate::report::Weights;
+use guardian_shared_types::path::object_key;
 use guardian_shared_types::{
     Component, EventKind, InfectionAssessment, ScanReport, SecurityEvent, Severity,
 };
@@ -122,7 +123,7 @@ pub struct Signal {
     pub component: Option<Component>,
     pub rule_id: String,
     pub severity: Severity,
-    /// Путь объекта в нижнем регистре — только ключ корреляции, на баллы не влияет.
+    /// Ключ пути объекта ([`object_key`]) — только ключ корреляции, на баллы не влияет.
     pub object: Option<String>,
 }
 
@@ -354,7 +355,7 @@ pub fn assess(
     weights: &Weights,
     cfg: &RiskConfig,
 ) -> Assessment {
-    let object = |e: &SecurityEvent| e.subject().and_then(|s| s.path()).map(str::to_lowercase);
+    let object = |e: &SecurityEvent| e.subject().and_then(|s| s.path()).map(object_key);
     let mut signals: Vec<Signal> = report
         .findings()
         .iter()

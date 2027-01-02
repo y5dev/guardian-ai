@@ -22,7 +22,8 @@
 use crate::firewall::{FirewallStatus, Profile, Unavailable};
 use crate::journal;
 use crate::report_store::{self, ReportStore};
-use crate::update_download::{consented, CONSENT, CONSENT_TEXT};
+use crate::threat_data::{consented, CONSENT, CONSENT_TEXT};
+use crate::update_download;
 use guardian_ipc::fix::{self, UNKNOWN_ACTION};
 use guardian_rules_engine::Engine;
 use guardian_shared_types::{ActionId, ActionOutcome, ActionRecord, ActionTarget, RecordedAction};
@@ -313,6 +314,71 @@ pub fn run_clear(log_dir: Option<&Path>, reports: &Path, now: SystemTime) -> u32
     }
 }
 
+/// Согласие на загрузку данных об уязвимостях (T-0155) и его отзыв: файл `threats\consent`, который служба только
+/// читает. Согласие — после записи в журнал (без журнала не даётся); отзыв — сразу, журнал его не задерживает и частота
+/// действий не ограничивает: запросы должны прекратиться в любом случае. Загруженные данные удаляет служба.
+pub fn run_threat_data(on: bool, log_dir: Option<&Path>, threats: &Path, now: SystemTime) -> u32 {
+    let code = fix::exit_code;
+    let at = crate::clock::utc(
+        now.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    let note = |o| {
+        let action = if on {
+            RecordedAction::ThreatDataOn
+        } else {
+            RecordedAction::ThreatDataOff
+        };
+        let record = ActionRecord::new(action, ActionTarget::ThreatData, at.clone(), o);
+        let journal = log_dir.filter(|d| d.is_dir()).and_then(journal::open);
+        record
+            .ok()
+            .zip(journal)
+            .is_some_and(|(r, mut j)| j.write(&r).is_ok())
+    };
+    let Ok((_data, held)) = report_store::hold(threats) else {
+        return code(ActionOutcome::Failed);
+    };
+    let file = threats.join(CONSENT);
+    let exists = std::fs::symlink_metadata(&file).is_ok();
+    if !on {
+        let outcome = match exists {
+            false => ActionOutcome::AlreadyDone,
+            true if report_store::remove_in(&held, &file) => ActionOutcome::Done,
+            true => ActionOutcome::Failed,
+        };
+        note(outcome);
+        return code(outcome);
+    }
+    if consented(threats) {
+        return code(ActionOutcome::AlreadyDone);
+    }
+    // У службы есть запись в `threats`: пустой каталог она могла бы превратить в junction прямо перед созданием файла.
+    // Служебный файл внутри не даёт этого, пока согласие не записано (как у журнала).
+    let Some(_guard) = journal::hold(threats) else {
+        return code(ActionOutcome::Failed);
+    };
+    // Файл есть, но согласием не считается (обрыв записи прошлого раза) — заменяется.
+    if exists && !report_store::remove_in(&held, &file) || !note(ActionOutcome::Done) {
+        return code(ActionOutcome::Failed);
+    }
+    let mut o = std::fs::OpenOptions::new();
+    let written = o
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| {
+            f.write_all(CONSENT_TEXT.as_bytes())
+                .and_then(|()| f.sync_all())
+        });
+    if written.is_err() || !consented(threats) {
+        report_store::remove_in(&held, &file);
+        note(ActionOutcome::Failed);
+        return code(ActionOutcome::Failed);
+    }
+    code(ActionOutcome::Done)
+}
+
 /// Сколько раз и с какой паузой пробовать стереть согласие, если файл занят.
 const WITHDRAW: (u32, Duration) = (10, Duration::from_millis(200));
 
@@ -342,7 +408,7 @@ pub fn run_update_checks(on: bool, log_dir: Option<&Path>, updates: &Path, now: 
     let Ok((_data, held)) = report_store::hold(updates) else {
         return code(ActionOutcome::Failed);
     };
-    let file = updates.join(CONSENT);
+    let file = updates.join(update_download::CONSENT);
     let exists = std::fs::symlink_metadata(&file).is_ok();
     if !on {
         let withdrawn = || {
@@ -363,7 +429,7 @@ pub fn run_update_checks(on: bool, log_dir: Option<&Path>, updates: &Path, now: 
         note(outcome);
         return code(outcome);
     }
-    if consented(updates) {
+    if update_download::consented(updates) {
         return code(ActionOutcome::AlreadyDone);
     }
     // У службы есть запись в `updates`: пустой каталог она могла бы превратить в junction прямо перед созданием файла.
@@ -380,10 +446,10 @@ pub fn run_update_checks(on: bool, log_dir: Option<&Path>, updates: &Path, now: 
         .create_new(true)
         .open(&file)
         .and_then(|mut f| {
-            f.write_all(CONSENT_TEXT.as_bytes())
+            f.write_all(update_download::CONSENT_TEXT.as_bytes())
                 .and_then(|()| f.sync_all())
         });
-    if written.is_err() || !consented(updates) {
+    if written.is_err() || !update_download::consented(updates) {
         report_store::remove_in(&held, &file);
         note(ActionOutcome::Failed);
         return code(ActionOutcome::Failed);
@@ -484,22 +550,7 @@ mod win {
     /// `%ProgramData%\GuardianAI\logs` по известной папке Windows, а не по переменной окружения (её задаёт
     /// вызывающий).
     fn log_dir() -> Option<PathBuf> {
-        use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
-        let mut p = std::ptr::null_mut();
-        // SAFETY: p — выход; строку освобождаем CoTaskMemFree и в любом исходе.
-        let hr =
-            unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut p) };
-        let path = (hr >= 0 && !p.is_null()).then(|| {
-            // SAFETY: успешный вызов вернул строку с завершающим нулём.
-            let n = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
-            PathBuf::from(std::ffi::OsString::from_wide(unsafe {
-                std::slice::from_raw_parts(p, n)
-            }))
-        });
-        unsafe { CoTaskMemFree(p.cast()) };
-        Some(path?.join("GuardianAI").join("logs"))
+        Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("logs"))
     }
 
     /// Точка входа `guardian-fix.exe`. Первым делом — поиск DLL только в System32 (до любой отложенной загрузки).
@@ -511,6 +562,15 @@ mod win {
         if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
             return fix::exit_code(ActionOutcome::Failed);
         }
+        crate::update::restore_system_env();
+        // Помощник работает, только если запущен из каталога установки службы (SCM, сверка по дескрипторам).
+        let installed = std::env::current_exe()
+            .ok()
+            .zip(fix::install_dir())
+            .is_some_and(|(me, dir)| fix::is_installed_helper(&me, &dir));
+        if !installed {
+            return UNKNOWN_ACTION;
+        }
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         // Удаление истории — не действие над системой: COM и брандмауэр не нужны.
         if matches!(args.as_slice(), [a] if a == fix::CLEAR_HISTORY) {
@@ -519,6 +579,17 @@ mod win {
                 return fix::exit_code(ActionOutcome::Failed);
             };
             return run_clear(logs.as_deref(), &reports.join("reports"), SystemTime::now());
+        }
+        // Согласие на загрузку и отзыв (T-0155) — тоже не действие над системой.
+        for (name, on) in [(fix::THREAT_DATA_ON, true), (fix::THREAT_DATA_OFF, false)] {
+            if matches!(args.as_slice(), [a] if a == name) {
+                let logs = log_dir();
+                let Some(data) = logs.as_deref().and_then(Path::parent) else {
+                    return fix::exit_code(ActionOutcome::Failed);
+                };
+                let threats = data.join("threats");
+                return run_threat_data(on, logs.as_deref(), &threats, SystemTime::now());
+            }
         }
         // Согласие на проверку обновлений и отзыв (T-0116) — тоже не действие над системой.
         for (name, on) in [
@@ -935,6 +1006,129 @@ mod tests {
         }
     }
 
+    /// T-0155: согласие даётся и отзывается; отзыв не ждёт минуты между действиями и работает без журнала.
+    #[test]
+    fn threat_data_consent_is_given_journaled_and_withdrawn() {
+        let d = tmp("consent");
+        let (logs, threats) = (d.join("logs"), d.join("threats"));
+        let now = SystemTime::now();
+        let code = fix::exit_code;
+        std::fs::create_dir_all(&threats).unwrap();
+        // Без журнала согласие не даётся.
+        assert_eq!(
+            run_threat_data(true, Some(&logs), &threats, now),
+            code(ActionOutcome::Failed)
+        );
+        assert!(!consented(&threats));
+        std::fs::create_dir_all(&logs).unwrap();
+        for (on, outcome) in [
+            (false, ActionOutcome::AlreadyDone),
+            (true, ActionOutcome::Done),
+            (true, ActionOutcome::AlreadyDone),
+            (false, ActionOutcome::Done),
+            (true, ActionOutcome::Done),
+        ] {
+            let got = run_threat_data(on, Some(&logs), &threats, now);
+            assert_eq!(got, code(outcome), "{on}");
+            assert_eq!(consented(&threats), on);
+        }
+        let log: Vec<_> = journal::read(&logs)
+            .iter()
+            .map(|r| (r.action_id(), r.target(), r.outcome()))
+            .collect();
+        let (on, off, t) = (
+            RecordedAction::ThreatDataOn,
+            RecordedAction::ThreatDataOff,
+            ActionTarget::ThreatData,
+        );
+        assert_eq!(
+            log,
+            [
+                (off, t, ActionOutcome::AlreadyDone),
+                (on, t, ActionOutcome::Done),
+                (off, t, ActionOutcome::Done),
+                (on, t, ActionOutcome::Done),
+            ]
+        );
+        assert_eq!(
+            run_threat_data(false, None, &threats, now),
+            code(ActionOutcome::Done)
+        );
+        assert!(!consented(&threats));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Служба сверяет согласие на каждой части загрузки: её чтение не мешает отозвать согласие.
+    #[test]
+    fn threat_consent_is_withdrawn_while_the_service_reads_it() {
+        let d = tmp("threat-busy");
+        let (logs, threats) = (d.join("logs"), d.join("threats"));
+        for p in [&logs, &threats] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let set = |on| {
+            fix::outcome(run_threat_data(
+                on,
+                Some(&logs),
+                &threats,
+                SystemTime::now(),
+            ))
+        };
+        assert_eq!(set(true), Some(ActionOutcome::Done));
+        let reading = crate::threat_data::open(&threats.join(CONSENT)).unwrap();
+        assert_eq!(set(false), Some(ActionOutcome::Done));
+        drop(reading);
+        assert!(!consented(&threats));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Без служебного файла, который не даёт подменить пустой каталог на junction, согласие не пишется; после записи он
+    /// исчезает.
+    #[cfg(windows)]
+    #[test]
+    fn threat_consent_is_written_only_under_the_guard() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp("threat-guard");
+        let (logs, threats) = (d.join("logs"), d.join("threats"));
+        for p in [&logs, &threats] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let set = || {
+            fix::outcome(run_threat_data(
+                true,
+                Some(&logs),
+                &threats,
+                SystemTime::now(),
+            ))
+        };
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false).share_mode(0);
+        let taken = o.open(threats.join(journal::GUARD)).unwrap();
+        assert_eq!(set(), Some(ActionOutcome::Failed));
+        assert!(!threats.join(CONSENT).exists());
+        drop(taken);
+        assert_eq!(set(), Some(ActionOutcome::Done));
+        assert!(consented(&threats) && !threats.join(journal::GUARD).exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn threat_data_consent_is_not_written_through_a_link() {
+        let base = tmp("consent-link");
+        let (data, other) = (base.join("GuardianAI"), base.join("other"));
+        let (logs, threats) = (data.join("logs"), data.join("threats"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        journal::tests::link_dir(&other, &threats);
+        assert_eq!(
+            run_threat_data(true, Some(&logs), &threats, SystemTime::now()),
+            fix::exit_code(ActionOutcome::Failed)
+        );
+        assert!(!other.join(CONSENT).exists());
+        let _ = std::fs::remove_dir(&threats).or_else(|_| std::fs::remove_file(&threats));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// T-0116: согласие даётся и отзывается; отзыв не ждёт минуты между действиями и работает без журнала.
     #[test]
     fn update_consent_is_given_journaled_and_withdrawn() {
@@ -948,7 +1142,7 @@ mod tests {
             run_update_checks(true, Some(&logs), &updates, now),
             code(ActionOutcome::Failed)
         );
-        assert!(!consented(&updates));
+        assert!(!update_download::consented(&updates));
         std::fs::create_dir_all(&logs).unwrap();
         for (on, outcome) in [
             (false, ActionOutcome::AlreadyDone),
@@ -959,7 +1153,7 @@ mod tests {
         ] {
             let got = run_update_checks(on, Some(&logs), &updates, now);
             assert_eq!(got, code(outcome), "{on}");
-            assert_eq!(consented(&updates), on);
+            assert_eq!(update_download::consented(&updates), on);
         }
         let log: Vec<_> = journal::read(&logs)
             .iter()
@@ -983,7 +1177,7 @@ mod tests {
             run_update_checks(false, None, &updates, now),
             code(ActionOutcome::Done)
         );
-        assert!(!consented(&updates));
+        assert!(!update_download::consented(&updates));
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -999,7 +1193,7 @@ mod tests {
         for p in [&logs, &updates] {
             std::fs::create_dir_all(p).unwrap();
         }
-        let file = updates.join(CONSENT);
+        let file = updates.join(update_download::CONSENT);
         let hold = |share| {
             let mut o = std::fs::OpenOptions::new();
             o.read(true).share_mode(share).open(&file).unwrap()
@@ -1009,11 +1203,11 @@ mod tests {
         assert_eq!(set(true), Some(ActionOutcome::Done));
         let busy = hold(0x1 | 0x2);
         assert_eq!(set(false), Some(ActionOutcome::Done));
-        assert!(!consented(&updates) && file.exists());
+        assert!(!update_download::consented(&updates) && file.exists());
         drop(busy);
         // Стёртый файл не мешает согласиться снова.
         assert_eq!(set(true), Some(ActionOutcome::Done));
-        assert!(consented(&updates));
+        assert!(update_download::consented(&updates));
         // Держат без права и удалять, и писать, но недолго: помогает повтор.
         let busy = hold(0x1);
         let t = thread::spawn(move || {
@@ -1021,7 +1215,7 @@ mod tests {
             drop(busy);
         });
         assert_eq!(set(false), Some(ActionOutcome::Done));
-        assert!(!consented(&updates));
+        assert!(!update_download::consented(&updates));
         t.join().unwrap();
         // Так и не отпустили: честный сбой.
         assert_eq!(set(true), Some(ActionOutcome::Done));
@@ -1054,10 +1248,10 @@ mod tests {
         o.write(true).create(true).truncate(false).share_mode(0);
         let taken = o.open(updates.join(journal::GUARD)).unwrap();
         assert_eq!(set(), Some(ActionOutcome::Failed));
-        assert!(!updates.join(CONSENT).exists());
+        assert!(!updates.join(update_download::CONSENT).exists());
         drop(taken);
         assert_eq!(set(), Some(ActionOutcome::Done));
-        assert!(consented(&updates) && !updates.join(journal::GUARD).exists());
+        assert!(update_download::consented(&updates) && !updates.join(journal::GUARD).exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1073,7 +1267,7 @@ mod tests {
             run_update_checks(true, Some(&logs), &updates, SystemTime::now()),
             fix::exit_code(ActionOutcome::Failed)
         );
-        assert!(!other.join(CONSENT).exists());
+        assert!(!other.join(update_download::CONSENT).exists());
         let _ = std::fs::remove_dir(&updates).or_else(|_| std::fs::remove_file(&updates));
         let _ = std::fs::remove_dir_all(&base);
     }
