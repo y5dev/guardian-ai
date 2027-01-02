@@ -1592,6 +1592,7 @@ fn install_start_stop_uninstall() {
         panic!("{GATE_REFUSED}: {why}");
     }
     let _cleanup = Cleanup;
+    access_probe();
 
     // Откат: сбой после создания каталогов (exe не служба, Start-Service падает) → ни службы, ни источника событий, ни
     // каталога установки, ни данных; повторная установка (ниже) проходит.
@@ -2074,4 +2075,305 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
     );
 
     held_handle_checks();
+}
+
+// --- T-0224, шаг 1: диагностика чтения под учётной записью службы. Только чтение; продукт не меняется. ---
+
+/// Каталог пробы: копия этого exe и вывод. Удаляется вместе со службами ([`ProbeCleanup`]).
+const PROBE_DIR: &str = r"C:\guardian-access-probe";
+const PRODUCT_PRIVS: Option<&str> = Some("SeChangeNotifyPrivilege");
+
+/// Варианты службы: имя, `sidtype`, права (`None` — права LocalService по умолчанию), безопасность COM продукта.
+const PROBES: [(&str, &str, Option<&str>, bool); 7] = [
+    ("GuardianProbe1", "restricted", PRODUCT_PRIVS, true),
+    ("GuardianProbe2", "unrestricted", PRODUCT_PRIVS, true),
+    ("GuardianProbe3", "none", PRODUCT_PRIVS, true),
+    ("GuardianProbe4", "restricted", None, true),
+    ("GuardianProbe5", "none", None, true),
+    ("GuardianProbe6", "restricted", PRODUCT_PRIVS, false),
+    ("GuardianProbe7", "none", PRODUCT_PRIVS, false),
+];
+
+struct ProbeCleanup;
+
+impl Drop for ProbeCleanup {
+    fn drop(&mut self) {
+        for (name, ..) in PROBES {
+            sc(&["stop", name]);
+            sc(&["delete", name]);
+        }
+        let _ = std::fs::remove_dir_all(PROBE_DIR);
+    }
+}
+
+fn wmi_code(e: &wmi::WMIError) -> String {
+    match e {
+        wmi::WMIError::HResultError { hres } => format!("{hres:#010x}"),
+        _ => "ответ не разобран".into(),
+    }
+}
+
+/// Один запрос как в сборщиках; видно, на каком шаге отказ. Значений в выводе нет, только число строк.
+fn wmi_read(namespace: &str, query: &str) -> String {
+    let con = match wmi::WMIConnection::with_namespace_path(namespace) {
+        Ok(c) => c,
+        Err(e) => return format!("подключение: {}", wmi_code(&e)),
+    };
+    if let Err(e) = con.set_proxy_blanket(wmi::AuthLevel::PktPrivacy) {
+        return format!("защита канала: {}", wmi_code(&e));
+    }
+    match con.raw_query::<std::collections::HashMap<String, wmi::Variant>>(query) {
+        Ok(rows) => format!("прочитано, строк {}", rows.len()),
+        Err(e) => format!("запрос: {}", wmi_code(&e)),
+    }
+}
+
+/// Обход каталога задач: сколько прочитано и коды отказов (имён нет).
+fn tasks_read() -> String {
+    let mut files = 0u32;
+    let mut errors = std::collections::BTreeMap::<String, u32>::new();
+    let mut dirs = vec![(
+        "корень",
+        Path::new(r"C:\Windows\System32\Tasks").to_path_buf(),
+    )];
+    while let Some((what, dir)) = dirs.pop() {
+        let mut fail = |what: &str, e: &std::io::Error| {
+            let code = e.raw_os_error().unwrap_or(0);
+            *errors.entry(format!("{what} {code}")).or_default() += 1;
+        };
+        let list = match std::fs::read_dir(&dir) {
+            Ok(list) => list,
+            Err(e) => {
+                fail(what, &e);
+                continue;
+            }
+        };
+        for item in list.flatten() {
+            if item.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(("папка", item.path()));
+            } else if let Err(e) = std::fs::read(item.path()) {
+                fail("файл", &e);
+            } else {
+                files += 1;
+            }
+        }
+    }
+    format!("файлов прочитано {files}, отказы (код Win32: число) {errors:?}")
+}
+
+/// Тело пробы: его выполняет процесс временной службы или администратор. В обычном прогоне переменной нет — выход.
+#[test]
+fn access_probe_child() {
+    use std::io::Write;
+    let Some(out) = std::env::var_os("GUARDIAN_PROBE_OUT") else {
+        return;
+    };
+    let mut file = std::fs::File::create(out).expect("файл вывода");
+    let mut put = |line: String| writeln!(file, "{line}").expect("запись");
+    let o = Command::new(r"C:\Windows\System32\whoami.exe")
+        .args(["/priv", "/fo", "csv", "/nh"])
+        .output();
+    let privs: Vec<String> = o.map_or(vec![], |o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.split('"').nth(1).map(str::to_owned))
+            .collect()
+    });
+    put(format!(
+        "токен: restricted={} права={privs:?}",
+        guardian_ipc::pipe::token_is_restricted()
+    ));
+    let product_com = std::env::var("GUARDIAN_PROBE_COM").as_deref() != Ok("default");
+    let com = product_com.then(guardian_agent::com::init);
+    put(match &com {
+        Some(Ok(_)) => "COM: как в продукте".into(),
+        Some(Err(hr)) => format!("COM: как в продукте, сбой {hr:#010x}"),
+        None => "COM: по умолчанию крейта wmi".into(),
+    });
+    let defender = r"ROOT\Microsoft\Windows\Defender";
+    for (what, ns, query) in [
+        (
+            "Defender, состояние",
+            defender,
+            "SELECT AMRunningMode FROM MSFT_MpComputerStatus",
+        ),
+        (
+            "Defender, угрозы",
+            defender,
+            "SELECT ThreatID FROM MSFT_MpThreat",
+        ),
+        (
+            "брандмауэр, профили",
+            r"ROOT\StandardCimv2",
+            "SELECT Name FROM MSFT_NetFirewallProfile",
+        ),
+        (
+            "брандмауэр, сети",
+            r"ROOT\StandardCimv2",
+            "SELECT NetworkCategory FROM MSFT_NetConnectionProfile",
+        ),
+        (
+            "центр безопасности",
+            r"ROOT\SecurityCenter2",
+            "SELECT productState FROM AntiVirusProduct",
+        ),
+        (
+            "контроль, CIMV2",
+            r"ROOT\CIMV2",
+            "SELECT BuildNumber FROM Win32_OperatingSystem",
+        ),
+    ] {
+        put(format!("WMI {what}: {}", wmi_read(ns, query)));
+    }
+    if let Some(Ok(com)) = com {
+        put(format!(
+            "сборщик Defender: {}",
+            match guardian_agent::defender::collect(com) {
+                Ok(s) => format!("{:?}", s.mode),
+                Err(e) => wmi_code(&e),
+            }
+        ));
+        put(format!(
+            "сборщик брандмауэра: {:?}",
+            guardian_agent::firewall::collect(com)
+        ));
+    }
+    let wu = guardian_agent::windows_update::collect();
+    let read = wu.as_ref().map(|_| ()).map_err(|e| e.kind());
+    let mut unknown = vec![];
+    let part = guardian_agent::windows_update::report_part_noting(
+        wu,
+        "2026-12-20T10:00:00Z",
+        guardian_agent::scan::new_id,
+        |u| unknown = u.to_vec(),
+    );
+    put(format!(
+        "сборщик Windows Update: чтение {read:?}, неизвестные поля {unknown:?}, неполно {:?}",
+        part.map(|p| p.incomplete)
+    ));
+    put(format!(
+        "сборщик автозагрузки: не прочитаны {:?}",
+        guardian_agent::autostart::collect('C').failed()
+    ));
+    put(format!("каталог задач: {}", tasks_read()));
+    put("конец".into());
+}
+
+/// Права пространств имён WMI (читает администратор). Известные SID как есть, учётные записи машины скрыты.
+fn namespace_rights() -> String {
+    let script = r#"foreach ($n in 'root', 'root/cimv2', 'root/StandardCimv2', 'root/Microsoft/Windows/Defender', 'root/SecurityCenter2') {
+  try {
+    $d = (Invoke-WmiMethod -Namespace $n -Path '__SystemSecurity=@' -Name GetSecurityDescriptor -ErrorAction Stop).Descriptor
+    foreach ($a in $d.DACL) { '{0}: type={1} flags=0x{2:X} mask=0x{3:X} {4}' -f $n, $a.AceType, $a.AceFlags, $a.AccessMask, ($a.Trustee.SIDString -replace '^S-1-5-21-.*', 'S-1-5-21-*') }
+  } catch { '{0}: error 0x{1:X8}' -f $n, $_.Exception.HResult }
+}"#;
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .expect("powershell");
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Вывод пробы — в лог прогона; проба обязана дойти до конца.
+fn show_probe(title: &str, file: &Path) {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    log(&format!("--- проба: {title}"));
+    for l in text.lines() {
+        log(&format!("  {l}"));
+    }
+    assert!(
+        text.lines().last() == Some("конец"),
+        "проба «{title}» не дошла до конца"
+    );
+}
+
+/// Одно и то же чтение под LocalService с разными `sidtype`, правами и безопасностью COM и под администратором.
+fn access_probe() {
+    let cleanup = ProbeCleanup;
+    let dir = Path::new(PROBE_DIR);
+    let (exe, out) = (dir.join("probe.exe"), dir.join("out"));
+    std::fs::create_dir_all(&out).expect("каталог пробы");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).expect("копия exe");
+    for (path, everyone) in [
+        (dir, "*S-1-1-0:(OI)(CI)RX"),
+        (out.as_path(), "*S-1-1-0:(OI)(CI)M"),
+    ] {
+        let o = Command::new("icacls.exe")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"])
+            .args(["*S-1-5-32-544:(OI)(CI)F", everyone])
+            .output()
+            .expect("icacls");
+        assert!(o.status.success(), "icacls");
+    }
+    // Копия exe создана до смены прав каталога: вернуть ей наследование.
+    let o = Command::new("icacls.exe")
+        .arg(&exe)
+        .arg("/reset")
+        .output()
+        .expect("icacls");
+    assert!(o.status.success(), "icacls /reset");
+
+    log("--- права пространств имён WMI");
+    for l in namespace_rights().lines() {
+        log(&format!("  {l}"));
+    }
+    let file = out.join("admin.txt");
+    Command::new(&exe)
+        .args(["access_probe_child", "--exact"])
+        .env("GUARDIAN_PROBE_OUT", &file)
+        .output()
+        .expect("проба администратора");
+    show_probe("администратор", &file);
+
+    for (name, sid, privs, product_com) in PROBES {
+        let file = out.join(format!("{name}.txt"));
+        let bin = format!("{} access_probe_child --exact", exe.display());
+        let account = r"NT AUTHORITY\LocalService";
+        sc_ok(&[
+            "create", name, "binPath=", &bin, "start=", "demand", "obj=", account,
+        ]);
+        sc_ok(&["sidtype", name, sid]);
+        if let Some(p) = privs {
+            sc_ok(&["privs", name, p]);
+        }
+        // Переменные процесса — в собственном разделе временной службы; он удаляется вместе с ней.
+        let vars = format!(
+            r"GUARDIAN_PROBE_OUT={}\0GUARDIAN_PROBE_COM={}",
+            file.display(),
+            if product_com { "product" } else { "default" }
+        );
+        let section = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}");
+        assert!(reg_ok(&[
+            "add",
+            &section,
+            "/v",
+            "Environment",
+            "/t",
+            "REG_MULTI_SZ",
+            "/d",
+            &vars,
+            "/f",
+        ]));
+        // Процесс — не служба: `sc start` сообщит 1053. Важен только файл вывода.
+        sc(&["start", name]);
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end
+            && !std::fs::read_to_string(&file).is_ok_and(|t| t.ends_with("конец\n"))
+        {
+            sleep(Duration::from_millis(300));
+        }
+        show_probe(
+            &format!("LocalService, sidtype {sid}, права {privs:?}, COM продукта: {product_com}"),
+            &file,
+        );
+    }
+    drop(cleanup);
+    for (name, ..) in PROBES {
+        assert!(
+            sc(&["query", name]).contains("1060"),
+            "служба пробы {name} осталась"
+        );
+    }
+    assert!(!dir.exists(), "каталог пробы остался");
 }
