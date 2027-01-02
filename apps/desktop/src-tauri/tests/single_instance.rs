@@ -5,7 +5,9 @@
 mod startup;
 
 use guardian_ipc::elevation::Rights;
+use guardian_ipc::single_instance::{acquire, NAME, TITLE};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, IsIconic, PeekMessageW, ShowWindow, MSG,
@@ -50,14 +52,31 @@ fn pump() {
     }
 }
 
+/// Имя мьютекса одно на всех: тесты этого файла идут по очереди.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+#[test]
+fn refusal_for_rights_does_not_take_the_name() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = None;
+    startup::start(Rights::Elevated, |_| taken = Some(acquire(NAME).1), || {});
+    assert_eq!(taken, Some(false));
+}
+
+#[test]
+fn title_matches_the_main_window() {
+    assert!(include_str!("../src/lib.rs").contains(&format!(".title(\"{TITLE}\")")));
+}
+
 #[test]
 fn second_start_restores_first_window_and_opens_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut second, mut minimized) = (false, true);
     startup::start(
         Rights::Standard,
         |_| {},
         || {
-            let w = window("Guardian AI");
+            let w = window(TITLE);
             // SAFETY: окно только что создано этим потоком.
             unsafe { ShowWindow(w, SW_MINIMIZE) };
             pump();

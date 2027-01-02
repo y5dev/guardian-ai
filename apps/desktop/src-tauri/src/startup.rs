@@ -35,7 +35,8 @@ fn refusal(rights: Rights) -> Option<&'static str> {
 /// Открыть окно (`open`) или показать причину отказа (`refuse`) — ровно одно из двух.
 pub fn start(rights: Rights, refuse: impl FnOnce(&str), open: impl FnOnce()) {
     match refusal(rights) {
-        None => open(),
+        // Повторный запуск выводит вперёд окно уже работающего (T-0228); отказ имя не занимает.
+        None => guardian_ipc::single_instance::run(open),
         Some(text) => refuse(text),
     }
 }
