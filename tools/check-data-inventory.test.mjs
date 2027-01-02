@@ -1,8 +1,9 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { checkInventory, checkCollectors, renderInventory, syncDoc } from './check-data-inventory.mjs';
+import { readFileSync } from 'node:fs';
+import { checkInventory, checkCollectors, renderInventory, renderTrust, syncDoc } from './check-data-inventory.mjs';
 
-const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status'];
+const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status', 'status_public'];
 const e = (o) => ({ id: 'DI-001', leaves_device: 'never', ...Object.fromEntries(FIELDS.map((k) => [k, 'x'])), ...o });
 const inv = (entries, not_collected = ['пароли']) => ({ entries, not_collected });
 
@@ -17,6 +18,34 @@ test('rejects missing field, bad id, duplicate, unknown leaves_device, empty not
   assert.strictEqual(checkInventory(inv([e({ leaves_device: 'always' })])).length, 1);
   assert.strictEqual(checkInventory(inv([e()], [])).length, 1);
   assert.strictEqual(checkInventory({}).length, 1);
+});
+
+const errorsFor = (o) => checkInventory(inv([e(o)])).length;
+
+test('status_public must not claim more than status: planned is not «реализовано»', () => {
+  assert.strictEqual(errorsFor({ status: 'planned', status_public: 'реализовано' }), 1);
+  assert.strictEqual(errorsFor({ status: 'planned; переключатель выключен', status_public: 'Реализовано частично' }), 1);
+  assert.strictEqual(errorsFor({ status: 'planned', status_public: 'пока не реализовано' }), 0);
+});
+
+test('status_public must not claim more than status: partial is not a bare «реализовано»', () => {
+  assert.strictEqual(errorsFor({ status: 'implemented частично: CLI', status_public: 'реализовано: отчёты' }), 1);
+  assert.strictEqual(errorsFor({ status: 'implemented частично', status_public: 'реализовано частично; реализовано всё' }), 1);
+  assert.strictEqual(errorsFor({ status: 'implemented частично', status_public: 'реализовано частично: отчёты' }), 0);
+  assert.strictEqual(errorsFor({ status: 'implemented частично', status_public: 'пока не реализовано' }), 0);
+});
+
+test('unknown event kind in schema is an error, not silently dropped from the trust page', () => {
+  assert.strictEqual(errorsFor({ schema: 'SecurityEvent: kind=usb_inserted' }), 1);
+  assert.strictEqual(errorsFor({ schema: 'SecurityEvent: kind=check_failed или kind=usb_inserted' }), 1);
+  assert.strictEqual(errorsFor({ schema: 'SecurityEvent: component=x, kind=threat_detected' }), 0);
+});
+
+test('every event kind of the shared schema has a user-facing name', () => {
+  const schema = JSON.parse(readFileSync(new URL('../packages/shared-types/schema/guardian.schema.json', import.meta.url), 'utf8'));
+  for (const kind of schema.$defs.EventKind.enum) {
+    assert.ok(renderTrust(inv([e({ schema: `kind=${kind}` })])).includes('**События:**'), kind);
+  }
 });
 
 const ids = new Set(['DI-001', 'DI-002']);
@@ -72,4 +101,23 @@ test('doc block is generated from inventory and must be in sync', () => {
   assert.strictEqual(syncDoc(fixed, data), fixed);
   assert.ok(renderInventory(data).includes('нет, никогда'));
   assert.strictEqual(syncDoc('без маркеров', data), null);
+});
+
+test('trust page list is generated from inventory: public wording only, planned is not shown as collected', () => {
+  const data = inv([
+    e({ title: 'Журнал', status: 'implemented (agent/src/x.rs, T-0001)', status_public: 'реализовано', retention: '1 год' }),
+    e({ id: 'DI-002', title: 'Будущее', status_public: 'пока не собирается', leaves_device: 'on_consent', retention: 'до отзыва (#330)', retention_public: 'до отзыва', schema: 'SecurityEvent: component=x, kind=update_missing (T-0002) или check_failed' }),
+  ]);
+  const out = renderTrust(data);
+  assert.ok(out.includes('DI-001. Журнал') && out.includes('1 год') && out.includes('нет, никогда'));
+  assert.ok(out.includes('**Сейчас:** пока не собирается') && out.includes('**Сколько хранится:** до отзыва\n'));
+  assert.ok(out.includes('**События:** давно не ставились обновления; не удалось проверить') && out.includes('пароли'));
+  assert.doesNotMatch(out, /T-\d{4}|#\d|\.rs|SecurityEvent/);
+  const doc = '<!-- inventory:begin -->\n<!-- inventory:end -->\n';
+  assert.strictEqual(syncDoc(doc, data, renderTrust), `<!-- inventory:begin -->\n${out}<!-- inventory:end -->\n`);
+});
+
+test('published trust list has no internal references', () => {
+  const real = JSON.parse(readFileSync(new URL('../docs/data-inventory.json', import.meta.url), 'utf8'));
+  assert.doesNotMatch(renderTrust(real), /T-\d{4}|#\d|\.rs\b|agent\/|ADR|SecurityEvent|ScanReport/);
 });
