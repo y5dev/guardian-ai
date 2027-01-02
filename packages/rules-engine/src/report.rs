@@ -22,12 +22,14 @@ use guardian_shared_types::{
     SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE,
     SUBJECT_LISTENS_ALL_INTERFACES, SUBJECT_OS_ESU_2027, SUBJECT_OS_ESU_2028,
     SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
-    SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
-    SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
-    SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED,
-    SUBJECT_UPDATES_BLOCKED_FIREWALL, SUBJECT_UPDATES_BLOCKED_HOSTS, SUBJECT_UPDATES_DISABLED,
-    SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
-    SUBJECT_UPDATES_SERVER_MISSING, SUBJECT_UPDATE_SERVICE_DISABLED,
+    SUBJECT_SMARTSCREEN_EDGE_OFF_POLICY, SUBJECT_SMARTSCREEN_OFF_MACHINE,
+    SUBJECT_SMARTSCREEN_OFF_POLICY, SUBJECT_THIRD_PARTY_AV_ACTIVE,
+    SUBJECT_THIRD_PARTY_AV_UNVERIFIED, SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE,
+    SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED, SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND,
+    SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
+    SUBJECT_UPDATES_BLOCKED_HOSTS, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
+    SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVER_MISSING,
+    SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -180,6 +182,9 @@ fn subject_label(e: &SecurityEvent) -> Option<SubjectLabel> {
         SUBJECT_UPDATES_SERVER_MISSING => Some(SubjectLabel::UpdatesServerMissing),
         SUBJECT_UPDATES_BLOCKED_HOSTS => Some(SubjectLabel::UpdatesBlockedHosts),
         SUBJECT_UPDATES_BLOCKED_FIREWALL => Some(SubjectLabel::UpdatesBlockedFirewall),
+        SUBJECT_SMARTSCREEN_OFF_POLICY => Some(SubjectLabel::SmartscreenOffPolicy),
+        SUBJECT_SMARTSCREEN_OFF_MACHINE => Some(SubjectLabel::SmartscreenOffMachine),
+        SUBJECT_SMARTSCREEN_EDGE_OFF_POLICY => Some(SubjectLabel::SmartscreenEdgeOffPolicy),
         SUBJECT_THIRD_PARTY_AV_ACTIVE => Some(SubjectLabel::ThirdPartyAvActive),
         SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE => Some(SubjectLabel::ThirdPartyFirewallActive),
         SUBJECT_THIRD_PARTY_AV_UNVERIFIED => Some(SubjectLabel::ThirdPartyAvUnverified),
@@ -568,16 +573,16 @@ mod tests {
     fn failed_component_without_engine_rule_still_costs_points() {
         let r = build(
             &Engine::builtin(),
-            vec![ev(1, "check_failed", "smartscreen", "info", None)],
+            vec![ev(1, "check_failed", "process", "info", None)],
             &[
                 Component::Defender,
                 Component::Firewall,
                 Component::WindowsUpdate,
                 Component::Autostart,
-                Component::Smartscreen,
+                Component::Process,
             ],
         );
-        assert!(!r.checked_components().contains(&Component::Smartscreen));
+        assert!(!r.checked_components().contains(&Component::Process));
         let f = &r.findings()[0];
         assert_eq!((f.rule_id(), f.points()), (RULE_NOT_CHECKED, 10));
         assert_eq!(f.event_id(), Some("00000000-0000-4000-8000-000000000001"));

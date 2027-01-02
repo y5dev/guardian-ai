@@ -14,9 +14,10 @@
 
 | Компонент | Учётная запись и права | Что делает | Код |
 |---|---|---|---|
-| `guardian-agent.exe service` — служба `GuardianAI` | `NT AUTHORITY\LocalService`, токен write-restricted, единственное право — `SeChangeNotifyPrivilege` | Читает состояние Windows, строит отчёт, обслуживает IPC. Систему не меняет | [main.rs](../agent/src/main.rs), [service.rs](../agent/src/service.rs) |
+| `guardian-agent.exe service` — служба `GuardianAI` | `NT AUTHORITY\LocalService`, токен write-restricted, единственное право — `SeChangeNotifyPrivilege` | Читает состояние Windows, строит отчёт, обслуживает IPC; с согласия пользователя загружает данные об уязвимостях. Систему не меняет | [main.rs](../agent/src/main.rs), [service.rs](../agent/src/service.rs), [threat_data.rs](../agent/src/threat_data.rs) |
+| `guardian-agent.exe parse-threat-data` — процесс разбора | AppContainer без возможностей, низкая целостность, задание с пределами; запускает служба | Разбирает один скачанный файл: stdin → stdout. Ни сети, ни файлов службы | [threat_sandbox.rs](../agent/src/threat_sandbox.rs), [threat_parse.rs](../agent/src/threat_parse.rs) |
 | `guardian-agent.exe update` — короткий запуск | Администратор, через окно UAC; манифест exe — `asInvoker` | Проверяет выпуск из каталога `updates` и запускает `msiexec`. Сейчас отвергает любой выпуск | [update.rs](../agent/src/update.rs), [update_manifest.rs](../agent/src/update_manifest.rs) |
-| `guardian-fix.exe` — помощник | Администратор, через окно UAC; манифест `requireAdministrator` | Одно действие за запуск: включить брандмауэр или удалить историю | [guardian-fix.rs](../agent/src/bin/guardian-fix.rs), [actions.rs](../agent/src/actions.rs) |
+| `guardian-fix.exe` — помощник | Администратор, через окно UAC; манифест `requireAdministrator` | Одно действие за запуск: включить брандмауэр, удалить историю, дать или отозвать согласие на загрузку данных об уязвимостях | [guardian-fix.rs](../agent/src/bin/guardian-fix.rs), [actions.rs](../agent/src/actions.rs) |
 | `guardian-desktop.exe` — приложение (Tauri, WebView2) | Вошедший пользователь; повышения не просит (манифест `asInvoker`), с повышенными правами не работает — [elevation.rs](../packages/ipc/src/elevation.rs) | Показывает отчёт, шлёт уведомления, запускает помощника | [lib.rs](../apps/desktop/src-tauri/src/lib.rs) |
 | `guardian` — консольный прототип, в MSI не входит | Пользователь; с повышенным токеном отказывается работать | Разовая диагностика, JSON в профиль пользователя | [main.rs](../apps/cli/src/main.rs): `elevated_token_is_refused_with_own_code` |
 | MSI и скрипты службы | Установка — администратор; скрипты MSI запускает от SYSTEM | Раскладывают файлы, настраивают службу и права | [Package.wxs](../installer/Package.wxs), [install-service.ps1](../agent/scripts/install-service.ps1), [uninstall-service.ps1](../agent/scripts/uninstall-service.ps1) |
@@ -43,7 +44,7 @@
 | Г3. Windows и служба | Сборщики — раздел «Что читают служба и помощники»; обезличивание — [anonymize.rs](../agent/src/anonymize.rs) |
 | Г4. Служба и облако | [cloud_client.rs](../agent/src/cloud_client.rs), [winhttp.rs](../agent/src/winhttp.rs), [auth.ts](../services/cloud/src/core/auth.ts) |
 | Г5. Ответ модели | [report.ts](../services/cloud/src/core/report.ts), показ — [ai.tsx](../apps/desktop/src/ai.tsx) |
-| Г6. Обновления | [update_manifest.rs](../agent/src/update_manifest.rs), [update.rs](../agent/src/update.rs) |
+| Г6. Обновления и данные об уязвимостях | [update_manifest.rs](../agent/src/update_manifest.rs), [update.rs](../agent/src/update.rs), [threat_data.rs](../agent/src/threat_data.rs) |
 | Г7. Разработка и поставка | [ci.yml](../.github/workflows/ci.yml), [check-harness.mjs](../tools/check-harness.mjs), [DEPENDENCIES](DEPENDENCIES.md) |
 
 ## Входы
@@ -64,6 +65,7 @@
 | `history` | — | Отдаёт историю находок по сохранённым отчётам службы; находки пользователя — только его учётной записи |
 | `export_history` | `offset`, целое 0–5000 | Отдаёт страницу сохранённых отчётов службы; данные пользователя в них — только его учётной записи |
 | `forget_device` | — | Удаляет файл учётных данных облака; сети нет |
+| `threat_data` | — | Отвечает, дано ли согласие на загрузку данных об уязвимостях; изменить его через IPC нельзя |
 
 - Канал открыт SYSTEM и пользователю консольной сессии, экземпляр один, клиент проверяется до первого сообщения —
   [pipe.rs](../packages/ipc/src/pipe.rs): `sddl_has_only_system_and_user`, `second_server_instance_is_refused`,
@@ -82,7 +84,7 @@
 ### Команды окна ядру десктопа
 
 `service_status`, `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `forget_device`, `enable_firewall`,
-`clear_history`, `export_data` — без аргументов. `notify_prefs` — с одним: настройки уведомлений заданной формы.
+`clear_history`, `export_data`, `threat_data`, `threat_data_on`, `threat_data_off` — без аргументов. `notify_prefs` — с одним: настройки уведомлений заданной формы.
 
 - Перечень один в хуке изоляции, `build.rs` и capabilities; остальное отклоняется —
   [isolation.test.ts](../apps/desktop/src/isolation.test.ts): `перечень совпадает с build.rs и capabilities`,
@@ -96,8 +98,8 @@
 
 | Кто | Что принимает |
 |---|---|
-| `guardian-agent.exe` | `service`; `update` (других аргументов быть не должно); иначе печатает версию. В отладочной сборке служба понимает ещё `--dev-any-client`, в выпуске этого кода нет |
-| `guardian-fix.exe` | Ровно один аргумент: `enable_firewall` или `clear_history`; остальное — код 50 без обращения к системе |
+| `guardian-agent.exe` | `service`; `update` (других аргументов быть не должно); `parse-threat-data kev` или `nvd` — для процесса разбора; иначе печатает версию. В отладочной сборке служба понимает ещё `--dev-any-client` и `--dev-check-threat-parser`, в выпуске этого кода нет |
+| `guardian-fix.exe` | Ровно один аргумент: `enable_firewall`, `clear_history`, `threat_data_on` или `threat_data_off`; остальное — код 50 без обращения к системе |
 | `guardian` (CLI) | `--out <каталог>`, `--threat-data <каталог>`, `--help`; переменная `LOCALAPPDATA` |
 | `install-service.ps1` | `-Exe`, `-Start`, `-KeepData`, `-KeepFiles` |
 | `uninstall-service.ps1` | `-PurgeLogs`, `-KeepFiles`, `-OnlyIfInstalled`, `-KeepService` |
@@ -118,6 +120,7 @@
 |---|---|---|
 | WMI | `ROOT\Microsoft\Windows\Defender`, `ROOT\SecurityCenter2`, `ROOT\StandardCimv2` | [defender.rs](../agent/src/defender.rs), [security_center.rs](../agent/src/security_center.rs), [firewall.rs](../agent/src/firewall.rs) |
 | Реестр HKLM: обновления Windows | Политики и настройки `WindowsUpdate`, `Component Based Servicing`, разделы служб обновления, `Tcpip\Parameters`, правила брандмауэра | [windows_update.rs](../agent/src/windows_update.rs) |
+| Реестр HKLM: SmartScreen | Политика `EnableSmartScreen`, параметр компьютера `Explorer\SmartScreenEnabled`, политика Edge `SmartScreenEnabled` | [smartscreen.rs](../agent/src/smartscreen.rs) |
 | Служба лицензирования Windows | Только на Windows 10 22H2: активированы ли три лицензии расширенных обновлений (ESU); ключ продукта не читается | [windows_update.rs](../agent/src/windows_update.rs) |
 | Реестр HKLM: программы и автозагрузка | `...\CurrentVersion\Uninstall`, `Run`, `RunOnce` (64 и 32 бита) | [programs.rs](../agent/src/programs.rs), [autostart.rs](../agent/src/autostart.rs) |
 | Реестр: учётные записи | HKLM `ProfileList`; `User Shell Folders` и список загруженных кустов в `HKEY_USERS` | [identity.rs](../agent/src/identity.rs), [pipe.rs](../packages/ipc/src/pipe.rs) |
@@ -126,6 +129,7 @@
 | Процессы, службы, соединения | Снимок процессов и пути к exe, перечень служб, таблицы TCP и UDP | [process.rs](../agent/src/process.rs), [security_center.rs](../agent/src/security_center.rs), [network.rs](../agent/src/network.rs) |
 | Сети | Отпечаток подключённых сетей (Network List Manager) | [network_watch.rs](../agent/src/network_watch.rs) |
 | Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
+| Данные об уязвимостях | Ответы `www.cisa.gov` и `nvd.nist.gov` (gzip, JSON, `.meta`); в `threats` — согласие, индекс и наборы | [threat_data.rs](../agent/src/threat_data.rs): `bad_file_is_dropped_and_previous_set_stays`, `damaged_store_gives_no_source` |
 | Вход `update` | `release-v1.json`, подписи `.minisig` и MSI из `updates`; запись в HKLM | [update.rs](../agent/src/update.rs): `links_in_updates_are_refused`, `package_copy_is_bound_to_manifest_hash` |
 | Помощник | Профили брандмауэра, `ROOT\SecurityCenter2`, `actions.log`; при удалении истории — каталог отчётов | [actions.rs](../agent/src/actions.rs): `clear_history_fails_when_reports_or_data_dir_is_a_link` |
 | CLI | Те же источники, что у службы, но под пользователем; файлы CISA KEV и NVD из `--threat-data` | [main.rs](../apps/cli/src/main.rs) |
@@ -168,12 +172,17 @@
 | Кто | Куда | Когда |
 |---|---|---|
 | Служба | `https://cloud.guardian.invalid` — заглушка в зоне, которой не существует | Никогда: облако выключено константой `CONFIG` в [cloud_client.rs](../agent/src/cloud_client.rs) |
+| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — когда изменились |
 | `guardian-agent.exe update` | Списки отзыва по адресам из сертификата MSI | Только после проверки подписи манифеста; сейчас до этого шага не доходит — ключей нет |
 | Помощник, CLI, код десктопа | — | Сетевых запросов нет |
 
 - Выключенное облако не создаёт ни одного запроса — [cloud_client.rs](../agent/src/cloud_client.rs):
   `config_is_off_by_default_with_placeholder_address`, `disabled_cloud_makes_no_requests`, `endpoint_accepts_only_https_host`.
-- Клиент, когда его включат: системная проверка сертификата, без перенаправлений, с пределом ответа —
+- Загрузка данных об уязвимостях: без согласия и после отзыва запросов нет, адреса фиксированы — [threat_data.rs](../agent/src/threat_data.rs):
+  `no_consent_or_withdrawn_consent_means_no_requests_and_no_data`, `full_update_asks_only_fixed_addresses_and_gives_matches`.
+  Процесс разбора без сети и прав — [threat_sandbox.rs](../agent/tests/threat_sandbox.rs): `container_has_no_network_and_no_rights`.
+  Вход на прокси выключен — [winhttp.rs](../agent/src/winhttp.rs): `proxy_asking_for_login_means_no_connection_and_no_credentials`.
+- Клиент (общий для облака и этой загрузки): системная проверка сертификата, без перенаправлений, с пределом ответа —
   [winhttp.rs](../agent/src/winhttp.rs): `untrusted_expired_or_wrong_name_certificate_is_rejected`, `redirect_is_not_followed`,
   `large_response_is_cut_off`. Прокси — системный. Ключ сервера не закреплён ([ADR 0004](adr/0004-device-auth.md)).
 - Проверка подписи файлов службой берёт данные об отзыве только из кэша Windows — [trust_ffi.rs](../agent/src/trust_ffi.rs).
@@ -191,8 +200,9 @@
 | `%ProgramData%\GuardianAI\logs` | `agent.log`, `actions.log`, их `.old` | Права каталога данных — ниже |
 | `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней (рядом с отчётом — SID учётной записи, в сеансе которой шла проверка), `baseline.json` | То же |
 | `%ProgramData%\GuardianAI\updates` | Входящие обновления; сейчас пусто | То же |
+| `%ProgramData%\GuardianAI\threats` | Согласие, `index.json`, наборы CISA KEV и NVD; без согласия набор не загружается; после отзыва согласия данные удаляются в течение минуты, если служба работает ([DI-026](DATA_INVENTORY.md)) | То же |
 | `%ProgramData%\GuardianAI\cloud-device.bin`, `access-status.bin` | Секрет устройства и статус доступа; сейчас не создаются | То же, плюс шифрование DPAPI |
-| `HKLM\SOFTWARE\GuardianAI\Update` | Номер принятого манифеста; сейчас не создаётся | Наследуются от HKLM: запись — администраторы и SYSTEM |
+| `HKLM\SOFTWARE\GuardianAI\Update` | Номер принятого манифеста; сейчас не создаётся | Ключ и его родитель — только SYSTEM и администраторы |
 | `HKLM\...\EventLog\Application\GuardianAI` | Источник событий: служба пишет туда, если нет каталога журналов | Записи журнала Application видят все пользователи, поэтому текст — фиксированный |
 | `%LOCALAPPDATA%\dev.y5.guardian-ai` | `notify.json`, данные окна (отметки «это нормально», настройки) | Профиль пользователя; содержимое считается недоверенным |
 | `%LOCALAPPDATA%\GuardianAI\cli` | Отчёты CLI | Профиль пользователя |
@@ -246,7 +256,7 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 | Данные пользователя из HKCU | Программы и автозагрузку пользователя не читает никто, в отчёте — «не проверено» (#120) | [autostart.rs](../agent/src/autostart.rs), [programs.rs](../agent/src/programs.rs) |
 | Меры УГ-13 (доступ к хранилищу) | Реализованы частично (#401) | [THREAT_MODEL](THREAT_MODEL.md) |
 | Меры УГ-21 (запуск обновления, права десктопа) | Реализовано (частично: обновление не проверено на ВМ). С повышенными правами окно не работает (PR #405); отказ на настоящем повышенном токене на ВМ тоже не проверен | [THREAT_MODEL](THREAT_MODEL.md), [TEST_LAB](TEST_LAB.md) S2 часть Д и S5 |
-| SmartScreen | Не проверяется | [data-inventory.json](data-inventory.json), DI-003 |
+| SmartScreen | Проверяются только настройки для всего компьютера; личные настройки и Microsoft Store (#120), а также настройки, заданные через управление устройством (MDM, `PolicyManager`), — нет, поэтому в отчёте всегда «проверено не полностью» | [smartscreen.rs](../agent/src/smartscreen.rs): `without_user_settings_it_is_never_checked` |
 | Откат исправления по просьбе пользователя | Нет | [actions.rs](../agent/src/actions.rs) |
 | Прогоны на ВМ | Установка MSI (#170), чтение под токеном службы (#95), `update` (S5), подписанная сборка (S12), два пользователя (S13) — результатов нет | [TEST_LAB](TEST_LAB.md) |
 | Закрепление действий CI по SHA | Не все (#239) | [ci.yml](../.github/workflows/ci.yml) |

@@ -1,13 +1,13 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import inventory from "../../../docs/data-inventory.json";
 import { Icon } from "./icons";
-import { exportData, forgetDevice, type ExportReply, type ForgetReply } from "./service";
+import { exportData, forgetDevice, threatData, type ExportReply, type ForgetReply } from "./service";
 
 // Экран «Приватность» (T-0044). Перечень данных строится по каталогу docs/data-inventory.json (тот же, что проверяет
 // CI), а не по отдельному списку. Облачная часть не подключена (решение владельца): ничего не отправляется.
 // Статистика использования не собирается (ADR 0006), переключателя для неё нет. Экспорт и удаление — только после подтверждения на экране.
 
-type Leaves = "on_consent" | "credential_to_cloud" | "revocation_on_consent" | "never";
+type Leaves = "on_consent" | "credential_to_cloud" | "revocation_on_consent" | "download_on_consent" | "never";
 const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
   {
     leaves: "on_consent",
@@ -24,10 +24,34 @@ const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
     title: "Только проверка подписи при установке обновления",
     note: "После вашего согласия в окне Windows — запрос списка отзыва к центру сертификации издателя, как у любого установщика. Других данных о вас и о компьютере, кроме IP-адреса, в нём нет.",
   },
+  {
+    leaves: "download_on_consent",
+    title: "Загружается с вашего согласия (CISA, NVD)",
+    note: "Открытые списки уязвимостей с сайтов CISA и NVD: сайты источников видят IP-адрес, время и имя программы в запросе файлов (GuardianAI). Список ваших программ не отправляется.",
+  },
   { leaves: "never", title: "Не покидает этот компьютер", note: "Хранится только здесь." },
 ];
 
 const titles = (l: Leaves) => inventory.entries.filter((e) => e.leaves_device === l).map((e) => e.title);
+
+/** Дано ли согласие на загрузку — со слов службы; меняется в «Настройках». */
+function DownloadConsent() {
+  const [on, setOn] = useState<boolean | null>();
+  useEffect(() => {
+    void threatData().then(setOn);
+  }, []);
+  return (
+    <p role="status">
+      {on === undefined
+        ? "Узнаём состояние…"
+        : on === null
+          ? "Служба недоступна — разрешена ли загрузка, неизвестно."
+          : on
+            ? "Сейчас загрузка разрешена. Запретить можно в разделе «Настройки»."
+            : "Сейчас загрузка выключена: запросов нет. Разрешить можно в разделе «Настройки»."}
+    </p>
+  );
+}
 
 const FORGET_TEXT: Record<ForgetReply, string> = {
   forgotten: "Готово: учётные данные облака удалены с этого компьютера.",
@@ -154,6 +178,7 @@ export function Privacy({
           <div key={g.leaves}>
             <h3>{g.title}</h3>
             <p role="note">{g.note}</p>
+            {g.leaves === "download_on_consent" && <DownloadConsent />}
             <ul>
               {titles(g.leaves).map((t) => (
                 <li key={t}>{t}</li>

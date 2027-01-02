@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { ActionOutcome, Component, ScanReport, Severity } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Component, Confidence, ScanReport, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
@@ -7,6 +7,8 @@ import { CATEGORIES, CATEGORY_LABEL, FAKE_WARNING, GAPS, loadSettings, saveSetti
 import {
   actionLog,
   clearHistory,
+  setThreatData,
+  threatData,
   enableFirewall,
   history,
   SLOW_TICKS,
@@ -24,6 +26,7 @@ import {
   buildView,
   CLEAR_RESULT,
   compName,
+  consentResult,
   countSeverity,
   FIX_RESULT,
   FIX_TEXT,
@@ -951,12 +954,94 @@ function FullReport({
           )}
           {v.hidden > 0 && <p className="muted">Отмеченное вами как нормальное не показано: вернуть его можно на главной.</p>}
         </section>
+        <Vulnerable check={report.vulnerabilities} otherAccount={v.otherAccount} />
       </div>
       <div className="home-side">
         <Checked v={v} />
       </div>
       <p className="home-foot">Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
     </div>
+  );
+}
+
+const CONFIDENCE_TEXT: Record<Confidence, string> = {
+  high: "версия уязвима, издатель совпал",
+  medium: "версия уязвима, но издатель не подтверждён или есть дополнительные условия",
+  low: "совпало только название, версия не проверялась",
+};
+const SOURCE_NAME = { cisa_kev: "CISA KEV", nvd: "NVD" } as const;
+const SOURCE_TEXT: Record<ThreatSourceState, string> = {
+  fresh: "данные свежие",
+  partial: "часть данных устарела и не использована",
+  expired: "данные старше 7 дней и не использованы",
+  unavailable: "данных нет",
+};
+const FIRST_MATCHES = 20;
+
+/** Совпадения установленных программ с CISA KEV и NVD (T-0155). Имена программ — недоверенный текст. */
+function Vulnerable({ check, otherAccount }: { check: ScanReport["vulnerabilities"]; otherAccount: boolean }) {
+  const [all, setAll] = useState(false);
+  // Поля нет — согласия на загрузку не было при проверке (или служба скрыла чужие данные): это не «всё в порядке».
+  if (!check) {
+    return (
+      <section aria-labelledby="vuln-h">
+        <h2 id="vuln-h">Уязвимые программы: нет данных</h2>
+        <p>
+          В этом отчёте программы не сравнивались со списками уязвимостей. Чтобы сравнивать, разрешите загрузку данных в разделе «Настройки»
+          и запустите проверку.{otherAccount ? " Возможна и другая причина: раздел скрыт, потому что данные относятся к другой учётной записи." : ""}
+        </p>
+      </section>
+    );
+  }
+  const shown = all ? check.items : check.items.slice(0, FIRST_MATCHES);
+  const total = check.items.length + check.omitted;
+  const checked = check.sources.some((s) => s.state === "fresh" || s.state === "partial");
+  const stale = check.sources.some((s) => s.state === "expired");
+  const gaps = check.sources.some((s) => s.state !== "fresh");
+  const onlyLow = total > 0 && check.items.every((m) => m.confidence === "low");
+  const title = onlyLow ? "Возможные совпадения" : "Уязвимые программы";
+  const count = total > 0 || checked ? total : stale ? "данные устарели" : "нет данных";
+  const empty = !checked
+    ? stale
+      ? "Данные об уязвимостях устарели, и сравнивать с ними нельзя. Есть ли уязвимые программы, неизвестно."
+      : "Данных для сравнения нет. Есть ли уязвимые программы, неизвестно."
+    : `Совпадений не найдено${gaps ? ", но не всё проверено: часть данных отсутствует или устарела" : ""}. Это не значит, что уязвимостей нет: в списках есть не всё.`;
+  return (
+    <section aria-labelledby="vuln-h">
+      <h2 id="vuln-h">
+        {title}: {count}
+      </h2>
+      <p>
+        {total > 0
+          ? "Совпадения установленных программ с открытыми списками уязвимостей. Это повод обновить программу, а не доказательство, что компьютер взломан."
+          : empty}
+      </p>
+      <ul>
+        {shown.map((m, i) => (
+          <li key={i}>
+            {m.confidence === "low" ? "Не подтверждено: " : ""}
+            <strong>
+              {safeText(m.program)} {safeText(m.version ?? "", 60)}
+            </strong>{" "}
+            — {safeText(m.cve, 30)}
+            {m.known_exploited ? (m.confidence === "low" ? ", саму уязвимость используют в атаках" : ", уже используется в атаках") : ""} ({SOURCE_NAME[m.source]};{" "}
+            {CONFIDENCE_TEXT[m.confidence]})
+          </li>
+        ))}
+      </ul>
+      {shown.length < check.items.length && (
+        <button type="button" onClick={() => setAll(true)}>
+          Показать все ({check.items.length})
+        </button>
+      )}
+      {check.omitted > 0 && <p>Ещё {check.omitted} не показано: список ограничен, самые важные — в начале.</p>}
+      <p className="muted">
+        {check.sources
+          .map((s) => `${SOURCE_NAME[s.source]}: ${SOURCE_TEXT[s.state]}${s.as_of ? ` (дата данных: ${formatReportTime(s.as_of)})` : ""}`)
+          .join("; ")}
+        .
+      </p>
+    </section>
   );
 }
 
@@ -1322,6 +1407,79 @@ function HourSelect({
   );
 }
 
+/** Согласие на загрузку данных об уязвимостях (T-0155): что уходит в сеть → окно UAC Windows → итог. */
+function ThreatData() {
+  // `undefined` — ещё спрашиваем, `null` — служба не ответила.
+  const [on, setOn] = useState<boolean | null>();
+  const [step, setStep] = useState("idle");
+  useEffect(() => {
+    let alive = true;
+    void threatData().then((v) => alive && setOn(v));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const change = (next: boolean) => {
+    setStep("running");
+    void setThreatData(next).then(async (reply) => {
+      setStep(consentResult(next, reply));
+      setOn(await threatData());
+    });
+  };
+  return (
+    <section aria-labelledby="threat-h">
+      <h2 id="threat-h">Уязвимые программы</h2>
+      <p>
+        Guardian может сравнить установленные программы с открытыми списками известных уязвимостей. Для этого служба
+        загружает файлы с официальных сайтов США: CISA (cisa.gov) и NVD (nvd.nist.gov). По умолчанию загрузка выключена.
+      </p>
+      <p>
+        <strong>Что уходит в сеть:</strong> только запросы этих файлов — сайты видят ваш IP-адрес, время и название
+        программы Guardian. Список ваших программ не отправляется: сравнение идёт на этом компьютере.
+      </p>
+      <p>
+        <strong>Объём:</strong> в первый раз около 270 МБ, затем около 5 МБ в день и раз в несколько дней — файлы
+        изменившихся лет (около 200 МБ). На диске — около 180 МБ.
+      </p>
+      <p>
+        Если в вашей сети прокси-сервер требует вход, загрузка работать не будет: Guardian не отправляет прокси ни имя
+        компьютера, ни учётную запись.
+      </p>
+      <p role="status">
+        {on === undefined
+          ? "Узнаём состояние…"
+          : on === null
+            ? "Служба недоступна — разрешена ли загрузка, неизвестно."
+            : on
+              ? "Загрузка разрешена."
+              : "Загрузка выключена: запросов нет."}
+      </p>
+      {/* Служба не ответила — запретить всё равно можно: отзыв от неё не зависит. */}
+      <p>
+        {on === false && (
+          <button type="button" disabled={step === "running"} onClick={() => change(true)}>
+            Разрешить загрузку…
+          </button>
+        )}
+        {(on === true || on === null) && (
+          <button type="button" disabled={step === "running"} onClick={() => change(false)}>
+            Запретить и удалить данные…
+          </button>
+        )}
+      </p>
+      <p className="muted">
+        Windows спросит разрешение администратора: настройка действует для всего компьютера. Отозвать согласие тоже
+        может только администратор компьютера.
+      </p>
+      {step !== "idle" && (
+        <p role="status" aria-live="polite">
+          {step === "running" ? "Ждём ответа в окне Windows…" : step}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function Settings() {
   const [prefs, setPrefs] = useState(() => loadSettings());
   const [shown, setShown] = useState<number | null>(null);
@@ -1406,6 +1564,18 @@ export function Settings() {
           </li>
         </ul>
         {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
+      </section>
+      <ThreatData />
+      <section aria-labelledby="about-h">
+        <h2 id="about-h">О программе</h2>
+        <p>
+          Guardian AI — бесплатная программа с открытым исходным кодом под лицензией Apache License 2.0. Распространяется
+          «как есть», без каких-либо гарантий.
+        </p>
+        <p>
+          Текст лицензии и список сторонних компонентов — в каталоге программы: файлы LICENSE, NOTICE и
+          THIRD-PARTY-LICENSES.txt.
+        </p>
       </section>
     </section>
   );

@@ -8,7 +8,7 @@
 # `update` сравнивает манифест). -Version — только сверка: не совпала с exe — сборка падает.
 # Время сборки MSI (ADR 0003): SOURCE_DATE_EPOCH (секунды Unix) — то же значение, что build.rs кладёт в exe. Из него
 # берутся времена файлов в cab и «создан»/«сохранён» в сводке MSI. Без переменной времена — текущие, как их ставит WiX.
-# Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
+# Нужны: Rust (MSVC), .NET SDK 8+, Node.js 22+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
     [string]$Version,
     [switch]$WithDesktop,
@@ -35,8 +35,35 @@ if ($env:SOURCE_DATE_EPOCH) {
 
 function Invoke-Native([string]$exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "$exe $($a -join ' ') — код $LASTEXITCODE" } }
 
+# DependentLoadFlags из load config образа PE32+ (IMAGE_LOAD_CONFIG_DIRECTORY64, +0x4E); нет каталога или поля — $null.
+function Get-DependentLoadFlags([byte[]]$b) {
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b, $pe + 24) -ne 0x20B) { return $null }
+    $sections = [BitConverter]::ToUInt16($b, $pe + 6)
+    $opt = $pe + 24
+    $rva = [BitConverter]::ToUInt32($b, $opt + 112 + 10 * 8)
+    for ($i = 0; $i -lt $sections; $i++) {
+        $s = $opt + [BitConverter]::ToUInt16($b, $pe + 20) + $i * 40
+        $va = [BitConverter]::ToUInt32($b, $s + 12)
+        if ($rva -ge $va -and $rva -lt $va + [BitConverter]::ToUInt32($b, $s + 16)) {
+            $off = $rva - $va + [BitConverter]::ToUInt32($b, $s + 20)
+            if ([BitConverter]::ToUInt32($b, $off) -lt 0x50) { return $null }
+            return [BitConverter]::ToUInt16($b, $off + 0x4E)
+        }
+    }
+    return $null
+}
+
 Push-Location $root
 try {
+    # Только MSVC: манифесты и /DEPENDENTLOADFLAG ставит agent/build.rs лишь под линковщиком MSVC (под GNU exe без них).
+    $rustHost = (& rustc -vV | Select-String '^host: ').Line
+    if ($LASTEXITCODE -ne 0 -or $rustHost -notmatch 'windows-msvc$') { throw "Нужен Rust с целью *-windows-msvc, а не '$rustHost'" }
+    if ($env:CARGO_BUILD_TARGET -and $env:CARGO_BUILD_TARGET -notmatch 'windows-msvc$') { throw "CARGO_BUILD_TARGET=$env:CARGO_BUILD_TARGET — не MSVC" }
+    # Крейты для списка лицензий (third-party.mjs работает без сети, а `cargo build` не качает dev-зависимости).
+    foreach ($manifest in @('Cargo.toml') + $(if ($WithDesktop) { 'apps\desktop\src-tauri\Cargo.toml' })) {
+        Invoke-Native cargo @('fetch', '--locked', '--target', 'x86_64-pc-windows-msvc', '--manifest-path', $manifest)
+    }
     Invoke-Native cargo @('build', '--release', '--locked', '-p', 'guardian-agent')
     # Служба не должна требовать VC++ Redistributable: CRT линкуется статически (.cargo/config.toml, agent/tests/static_crt.rs).
     # Имена импортируемых DLL лежат в exe обычными ASCII-строками. Проверяются guardian-agent.exe и guardian-fix.exe: десктоп собирается
@@ -44,7 +71,11 @@ try {
     # guardian-fix.exe (помощник исправлений, T-0033) собирается тем же пакетом и проверяется так же.
     foreach ($name in 'guardian-agent.exe', 'guardian-fix.exe') {
         $exe = Join-Path $root "target\release\$name"
-        $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+        $bytes = [IO.File]::ReadAllBytes($exe)
+        # Зависимые DLL — только из System32 (LOAD_LIBRARY_SEARCH_SYSTEM32): без флага DLL рядом с exe грузилась бы раньше main.
+        $flags = Get-DependentLoadFlags $bytes
+        if ($flags -ne 0x800) { throw "$name`: DependentLoadFlags = $flags, нужно 0x800 (/DEPENDENTLOADFLAG в agent/build.rs)" }
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
         foreach ($dll in 'vcruntime', 'msvcp', 'api-ms-win-crt', 'ucrtbase') {
             if ($text.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 throw "$name импортирует $dll*.dll: потребуется VC++ Redistributable. Проверьте .cargo/config.toml (+crt-static)."
@@ -81,6 +112,12 @@ try {
         }
         $defs += "-dDesktopExe=$desktopExe"
     }
+    # Лицензии (T-0212). Список сторонних компонентов строится из lock-файлов при каждой сборке; после npm ci десктопа.
+    $thirdParty = Join-Path $out 'THIRD-PARTY-LICENSES.txt'
+    $listArgs = @((Join-Path $PSScriptRoot 'third-party.mjs'), $thirdParty)
+    if ($WithDesktop) { $listArgs += '--desktop' }
+    Invoke-Native node $listArgs
+    $defs += "-dLicense=$root\LICENSE", "-dNotice=$root\NOTICE", "-dThirdParty=$thirdParty"
     if ($buildTime) {
         # Cab хранит время изменения файла-источника. Меняем его у копий: у файлов репозитория и target (cargo) не трогаем.
         $stage = Join-Path $out 'stage'
@@ -131,7 +168,16 @@ try {
     $msiVersion = $view.Fetch().StringData(1)
     $view.Close()
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    # Файлы лицензий (T-0212) есть в пакете и лежат в каталоге программы.
+    $missing = foreach ($id in 'License', 'Notice', 'ThirdParty') {
+        $view = $db.OpenView("SELECT File.File FROM File, Component WHERE File.Component_=Component.Component AND File.File='$id' AND Component.Directory_='installfolder'")
+        $null = $view.Execute()
+        if (-not $view.Fetch()) { $id }
+        $null = $view.Close()
+        $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    }
+    $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    if ($missing) { Remove-Item -LiteralPath $msi; throw "В MSI нет файлов лицензий: $($missing -join ', ')" }
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
     # Проверка MSI (все ICE) той же закреплённой версией WiX; -wx: предупреждение тоже останавливает сборку.
     # Отключать ICE — только поимённо (-sice), причина — в README.
