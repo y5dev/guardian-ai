@@ -13,6 +13,7 @@ fn main() {
             "clear_history",
             "export_data",
             "forget_device",
+            "cloud_status",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }

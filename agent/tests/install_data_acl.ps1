@@ -203,6 +203,7 @@ $cloud = Join-Path $Work 'cloud'
 New-Dir $cloud
 Set-Content -LiteralPath (Join-Path $cloud 'cloud-device.bin') -Value x
 Set-Content -LiteralPath (Join-Path $cloud 'access-status.bin') -Value x
+Set-Content -LiteralPath (Join-Path $cloud 'cloud-consent.bin') -Value x
 New-Item -ItemType Junction -Path (Join-Path $cloud 'cloud-device.bin.tmp') -Target $outer | Out-Null
 Set-Content -LiteralPath (Join-Path $cloud 'other.bin') -Value x
 Remove-CloudDevice $cloud

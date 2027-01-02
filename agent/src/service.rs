@@ -5,6 +5,8 @@
 use crate::anonymize::Identity;
 use crate::baseline::{self, Baseline};
 use crate::clock;
+use crate::cloud_auth::store::CredentialStore;
+use crate::cloud_device::Device;
 use crate::log::Log;
 use crate::monitor::{self, Signal};
 use crate::report_journal::Journal;
@@ -13,7 +15,7 @@ use crate::report_store::ReportStore;
 use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
-use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, ReportBackend};
+use guardian_ipc::{CloudDeviceState, CloudState, HistoryPage, LocalData, ReportBackend};
 use guardian_shared_types::ReportState;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -79,9 +81,9 @@ fn ipc_policy() -> ClientPolicy {
 }
 
 /// Данные на устройстве для экрана «Приватность» (T-0044): страницы истории — из хранилища отчётов, учётные данные
-/// облака — файл `cloud_auth`. Только локальные файлы: `forget_device` в облако не обращается (отзыв через клиент
-/// T-0146 — #330, T-0159).
-struct LocalFiles;
+/// облака — у [`Device`]. Сети здесь нет: `forget_device` ставит отзыв в очередь, отправляет его поток облака (T-0159).
+/// `None` — каталог данных узнать не удалось.
+struct LocalFiles(Option<Arc<Device<CredentialStore>>>);
 
 impl LocalData for LocalFiles {
     fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage> {
@@ -90,18 +92,21 @@ impl LocalData for LocalFiles {
             .ok()
     }
     fn forget_device(&self) -> CloudDeviceState {
-        let store = crate::cloud_auth::store::CredentialStore::default_dir()
-            .map(crate::cloud_auth::store::CredentialStore::new);
-        match store.map(|s| s.delete()) {
-            Some(Ok(true)) => CloudDeviceState::Forgotten,
-            Some(Ok(false)) => CloudDeviceState::None,
-            _ => CloudDeviceState::Failed,
-        }
+        self.0
+            .as_ref()
+            .map_or(CloudDeviceState::Failed, |d| d.forget())
+    }
+    fn cloud_status(&self) -> CloudState {
+        self.0.as_ref().map_or(CloudState::Unknown, |d| d.status())
     }
 }
 
 /// Сервер IPC до остановки службы. Имя канала занято (канал поднял кто-то другой) — пишем в журнал и пробуем снова.
-fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()> {
+fn ipc_thread(
+    stop: Arc<AtomicBool>,
+    reports: Scanner,
+    local: LocalFiles,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let log = Log::new(&log_dir());
         // ponytail: снимок — UUID на время работы службы; меняться будет, когда к IPC подключат сборщики.
@@ -134,7 +139,7 @@ fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()>
                             &reports,
                             // Журнал действий пишет помощник исправлений; служба его только читает (T-0033).
                             &crate::journal::Reader(log_dir()),
-                            &LocalFiles,
+                            &local,
                             &stop,
                             &|m| log.line(m),
                         )
@@ -320,7 +325,14 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     scanner.watch_baseline(delivery_base);
     scanner.watch_history(crate::history::Reader::new(reports));
     let ipc_stop = Arc::new(AtomicBool::new(false));
-    let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
+    // Одно состояние облака на службу: удаление устройства (IPC) и поток облака — под одной блокировкой.
+    let device =
+        CredentialStore::default_dir().map(|d| Arc::new(Device::new(CredentialStore::new(d))));
+    let ipc = ipc_thread(
+        ipc_stop.clone(),
+        scanner.clone(),
+        LocalFiles(device.clone()),
+    );
     let background = monitor_thread(wake_rx, scanner);
     // Смена сети → перепроверка брандмауэра (T-0026): результат заменяет устаревшую оценку в отчёте (более свежая
     // метка побеждает). Сбой запуска опроса NLM службу не останавливает (строка в журнале); в журнал идёт только
@@ -379,12 +391,12 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     };
     // Облако (T-0146): выключено по умолчанию — тогда ни потока, ни транспорта, ни запроса. Иначе — свой поток,
     // не связанный с проверкой: сбой сети её не задерживает и итог не меняет. В журнал — фиксированные строки.
-    let cloud = crate::cloud_auth::store::CredentialStore::default_dir().and_then(|dir| {
+    let cloud = device.and_then(|device| {
         let cloud_log = Log::new(&log_dir());
         crate::cloud_client::start(
             &crate::cloud_client::CONFIG,
             crate::winhttp::WinHttp::new,
-            crate::cloud_auth::store::CredentialStore::new(dir),
+            device,
             move |m| cloud_log.line(m),
         )
     });

@@ -217,8 +217,8 @@ function Clear-DataDir([string]$d) {
     [GuardianPurge]::Start()
     $pin = [GuardianPurge]::Pin($d)
     try {
-        # Первыми — учётные данные и статус доступа: общий предел, исчерпанный на остальном, их не оставит.
-        [GuardianPurge]::Clean($d, '(cloud-device|access-status)\.bin(\.tmp)?', $false) | ForEach-Object { Write-Warning $_ }
+        # Первыми — учётные данные, согласие на облако (T-0159) и статус доступа: общий предел, исчерпанный на остальном, их не оставит.
+        [GuardianPurge]::Clean($d, '(cloud-device|cloud-consent|access-status)\.bin(\.tmp)?', $false) | ForEach-Object { Write-Warning $_ }
         foreach ($n in $names.Keys) {
             if ([GuardianPurge]::Stopped) { return }
             $dir = Join-Path $d $n

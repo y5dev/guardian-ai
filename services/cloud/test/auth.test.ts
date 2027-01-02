@@ -124,6 +124,16 @@ describe("аутентифицированный запрос", () => {
     const { cred } = await register(makeApp());
     expect((await send(makeApp({ minAgentVersion: "2.0.0" }), await check(cred))).status).toBe(426);
   });
+  it("отозвать себя может и старая версия агента, но только со своей подписью (T-0159)", async () => {
+    const { cred } = await register(makeApp());
+    const app = makeApp({ minAgentVersion: "2.0.0" });
+    const forged = await send(app, await signed({ keyId: cred.keyId, secret: randHex(32) }, "/v1/devices/revoke"));
+    expect([forged.status, await err(forged)]).toEqual([401, "unauthorized"]);
+    expect((await send(app, await signed(cred, "/v1/devices/revoke"))).status).toBe(204);
+    const again = await send(app, await signed(cred, "/v1/devices/revoke"));
+    expect([again.status, await err(again)]).toEqual([401, "unauthorized"]); // этот код служба и засчитывает как отзыв
+    expect((await send(app, await signed(cred, "/v1/devices/rotate"))).status).toBe(426);
+  });
 });
 
 describe("повтор запроса отклоняется", () => {

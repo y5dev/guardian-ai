@@ -21,7 +21,7 @@ pub mod pipe;
 
 /// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
 pub use guardian_shared_types::{
-    ActionId, ActionOutcome, ActionRecord, CloudDevice as CloudDeviceState, History,
+    ActionId, ActionOutcome, ActionRecord, CloudDevice as CloudDeviceState, CloudState, History,
 };
 
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
@@ -107,13 +107,15 @@ impl ActionJournal for NoJournal {
 pub const MAX_LOG: usize = 20;
 
 /// Данные на устройстве для экрана «Приватность» (T-0044): страницы истории отчётов для экспорта и удаление
-/// учётных данных облака с этого устройства. Только локальные файлы службы, без сети.
+/// учётных данных облака с этого устройства. Сети методы не ждут: отзыв отправляет поток облака службы (T-0159).
 pub trait LocalData: Sync {
     /// Отчёты истории от старых к новым, начиная с файла номер `offset`, пока сумма размеров прочитанных файлов не
     /// больше `budget` (хотя бы один файл). Файл, который не прошёл разбор схемой, пропускается. `None` — историю
     /// прочитать не удалось (нет каталога и т. п.): клиент скажет «не удалось», а не «история пуста».
     fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage>;
     fn forget_device(&self) -> CloudDevice;
+    /// Фактическое состояние облака.
+    fn cloud_status(&self) -> CloudState;
 }
 
 /// Страница истории: отчёты с номерами их файлов, всего файлов, номер следующего файла (`None` — дальше нет).
@@ -133,6 +135,9 @@ impl LocalData for NoLocalData {
     }
     fn forget_device(&self) -> CloudDevice {
         CloudDevice::None
+    }
+    fn cloud_status(&self) -> CloudState {
+        CloudState::Off
     }
 }
 
@@ -186,7 +191,7 @@ impl Session {
         journal: &dyn ActionJournal,
         local: &dyn LocalData,
     ) -> IpcResponse {
-        let full = |state, report, error, log, cloud| {
+        let full = |state, report, error, log, cloud, cloud_state| {
             IpcResponse::new(
                 SchemaVersion::V20,
                 current_snapshot.to_owned(),
@@ -201,10 +206,11 @@ impl Session {
                 None,
                 None,
                 cloud,
+                cloud_state,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
-        let reply = |state, report, error| full(state, report, error, None, None);
+        let reply = |state, report, error| full(state, report, error, None, None, None);
         let req = match std::str::from_utf8(request) {
             Ok(s) if s.len() <= MAX_MESSAGE => parse_ipc_request(s),
             _ => return reply(None, None, Some(IpcError::BadRequest)),
@@ -229,7 +235,7 @@ impl Session {
             IpcCommand::ActionLog => {
                 let mut log = journal.log();
                 log.drain(..log.len().saturating_sub(MAX_LOG));
-                full(None, None, None, Some(log), None)
+                full(None, None, None, Some(log), None, None)
             }
             IpcCommand::ExportHistory => {
                 let offset = req.offset().unwrap_or(0) as usize;
@@ -239,7 +245,12 @@ impl Session {
                     None => reply(None, None, None),
                 }
             }
-            IpcCommand::ForgetDevice => full(None, None, None, None, Some(local.forget_device())),
+            IpcCommand::ForgetDevice => {
+                full(None, None, None, None, Some(local.forget_device()), None)
+            }
+            IpcCommand::CloudStatus => {
+                full(None, None, None, None, None, Some(local.cloud_status()))
+            }
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
             IpcCommand::LatestReport => report_response(
                 current_snapshot,
@@ -269,6 +280,7 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             Some(a.state),
             report,
             a.progress.map(|p| p.min(100)),
+            None,
             None,
             None,
             None,
@@ -326,6 +338,7 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             None,
             None,
             None,
+            None,
         )
         .expect("снимок службы — валидный UUID");
         if keep == 0 || fits(&r, limit) {
@@ -355,6 +368,7 @@ fn export_response(snapshot: &str, mut page: HistoryPage, limit: usize) -> IpcRe
             Some(total),
             next.filter(|n| (1..=MAX_HISTORY).contains(n))
                 .map(|n| n as u32),
+            None,
             None,
         )
         .expect("снимок службы — валидный UUID, страница в пределах схемы")
@@ -505,12 +519,13 @@ pub fn history(resp: &IpcResponse) -> Option<History> {
     resp.history().filter(|_| alone).cloned()
 }
 
-/// Есть ли в ответе поля `export_history` или `forget_device`.
+/// Есть ли в ответе поля `export_history`, `forget_device` или `cloud_status`.
 fn privacy_fields(r: &IpcResponse) -> bool {
     r.export_reports().is_some()
         || r.export_total().is_some()
         || r.export_next().is_some()
         || r.cloud_device().is_some()
+        || r.cloud_state().is_some()
 }
 
 /// Ответ без полей отчёта, состояния, журнала, истории находок и отказа.
@@ -538,6 +553,7 @@ pub struct HistoryReply {
 pub fn history_reply(resp: &IpcResponse, offset: u32) -> Option<HistoryReply> {
     let ok = no_other_fields(resp)
         && resp.cloud_device().is_none()
+        && resp.cloud_state().is_none()
         && resp.export_next().is_none_or(|n| n > offset);
     let (reports, total) = (resp.export_reports()?, resp.export_total()?);
     ok.then(|| HistoryReply {
@@ -552,8 +568,19 @@ pub fn cloud_device(resp: &IpcResponse) -> Option<CloudDevice> {
     let alone = no_other_fields(resp)
         && resp.export_reports().is_none()
         && resp.export_total().is_none()
-        && resp.export_next().is_none();
+        && resp.export_next().is_none()
+        && resp.cloud_state().is_none();
     resp.cloud_device().filter(|_| alone)
+}
+
+/// Ответ `cloud_status` → состояние; `None`, если ответ не про это или с лишними полями.
+pub fn cloud_state(resp: &IpcResponse) -> Option<CloudState> {
+    let alone = no_other_fields(resp)
+        && resp.export_reports().is_none()
+        && resp.export_total().is_none()
+        && resp.export_next().is_none()
+        && resp.cloud_device().is_none();
+    resp.cloud_state().filter(|_| alone)
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -1004,6 +1031,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap()
         };
@@ -1040,6 +1068,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -1057,6 +1086,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&action).is_none());
@@ -1068,6 +1098,7 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
             None,
             None,
             None,
@@ -1213,6 +1244,9 @@ mod tests {
         fn forget_device(&self) -> CloudDevice {
             self.forget
         }
+        fn cloud_status(&self) -> CloudState {
+            CloudState::RevokePending
+        }
     }
 
     #[test]
@@ -1230,6 +1264,7 @@ mod tests {
             "cancel_scan",
             "action_log",
             "forget_device",
+            "cloud_status",
         ] {
             let r = ask_local(&h, &format!(r#""command":"{c}","offset":1"#));
             assert_eq!(r.error(), Some(IpcError::BadRequest), "{c}");
@@ -1317,6 +1352,7 @@ mod tests {
                 total,
                 next,
                 cloud,
+                None,
             )
             .unwrap()
         };
@@ -1346,6 +1382,9 @@ mod tests {
             fn forget_device(&self) -> CloudDevice {
                 CloudDevice::Failed
             }
+            fn cloud_status(&self) -> CloudState {
+                CloudState::Unknown
+            }
         }
         let r = ask_local(&Broken, r#""command":"export_history""#);
         assert_eq!(r.error(), None);
@@ -1361,6 +1400,7 @@ mod tests {
             CloudDevice::Forgotten,
             CloudDevice::None,
             CloudDevice::Failed,
+            CloudDevice::RevokePending,
         ] {
             let h = Files {
                 n: 3,
@@ -1375,6 +1415,26 @@ mod tests {
                     && report_info(&r).is_none()
                     && action_log(&r).is_none()
             );
+        }
+    }
+
+    #[test]
+    fn cloud_status_is_read_only_and_answers_alone() {
+        let h = Files {
+            n: 3,
+            events: 1,
+            per_page: 3,
+            forget: CloudDevice::None,
+        };
+        let r = ask_local(&h, r#""command":"cloud_status""#);
+        assert_eq!(cloud_state(&r), Some(CloudState::RevokePending));
+        assert!(cloud_device(&r).is_none() && history_reply(&r, 0).is_none());
+        assert!(action_log(&r).is_none() && history(&r).is_none());
+        // Ответ на удаление — не состояние; согласие по IPC не даётся.
+        assert!(cloud_state(&ask_local(&h, r#""command":"forget_device""#)).is_none());
+        for c in ["cloud_consent", "give_consent", "cloud_enable"] {
+            let r = ask_local(&h, &format!(r#""command":"{c}""#));
+            assert_eq!(r.error(), Some(IpcError::BadRequest), "{c}");
         }
     }
 

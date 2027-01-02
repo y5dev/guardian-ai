@@ -19,6 +19,10 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Handle(*mut c_void);
 
+// SAFETY: дескрипторы WinHTTP не привязаны к потоку; сессией и соединением можно пользоваться из разных потоков.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: дескриптор открыт WinHTTP и закрывается ровно один раз.
@@ -40,8 +44,16 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn last_error() -> NetError {
     // SAFETY: без аргументов.
-    match unsafe { GetLastError() } {
-        ERROR_WINHTTP_SECURE_FAILURE | ERROR_WINHTTP_SECURE_FAILURE_PROXY => NetError::Tls,
+    classify(unsafe { GetLastError() })
+}
+
+/// Код ошибки WinHTTP. Сбой защищённого канала (рукопожатие TLS не состоялось) — тоже ошибка TLS, а не «нет сети».
+fn classify(code: u32) -> NetError {
+    match code {
+        ERROR_WINHTTP_SECURE_FAILURE
+        | ERROR_WINHTTP_SECURE_FAILURE_PROXY
+        | ERROR_WINHTTP_SECURE_CHANNEL_ERROR
+        | ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED => NetError::Tls,
         ERROR_WINHTTP_TIMEOUT => NetError::Timeout,
         _ => NetError::Network,
     }
@@ -147,7 +159,13 @@ impl Transport for WinHttp {
         let ok = set_u32(
             &req,
             WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS,
+            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION,
+        ) && set_u32(
+            // Сервер или прокси просит вход — учётная запись службы не отправляется никому. Одной этой политики мало: на
+            // запрос NTLM уходит первое сообщение с именем компьютера, поэтому вход ещё и выключен целиком (выше).
+            &req,
+            WINHTTP_OPTION_AUTOLOGON_POLICY,
+            WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
         ) && (flags != 0
             || set_u32(
                 &req,
@@ -227,6 +245,7 @@ mod tests {
     //! ни одного запроса. Сертификат самоподписанный, поэтому для проверки срока и имени тесты разрешают только
     //! «неизвестный корень» (и тогда не включают проверку отзыва); без этого тот же сертификат отвергается.
     use super::*;
+    use crate::cloud_client::Bounded;
     use rcgen::{date_time_ymd, CertificateParams, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::{Read, Write};
@@ -295,6 +314,10 @@ mod tests {
 
     /// Сервер: `tls` — None означает обычный HTTP без TLS; `reply` — ответ целиком (None — молчать).
     fn server(tls: Option<Cert>, reply: Option<Vec<u8>>) -> (Endpoint, Seen) {
+        serve(tls, reply, false)
+    }
+
+    fn serve(tls: Option<Cert>, reply: Option<Vec<u8>>, drip: bool) -> (Endpoint, Seen) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen: Seen = Arc::default();
@@ -310,8 +333,15 @@ mod tests {
                             seen.lock().unwrap().push(req);
                             match &reply {
                                 Some(r) => {
-                                    let _ = s.write_all(r);
-                                    let _ = s.flush();
+                                    // `drip` — по байту каждые 20 мс: каждый шаг быстрый, весь ответ — нет.
+                                    let (chunk, pause) =
+                                        if drip { (1, 20) } else { (r.len().max(1), 0) };
+                                    for part in r.chunks(chunk) {
+                                        if s.write_all(part).and_then(|()| s.flush()).is_err() {
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(pause));
+                                    }
                                 }
                                 None => thread::sleep(Duration::from_secs(10)),
                             }
@@ -358,7 +388,7 @@ mod tests {
         c
     }
 
-    fn post(c: &WinHttp) -> Result<Response, NetError> {
+    fn post(c: &impl Transport) -> Result<Response, NetError> {
         c.post(
             "/v1/devices/revoke",
             &[("x-guardian-agent-version", "0.1.0".into())],
@@ -475,6 +505,62 @@ mod tests {
             Some(NetError::Timeout)
         );
         assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn slow_response_is_cut_by_the_total_deadline() {
+        // 400 байт по 20 мс — не меньше 8 с, а каждый шаг быстрее своего тайм-аута. Медленные и заголовки, и тело.
+        let pad = format!("x-pad: {}\r\n", "p".repeat(400));
+        for (extra, body) in [(pad.as_str(), &[][..]), ("", &[b'x'; 400][..])] {
+            let reply = http("200 OK", extra, body);
+            let (ep, seen) = serve(Some(Cert::Good), Some(reply), true);
+            let c = client(&ep, TEST_CA, Duration::from_secs(2));
+            let c = Bounded::new(c, Duration::from_secs(3));
+            let t = std::time::Instant::now();
+            assert_eq!(post(&c).err(), Some(NetError::Timeout), "{extra}");
+            let t = t.elapsed();
+            assert!(
+                t < Duration::from_secs(7),
+                "{t:?}, заголовок: {}",
+                extra.len()
+            );
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// Сервер просит NTLM: учётная запись службы наружу не уходит, повторного запроса нет.
+    #[test]
+    fn post_never_sends_windows_credentials() {
+        let ask = "www-authenticate: NTLM\r\nwww-authenticate: Negotiate\r\n";
+        let (ep, seen) = server(Some(Cert::Good), Some(http("401 Unauthorized", ask, b"{}")));
+        assert_eq!(post(&client(&ep, TEST_CA, TIMEOUT)).unwrap().status, 401);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "повторного запроса нет");
+        let req = String::from_utf8_lossy(&seen[0]).to_lowercase();
+        assert!(!req.contains("authorization"), "{req}");
+    }
+
+    #[test]
+    fn broken_tls_channel_is_a_tls_error() {
+        assert_eq!(classify(ERROR_WINHTTP_SECURE_CHANNEL_ERROR), NetError::Tls);
+        assert_eq!(classify(ERROR_WINHTTP_SECURE_FAILURE), NetError::Tls);
+        assert_eq!(classify(ERROR_WINHTTP_CANNOT_CONNECT), NetError::Network);
+        assert_eq!(classify(ERROR_WINHTTP_TIMEOUT), NetError::Timeout);
+        // Вместо рукопожатия TLS сервер отвечает мусором.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let ep = Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let r = post(&client(&ep, TEST_CA, Duration::from_secs(3)));
+        assert_eq!(r.err(), Some(NetError::Tls));
     }
 
     #[test]

@@ -56,7 +56,9 @@ New-Junction (Join-Path $data 'cloud-device.bin') $outer
 New-File (Join-Path $data 'cloud-device.bin.tmp\x.txt')
 New-Dir (Join-Path $data 'access-status.bin')
 New-Symlink (Join-Path $data 'access-status.bin.tmp') $target
-foreach ($m in "cloud-device.bin.moved-$guid", "logs\agent.log.moved-$guid", "reports\baseline.json.moved-$guid", "updates\GuardianAI-0.2.0.msi.moved-$guid") {
+New-File (Join-Path $data 'cloud-consent.bin')
+New-Junction (Join-Path $data 'cloud-consent.bin.tmp') $outer
+foreach ($m in "cloud-device.bin.moved-$guid", "cloud-consent.bin.moved-$guid", "logs\agent.log.moved-$guid", "reports\baseline.json.moved-$guid", "updates\GuardianAI-0.2.0.msi.moved-$guid") {
     $m = Join-Path $data $m
     New-File (Join-Path $m 'a\b\c.txt')
     (Get-Item -LiteralPath (Join-Path $m 'a\b\c.txt')).IsReadOnly = $true
@@ -127,11 +129,12 @@ foreach ($case in 'глубина', 'число записей') {
 }
 
 # 4а. Общий предел на всю очистку (число записей, время): она останавливается с одним предупреждением о пределе и путём.
-# Учётные данные облака и статус доступа убираются первыми.
+# Учётные данные облака, согласие на него и статус доступа убираются первыми.
 $limits = [GuardianPurge]::MaxTotal, [GuardianPurge]::MaxSeconds
 foreach ($case in 'число записей', 'время') {
     New-Data $data
     New-File (Join-Path $data 'cloud-device.bin')
+    New-File (Join-Path $data 'cloud-consent.bin')
     New-File (Join-Path $data 'access-status.bin')
     1..20 | ForEach-Object { New-File (Join-Path $data "reports\report-$([guid]::NewGuid()).json") }
     if ($case -eq 'время') { [GuardianPurge]::MaxSeconds = -1 } else { [GuardianPurge]::MaxTotal = 10 }
@@ -139,7 +142,7 @@ foreach ($case in 'число записей', 'время') {
     [GuardianPurge]::MaxTotal, [GuardianPurge]::MaxSeconds = $limits
     Check (@(Get-ChildItem -LiteralPath (Join-Path $data 'reports')).Count -eq 20) "общий предел, ${case}: очистка остановлена"
     Check (@($out -match 'общий предел').Count -eq 1 -and [bool]($out | Where-Object { "$_".Contains($data) })) "общий предел, ${case}: предупреждение с путём ($($out -join '; '))"
-    if ($case -ne 'время') { Check (-not (Exists (Join-Path $data 'cloud-device.bin')) -and -not (Exists (Join-Path $data 'access-status.bin'))) 'общий предел: учётные данные облака и статус доступа убраны первыми' }
+    if ($case -ne 'время') { Check (-not (Exists (Join-Path $data 'cloud-device.bin')) -and -not (Exists (Join-Path $data 'cloud-consent.bin')) -and -not (Exists (Join-Path $data 'access-status.bin'))) 'общий предел: учётные данные облака, согласие и статус доступа убраны первыми' }
     Clear-DataDir $data
     Check (-not (Exists $data)) "общий предел, ${case}: следующая очистка считает заново"
 }

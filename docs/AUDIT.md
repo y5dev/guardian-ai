@@ -63,7 +63,8 @@
 | `action_log` | — | Отдаёт до 20 последних записей журнала действий |
 | `history` | — | Отдаёт историю находок по всем сохранённым отчётам службы |
 | `export_history` | `offset`, целое 0–5000 | Отдаёт страницу из всех сохранённых отчётов службы |
-| `forget_device` | — | Удаляет файл учётных данных облака; сети нет |
+| `forget_device` | — | Снимает согласие на облако, удаляет файл учётных данных и ставит отзыв в очередь; сети команда не ждёт. Отзыв — только по этой команде: при удалении или обновлении приложения устройство в облаке не отзывается, токен действует до истечения срока (не более 1 ч); принято владельцем 2027-01-02, одиночный отзыв — отдельная задача до включения облака |
+| `cloud_status` | — | Отдаёт состояние связи с облаком одним кодом, без `keyId` и срока |
 
 - Канал открыт SYSTEM и пользователю консольной сессии, экземпляр один, клиент проверяется до первого сообщения —
   [pipe.rs](../packages/ipc/src/pipe.rs): `sddl_has_only_system_and_user`, `second_server_instance_is_refused`,
@@ -77,7 +78,7 @@
 
 ### Команды окна ядру десктопа
 
-`service_status`, `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `forget_device`, `enable_firewall`,
+`service_status`, `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `forget_device`, `cloud_status`, `enable_firewall`,
 `clear_history`, `export_data` — без аргументов. `notify_prefs` — с одним: настройки уведомлений заданной формы.
 
 - Перечень один в хуке изоляции, `build.rs` и capabilities; остальное отклоняется —
@@ -121,7 +122,7 @@
 | Исполняемые файлы | SHA-256 и подпись; только локальные диски, с пределом размера и времени | [signature.rs](../agent/src/signature.rs) |
 | Процессы, службы, соединения | Снимок процессов и пути к exe, перечень служб, таблицы TCP и UDP | [process.rs](../agent/src/process.rs), [security_center.rs](../agent/src/security_center.rs), [network.rs](../agent/src/network.rs) |
 | Сети | Отпечаток подключённых сетей (Network List Manager) | [network_watch.rs](../agent/src/network_watch.rs) |
-| Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
+| Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака и согласие на него (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
 | Вход `update` | `release-v1.json`, подписи `.minisig` и MSI из `updates`; запись в HKLM | [update.rs](../agent/src/update.rs): `links_in_updates_are_refused`, `package_copy_is_bound_to_manifest_hash` |
 | Помощник | Профили брандмауэра, `ROOT\SecurityCenter2`, `actions.log`; при удалении истории — каталог отчётов | [actions.rs](../agent/src/actions.rs): `clear_history_fails_when_reports_or_data_dir_is_a_link` |
 | CLI | Те же источники, что у службы, но под пользователем; файлы CISA KEV и NVD из `--threat-data` | [main.rs](../apps/cli/src/main.rs) |
@@ -136,7 +137,7 @@
 
 ### Маршруты облака
 
-Тело — до 64 КиБ. Маршруты `/v1/*` требуют версию агента; все, кроме регистрации, — ещё и подпись запроса секретом
+Тело — до 64 КиБ. Маршруты `/v1/*`, кроме отзыва, требуют версию агента; все, кроме регистрации, — ещё и подпись запроса секретом
 устройства ([ADR 0004](adr/0004-device-auth.md)).
 
 | Маршрут | Назначение | Сейчас |
@@ -144,7 +145,7 @@
 | `GET /healthz` | Проверка, что Worker отвечает | Без данных |
 | `POST /v1/devices/register` | Выдать учётные данные; лимит на адрес | В службе есть клиент, выключен |
 | `POST /v1/devices/rotate` | Заменить учётные данные | То же |
-| `POST /v1/devices/revoke` | Отозвать учётные данные | Клиент есть, служба его не вызывает |
+| `POST /v1/devices/revoke` | Отозвать учётные данные | В службе есть клиент, выключен; версию агента не проверяет |
 | `POST /v1/access` | Подписанный статус доступа | Служба не запрашивает; ключей нет |
 | `POST /v1/events/batch` | Проверить события по схеме; не хранит | Служба не отправляет |
 | `POST /v1/report` | Объяснение находок моделью | 503: поставщик модели не подключён |
@@ -187,7 +188,7 @@
 | `%ProgramData%\GuardianAI\logs` | `agent.log`, `actions.log`, их `.old` | Права каталога данных — ниже |
 | `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней, `baseline.json` | То же |
 | `%ProgramData%\GuardianAI\updates` | Входящие обновления; сейчас пусто | То же |
-| `%ProgramData%\GuardianAI\cloud-device.bin`, `access-status.bin` | Секрет устройства и статус доступа; сейчас не создаются | То же, плюс шифрование DPAPI |
+| `%ProgramData%\GuardianAI\cloud-device.bin`, `cloud-consent.bin`, `access-status.bin` | Секрет устройства, согласие на облако с ждущими отзыва учётными данными, статус доступа; сейчас не создаются | То же, плюс шифрование DPAPI |
 | `HKLM\SOFTWARE\GuardianAI\Update` | Номер принятого манифеста; сейчас не создаётся | Наследуются от HKLM: запись — администраторы и SYSTEM |
 | `HKLM\...\EventLog\Application\GuardianAI` | Источник событий: служба пишет туда, если нет каталога журналов | Записи журнала Application видят все пользователи, поэтому текст — фиксированный |
 | `%LOCALAPPDATA%\dev.y5.guardian-ai` | `notify.json`, данные окна (отметки «это нормально», настройки) | Профиль пользователя; содержимое считается недоверенным |
@@ -236,7 +237,7 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 |---|---|---|
 | Подпись exe и MSI | Нет сертификата (#47). Из-за этого в сборке выпуска десктоп не подключается к службе, а помощник не запускается | [installer/README](../installer/README.md) |
 | Обновления | Списки ключей выпуска и издатель пусты, отвергается любой выпуск (#46). Скачивания службой (#229) и вопроса в приложении нет | [update_manifest.rs](../agent/src/update_manifest.rs), [release_pins.rs](../agent/src/release_pins.rs) |
-| Облако | Выключено в сборке, не развёрнуто, адрес и базы — заглушки. Согласие и отзыв устройства — #372, #330 | [cloud_client.rs](../agent/src/cloud_client.rs), [wrangler.jsonc](../services/cloud/wrangler.jsonc), [config.test.ts](../services/cloud/test/config.test.ts): `в репо нет идентификатора аккаунта и настоящих баз` |
+| Облако | Выключено в сборке, не развёрнуто, адрес и базы — заглушки. Дать согласие из приложения нельзя (#372); отзыв при удалении и обновлении приложения — отдельная задача до включения облака | [cloud_client.rs](../agent/src/cloud_client.rs), [wrangler.jsonc](../services/cloud/wrangler.jsonc), [config.test.ts](../services/cloud/test/config.test.ts): `в репо нет идентификатора аккаунта и настоящих баз` |
 | Отправка событий и ИИ-отчёт | Служба событий не отправляет и ответа модели не получает; поставщик модели не выбран | [index.ts](../services/cloud/src/platform/index.ts) |
 | Статус доступа | Проверка и хранение есть, запроса к облаку нет (#351), ключей нет | [access.rs](../agent/src/access.rs) |
 | Данные пользователя из HKCU | Программы и автозагрузку пользователя не читает никто, в отчёте — «не проверено» (#120) | [autostart.rs](../agent/src/autostart.rs), [programs.rs](../agent/src/programs.rs) |

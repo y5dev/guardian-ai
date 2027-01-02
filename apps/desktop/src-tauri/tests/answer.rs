@@ -119,6 +119,24 @@ fn helper_launch_is_rate_limited() {
 }
 
 #[test]
+fn cloud_state_reaches_the_ui_as_a_code() {
+    use guardian_ipc::pipe::ServiceReply;
+    use guardian_ipc::CloudState;
+    for (s, code) in [
+        (CloudState::Off, "off"),
+        (CloudState::NoConsent, "no_consent"),
+        (CloudState::On, "on"),
+        (CloudState::RevokePending, "revoke_pending"),
+        (CloudState::Unknown, "unknown"),
+    ] {
+        let a = answer::cloud_answer(ServiceReply::Answer(s));
+        assert_eq!(a, serde_json::json!({ "state": code }));
+    }
+    let a = answer::cloud_answer(ServiceReply::Unavailable);
+    assert_eq!(a["state"], "unavailable");
+}
+
+#[test]
 fn forget_device_result_reaches_the_ui_as_a_code() {
     use guardian_ipc::pipe::ServiceReply;
     use guardian_ipc::CloudDeviceState;
@@ -126,6 +144,7 @@ fn forget_device_result_reaches_the_ui_as_a_code() {
         (CloudDeviceState::Forgotten, "forgotten"),
         (CloudDeviceState::None, "none"),
         (CloudDeviceState::Failed, "failed"),
+        (CloudDeviceState::RevokePending, "revoke_pending"),
     ] {
         assert_eq!(
             answer::forget_answer(ServiceReply::Answer(s)),

@@ -124,12 +124,19 @@ fn write_error_is_failed() {
 }
 
 #[test]
-fn settings_are_the_core_notification_prefs_and_cloud_analytics_off() {
+fn settings_are_the_core_notification_prefs_and_actual_cloud_state() {
     let p = serde_json::to_value(guardian_notify::Prefs::default()).unwrap();
-    let s = export::settings(p.clone());
+    let s = export::settings(p.clone(), Some(false));
     assert_eq!(s["notifications"], p);
     assert_eq!(s["notifications"]["quiet_from"], 22);
     assert_eq!(s["cloud_analytics"], false);
+    assert_eq!(s["cloud_connected"], false);
+    assert_eq!(
+        export::settings(json!({}), Some(true))["cloud_connected"],
+        true
+    );
+    // Узнать не удалось — не «выключено».
+    assert!(export::settings(json!({}), None)["cloud_connected"].is_null());
 }
 
 #[test]
