@@ -422,6 +422,12 @@ function realtimeTile(state: string, has: (rule: string) => boolean): Tile {
 }
 
 /**
+ * Defender проверен не полностью (T-0222) — зелёного не бывает; «выкл» и «устарели» остаются предупреждением.
+ */
+const partly = (t: Tile): Tile =>
+  t.tone === "warn" || t.value === "неизвестно" ? t : { ...t, value: `${t.value}, проверено не полностью`, tone: "unknown" };
+
+/**
  * Плашки блока итога (T-0138). Без сводки (старый отчёт) плашек Defender нет; прежний отчёт (`stale`) и урезанный (для
  * баз: DEF-003 мог выпасть) зелёным не показываем. `note` — находка DEF-007 рядом: в топ проблем она может не попасть.
  */
@@ -444,6 +450,7 @@ export function buildTiles(r: ScanReport | null, stale: boolean, service: Servic
         tone: old ? "warn" : age === undefined || r.truncated === true ? "unknown" : "ok",
       });
     }
+    if (!r.checked_components.includes("defender")) tiles.forEach((t, i) => (tiles[i] = partly(t)));
     if (d.realtime === "not_applicable" && has("DEF-007")) note = `DEF-007: ${TEXTS["DEF-007"]?.what ?? FALLBACK.what}`;
   }
   const running = service.text === "работает" && !service.alarm;
