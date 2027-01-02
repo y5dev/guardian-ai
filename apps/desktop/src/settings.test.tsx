@@ -13,6 +13,11 @@ beforeAll(() => {
 beforeEach(() => localStorage.clear());
 afterEach(() => clearMocks());
 
+const PHRASE =
+  "Guardian не просит скачать или запустить файл по ссылке, с сайта или из уведомления: такое сообщение поддельное. " +
+  "Исправления запускаются только из окна Guardian, а обновление — только установщиком, который вы сами скачали из " +
+  "официального источника.";
+
 async function open() {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
@@ -94,6 +99,12 @@ it("загрузка данных об уязвимостях: что уходи
   expect(second.host.textContent).toContain("разрешена ли загрузка, неизвестно");
   expect(second.host.textContent).not.toContain("Загрузка выключена");
   second.close();
+});
+
+it("рядом с уведомлениями сказано, что сообщение с просьбой скачать — поддельное (УГ-17)", async () => {
+  const { host, close } = await open();
+  expect(host.querySelector('section[aria-labelledby="notify-h"]')!.textContent).toContain(PHRASE);
+  close();
 });
 
 it("у автозагрузки сказано, чем грозит выключение (ревью #297); вне Tauri счётчика нет", async () => {

@@ -67,7 +67,7 @@
 - Секрет `STATUS_SIGNING_KEY` (seed Ed25519, 64 hex) — **до выкладки версии с `/v1/access`**, пункт чек-листа
   выкладки (`wrangler secret put STATUS_SIGNING_KEY --env <окружение>`). Без него или с негодным значением
   `/v1/access` отвечает 500 `config`; остальные маршруты работают. Открытый ключ к нему — в `STATUS_KEYS`
-  (`agent/src/access.rs`).
+  (`agent/src/access.rs`) и в `PRODUCTION_STATUS_KEYS` (`agent/src/release_pins.rs`), иначе служба не соберётся.
 - Ключ для ключей доступа — отдельный, хранится вне Cloudflare; открытая часть — в `GRANT_KEYS`.
 
 Команды OpenSSL 3 (проверены на тестовом ключе вектора: подпись и открытый ключ совпадают). Секрет не выводится в

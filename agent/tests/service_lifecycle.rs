@@ -36,6 +36,44 @@ fn ps(script: &str, args: &[&str]) {
     assert!(ps_ok(script, args), "{script} failed");
 }
 
+/// Скрипт с разбираемым выводом: успех и текст вместе с предупреждениями и ошибкой (UTF-8, без переноса строк).
+/// `prelude` — команды PowerShell перед запуском скрипта.
+fn ps_text(prelude: &str, script: &str, args: &str) -> (bool, String) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join(script);
+    let cmd = format!(
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); {prelude}
+try {{ & '{}' {args} 3>&1 | ForEach-Object {{ \"$_\" }} }} catch {{ \"$_\"; exit 1 }}; exit 0",
+        path.display()
+    );
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd])
+        .output()
+        .expect("powershell");
+    let text =
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    (o.status.success(), text)
+}
+
+/// Открытый дескриптор службы: пока он жив, Windows удалённую службу только помечает к удалению.
+fn hold_service() -> windows_service::service::Service {
+    use windows_service::service::ServiceAccess;
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| m.open_service(NAME, ServiceAccess::QUERY_STATUS))
+        .expect("дескриптор службы")
+}
+
+/// После закрытия дескриптора Windows убирает службу, помеченную к удалению, сама.
+fn wait_service_gone() {
+    let end = Instant::now() + Duration::from_secs(15);
+    while !sc(&["query", NAME]).contains("1060") {
+        assert!(Instant::now() < end, "служба осталась");
+        sleep(Duration::from_millis(300));
+    }
+}
+
 fn install_sddl() -> String {
     let src = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-service.ps1"),
@@ -287,11 +325,55 @@ fn wait_state(state: &str) {
     panic!("служба не перешла в {state}: {}", sc(&["query", NAME]));
 }
 
+/// Убирает ссылки, которые тест ставит в каталоге данных (`uninstall-service.ps1` по ссылкам не ходит и каталог с ними
+/// оставляет). Удаляется только сама ссылка, не её цель: `remove_dir` у junction, `remove_file` у жёсткой ссылки.
+fn remove_test_links(data: &Path) {
+    for dir in [data.join("reports").join("jct"), data.join("updates")] {
+        if dir.is_symlink() {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+    let _ = std::fs::remove_file(data.join("logs").join("agent.log"));
+}
+
+#[test]
+fn cleanup_removes_links_not_targets() {
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("service-test-links");
+    let _ = std::fs::remove_dir_all(&work);
+    let (data, outside) = (work.join("data"), work.join("outside"));
+    for d in [data.join("reports"), data.join("logs"), outside.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (kept, log) = (outside.join("a.txt"), data.join("logs").join("agent.log"));
+    std::fs::write(&kept, "x").unwrap();
+    std::fs::hard_link(&kept, &log).unwrap();
+    let junctions = [data.join("reports").join("jct"), data.join("updates")];
+    for j in &junctions {
+        assert!(Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .args([j, &outside])
+            .status()
+            .unwrap()
+            .success());
+    }
+    remove_test_links(&data);
+    for l in junctions.iter().chain([&log]) {
+        assert!(l.symlink_metadata().is_err(), "ссылка осталась: {l:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "x");
+    // Обычный каталог updates — не ссылка теста: его убирает uninstall-service.ps1.
+    std::fs::create_dir(data.join("updates")).unwrap();
+    remove_test_links(&data);
+    assert!(data.join("updates").is_dir());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Убирает всё, что меняет тест (TEST_POLICY, правило 5), даже при его падении: службу с данными, учётную запись
 /// `guardianit` и каталоги в %TEMP%.
 struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
+        remove_test_links(Path::new(r"C:\ProgramData\GuardianAI"));
         let _ = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall-service.ps1"))
@@ -717,6 +799,144 @@ fn threats_are_closed_to_ordinary_user(user: &str, password: &str, threats: &Pat
         assert_eq!(code, Some(5), "обычный пользователь: {what}");
     }
     assert!(threats.join(&set).exists() && !threats.join("consent").exists());
+}
+
+/// T-0166: удаление и обновление, когда дескриптор службы держит другой процесс (например, открыто `services.msc`), —
+/// с теми же параметрами скриптов, что у MSI (`installer/Package.wxs`).
+fn held_handle_checks() {
+    const PENDING: &str = "помечена к удалению";
+    let exe = env!("CARGO_BIN_EXE_guardian-agent");
+    let data = Path::new(r"C:\ProgramData\GuardianAI");
+    let start_type = |t: &str| {
+        let qc = sc(&["qc", NAME]);
+        assert!(qc.contains(t), "{qc}");
+    };
+
+    // Удаление: предупреждение, код 0; дескриптор закрыт — службы нет.
+    ps("install-service.ps1", &["-Exe", exe, "-Start"]);
+    let held = hold_service();
+    let (ok, text) = ps_text("", "uninstall-service.ps1", "-PurgeLogs -KeepFiles");
+    assert!(
+        ok && text.contains(PENDING),
+        "удаление при открытом дескрипторе:\n{text}"
+    );
+    assert!(!data.exists(), "данные удалены");
+    assert!(!sc(&["query", NAME]).contains("1060"), "дескриптор держит");
+    drop(held);
+    wait_service_gone();
+
+    // Служба осталась и к удалению не помечена (sc.exe подменён и ничего не делает) — ошибка.
+    ps("install-service.ps1", &["-Exe", exe, "-Start"]);
+    let (ok, text) = ps_text(
+        "function global:sc.exe { $global:LASTEXITCODE = 0 }",
+        "uninstall-service.ps1",
+        "-KeepFiles",
+    );
+    assert!(
+        !ok && text.contains("Удаление не завершено") && !text.contains(PENDING),
+        "оставшаяся служба — ошибка:\n{text}"
+    );
+
+    // Обновление: служба не удаляется, а останавливается и настраивается заново, поэтому дескриптор не мешает.
+    let upgrade = |exe: &str| {
+        ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
+        wait_state("STOPPED");
+        start_type("DISABLED");
+        ps_text(
+            "",
+            "install-service.ps1",
+            &format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+        )
+    };
+    let held = hold_service();
+    // Прежние настройки службы не сохраняются: установщик задаёт их заново.
+    set_image_path("service --dev-any-client");
+    for args in [
+        &["sidtype", NAME, "none"][..],
+        &[
+            "privs",
+            NAME,
+            "SeChangeNotifyPrivilege/SeSystemtimePrivilege",
+        ],
+        &["config", NAME, "obj=", "LocalSystem", "depend=", "EventLog"],
+    ] {
+        assert!(Command::new("sc.exe")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let (ok, text) = upgrade(exe);
+    assert!(ok, "обновление при открытом дескрипторе:\n{text}");
+    wait_state("RUNNING");
+    start_type("AUTO_START");
+    let qc = sc(&["qc", NAME]);
+    assert!(
+        qc.contains("\"C:\\Program Files\\GuardianAI\\guardian-agent.exe\" service\r")
+            && qc.contains("NT AUTHORITY\\LocalService")
+            && !qc.contains("EventLog"),
+        "{qc}"
+    );
+    assert_eq!(sid_type(&sc(&["qsidtype", NAME])), "RESTRICTED");
+    assert_eq!(
+        privileges(&sc(&["qprivs", NAME])),
+        ["SeChangeNotifyPrivilege"]
+    );
+    let sd = sc(&["sdshow", NAME]);
+    assert_eq!(sd.split("S:").next().unwrap().trim(), install_sddl());
+
+    // Сорванное обновление (новый exe не служба) прежнюю службу не удаляет, и откат MSI (RollbackUpgrade, RestoreService)
+    // возвращает её в работу, хотя дескриптор всё ещё открыт.
+    let (ok, text) = upgrade(r"C:\Windows\System32\whoami.exe");
+    assert!(!ok, "{text}");
+    wait_state("STOPPED");
+    start_type("DISABLED");
+    ps(
+        "uninstall-service.ps1",
+        &["-KeepFiles", "-KeepService", "-OnlyIfInstalled"],
+    );
+    ps(
+        "install-service.ps1",
+        &["-Exe", exe, "-Start", "-KeepFiles", "-KeepData"],
+    );
+    wait_state("RUNNING");
+    start_type("AUTO_START");
+
+    // Служба помечена к удалению ещё до обновления: отказ до изменений, прежняя служба работает.
+    assert!(Command::new("sc.exe")
+        .args(["delete", NAME])
+        .status()
+        .unwrap()
+        .success());
+    for (script, args) in [
+        ("uninstall-service.ps1", "-KeepFiles -KeepService".into()),
+        (
+            "install-service.ps1",
+            format!("-Exe '{exe}' -Start -KeepFiles -KeepData"),
+        ),
+    ] {
+        let (ok, text) = ps_text("", script, &args);
+        assert!(!ok && text.contains(PENDING), "{script}:\n{text}");
+        wait_state("RUNNING");
+    }
+    // Удаление уже помеченной службы (sc delete отвечает 1072) — тоже предупреждение. Посторонний файл оставляет каталог
+    // данных на месте, и об этом есть своё предупреждение.
+    let foreign = data.join("foreign.txt");
+    std::fs::write(&foreign, "x").unwrap();
+    let (ok, text) = ps_text("", "uninstall-service.ps1", "-PurgeLogs -KeepFiles");
+    assert!(
+        ok && text.contains(PENDING) && text.contains("Каталог данных остался"),
+        "{text}"
+    );
+    assert!(foreign.exists());
+    drop(held);
+    wait_service_gone();
+    std::fs::remove_file(&foreign).unwrap();
+    let (ok, text) = ps_text("", "uninstall-service.ps1", "-PurgeLogs");
+    assert!(
+        ok && !text.contains("остался") && !data.exists(),
+        "чистая машина — без предупреждения об остатке:\n{text}"
+    );
 }
 
 const GATE_REFUSED: &str = "не одноразовый раннер GitHub; службу не ставлю";
@@ -1255,14 +1475,14 @@ fn install_start_stop_uninstall() {
     install();
     assert!(!base.is_dir(), "каталог должен быть переименован");
     assert_eq!(moved().len(), 1);
-    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
     // Переименовать нельзя (внутри открыт файл): каталог остаётся, служба всё равно запускается.
     occupy();
     let held = std::fs::File::open(base.join("a.txt")).unwrap();
     install();
     assert!(base.join("a.txt").exists());
     assert_eq!(moved().len(), 1);
-    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
     drop(held);
     // Ещё раз: прежний переименованный каталог не мешает.
     install();
@@ -1460,4 +1680,6 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
         !Path::new(r"C:\ProgramData\GuardianAI").exists(),
         "каталог данных должен быть удалён"
     );
+
+    held_handle_checks();
 }

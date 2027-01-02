@@ -22,7 +22,11 @@ fn main() {
         return;
     }
     // Метка лабораторной сборки (docs/TEST_LAB.md, S5): installer/build.ps1 сверяет её со своим ключом -Lab.
-    let lab = if cfg!(guardian_lab) { "-lab" } else { "" };
+    let lab = if guardian_agent::release_pins::LAB {
+        "-lab"
+    } else {
+        ""
+    };
     println!(
         "{} {}{lab}",
         guardian_agent::name(),

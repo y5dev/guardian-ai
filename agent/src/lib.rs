@@ -8,6 +8,8 @@ pub mod actions;
 pub mod anonymize;
 pub mod autostart;
 pub mod baseline;
+#[cfg(test)]
+mod build_time;
 pub mod clock;
 pub mod cloud_auth;
 pub mod cloud_client;

@@ -135,7 +135,8 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
 питания (сон/пробуждение; служба принимает `POWER_EVENT` и остаётся запущенной). Сетевых функций нет.
 
 - **Установка / удаление** (от администратора): `agent/scripts/install-service.ps1 -Exe <guardian-agent.exe> [-Start]`
-  и `agent/scripts/uninstall-service.ps1 [-PurgeLogs]`. Тип запуска — автоматический.
+  и `agent/scripts/uninstall-service.ps1 [-PurgeLogs]`. Тип запуска — автоматический. Обновление службу не удаляет, а
+  настраивает заново; служба, помеченная к удалению, — [installer/README.md](../installer/README.md).
 - **Журнал:** `%ProgramData%\GuardianAI\logs\agent.log` (+ один `agent.log.old`, ротация при 1 МБ). Пишутся только
   фиксированные сообщения жизненного цикла: без путей, имён пользователей, содержимого файлов и данных о системе.
 - **COM/WMI:** безопасность COM процесса задаёт только `com::init` (один раз, после `service_control_handler::register`,

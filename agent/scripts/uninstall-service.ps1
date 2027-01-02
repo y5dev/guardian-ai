@@ -5,23 +5,38 @@
 # HKLM\SOFTWARE\GuardianAI\Update (при обновлении MSI флага нет: запись о принятых манифестах и staging остаются).
 # Файлы в профилях пользователей (%LOCALAPPDATA%\GuardianAI\cli) не трогаем: см. installer/README.md.
 # -KeepFiles — не удалять каталог установки (его файлы убирает и при откате восстанавливает MSI);
-# -OnlyIfInstalled — ничего не делать, если службы нет (откат MSI: данные трогаем, только если установка дошла до конца).
-param([switch]$PurgeLogs, [switch]$KeepFiles, [switch]$OnlyIfInstalled)
+# -OnlyIfInstalled — ничего не делать, если службы нет (откат MSI: данные трогаем, только если установка дошла до конца);
+# -KeepService — обновление: только остановить и отключить службу, ничего не удаляя. Настроит её заново install-service.ps1
+# -KeepData. Удалять нельзя: пока дескриптор службы держит другой процесс (например, открыто services.msc), Windows лишь
+# помечает её к удалению, службу с тем же именем не создать, а снять пометку невозможно.
+param([switch]$PurgeLogs, [switch]$KeepFiles, [switch]$OnlyIfInstalled, [switch]$KeepService)
 $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
-
+# DeleteFlag ставит сам SCM; писать в ключ службы могут только администраторы.
+function Test-DeletePending { [Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name", 'DeleteFlag', 0) -eq 1 }
 
 $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
 if ($OnlyIfInstalled -and -not $svc) { return }
 if (-not $svc) { Write-Host "Службы $name нет." }
+if ($KeepService -and $svc -and (Test-DeletePending)) {
+    throw "Служба $name помечена к удалению, обновить её нельзя; ничего не изменено. Закройте программы, где она открыта (например, «Службы»), или перезагрузите компьютер и повторите."
+}
 if ($svc) {
     if ($svc.Status -ne 'Stopped') {
         Stop-Service -Name $name -Force
         $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
     }
-    & sc.exe delete $name | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'sc delete' }
+    if ($KeepService) {
+        Set-Service -Name $name -StartupType Disabled
+        Write-Host "Служба $name остановлена и отключена."
+    } else {
+        & sc.exe delete $name | Out-Null
+        # 1072 — уже помечена к удалению; исчезла ли она, решает проверка итога ниже.
+        if ($LASTEXITCODE -notin 0, 1072) { throw 'sc delete' }
+        $global:LASTEXITCODE = 0  # иначе шаг pwsh в CI завершился бы с 1072
+    }
 }
+if ($KeepService) { return }
 # staging (agent/src/update.rs) создаёт `update` от администратора с доступом «только SYSTEM и администраторы». Уборка без
 # перехода по ссылкам: ссылка (junction, symlink) удаляется сама, в неё не заходим; дальше — обычная рекурсия.
 function Remove-NoFollow([IO.FileSystemInfo]$item) {
@@ -94,19 +109,28 @@ if ($PurgeLogs) {
     }
 }
 # Проверка итога: остатки — сбой, а не предупреждение. SCM убирает запись службы, когда закрыты все её дескрипторы,
-# exe только что остановленной службы может быть ещё занят — до 10 с на то и другое.
+# exe только что остановленной службы может быть ещё занят — до 10 с на то и другое. Исключение одно — служба, помеченная
+# к удалению: она остановлена, и Windows уберёт её сама.
 $eventKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI'
 for ($i = 0; $i -lt 20; $i++) {
     $left = @()
+    $pending = $false
     # Get-Service, а не sc.exe query: код 1060 остался бы в $LASTEXITCODE, и шаг pwsh в CI завершился бы с ним.
-    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { $left += "служба $name" }
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+        if (Test-DeletePending) { $pending = $true } else { $left += "служба $name" }
+    }
     if (-not $KeepFiles -and (Test-Path -LiteralPath $progDir)) {
         Remove-Item -LiteralPath $progDir -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $progDir) { $left += $progDir }
     }
     if (Test-Path -LiteralPath $eventKey) { $left += $eventKey }
-    if (-not $left) { break }
+    if (-not $left -and -not $pending) { break }
     Start-Sleep -Milliseconds 500
 }
 if ($left) { throw "Удаление не завершено, остались: $($left -join '; ')" }
-if ($svc) { Write-Host "Служба $name удалена." }
+if ($PurgeLogs -and (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue)) {
+    Write-Warning "Каталог данных остался: $d. В нём посторонние файлы или ссылки; проверьте и удалите его вручную."
+}
+if ($pending) {
+    Write-Warning "Служба $name остановлена и помечена к удалению: её держит открытой другая программа (например, «Службы»). Windows уберёт службу, когда программу закроют, или при перезагрузке."
+} elseif ($svc) { Write-Host "Служба $name удалена." }
