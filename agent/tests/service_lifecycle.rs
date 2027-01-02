@@ -1001,6 +1001,16 @@ fn scan_checks() {
     // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
     wait_log("threat data: parser sandbox ok");
     let journal = wait_log("threat data: no consent, nothing is downloaded");
+    // T-0172: служба спрашивает Windows, лимитное ли подключение. В серверной Windows раннера ответа нет, но код —
+    // именно «нет интерфейса», а не отказ в доступе под этим токеном.
+    let no_manager = format!(
+        "threat data: connection cost unknown, treated as unmetered (code {})",
+        guardian_agent::threat_data::NO_COST_MANAGER
+    );
+    assert!(
+        journal.contains("threat data: connection cost readable") || journal.contains(&no_manager),
+        "{journal}"
+    );
     assert!(!journal.contains("threat data: update"), "{journal}");
     // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
     // закрыты.

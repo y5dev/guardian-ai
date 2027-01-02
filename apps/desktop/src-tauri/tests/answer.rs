@@ -91,11 +91,21 @@ fn action_outcome_and_log_reach_the_ui_as_codes() {
 #[test]
 fn history_goes_to_ui_as_is_or_not_at_all() {
     use guardian_ipc::pipe::ServiceReply;
-    let h = History::new(vec![], vec!["2026-12-24T10:00:00Z".into()], false, None).unwrap();
+    let h = History::new(
+        vec![],
+        vec!["2026-12-24T10:00:00Z".into()],
+        false,
+        None,
+        Some("2026-12-23T10:00:00Z".into()),
+        Some(true),
+    )
+    .unwrap();
     assert_eq!(
         answer::history_answer(ServiceReply::Answer(h)),
         serde_json::json!({ "state": "history", "history": {
-            "items": [], "unread": ["2026-12-24T10:00:00Z"], "truncated": false
+            "items": [], "unread": ["2026-12-24T10:00:00Z"], "truncated": false,
+            "earliest_report_at": "2026-12-23T10:00:00Z",
+            "clock_changed": true
         } })
     );
     assert_eq!(

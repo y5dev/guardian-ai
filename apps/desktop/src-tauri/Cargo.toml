@@ -31,3 +31,5 @@ rfd = { version = "0.18", default-features = false }
 
 [target."cfg(windows)".dev-dependencies]
 guardian-shared-types = { path = "../../../packages/shared-types/rust" }
+# Окно для теста одного экземпляра (T-0228).
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

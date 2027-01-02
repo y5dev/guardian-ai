@@ -124,3 +124,74 @@ describe("главные проблемы (T-0131)", () => {
     expect(more()).toBeUndefined();
   });
 });
+
+describe("фокус при переходе в другой раздел (T-0227)", () => {
+  const tick = () => act(async () => new Promise((r) => setTimeout(r, 0)));
+  const findings = Array.from({ length: 7 }, () => ({ rule_id: "DEF-003", severity: "medium" as const, points: 1 }));
+  const withReport = { state: "report", report: report({ score: 80, status: "attention", findings }) };
+  const button = (start: string) =>
+    [...document.querySelectorAll<HTMLButtonElement>("main button")].find((b) => b.textContent?.startsWith(start))!;
+  const notify = async () => {
+    await act(async () => {
+      window.location.hash = "problems";
+    });
+    await tick();
+  };
+
+  it.each([
+    ["Все проблемы", "Отчёт"],
+    ["…и ещё", "Отчёт"],
+    ["Весь журнал", "Журнал действий"],
+    ["Вся история", "История"],
+  ])("«%s» переносит фокус на заголовок раздела «%s»", async (link, page) => {
+    await open("running", withReport);
+    await tick();
+    await act(() => userEvent.setup().click(button(link)));
+    const h1 = document.querySelector("main h1")!;
+    expect(h1.textContent).toBe(page);
+    expect(h1.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(h1);
+  });
+
+  it.each([
+    ["с главной", 0],
+    ["из другого раздела", 5],
+  ])("уведомление %s переносит фокус на главные проблемы", async (_, from) => {
+    await open("running", withReport);
+    await act(() => userEvent.setup().click(items()[from]));
+    await notify();
+    expect(document.querySelector("#top-h")).not.toBeNull();
+    expect(document.activeElement).toBe(document.querySelector("#top-h"));
+  });
+
+  it("уведомление до отчёта: фокус переносится, когда заголовок появился", async () => {
+    let latest: unknown = { state: "no_report" };
+    mockIPC((cmd) => (cmd === "service_status" ? "running" : latest));
+    const host = document.body.appendChild(document.createElement("div"));
+    await act(async () => {
+      root = createRoot(host);
+      root.render(<App />);
+    });
+    latest = withReport;
+    await notify();
+    expect(document.activeElement).toBe(document.querySelector("#top-h"));
+  });
+
+  it("первое открытие, боковая панель и повторный запрос отчёта фокус не переносят", async () => {
+    await open("running", withReport);
+    await tick();
+    expect(document.activeElement).toBe(document.body);
+    const user = userEvent.setup();
+    for (const b of [items()[1], items()[0]]) {
+      await act(() => user.click(b));
+      await tick();
+      expect(document.activeElement).toBe(b);
+    }
+    // После перехода по уведомлению следующий опрос службы не возвращает фокус на заголовок.
+    await notify();
+    items()[0].focus();
+    await act(() => user.click(button("Проверить ещё раз")));
+    await tick();
+    expect(document.activeElement).not.toBe(document.querySelector("#top-h"));
+  });
+});

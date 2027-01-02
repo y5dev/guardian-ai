@@ -6,8 +6,9 @@
 //! - **Согласие.** Пока в каталоге нет файла [`CONSENT`], нет ни одного запроса; он проверяется перед каждым запросом, на
 //!   каждой части ответа и перед каждой заменой файла. Создаёт и удаляет его только `guardian-fix.exe` после окна UAC
 //!   (`actions::run_consent`), служба только читает. Отозвал — скачанное удаляется в течение минуты.
-//! - **Запросы** — `GET` постоянных имён с вшитого адреса [`URL`] общим клиентом (`winhttp::WinHttp::get`): без версии,
-//!   идентификатора устройства и параметров. Вшитых ключей нет (как сейчас) — принять нечего, и запросов тоже нет.
+//! - **Запросы** — `GET` постоянных имён с вшитого адреса ([`HOST`] и [`PATH`], выпуск на GitHub) общим клиентом: без
+//!   версии, идентификатора устройства и параметров. GitHub отвечает одним перенаправлением на узел файлов; оно
+//!   принимается только по правилу [`redirect_target`] (T-0210). Вшитых ключей нет (как сейчас) — запросов тоже нет.
 //! - **Порядок.** Манифест проверен (`update_manifest::accept`) → его номер запомнен → манифест и подписи на диске → пакеты
 //!   других версий удалены → пакет скачан во временный файл, размер и SHA-256 сошлись → переименован. Не сошлись — удалён.
 //!   Отозванный выпуск так перестаёт предлагаться, даже если новый пакет не скачался.
@@ -15,7 +16,7 @@
 //!   (`installer/README.md`), она снова видит тот же проверенный пакет, и пользователь может повторить.
 
 use crate::clock;
-use crate::cloud_client::NetError;
+use crate::cloud_client::{Endpoint, NetError};
 use crate::threat_data::open;
 use crate::update_manifest::{self as manifest, Record, Release, ReleaseKey, Version};
 use guardian_shared_types::{UpdateChecks, UpdateResult, UpdateStatus};
@@ -27,9 +28,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Адрес файлов обновлений. **ЗАГЛУШКА** в зарезервированной зоне `.invalid` (RFC 2606): домен выбирает владелец (ADR 0003,
-/// вопрос 7). Вшит в сборку: ни настройки, ни переменной среды для него нет.
-pub const URL: &str = "https://updates.guardian.invalid";
+/// Адрес файлов обновлений (ADR 0003, вопросы 6 и 7). Вшит в сборку: ни настройки, ни переменной среды для него нет.
+pub const HOST: &str = "https://github.com";
+/// Выпуск с постоянным тегом, отдельный от выпусков с установщиком для людей: счётчики скачиваний не смешиваются.
+/// Не `releases/latest/download/`: там два перенаправления. Имя файла только дописывается.
+pub const PATH: &str = "/y5dev/guardian-ai/releases/download/app-updates/";
+/// Узлы, с которых GitHub отдаёт файлы выпусков: нынешний и запасной (прежний). Имя сверяется целиком: на других узлах
+/// `githubusercontent.com` лежит то, что публикуют сами пользователи GitHub.
+const FILE_HOSTS: [&str; 2] = [
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
 
 /// Согласие на проверку обновлений. Имена [`CONSENT`] и [`STATE`] есть в шаблоне файлов `updates` у install-service.ps1 и uninstall-service.ps1.
 pub use crate::threat_data::CONSENT;
@@ -52,14 +61,32 @@ pub type Chunk<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), NetError>;
 /// `GET` файла с этим именем: тело ответа 200 — частями в `sink`, не больше предела. В службе — [`web`], в тестах — подделка.
 pub type Get<'a> = dyn Fn(&str, u64, Chunk) -> Result<u16, NetError> + 'a;
 
-/// Рабочая загрузка: тот же клиент WinHTTP, что и у облака (T-0146).
+/// Рабочая загрузка: тот же клиент WinHTTP, что и у облака (T-0146), но с одним перенаправлением.
 #[cfg(windows)]
 pub fn web(name: &str, limit: u64, sink: Chunk) -> Result<u16, NetError> {
-    let ep = crate::cloud_client::Endpoint::parse(URL);
+    let ep = Endpoint::parse(HOST);
     let client = ep.as_ref().and_then(crate::winhttp::WinHttp::new);
-    client
-        .ok_or(NetError::Network)?
-        .get(&format!("/{name}"), limit, sink)
+    client.ok_or(NetError::Network)?.get_via_redirect(
+        &format!("{PATH}{name}"),
+        limit,
+        sink,
+        &redirect_target,
+    )
+}
+
+/// Куда можно перейти по `Location`: `https://`, узел из [`FILE_HOSTS`], без порта и данных входа, с путём.
+/// Остальное — отказ. В пути бывает подпись GitHub, поэтому адрес не пишется ни в журнал, ни в ошибку.
+pub fn redirect_target(location: &str) -> Option<(Endpoint, String)> {
+    let rest = location.strip_prefix("https://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'));
+    let ep = Endpoint {
+        host: host.to_owned(),
+        port: 443,
+    };
+    (path_ok && FILE_HOSTS.contains(&host)).then(|| (ep, path.to_owned()))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -79,6 +106,8 @@ pub enum Fail {
     /// В сборке нет ключей выпуска: принять нечего, запроса не было.
     NoKeys,
     Network,
+    /// Перенаправление не по правилу [`redirect_target`] или второе подряд: возможно, GitHub сменил узел файлов.
+    Redirect,
     /// Ответ не 200.
     Status,
     Manifest(manifest::Reject),
@@ -93,6 +122,7 @@ impl Fail {
             Self::Stopped => "update: check stopped",
             Self::NoKeys => "update: no release keys in this build, nothing is requested",
             Self::Network => "update: check failed (network)",
+            Self::Redirect => "update: check failed (redirect refused)",
             Self::Status => "update: check failed (server response)",
             Self::Manifest(_) => "update: check failed (manifest rejected)",
             Self::Package => "update: package rejected and removed",
@@ -279,6 +309,10 @@ impl Updates {
             .then(|| self.stored(state.record.as_ref(), manifest::trusted_now(now)))
             .flatten();
         let (result, version) = match release {
+            // Больше суток без удачной проверки (сбой, отклонённое перенаправление) — уже не «обновлений нет».
+            Some(r) if r.version <= self.current && self.due(now) => {
+                (UpdateResult::Unconfirmed, None)
+            }
             Some(r) if r.version <= self.current => (UpdateResult::UpToDate, None),
             // SHA-256 сверен при скачивании; перед установкой его заново сверяет `update`.
             Some(r)
@@ -340,11 +374,22 @@ impl Check<'_> {
     }
 
     fn fetch(&self, name: &str, limit: u64, out: &mut dyn Write) -> Result<u16, Fail> {
+        self.fetch_until(Instant::now() + FILE_TIME, name, limit, out)
+    }
+
+    /// Срок — один на запрос и его перенаправление: перед вторым запросом клиент отдаёт сюда пустую часть.
+    fn fetch_until(
+        &self,
+        deadline: Instant,
+        name: &str,
+        limit: u64,
+        out: &mut dyn Write,
+    ) -> Result<u16, Fail> {
         let go = || (self.running)() && self.updates.allowed();
         if !go() {
             return Err(Fail::Stopped);
         }
-        let (deadline, mut why) = (Instant::now() + FILE_TIME, Fail::Network);
+        let mut why = Fail::Network;
         let got = (self.get)(name, limit, &mut |b| {
             if !go() {
                 why = Fail::Stopped;
@@ -357,7 +402,10 @@ impl Check<'_> {
             }
             Err(NetError::Network)
         });
-        got.map_err(|_| why)
+        got.map_err(|e| match e {
+            NetError::Redirect => Fail::Redirect,
+            _ => why,
+        })
     }
 
     fn package(&self, release: &Release) -> Result<(), Fail> {
@@ -901,9 +949,196 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// T-0210: куда можно перейти по перенаправлению GitHub.
     #[test]
-    fn build_has_placeholder_address_and_no_keys() {
-        assert!(URL.starts_with("https://") && URL.ends_with(".invalid"));
+    fn redirect_goes_only_to_github_file_hosts() {
+        let (ep, path) = redirect_target(
+            "https://release-assets.githubusercontent.com/a/1-2?sp=r&sig=a%2Fb%3D&x=c:d@e",
+        )
+        .unwrap();
+        assert_eq!(
+            (ep.host.as_str(), ep.port),
+            ("release-assets.githubusercontent.com", 443)
+        );
+        assert_eq!(path, "/a/1-2?sp=r&sig=a%2Fb%3D&x=c:d@e");
+        assert!(redirect_target("https://objects.githubusercontent.com/a").is_some());
+        for bad in [
+            "",
+            "/a",
+            "https://raw.githubusercontent.com/a",
+            "https://gist.githubusercontent.com/a",
+            "https://user-images.githubusercontent.com/a",
+            "https://private-user-images.githubusercontent.com/a",
+            "https://camo.githubusercontent.com/a",
+            "https://x.release-assets.githubusercontent.com/a",
+            "https://xrelease-assets.githubusercontent.com/a",
+            "https://Release-assets.githubusercontent.com/a",
+            "//release-assets.githubusercontent.com/a",
+            "http://release-assets.githubusercontent.com/a",
+            "HTTPS://release-assets.githubusercontent.com/a",
+            " https://release-assets.githubusercontent.com/a",
+            "https://release-assets.githubusercontent.com",
+            "https://release-assets.githubusercontent.com?a=/",
+            "https://release-assets.githubusercontent.com:443/a",
+            "https://release-assets.githubusercontent.com:8443/a",
+            "https://user@release-assets.githubusercontent.com/a",
+            "https://user:pass@release-assets.githubusercontent.com/a",
+            "https://example.com@release-assets.githubusercontent.com/a",
+            "https://release-assets.githubusercontent.com@example.com/a",
+            "https://release-assets.githubusercontent.com./a",
+            "https://release-assets.githubusercontent.com.example/a",
+            "https://xgithubusercontent.com/a",
+            "https://a.xgithubusercontent.com/a",
+            "https://githubusercontent.com/a",
+            "https://.githubusercontent.com/a",
+            "https://github.com/a",
+            "https://example.com/.githubusercontent.com/a",
+            "https://example.com\\.githubusercontent.com/a",
+            "https://example.com#.githubusercontent.com/a",
+            "https://release-assets.githubusercontent.com/a b",
+            "https://release-assets.githubusercontent.com/a\r\nX: y",
+            "https://release-assets.githubusercontent.com/a\\b",
+            "https://release-assets.githubusercontent.com/a#b",
+            "https://a.githubusercontent.com/ф",
+        ] {
+            assert!(redirect_target(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    /// Перенаправление отклонено — состояние не «обновлений нет», хотя вчерашний манифест ещё действует.
+    #[test]
+    fn refused_redirect_is_not_reported_as_up_to_date() {
+        let (d, k, s) = (tmp("refused"), key(1), Server::default());
+        let u = updates(&d, &k);
+        allow(&d, true);
+        s.publish(&k, 2027020101, "0.3.0", b"installed");
+        s.pass(&u).unwrap();
+        assert_eq!(seen(&u).1, UpdateResult::UpToDate);
+        let later = NOW + DAY;
+        let refuse = |_: &str, _: u64, _: Chunk| Err(NetError::Redirect);
+        let check = Check {
+            updates: &u,
+            get: &refuse,
+            running: &|| true,
+        };
+        assert_eq!(check.pass(later), Err(Fail::Redirect));
+        // То же после перезапуска службы.
+        for u in [&u, &updates(&d, &k)] {
+            let status = u.status_at(later);
+            assert_eq!(status.result(), UpdateResult::Unconfirmed);
+            assert_eq!(status.confirmed_at(), Some("2027-02-02T00:00:00Z"));
+        }
+        // Следующая удачная проверка возвращает «обновлений нет».
+        let get = |n: &str, l: u64, c: Chunk| s.get(n, l, c);
+        let check = Check { get: &get, ..check };
+        check.pass(later).unwrap();
+        assert_eq!(u.status_at(later).result(), UpdateResult::UpToDate);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Между запросом и его перенаправлением проверяются общий срок и согласие: второго запроса нет.
+    #[test]
+    fn deadline_and_consent_are_checked_before_the_second_request() {
+        let (d, k) = (tmp("between"), key(1));
+        let u = updates(&d, &k);
+        let second = Cell::new(0);
+        let withdraw = Cell::new(false);
+        let get = |_: &str, _: u64, sink: Chunk| {
+            if withdraw.get() {
+                allow(&d, false);
+            }
+            sink(&[])?; // так делает WinHttp::get_via_redirect
+            second.set(second.get() + 1);
+            Ok(200)
+        };
+        let check = Check {
+            updates: &u,
+            get: &get,
+            running: &|| true,
+        };
+        let fetch = |end| check.fetch_until(end, "x", 9, &mut Vec::new());
+        allow(&d, true);
+        let now = Instant::now();
+        assert_eq!(fetch(now + FILE_TIME), Ok(200));
+        assert_eq!(fetch(now), Err(Fail::Network));
+        withdraw.set(true);
+        assert_eq!(fetch(now + FILE_TIME), Err(Fail::Stopped));
+        assert_eq!(second.get(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Весь путь через настоящий клиент: «GitHub» отвечает 302, «узел файлов» отдаёт файл, дальше — обычная проверка
+    /// подписи и SHA-256. Оба сервера локальные; правило адресов — рабочее.
+    #[cfg(windows)]
+    #[test]
+    fn file_after_one_redirect_passes_the_usual_check() {
+        use crate::winhttp::{tests as net, TIMEOUT};
+        let (d, k) = (tmp("redirect"), key(1));
+        for (signer, package, want) in [
+            (&k, &b"new package"[..], Ok(())),
+            (&k, &b"new packagX"[..], Err(Fail::Package)),
+            (
+                &key(2),
+                &b"new package"[..],
+                Err(Fail::Manifest(manifest::Reject::Signature)),
+            ),
+        ] {
+            let s = Server::default();
+            s.publish(signer, 2027020101, "0.3.1", b"new package");
+            let mut files = s.files.take();
+            files.insert("GuardianAI-0.3.1.msi".into(), package.to_vec());
+            let (cdn, seen) = net::serve(Some(net::Cert::Good), move |path| {
+                let name = path.strip_prefix("/f/")?.strip_suffix("?sig=secret")?;
+                Some(net::http("200 OK", "", files.get(name)?))
+            });
+            let (github, _) = net::serve(Some(net::Cert::Good), |path| {
+                let name = path.strip_prefix(PATH)?;
+                let to = format!(
+                    "location: https://release-assets.githubusercontent.com/f/{name}?sig=secret\r\n"
+                );
+                Some(net::http("302 Found", &to, b""))
+            });
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            let u = updates(&d, &k);
+            allow(&d, true);
+            let get = |n: &str, l: u64, c: Chunk| {
+                net::client(&github, net::TEST_CA, TIMEOUT).get_via_redirect(
+                    &format!("{PATH}{n}"),
+                    l,
+                    c,
+                    &|to| redirect_target(to).map(|(_, path)| (cdn.clone(), path)),
+                )
+            };
+            let check = Check {
+                updates: &u,
+                get: &get,
+                running: &|| true,
+            };
+            assert_eq!(check.pass(NOW), want);
+            let offered = seen_available(&u);
+            assert_eq!(offered, want.is_ok());
+            assert!(seen.lock().unwrap().len() >= 2);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    fn seen_available(u: &Updates) -> bool {
+        seen(u).1 == UpdateResult::Available
+    }
+
+    #[test]
+    fn build_has_fixed_release_address_and_no_keys() {
+        assert_eq!(
+            Endpoint::parse(HOST).map(|e| (e.host, e.port)),
+            Some(("github.com".into(), 443))
+        );
+        let tag = PATH
+            .strip_prefix("/y5dev/guardian-ai/releases/download/")
+            .and_then(|t| t.strip_suffix('/'))
+            .unwrap();
+        assert!(!tag.is_empty() && !tag.contains('/') && tag != "latest");
         let (d, s) = (tmp("nokeys"), Server::default());
         let u = Updates::new(d.clone(), manifest::RELEASE_KEYS, CURRENT);
         allow(&d, true);

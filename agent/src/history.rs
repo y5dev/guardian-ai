@@ -132,7 +132,8 @@ fn build(mut files: Files, viewer: &str, now: SystemTime) -> History {
     let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
     files.retain(|(_, m, _)| m.checked_add(limit).is_none_or(|t| t >= now));
     files.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-    let (mut unread, mut hidden) = (Vec::new(), false);
+    let (mut unread, mut hidden, mut earliest) = (Vec::new(), false, None);
+    let (mut previous, mut clock_changed) = (String::new(), false);
     // ponytail: все отчёты разбираются заново при каждом новом файле (≤ 2160 за срок); станет медленно — кэшировать
     // разбор по файлам.
     let entries = collect(files.iter().filter_map(|(path, modified, _)| {
@@ -142,12 +143,26 @@ fn build(mut files: Files, viewer: &str, now: SystemTime) -> History {
         }
         let (r, own) = r.map(|r| (r.for_viewer(viewer), r.owner().is(viewer)))?;
         hidden |= r.other_account_data() == Some(true);
+        // Файлы — по времени записи: более раннее время проверки после более позднего значит, что часы переводили.
+        clock_changed |= r.generated_at() < previous.as_str();
+        r.generated_at().clone_into(&mut previous);
+        // Только проверки в сеансе этой учётной записи: её данных в чужих нет (потом всё своё выглядело бы новым), а
+        // время чужой проверки ей не сообщаем.
+        if own && earliest.is_none() {
+            earliest = Some(r.generated_at().to_owned());
+        }
         Some((r, own))
     }));
-    finish(entries, unread, hidden)
+    finish(entries, unread, hidden, earliest, clock_changed)
 }
 
-fn finish(mut entries: Vec<Entry>, mut unread: Vec<String>, hidden: bool) -> History {
+fn finish(
+    mut entries: Vec<Entry>,
+    mut unread: Vec<String>,
+    hidden: bool,
+    earliest: Option<String>,
+    clock_changed: bool,
+) -> History {
     entries.sort_by(|a, b| {
         (
             &b.last_seen,
@@ -170,8 +185,15 @@ fn finish(mut entries: Vec<Entry>, mut unread: Vec<String>, hidden: bool) -> His
             HistoryItem::new(e.finding, e.event, e.first_seen, e.last_seen, e.gone_at).ok()
         })
         .collect();
-    History::new(items, unread, truncated, hidden.then_some(true))
-        .expect("списки обрезаны по пределам схемы")
+    History::new(
+        items,
+        unread,
+        truncated,
+        hidden.then_some(true),
+        earliest,
+        clock_changed.then_some(true),
+    )
+    .expect("списки обрезаны по пределам схемы")
 }
 
 /// Набор файлов отчётов (путь, время, размер).
@@ -260,16 +282,19 @@ impl Reader {
             seen.iter()
                 .all(|s| files.binary_search_by(|f| f.0.cmp(&s.0)).is_ok())
         };
-        let (items, unread, truncated, hidden) = match &st.cache {
+        let (items, unread, truncated, hidden, earliest, clock) = match &st.cache {
             Some((who, seen, h)) if who == viewer && kept(seen) => (
                 h.items().to_vec(),
                 h.unread().to_vec(),
                 h.truncated(),
                 h.other_account_data(),
+                h.earliest_report_at().map(str::to_owned),
+                h.clock_changed(),
             ),
             _ => Default::default(),
         };
-        History::new(items, unread, truncated || stale, hidden).expect("части проверенной истории")
+        History::new(items, unread, truncated || stale, hidden, earliest, clock)
+            .expect("части проверенной истории")
     }
 }
 
@@ -341,6 +366,8 @@ mod tests {
                 collect(reports.into_iter().map(|r| (r, true))),
                 vec![],
                 false,
+                None,
+                false,
             )
             .items()[0]
                 .gone_at()
@@ -362,6 +389,8 @@ mod tests {
             let h = finish(
                 collect(reports.into_iter().map(|r| (r, true))),
                 vec![],
+                false,
+                None,
                 false,
             );
             let i = &h.items()[0];
@@ -413,6 +442,7 @@ mod tests {
         let reader = Reader::new(&d);
         let h = reader.history(ME);
         assert_eq!((h.items().len(), h.unread().len()), (1, 1));
+        assert_eq!(h.earliest_report_at(), Some("2026-12-01T10:00:00Z"));
         assert!(!old.exists());
         store.clear().unwrap();
         // Даже без пересборки удалённое не отдаётся из кэша.
@@ -422,6 +452,42 @@ mod tests {
         save(&store, report(4, "2026-12-02T10:00:00Z", &["FW-001"], &[]));
         let early = reader.history_within(ME, Duration::ZERO);
         assert!(early.truncated() || early.items().len() == 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Точка сравнения — первая проверка в сеансе самой учётной записи: о проверках другой она не узнаёт, и найденное в
+    /// чужом сеансе раньше точкой сравнения для неё не становится.
+    #[test]
+    fn earliest_report_is_the_first_own_one() {
+        const OTHER: &str = "S-1-5-21-1-2-3-1002";
+        let d = std::env::temp_dir().join(format!("guardian-earliest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let store = ReportStore::new(&d);
+        let day = |n: u32| format!("2026-12-{n:02}T10:00:00Z");
+        let fw = [Component::Firewall];
+        for (n, sid, rules) in [
+            (1, None, &[][..]),
+            (2, Some(OTHER), &[]),
+            (3, Some(ME), &[]),
+            (4, Some(OTHER), &[]),
+            (5, Some(ME), &["FW-001"]),
+        ] {
+            let owner = Owner::new(sid.map(str::to_owned), vec![]);
+            let r = OwnedReport::new(report(n, &day(n), rules, &fw), owner);
+            store.save_owned(&r).unwrap();
+        }
+        let of = |viewer: &str| build(store.reports().unwrap(), viewer, SystemTime::now());
+        let mine = of(ME);
+        assert_eq!(mine.earliest_report_at(), Some(&*day(3)));
+        // Появилось после чистой первой проверки — позже точки сравнения.
+        assert_eq!(mine.items()[0].first_seen(), day(5));
+        assert_eq!(of(OTHER).earliest_report_at(), Some(&*day(2)));
+        assert_eq!(of("").earliest_report_at(), None);
+        assert_eq!(mine.clock_changed(), None);
+        // Часы перевели назад: следующий файл записан позже, а время проверки в нём раньше.
+        save(&store, report(6, &day(4), &[], &fw));
+        assert_eq!(of(ME).clock_changed(), Some(true));
         fs::remove_dir_all(d).unwrap();
     }
 

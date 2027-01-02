@@ -1872,6 +1872,10 @@ pub struct History {
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     other_account_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earliest_report_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock_changed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1882,6 +1886,10 @@ struct HistoryRaw {
     truncated: bool,
     #[serde(default)]
     other_account_data: Option<bool>,
+    #[serde(default)]
+    earliest_report_at: Option<String>,
+    #[serde(default)]
+    clock_changed: Option<bool>,
 }
 
 impl TryFrom<HistoryRaw> for History {
@@ -1893,6 +1901,8 @@ impl TryFrom<HistoryRaw> for History {
             unread: r.unread,
             truncated: r.truncated,
             other_account_data: r.other_account_data,
+            earliest_report_at: r.earliest_report_at,
+            clock_changed: r.clock_changed,
         };
         v.validate()?;
         Ok(v)
@@ -1901,8 +1911,8 @@ impl TryFrom<HistoryRaw> for History {
 
 impl History {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>) -> Result<Self, Error> {
-        let v = Self { items, unread, truncated, other_account_data };
+    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>, earliest_report_at: Option<String>, clock_changed: Option<bool>) -> Result<Self, Error> {
+        let v = Self { items, unread, truncated, other_account_data, earliest_report_at, clock_changed };
         v.validate()?;
         Ok(v)
     }
@@ -1916,6 +1926,10 @@ if v.len() > 500 { return Err(err("items", "больше 500 элементов"
         {
             let v = &self.unread;
 if v.len() > 100 { return Err(err("unread", "больше 100 элементов")); }
+        }
+        if let Some(v) = &self.earliest_report_at {
+if v.chars().count() > 40 { return Err(err("earliest_report_at", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("earliest_report_at", "не соответствует шаблону")); }
         }
         Ok(())
     }
@@ -1934,6 +1948,14 @@ if v.len() > 100 { return Err(err("unread", "больше 100 элементов
 
     pub fn other_account_data(&self) -> Option<bool> {
         self.other_account_data
+    }
+
+    pub fn earliest_report_at(&self) -> Option<&str> {
+        self.earliest_report_at.as_deref()
+    }
+
+    pub fn clock_changed(&self) -> Option<bool> {
+        self.clock_changed
     }
 }
 
@@ -2071,7 +2093,7 @@ pub enum UpdateChecks {
     Off,
 }
 
-/// Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя.
+/// Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, удачной не было вовсе или больше суток, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateResult {
     #[serde(rename = "unconfirmed")]

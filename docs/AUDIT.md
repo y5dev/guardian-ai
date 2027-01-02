@@ -131,7 +131,7 @@
 | Сети | Отпечаток подключённых сетей (Network List Manager) | [network_watch.rs](../agent/src/network_watch.rs) |
 | Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
 | Данные об уязвимостях | Ответы `www.cisa.gov` и `nvd.nist.gov` (gzip, JSON, `.meta`); в `threats` — согласие, индекс и наборы | [threat_data.rs](../agent/src/threat_data.rs): `bad_file_is_dropped_and_previous_set_stays`, `damaged_store_gives_no_source` |
-| Обновления (служба) | Ответы сервера выпусков (адрес — заглушка): `release-v1.json`, подписи, MSI; в `updates` — согласие, `state.json` и скачанное | [update_download.rs](../agent/src/update_download.rs) |
+| Обновления (служба) | Ответы GitHub (выпуск `app-updates`): `release-v1.json`, подписи, MSI; в `updates` — согласие, `state.json` и скачанное | [update_download.rs](../agent/src/update_download.rs) |
 | Вход `update` | `release-v1.json`, подписи `.minisig` и MSI из `updates`; запись в HKLM | [update.rs](../agent/src/update.rs): `links_in_updates_are_refused`, `package_copy_is_bound_to_manifest_hash` |
 | Помощник | Профили брандмауэра, `ROOT\SecurityCenter2`, `actions.log`; при удалении истории — каталог отчётов | [actions.rs](../agent/src/actions.rs): `clear_history_fails_when_reports_or_data_dir_is_a_link` |
 | CLI | Те же источники, что у службы, но под пользователем; файлы CISA KEV и NVD из `--threat-data` | [main.rs](../apps/cli/src/main.rs) |
@@ -174,20 +174,23 @@
 | Кто | Куда | Когда |
 |---|---|---|
 | Служба | `https://cloud.guardian.invalid` — заглушка в зоне, которой не существует | Никогда: облако выключено константой `CONFIG` в [cloud_client.rs](../agent/src/cloud_client.rs) |
-| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — когда изменились |
-| Служба | `https://updates.guardian.invalid` — заглушка: `GET` постоянных имён, без версии, параметров и cookies | Никогда: ключей выпуска в сборке нет. С ключами — только с согласия пользователя (по умолчанию его нет), раз в сутки |
+| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — в первый раз и после перерыва или порчи набора, не на лимитном подключении |
+| Служба | `https://github.com/y5dev/guardian-ai/releases/download/app-updates/` и одно перенаправление на `release-assets.githubusercontent.com` или `objects.githubusercontent.com`: `GET` постоянных имён, без версии, своих параметров и cookies | Никогда: ключей выпуска в сборке нет. С ключами — только с согласия пользователя (по умолчанию его нет), раз в сутки |
 | `guardian-agent.exe update` | Списки отзыва по адресам из сертификата MSI | Только после проверки подписи манифеста; сейчас до этого шага не доходит — ключей нет |
 | Помощник, CLI, код десктопа | — | Сетевых запросов нет |
 
 - Выключенное облако не создаёт ни одного запроса — [cloud_client.rs](../agent/src/cloud_client.rs):
   `config_is_off_by_default_with_placeholder_address`, `disabled_cloud_makes_no_requests`, `endpoint_accepts_only_https_host`.
 - Загрузка данных об уязвимостях: без согласия и после отзыва запросов нет, адреса фиксированы — [threat_data.rs](../agent/src/threat_data.rs):
-  `no_consent_or_withdrawn_consent_means_no_requests_and_no_data`, `full_update_asks_only_fixed_addresses_and_gives_matches`.
+  `no_consent_or_withdrawn_consent_means_no_requests_and_no_data`, `full_update_asks_only_fixed_addresses_and_gives_matches`,
+  `metered_connection_never_asks_for_yearly_files`.
   Процесс разбора без сети и прав — [threat_sandbox.rs](../agent/tests/threat_sandbox.rs): `container_has_no_network_and_no_rights`.
   Вход на прокси выключен — [winhttp.rs](../agent/src/winhttp.rs): `proxy_asking_for_login_means_no_connection_and_no_credentials`.
-- Клиент (общий для облака и этой загрузки): системная проверка сертификата, без перенаправлений, с пределом ответа —
+- Клиент (общий для облака и загрузок): системная проверка сертификата, без перенаправлений, с пределом ответа —
   [winhttp.rs](../agent/src/winhttp.rs): `untrusted_expired_or_wrong_name_certificate_is_rejected`, `redirect_is_not_followed`,
-  `large_response_is_cut_off`. Прокси — системный. Ключ сервера не закреплён ([ADR 0004](adr/0004-device-auth.md)).
+  `large_response_is_cut_off`. Одно перенаправление разрешено только обновлениям: `redirect_is_allowed_only_for_updates`,
+  `second_redirect_is_refused`, `any_other_redirect_is_refused_before_the_second_request`; правило узла —
+  [update_download.rs](../agent/src/update_download.rs): `redirect_goes_only_to_github_file_hosts`. Прокси — системный. Ключ сервера не закреплён ([ADR 0004](adr/0004-device-auth.md)).
 - Проверка подписи файлов службой берёт данные об отзыве только из кэша Windows — [trust_ffi.rs](../agent/src/trust_ffi.rs).
 - Сборка выпуска (фича `tauri/custom-protocol`, её включает [build.ps1](../installer/build.ps1)) грузит только упакованный
   `frontendDist`; обработчик навигации в выпуске разрешает только `tauri.localhost` и внутреннюю схему `tauri:` —

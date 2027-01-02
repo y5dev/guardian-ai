@@ -751,7 +751,7 @@ pub fn is_installed_desktop(client: &Path, service_exe: &Path) -> bool {
 /// с restricted SID не может открыть процесс пользователя даже на `PROCESS_QUERY_LIMITED_INFORMATION`.
 /// `SystemProcessIdInformation` (88) — класс NtQuerySystemInformation, которым пользуются Диспетчер задач и
 /// Process Explorer; прав на процесс не требует.
-fn process_image(pid: u32) -> Option<PathBuf> {
+pub(crate) fn process_image(pid: u32) -> Option<PathBuf> {
     #[repr(C)]
     struct SystemProcessIdInformation {
         process_id: usize,
@@ -1741,7 +1741,8 @@ mod tests {
                 guardian_shared_types::HistoryItem::new(f, None, at.clone(), at, None).unwrap()
             })
             .collect();
-        let h = guardian_shared_types::History::new(items, vec![], false, None).unwrap();
+        let h =
+            guardian_shared_types::History::new(items, vec![], false, None, None, None).unwrap();
         assert!(serde_json::to_vec(&h).unwrap().len() > MAX_MESSAGE * 2);
         let n = name();
         let srv = spawn_with(
