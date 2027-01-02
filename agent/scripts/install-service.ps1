@@ -6,6 +6,8 @@
 # установку (uninstall-service.ps1): половинчатой установки не остаётся. Служба прошлой версии, остановленная
 # `uninstall-service.ps1 -KeepService`, при -KeepData настраивается заново, а не создаётся; при ошибке она остаётся
 # остановленной и отключённой.
+# data-inventory: DI-011, DI-015 (docs/DATA_INVENTORY.md) — создаёт каталоги этих данных. Сам скрипт ничего не собирает: API
+# реестра в нём только чистит раздел собственной службы.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [switch]$Start,
@@ -83,11 +85,108 @@ function Get-DaclContent([string]$sddl) {
     $acl.GetBinaryForm($bytes, 0)
     [Convert]::ToBase64String($bytes)
 }
+# Временный каталог Add-Type: не удалился (файл в нём держит, например, антивирус) — предупреждение с путём, не ошибка.
+function Remove-TempDir([string]$p) {
+    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $p) { Write-Warning "Временный каталог не удалён: $p" }
+}
+# Раздел службы в реестре: менять его могут только SYSTEM, администраторы и TrustedInstaller. Иначе обычный пользователь
+# записал бы ImagePath, ObjectName или Environment и получил права службы. Та же проверка — check_service_key в
+# agent/tests/service_lifecycle.rs.
+$KeyOwners = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+function Assert-KeySecurity([string]$path, $acl) {
+    $sid = [Security.Principal.SecurityIdentifier]
+    $owner = $acl.GetOwner($sid)
+    if (-not $owner -or $KeyOwners -notcontains $owner.Value) { throw "Владелец раздела службы не тот: $path ($owner)" }
+    $rules = @($acl.GetAccessRules($true, $true, $sid))
+    if (-not $rules) { throw "Права на раздел службы не прочитаны: $path" }
+    # SetValue, CreateSubKey, CreateLink, Delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
+    $write = 0x2 -bor 0x4 -bor 0x20 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+    foreach ($r in $rules) {
+        $who = $r.IdentityReference.Value
+        if ($r.AccessControlType -eq 'Deny' -or $KeyOwners -contains $who) { continue }
+        # CREATOR OWNER действует только на новые подразделы, а создать их может лишь доверенный.
+        if ($who -eq 'S-1-3-0' -and ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        if ([int]$r.RegistryRights -band $write) { throw "Раздел службы могут менять посторонние: $path ($who)" }
+    }
+}
+# Удаление подразделов без перехода по ссылкам реестра (REG_LINK): RegistryKey.DeleteSubKeyTree открыл бы цель ссылки и
+# стёр её содержимое. Add-Type — во временном подкаталоге каталога установки: туда пишут только SYSTEM и администраторы.
+function Initialize-GuardianKey {
+    if ('GuardianKey' -as [type]) { return }
+    $tmp = Join-Path $progDir ('key-' + [guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($tmp) | Out-Null
+    $saved = $env:TMP, $env:TEMP
+    try {
+        $env:TMP = $tmp; $env:TEMP = $tmp
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class GuardianKey {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegOpenKeyExW(SafeRegistryHandle key, string name, uint options, uint access, out SafeRegistryHandle h);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegEnumKeyExW(SafeRegistryHandle key, uint index, StringBuilder name, ref uint len, IntPtr reserved, IntPtr cls, IntPtr clsLen, IntPtr time);
+    [DllImport("ntdll.dll")]
+    static extern int NtDeleteKey(SafeRegistryHandle key);
+    public static void RemoveChildren(SafeRegistryHandle key) {
+        for (;;) {
+            StringBuilder name = new StringBuilder(256);
+            uint len = 256;
+            int e = RegEnumKeyExW(key, 0, name, ref len, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (e == 259) return;  // ERROR_NO_MORE_ITEMS
+            if (e != 0) throw new Win32Exception(e);
+            SafeRegistryHandle h;
+            // REG_OPTION_OPEN_LINK: открывается сама ссылка; DELETE | KEY_READ. Удаляется именно открытый раздел.
+            e = RegOpenKeyExW(key, name.ToString(), 8, 0x30019, out h);
+            if (e != 0) throw new Win32Exception(e, name.ToString());
+            using (h) {
+                RemoveChildren(h);
+                int s = NtDeleteKey(h);
+                if (s < 0) throw new InvalidOperationException(name + ": NTSTATUS 0x" + s.ToString("X8"));
+            }
+        }
+    }
+}
+'@
+    } finally {
+        $env:TMP = $saved[0]; $env:TEMP = $saved[1]
+        Remove-TempDir $tmp
+    }
+}
+# Раздел службы — как у новой: наследуемые от Services права и только те значения, что бывают после чистой установки
+# (их ниже задаёт или сбрасывает sc.exe). Подразделы удаляются все: Security заново создаст `sc sdset`. Сначала и ещё раз
+# после смены прав: прежние могли пускать посторонних. Дескриптор, открытый ими раньше, прав не теряет — это проверка не
+# ловит.
+$KeyValues = 'Type', 'Start', 'ErrorControl', 'ImagePath', 'DisplayName', 'Description', 'ObjectName', 'DependOnService',
+    'DependOnGroup', 'Group', 'DelayedAutostart', 'ServiceSidType', 'RequiredPrivileges', 'FailureActions',
+    'FailureActionsOnNonCrashFailures', 'FailureCommand', 'RebootMessage'
+function Reset-ServiceKey {
+    Initialize-GuardianKey
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$name",
+        [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Security.AccessControl.RegistryRights]::FullControl)
+    try {
+        [GuardianKey]::RemoveChildren($k.Handle)
+        $sec = New-Object Security.AccessControl.RegistrySecurity
+        $sec.SetAccessRuleProtection($false, $false)
+        $owner = $k.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier])
+        if (-not $owner -or $KeyOwners -notcontains $owner.Value) { $sec.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544'))) }
+        $k.SetAccessControl($sec)
+        [GuardianKey]::RemoveChildren($k.Handle)
+        foreach ($v in $k.GetValueNames()) { if ($KeyValues -notcontains $v) { $k.DeleteValue($v) } }
+    } finally { $k.Close() }
+}
 # Сверка настроенной службы. Реестр и SDDL, а не текст `sc qc`: он зависит от языка Windows.
 function Assert-ServiceConfig {
     $k = Get-Item -LiteralPath $svcKey
+    foreach ($key in @($k) + @(Get-ChildItem -LiteralPath $svcKey -Recurse)) { Assert-KeySecurity $key.Name $key.GetAccessControl() }
     $account = $k.GetValue('ObjectName')
-    if ($account -ne 'NT AUTHORITY\LocalService') { throw "Учётная запись службы не та: $account" }
+    # По SID, а не по имени; имя, которое не разрешилось (LocalSystem), — тоже не та запись.
+    $accountSid = try { (New-Object Security.Principal.NTAccount($account)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { '' }
+    if ($accountSid -ne 'S-1-5-19') { throw "Учётная запись службы не та: $account" }
     $depends = @($k.GetValue('DependOnService')) + @($k.GetValue('DependOnGroup')) | Where-Object { $_ }
     if ($depends) { throw "У службы есть зависимости: $depends" }
     $sddl = (& sc.exe sdshow $name) -join ''
@@ -96,20 +195,18 @@ function Assert-ServiceConfig {
 }
 $about = @{ DisplayName = 'Guardian AI'; Description = 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' }
 if ($svc) {
-    # Обновление: всё, что задаёт New-Service, задаём заново — прежним настройкам не доверяем. В binPath есть
-    # кавычки, поэтому сверяем результат.
-    Invoke-Sc ('config {0} type= own start= disabled error= normal depend= / group= "" binPath= "\"{1}\" service"' -f $name, $dest) 'sc config binPath'
-    if ([Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name", 'ImagePath', '') -cne $imagePath) { throw 'ImagePath службы не тот' }
-    Set-Service -Name $name @about
-    # Поля, которых у новой службы нет: переменные среды и триггеры запуска. (Отложенный автозапуск сбрасывает `start= auto`
-    # в конце.) У службы без триггеров `triggerinfo delete` — ошибка, поэтому сначала смотрим, есть ли они.
-    Remove-ItemProperty -LiteralPath $svcKey -Name Environment -ErrorAction SilentlyContinue
-    if ((Get-Item -LiteralPath $svcKey).GetValueNames() -contains 'Environment') { throw 'Переменные среды службы не сброшены' }
+    # Обновление: всё, что задаёт New-Service, задаём заново — прежним настройкам не доверяем. Триггеры
+    # сначала убирает SCM, затем раздел службы приводится к виду новой (Reset-ServiceKey). У службы без триггеров
+    # `triggerinfo delete` — ошибка, поэтому сначала смотрим, есть ли они. Отложенный автозапуск сбрасывает `start= auto` в конце.
     if (Test-Path -Path "$svcKey\TriggerInfo\*") {
         & sc.exe triggerinfo $name delete | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'sc triggerinfo' }
-        if (Test-Path -Path "$svcKey\TriggerInfo\*") { throw 'Триггеры запуска службы не сброшены' }
     }
+    Reset-ServiceKey
+    # В binPath есть кавычки, поэтому сверяем результат.
+    Invoke-Sc ('config {0} type= own start= disabled error= normal depend= / group= "" binPath= "\"{1}\" service"' -f $name, $dest) 'sc config binPath'
+    if ([Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name", 'ImagePath', '') -cne $imagePath) { throw 'ImagePath службы не тот' }
+    Set-Service -Name $name @about
 } else {
     New-Service -Name $name -BinaryPathName $imagePath -StartupType Disabled @about | Out-Null
 }
@@ -172,11 +269,6 @@ function Protect-DataDir([string]$d) {
         Assert-Pinned $h $d
         [GuardianPin]::SetSecurity($h, (New-DataSecurity).GetSecurityDescriptorBinaryForm())
     } finally { $h.Dispose() }
-}
-# Временный каталог Add-Type: не удалился (файл в нём держит, например, антивирус) — предупреждение с путём, не ошибка.
-function Remove-TempDir([string]$p) {
-    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $p) { Write-Warning "Временный каталог не удалён: $p" }
 }
 # Add-Type компилирует во временном каталоге процесса (TMP/TEMP). $tmp — каталог, куда пишут только SYSTEM и
 # администраторы; пусто — каталог процесса.

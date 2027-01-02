@@ -248,6 +248,22 @@ foreach ($bad in 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPLOCRRC;;;IU)', 'D:(A
     Check ((Get-DaclContent $sddl) -cne (Get-DaclContent $bad)) "DACL: $bad не равна"
 }
 
+# 5ж. Раздел службы в реестре: менять его могут только доверенные. Дескриптор — в памяти, реестр не трогаем.
+$KeyOwners = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+function Test-Key([string]$sddl) {
+    $acl = New-Object Security.AccessControl.RegistrySecurity
+    $acl.SetSecurityDescriptorSddlForm($sddl)
+    try { Assert-KeySecurity 'key' $acl; $true } catch { $false }
+}
+$dacl = 'D:(A;CI;KR;;;BU)(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CIIO;KA;;;CO)'
+foreach ($o in 'O:SY', 'O:BA', "O:$($KeyOwners[2])") { Check (Test-Key "$o$dacl") "раздел службы: $o — права в порядке" }
+foreach ($bad in "O:BU$dacl", $dacl, 'O:SYD:', 'O:SYD:NO_ACCESS_CONTROL', "O:SY$dacl(A;;0x2;;;BU)", "O:SY$dacl(A;;0x4;;;WD)", "O:SY$dacl(A;;0x20;;;AU)", "O:SY$dacl(A;;SD;;;BU)", "O:SY$dacl(A;;WD;;;IU)", "O:SY$dacl(A;;WO;;;LS)", "O:SY$dacl(A;CIIO;GA;;;BU)", "O:SY$dacl(A;CIIO;GW;;;BU)", 'O:SYD:(A;;KA;;;SY)(A;CI;KA;;;CO)') {
+    Check (-not (Test-Key $bad)) "раздел службы: отказ для $bad"
+}
+$progDir = $Work
+Initialize-GuardianKey
+Check ([bool]('GuardianKey' -as [type]) -and -not (Get-ChildItem -LiteralPath $Work -Filter 'key-*')) 'удаление подразделов реестра: код собран, временный каталог убран'
+
 # 6. После перечисления на месте каталога junction на другой каталог с файлом того же имени —
 # права того файла не меняются (icacls /L не переходит только по последнему элементу пути).
 $listed = Join-Path $Work 'listed'

@@ -245,6 +245,28 @@ pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     out
 }
 
+/// Каталог Windows по данным системы, а не по переменной `SystemRoot`.
+pub(crate) fn windows_dir() -> Option<PathBuf> {
+    system_path(GetSystemWindowsDirectoryW)
+}
+
+/// Возвращает переменным `SystemRoot` и `SystemDrive` этого процесса системные значения. По ним Windows раскрывает и путь
+/// известных папок: ProgramData записана в реестре как `%SystemDrive%\ProgramData`. Каталог Windows узнать не удалось —
+/// переменные удаляются, и такая папка не найдётся. Вызывать до запуска потоков.
+pub(crate) fn restore_system_env() {
+    let dir = windows_dir();
+    let drive = dir.as_ref().and_then(|d| d.to_str()?.get(..2));
+    for (name, value) in [
+        ("SystemRoot", dir.as_ref().map(|d| d.as_os_str())),
+        ("SystemDrive", drive.map(OsStr::new)),
+    ] {
+        match value {
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
 fn system_path(f: unsafe extern "system" fn(PWSTR, u32) -> u32) -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
     // SAFETY: буфер и его длина валидны.

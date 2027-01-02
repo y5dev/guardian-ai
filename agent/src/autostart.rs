@@ -501,7 +501,6 @@ pub use win::collect;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::path::PathBuf;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
@@ -629,8 +628,7 @@ mod win {
             }),
             Source::StartupCommon,
         );
-        let tasks =
-            std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join(r"System32\Tasks"));
+        let tasks = crate::update::windows_dir().map(|p| p.join(r"System32\Tasks"));
         note(
             tasks.map_or(Err(()), |t| read_tasks_dir(&t, &lim, r)),
             Source::Tasks,

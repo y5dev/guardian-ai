@@ -1249,12 +1249,14 @@ mod win {
     /// Есть ли в `hosts` запись-заглушка для домена Windows Update. Файла нет — `Unset`; не открылся, слишком
     /// большой или нечитаем — `Unknown`. Сохраняется только признак.
     fn hosts_blocks() -> Val<bool> {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let Some(root) = crate::update::windows_dir() else {
+            return Val::Unknown;
+        };
         // Каталог hosts задаёт `Tcpip\Parameters\DataBasePath` (штатно %SystemRoot%\System32\drivers\etc): читаем
         // тот файл, который реально использует система. Нечитаемое значение — неизвестно.
         let mut buf = [0u8; 1024];
         let dir = match query(TCPIP_PARAMS, "DataBasePath", &mut buf) {
-            Ok(None) => std::path::PathBuf::from(&root).join(r"System32\drivers\etc"),
+            Ok(None) => root.join(r"System32\drivers\etc"),
             Ok(Some((REG_SZ | REG_EXPAND_SZ, size))) => {
                 let n = (size as usize).min(buf.len()) / 2;
                 let w: Vec<u16> = (0..n)
