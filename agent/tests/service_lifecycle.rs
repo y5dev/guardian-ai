@@ -488,17 +488,24 @@ fn failed_update_returns_previous_version() {
 }
 
 /// Помощник `guardian-fix.exe` с настоящим каталогом данных: тест идёт от администратора, окна UAC нет. Код выхода.
+/// Вне каталога установки помощник ничего не делает (код 50), поэтому запускается его копия там.
 fn update_checks_by_helper(on: bool) -> Option<i32> {
     let arg = if on {
         "update_checks_on"
     } else {
         "update_checks_off"
     };
-    Command::new(env!("CARGO_BIN_EXE_guardian-fix"))
-        .arg(arg)
-        .status()
-        .expect("помощник запускается")
-        .code()
+    let run = |exe: &Path| {
+        let status = Command::new(exe).arg(arg).status();
+        status.expect("помощник запускается").code()
+    };
+    let built = Path::new(env!("CARGO_BIN_EXE_guardian-fix"));
+    assert_eq!(run(built), Some(50), "помощник вне каталога установки");
+    let installed = Path::new(r"C:\Program Files\GuardianAI\guardian-fix.exe");
+    std::fs::copy(built, installed).expect("помощник в каталоге установки");
+    let code = run(installed);
+    std::fs::remove_file(installed).expect("убрать помощника");
+    code
 }
 
 /// T-0116: обычный пользователь (настоящая учётная запись) не может ни разрешить проверку обновлений, ни запретить её,
