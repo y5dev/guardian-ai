@@ -29,10 +29,12 @@ flate2 = "1.1.9"
 [target."cfg(windows)".dependencies]
 windows-service = "0.8.1"
 wmi = { version = "0.18", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Security_Isolation", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_EventLog", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_Services", "Win32_System_SystemServices", "Wdk_System_SystemServices", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_Threading", "Win32_Security_WinTrust", "Win32_Security_Authentication_Identity", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_ApplicationInstallationAndServicing"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_EventLog", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_Services", "Wdk_System_SystemServices", "Wdk_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_System_Threading", "Win32_Security_WinTrust", "Win32_Security_Authentication_Identity", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_System_ApplicationInstallationAndServicing", "Win32_Security_Isolation", "Win32_System_JobObjects", "Win32_System_SystemServices", "Wdk_Foundation", "Wdk_Storage_FileSystem"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_NetworkListManager", "Win32_System_Com"] }
 
 [dev-dependencies]
+# Сквозной тест «прочитанное → отчёт → уведомление» (tests/defender_rules.rs).
+guardian-notify = { path = "../packages/notify" }
 # Тесты update_manifest.rs создают ключи minisign в памяти и подписывают ими манифест (ключей владельца в репо нет).
 blake2 = "0.11.0"
 
