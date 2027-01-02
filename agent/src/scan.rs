@@ -803,6 +803,7 @@ mod win {
         com: &'static ComSecurity,
         live: &LiveReport,
         baseline: &Arc<Baseline>,
+        threats: Option<&Path>,
         run: &Run,
     ) -> Outcome {
         let now = clock::now();
@@ -940,10 +941,10 @@ mod win {
             parts.other.push(baseline.reset_part());
 
             let clean = listed.map(|i| programs::redacted(&i.programs, &ident));
-            if let Some(dir) = threat_data::default_dir() {
-                let threats = dir.clone();
-                parts.vulnerabilities = vulnerability_stage(st, &dir, secs, move || {
-                    vulnerabilities(&threats, clean.as_deref(), secs)
+            if let Some(dir) = threats {
+                let owned = dir.to_owned();
+                parts.vulnerabilities = vulnerability_stage(st, dir, secs, move || {
+                    vulnerabilities(&owned, clean.as_deref(), secs)
                 })?;
             }
             let foreign = parts.other.iter().flat_map(|p| p.foreign.clone()).collect();

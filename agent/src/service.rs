@@ -312,9 +312,10 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         |m| Log::new(&log_dir()).line(m),
     ));
     let delivery_base = base.clone();
+    let threats = crate::threat_data::default_dir();
     let scanner = Scanner::new(
         live.clone(),
-        Box::new(move |run| scan::full_scan(com, &scan_live, &base, run)),
+        Box::new(move |run| scan::full_scan(com, &scan_live, &base, threats.as_deref(), run)),
         Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
     scanner.watch_baseline(delivery_base);
