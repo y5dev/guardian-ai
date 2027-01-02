@@ -973,6 +973,30 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
+    /// Служба сверяет согласие на каждой части загрузки: её чтение не мешает отозвать согласие.
+    #[test]
+    fn threat_consent_is_withdrawn_while_the_service_reads_it() {
+        let d = tmp("threat-busy");
+        let (logs, threats) = (d.join("logs"), d.join("threats"));
+        for p in [&logs, &threats] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let set = |on| {
+            fix::outcome(run_threat_data(
+                on,
+                Some(&logs),
+                &threats,
+                SystemTime::now(),
+            ))
+        };
+        assert_eq!(set(true), Some(ActionOutcome::Done));
+        let reading = crate::threat_data::open(&threats.join(CONSENT)).unwrap();
+        assert_eq!(set(false), Some(ActionOutcome::Done));
+        drop(reading);
+        assert!(!consented(&threats));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// Без служебного файла, который не даёт подменить пустой каталог на junction, согласие не пишется; после записи он
     /// исчезает.
     #[cfg(windows)]

@@ -1088,6 +1088,60 @@ fn install_start_stop_uninstall() {
             .unwrap();
         assert!(st.success(), "icacls grant {p:?}");
     };
+    // Непустой каталог с именем файла данных не останавливает ни обновление, ни восстановление прежней версии.
+    // Команды — как в Package.wxs: UpgradeService и RestoreService, между ними RemoveServiceKeepData.
+    let reports = data.join("reports");
+    let base = reports.join("baseline.json");
+    let install = || {
+        ps(
+            "install-service.ps1",
+            &[
+                "-Exe",
+                env!("CARGO_BIN_EXE_guardian-agent"),
+                "-Start",
+                "-KeepFiles",
+                "-KeepData",
+            ],
+        );
+        wait_state("RUNNING");
+    };
+    let occupy = || {
+        let _ = std::fs::remove_file(&base);
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+    };
+    let moved = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&reports)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir() && *p != base)
+            .collect()
+    };
+    occupy();
+    install();
+    assert!(!base.is_dir(), "каталог должен быть переименован");
+    assert_eq!(moved().len(), 1);
+    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    // Переименовать нельзя (внутри открыт файл): каталог остаётся, служба всё равно запускается.
+    occupy();
+    let held = std::fs::File::open(base.join("a.txt")).unwrap();
+    install();
+    assert!(base.join("a.txt").exists());
+    assert_eq!(moved().len(), 1);
+    ps("uninstall-service.ps1", &["-KeepFiles"]);
+    drop(held);
+    // Ещё раз: прежний переименованный каталог не мешает.
+    install();
+    assert!(!base.is_dir());
+    let dirs = moved();
+    assert_eq!(dirs.len(), 2);
+    for d in dirs {
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "x");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    assert!(marker.exists(), "история цела");
+    ps("uninstall-service.ps1", &[]);
+    std::fs::remove_file(data.join("logs").join("agent.log")).expect("журнал службы");
     for d in [data.to_path_buf(), data.join("logs"), data.join("reports")] {
         grant(&d, &[]);
     }
@@ -1220,7 +1274,11 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
     threats_are_closed_to_ordinary_user("guardianit", &password, &data.join("threats"));
     // Убираем ссылки: дальше обычная очистка (учётную запись guardianit удаляет Cleanup).
     std::fs::remove_dir(&junction).expect("убрать junction");
-    std::fs::remove_file(&hl).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&hl).is_err(),
+        "жёсткая ссылка с именем журнала должна быть удалена"
+    );
+    assert_eq!(std::fs::read_to_string(&outside[1]).unwrap(), "x");
     let _ = std::fs::remove_dir_all(&tmp);
     for p in [
         data.to_path_buf(),

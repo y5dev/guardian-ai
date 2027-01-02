@@ -16,7 +16,7 @@
 
 use crate::clock;
 use crate::cloud_client::NetError;
-use crate::log::open_checked;
+use crate::log::{open_checked, open_shared, SHARE_ALL};
 use guardian_rules_engine::threat_set::{self, is_sha256, Kind, Wanted};
 use guardian_rules_engine::vulns::{Feed, FUTURE_SLACK_SECS};
 use guardian_shared_types::InstalledProgram;
@@ -156,9 +156,14 @@ fn is_dir(dir: &Path) -> bool {
     fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
+/// Общий доступ — полный: чтение службы не мешает помощнику удалить согласие, а ей самой — убрать старые наборы.
+pub(crate) fn open(path: &Path) -> Option<File> {
+    open_shared(path, false, SHARE_ALL)
+}
+
 fn small(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    let f = open_checked(path, false)?;
+    let f = open(path)?;
     f.take(limit + 1).read_to_end(&mut out).ok()?;
     (out.len() as u64 <= limit).then_some(out)
 }
@@ -233,7 +238,7 @@ pub fn load(dir: &Path, programs: &[InstalledProgram]) -> Option<(Option<Feed>, 
     let wanted = Wanted::new(programs);
     let modified = index.files.get("modified").map_or(0, |e| e.content);
     let read = |(name, e): (&String, &Entry)| {
-        let f = open_checked(&dir.join(set_name(name, &e.sha256)), false)?;
+        let f = open(&dir.join(set_name(name, &e.sha256)))?;
         let confirmed = clock::utc(e.confirmed);
         let yearly = !matches!(name.as_str(), "kev" | "modified");
         // Запись, исправленная в годовом файле новее `modified`, отменяет его запись, даже если сама не подходит.
