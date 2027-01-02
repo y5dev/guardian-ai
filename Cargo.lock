@@ -328,6 +328,7 @@ dependencies = [
  "ed25519-compact",
  "flate2",
  "guardian-ipc",
+ "guardian-notify",
  "guardian-rules-engine",
  "guardian-shared-types",
  "minisign-verify",

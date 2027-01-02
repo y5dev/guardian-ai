@@ -255,6 +255,58 @@ mod tests {
         );
     }
 
+    /// T-0205: инвариант для уведомлений по всем сочетаниям полей: при неполном чтении HKLM находка high — только из прямо
+    /// прочитанного «выключен», а `user_profile_unread` — только если HKLM прочитан целиком.
+    #[test]
+    fn incomplete_check_gives_high_only_from_read_values() {
+        let policies = [
+            Val::Unknown,
+            Val::Unset,
+            Val::Set(0),
+            Val::Set(1),
+            Val::Set(2),
+            Val::Set(7),
+        ];
+        let machines = [Val::Unknown, Val::Unset, Val::Set(false), Val::Set(true)];
+        let (mut incomplete, mut high_seen) = (0, 0);
+        for apps_policy in policies {
+            for apps_machine in machines {
+                for edge_policy in policies {
+                    // Все поля по именам: новое поле не скомпилируется, пока его не учтут здесь.
+                    let raw = RawSmartScreen {
+                        apps_policy,
+                        apps_machine,
+                        edge_policy,
+                    };
+                    let r = report(&raw);
+                    let high = r
+                        .findings()
+                        .iter()
+                        .any(|f| matches!(f.severity(), Severity::High | Severity::Critical));
+                    let failed = r.findings().iter().any(|f| f.rule_id() == "CHK-005");
+                    let only_user_settings_unread = r.incomplete_reasons().iter().any(|g| {
+                        g.component() == Component::Smartscreen
+                            && g.reason() == IncompleteReason::UserProfileUnread
+                    });
+                    assert_eq!(failed, !only_user_settings_unread, "{raw:?}");
+                    if !failed {
+                        continue;
+                    }
+                    incomplete += 1;
+                    if high {
+                        high_seen += 1;
+                        assert!(
+                            apps_policy == Val::Set(0)
+                                || (apps_policy == Val::Unset && apps_machine == Val::Set(false)),
+                            "{raw:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(incomplete > 0 && high_seen > 0);
+    }
+
     #[test]
     fn machine_values_are_matched_exactly() {
         assert_eq!(machine_value("off"), Val::Set(false));
