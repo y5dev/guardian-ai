@@ -1068,6 +1068,39 @@ fn scan_checks() {
             "EditionID={edition}: windows_update должен быть проверен: checked={checked:?}"
         );
     }
+    // SmartScreen (T-0197): политики и параметр компьютера под LocalService читаются (нет `check_failed`), личные
+    // настройки — нет, поэтому «не полностью», а не «проверен».
+    let ss: Vec<String> = report
+        .events()
+        .iter()
+        .filter(|e| e.component() == Component::Smartscreen)
+        .map(|e| format!("{:?}/{}", e.kind(), e.subject().map_or("-", |s| s.name())))
+        .collect();
+    // Вид полей служба пишет в журнал сама: этот тест работает под другой учётной записью.
+    let journal = agent_log();
+    let kinds: Vec<&str> = journal
+        .lines()
+        .filter_map(|l| l.split_once(" smartscreen: ").map(|(_, kind)| kind))
+        .collect();
+    self::log(&format!(
+        "scan_checks: SmartScreen под LocalService: {kinds:?}, incomplete={}, checked={}, события: {ss:?}",
+        incomplete.contains(&Component::Smartscreen),
+        checked.contains(&Component::Smartscreen)
+    ));
+    assert!(
+        !ss.iter().any(|e| e.starts_with("CheckFailed")),
+        "SmartScreen под LocalService не читается: {kinds:?}, {ss:?}"
+    );
+    for field in ["apps_policy", "apps_machine", "edge_policy"] {
+        assert!(
+            kinds.iter().any(|k| k.starts_with(field)),
+            "нет вида поля {field} в журнале службы:\n{journal}"
+        );
+    }
+    assert!(
+        incomplete.contains(&Component::Smartscreen) && !checked.contains(&Component::Smartscreen),
+        "Smartscreen: в incomplete, не в checked: {incomplete:?} / {checked:?}"
+    );
     // Каждый обязательный компонент отмечен: проверен, неполон или есть `check_failed` — иначе он молча пропал.
     let failed: Vec<Component> = report
         .events()

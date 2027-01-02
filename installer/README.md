@@ -37,7 +37,8 @@
 
 1. Кладёт `guardian-agent.exe` (и `guardian-desktop.exe`, если собран) и скрипты в `%ProgramFiles%\GuardianAI`. С десктопом —
    ещё ярлык «Guardian AI» в меню «Пуск» для всех пользователей (T-0173; `build.ps1` проверяет его в готовом MSI
-   скриптом [check-shortcut.ps1](check-shortcut.ps1)).
+   скриптом [check-shortcut.ps1](check-shortcut.ps1)). Туда же кладутся `LICENSE`, `NOTICE` и `THIRD-PARTY-LICENSES.txt`
+   ([ниже](#лицензии)); MSI удаляет их вместе с программой.
 2. `install-service.ps1` (от SYSTEM): закрывает ACL каталога установки; регистрирует службу под
    `NT AUTHORITY\LocalService` с recovery «только перезапуск»; ставит `sidtype restricted` и **проверяет его через
    `sc qsidtype` — не `RESTRICTED` значит установка прерывается** и откатывается (служба, источник событий, файлы);
@@ -226,9 +227,26 @@ MSI называется `GuardianAI-<версия>-lab-unsigned.msi`. Без `-
 предупреждение останавливают сборку, MSI удаляется. Ни одна проверка не отключена; если придётся — только поимённо (`-sice ICExx`) и с
 причиной здесь.
 
-Нужны Rust (MSVC) и .NET SDK 8+. Лежащий в `installer\out\wix` `wix.exe` используется, только если `wix --version` совпадает
+Нужны Rust (MSVC), .NET SDK 8+ и Node.js 22+. Лежащий в `installer\out\wix` `wix.exe` используется, только если `wix --version` совпадает
 с `$WixVersion`; иначе сборка останавливается (удалите этот каталог и запустите снова). Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
 сливаются после явного «да» владельца.
+
+## Лицензии
+
+`THIRD-PARTY-LICENSES.txt` — сторонние компоненты, попавшие в пакет, с текстами их лицензий. **Обновлять его руками не
+нужно:** `build.ps1` при каждой сборке строит список из `Cargo.lock` обоих workspace (`cargo metadata`, обычные зависимости
+для Windows x64) и, с `-WithDesktop`, из `apps/desktop/package-lock.json` ([third-party.mjs](third-party.mjs)). Посмотреть
+без сборки MSI (после `npm ci` в `apps/desktop`; сам скрипт в сеть не ходит, крейты должны быть в кеше — их скачивает
+`cargo fetch --locked` в корне и в `apps/desktop/src-tauri`):
+
+```powershell
+node installer\third-party.mjs list.txt --desktop
+```
+
+Новая зависимость с лицензией не из списка `ALLOWED` в `third-party.mjs` роняет тест и сборку: решение описывают в PR, а не
+меняют зависимость молча. Если в пакете нет файла лицензии, его текст берётся из репозитория автора и кладётся в
+[licenses/](licenses) как `<имя>.txt`; там же тексты стандартной библиотеки Rust и Microsoft WebView2Loader (его `LICENSE.txt`
+из NuGet-пакета WebView2 SDK).
 
 ## Проверка на чистых ВМ (владелец, #170)
 
@@ -256,7 +274,8 @@ MSI называется `GuardianAI-<версия>-lab-unsigned.msi`. Без `-
    ```powershell
    $fake = "$env:TEMP\not-a-service.exe"; Copy-Item "$env:SystemRoot\System32\whoami.exe" $fake
    installer\out\wix\wix.exe build installer\Package.wxs -arch x64 -o installer\out\GuardianAI-0.2.0-fail.msi `
-     -d Version=0.2.0 -d AgentExe=$fake -d ScriptsDir="$PWD\agent\scripts"
+     -d Version=0.2.0 -d AgentExe=$fake -d FixExe=$PWD\target\release\guardian-fix.exe -d ScriptsDir="$PWD\agent\scripts" `
+     -d License=$PWD\LICENSE -d Notice=$PWD\NOTICE -d ThirdParty=$PWD\installer\out\THIRD-PARTY-LICENSES.txt
    ```
    (те же параметры, что передаёт `build.ps1`, но без десктопа и с другим `AgentExe`; `-d DesktopExe=...` добавляйте, только
    если ставили 0.1.0 с десктопом). Команда собирает MSI без запуска, проверена сборкой во временном каталоге; файл назван `-fail`, чтобы не затереть

@@ -40,6 +40,7 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod smartscreen;
 pub mod threat_data;
 pub mod threat_parse;
 #[cfg(windows)]

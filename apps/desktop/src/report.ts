@@ -24,6 +24,7 @@ const MAX_TEXT = 60;
 export const SHOWN: [Component, string][] = [
   ["defender", "Защитник Windows (Defender)"],
   ["firewall", "Брандмауэр"],
+  ["smartscreen", "SmartScreen"],
   ["windows_update", "Обновления Windows"],
   ["autostart", "Автозагрузка"],
   ["program", "Установленные программы"],
@@ -47,6 +48,10 @@ const STATE_TEXT: Record<ComponentState, string> = {
 /** Под службой пути программ пользователей недоступны: сеть почти всегда «не полностью» — говорим это прямо. */
 const NETWORK_NOTE =
   "служба не видит, какая программа какому пользователю принадлежит, поэтому необычные соединения неподписанных программ она может не заметить; «чисто» здесь не значит «безопасно»";
+
+/** Служба читает только параметры компьютера: «включён» про SmartScreen было бы неправдой. */
+const SMARTSCREEN_NOTE =
+  "проверены только настройки для всего компьютера; ваши личные настройки SmartScreen, в том числе в Edge и Microsoft Store, и настройки, заданные через управление устройством (MDM), Guardian не проверяет";
 
 export function componentState(r: ScanReport, c: Component): ComponentState {
   if (r.checked_components.includes(c)) return LIST_ONLY.includes(c) ? "list_only" : "checked";
@@ -97,6 +102,9 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   fw_public_inactive: "ослаблен публичный профиль брандмауэра (сейчас не используется)",
   third_party_av_unverified: "сторонний антивирус подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
   third_party_firewall_unverified: "сторонний брандмауэр подтверждён частично: защищённый процесс (PPL) подтвердить не удалось",
+  smartscreen_off_policy: "выключен групповой политикой",
+  smartscreen_off_machine: "выключен для всего компьютера",
+  smartscreen_edge_off_policy: "выключен политикой в Microsoft Edge",
   listens_all_interfaces: "принимает подключения из сети",
   unsigned_unusual_outbound: "программа без подтверждённой подписи с необычным исходящим соединением",
 };
@@ -267,6 +275,13 @@ const PROFILE_GAP: Text = {
   todo: "Автозагрузка и программы вашего профиля пока не проверяются: это ограничение версии. При желании посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах» сами.",
 };
 
+/** То же для SmartScreen: личные настройки не читаются (#120). */
+const SMARTSCREEN_GAP: Text = {
+  what: "",
+  why: "Ваши личные настройки SmartScreen пока не проверяются: это ограничение версии.",
+  todo: "Ваши личные настройки SmartScreen пока не проверяются: это ограничение версии. При желании посмотрите их сами: «Безопасность Windows» → «Управление приложениями и браузером».",
+};
+
 /** База мониторинга пропала и начата заново (T-0148). Это не ограничение версии: текст о профиле сюда не годится. */
 const RESET_GAP = "Список изменений начат заново: прежние изменения неизвестны.";
 const RESET_TODO = "Посмотрите автозагрузку в «Диспетчере задач» и список программ в «Параметрах»: нет ли незнакомого.";
@@ -283,11 +298,12 @@ export function describeItem(r: ScanReport, f: ReportFinding, i: number): Proble
   const profile = reasons.includes("user_profile_unread");
   // Есть и другая причина (раздел не прочитан, упёрлись в предел): общий текст остаётся, профиль — лишь добавка к нему.
   const other = reasons.some((x) => x !== "user_profile_unread");
+  const own = f.component === "smartscreen" ? SMARTSCREEN_GAP : PROFILE_GAP;
   const gap = !profile
     ? base
     : other
-      ? { what: base.what, why: `${PROFILE_GAP.why} ${base.why}`, todo: `${PROFILE_GAP.why} ${base.todo}` }
-      : { ...PROFILE_GAP, what: base.what };
+      ? { what: base.what, why: `${own.why} ${base.why}`, todo: `${own.why} ${base.todo}` }
+      : { ...own, what: base.what };
   const t = !reset
     ? gap
     : reasons.length
@@ -373,6 +389,8 @@ const NEXT_STALE =
 const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
 const NEXT_VULNERABLE =
   "Обновите программы из раздела «Уязвимые программы» в отчёте: сначала те, уязвимости которых уже используют в атаках.";
+const NEXT_POSSIBLE =
+  "Загляните в раздел «Возможные совпадения» в отчёте: это не подтверждённые уязвимости, но такие программы стоит обновить.";
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 
@@ -452,7 +470,8 @@ export function buildView(
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
     const state = componentState(r, id);
-    const note = id === "network" && state !== "checked" ? NETWORK_NOTE : undefined;
+    const note =
+      id === "network" && state !== "checked" ? NETWORK_NOTE : id === "smartscreen" && state === "incomplete" ? SMARTSCREEN_NOTE : undefined;
     return { id, name, state, text: STATE_TEXT[state], note };
   });
   const otherAccount = r.other_account_data === true;
@@ -486,7 +505,9 @@ export function buildView(
               ? NEXT_WAIT
               : NEXT_STALE
             : r.vulnerabilities?.items.length
-              ? NEXT_VULNERABLE
+              ? r.vulnerabilities.items.every((m) => m.confidence === "low")
+                ? NEXT_POSSIBLE
+                : NEXT_VULNERABLE
               : otherAccount
                 ? NEXT_OTHER_ACCOUNT
                 : gaps

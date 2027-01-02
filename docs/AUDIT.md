@@ -121,6 +121,7 @@
 |---|---|---|
 | WMI | `ROOT\Microsoft\Windows\Defender`, `ROOT\SecurityCenter2`, `ROOT\StandardCimv2` | [defender.rs](../agent/src/defender.rs), [security_center.rs](../agent/src/security_center.rs), [firewall.rs](../agent/src/firewall.rs) |
 | Реестр HKLM: обновления Windows | Политики и настройки `WindowsUpdate`, `Component Based Servicing`, разделы служб обновления, `Tcpip\Parameters`, правила брандмауэра | [windows_update.rs](../agent/src/windows_update.rs) |
+| Реестр HKLM: SmartScreen | Политика `EnableSmartScreen`, параметр компьютера `Explorer\SmartScreenEnabled`, политика Edge `SmartScreenEnabled` | [smartscreen.rs](../agent/src/smartscreen.rs) |
 | Служба лицензирования Windows | Только на Windows 10 22H2: активированы ли три лицензии расширенных обновлений (ESU); ключ продукта не читается | [windows_update.rs](../agent/src/windows_update.rs) |
 | Реестр HKLM: программы и автозагрузка | `...\CurrentVersion\Uninstall`, `Run`, `RunOnce` (64 и 32 бита) | [programs.rs](../agent/src/programs.rs), [autostart.rs](../agent/src/autostart.rs) |
 | Реестр: учётные записи | HKLM `ProfileList`; `User Shell Folders` и список загруженных кустов в `HKEY_USERS` | [identity.rs](../agent/src/identity.rs), [pipe.rs](../packages/ipc/src/pipe.rs) |
@@ -173,7 +174,7 @@
 | Кто | Куда | Когда |
 |---|---|---|
 | Служба | `https://cloud.guardian.invalid` — заглушка в зоне, которой не существует | Никогда: облако выключено константой `CONFIG` в [cloud_client.rs](../agent/src/cloud_client.rs) |
-| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки; годовые файлы — когда изменились |
+| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — когда изменились |
 | Служба | `https://updates.guardian.invalid` — заглушка: `GET` постоянных имён, без версии, параметров и cookies | Никогда: ключей выпуска в сборке нет. С ключами — только с согласия пользователя (по умолчанию его нет), раз в сутки |
 | `guardian-agent.exe update` | Списки отзыва по адресам из сертификата MSI | Только после проверки подписи манифеста; сейчас до этого шага не доходит — ключей нет |
 | Помощник, CLI, код десктопа | — | Сетевых запросов нет |
@@ -202,7 +203,7 @@
 | `%ProgramData%\GuardianAI\logs` | `agent.log`, `actions.log`, их `.old` | Права каталога данных — ниже |
 | `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней (рядом с отчётом — SID учётной записи, в сеансе которой шла проверка), `baseline.json` | То же |
 | `%ProgramData%\GuardianAI\updates` | Входящие обновления; сейчас пусто | То же |
-| `%ProgramData%\GuardianAI\threats` | Согласие, `index.json`, наборы CISA KEV и NVD; пусто, пока нет согласия | То же |
+| `%ProgramData%\GuardianAI\threats` | Согласие, `index.json`, наборы CISA KEV и NVD; без согласия набор не загружается; после отзыва согласия данные удаляются в течение минуты, если служба работает ([DI-026](DATA_INVENTORY.md)) | То же |
 | `%ProgramData%\GuardianAI\cloud-device.bin`, `access-status.bin` | Секрет устройства и статус доступа; сейчас не создаются | То же, плюс шифрование DPAPI |
 | `HKLM\SOFTWARE\GuardianAI\Update` | Номер принятого манифеста; сейчас не создаётся | Ключ и его родитель — только SYSTEM и администраторы |
 | `HKLM\...\EventLog\Application\GuardianAI` | Источник событий: служба пишет туда, если нет каталога журналов | Записи журнала Application видят все пользователи, поэтому текст — фиксированный |
@@ -258,7 +259,7 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 | Данные пользователя из HKCU | Программы и автозагрузку пользователя не читает никто, в отчёте — «не проверено» (#120) | [autostart.rs](../agent/src/autostart.rs), [programs.rs](../agent/src/programs.rs) |
 | Меры УГ-13 (доступ к хранилищу) | Реализованы частично (#401) | [THREAT_MODEL](THREAT_MODEL.md) |
 | Меры УГ-21 (запуск обновления, права десктопа) | Реализовано (частично: обновление не проверено на ВМ). С повышенными правами окно не работает (PR #405); отказ на настоящем повышенном токене на ВМ тоже не проверен | [THREAT_MODEL](THREAT_MODEL.md), [TEST_LAB](TEST_LAB.md) S2 часть Д и S5 |
-| SmartScreen | Не проверяется | [data-inventory.json](data-inventory.json), DI-003 |
+| SmartScreen | Проверяются только настройки для всего компьютера; личные настройки и Microsoft Store (#120), а также настройки, заданные через управление устройством (MDM, `PolicyManager`), — нет, поэтому в отчёте всегда «проверено не полностью» | [smartscreen.rs](../agent/src/smartscreen.rs): `without_user_settings_it_is_never_checked` |
 | Откат исправления по просьбе пользователя | Нет | [actions.rs](../agent/src/actions.rs) |
 | Прогоны на ВМ | Установка MSI (#170), чтение под токеном службы (#95), `update` (S5), подписанная сборка (S12), два пользователя (S13) — результатов нет | [TEST_LAB](TEST_LAB.md) |
 | Закрепление действий CI по SHA | Не все (#239) | [ci.yml](../.github/workflows/ci.yml) |

@@ -3,6 +3,7 @@ name = "guardian-agent"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "Apache-2.0"
 
 # Помощник исправлений (T-0033): манифест requireAdministrator и DLL только из System32 задаёт build.rs. Тестовую
 # сборку бинарника не делаем: у него нет своих тестов, а запуск exe с таким манифестом просил бы права администратора.
