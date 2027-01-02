@@ -3,9 +3,9 @@
 //! tauri и системы — время и отчёт передаются снаружи.
 //!
 //! - Уведомление — по СМЕНЕ состояния, а не по каждому отчёту. «Неизвестно» (компонент не проверен) не меняет
-//!   запомненное и никогда не читается как «снова включено». Исключение — находка high при неполной проверке
-//!   обновлений (T-0195), брандмауэра (T-0204) или SmartScreen (T-0197): она предупреждает, но «в порядке» по такой
-//!   проверке не выставляется.
+//!   запомненное и никогда не читается как «снова включено». Неполная проверка любой категории защиты (T-0195, T-0197,
+//!   T-0204, T-0205) доказывает только худшее: находка high/critical предупреждает, остальное не учитывается, «в порядке» не
+//!   выставляется. Прямо прочитанное «включено» (`read_as_on`) лишь разрешает следующее предупреждение.
 //! - Приоритет — по серьёзности находки: high/critical — предупреждение (приходит и в тихие часы), остальное —
 //!   рекомендация (ждёт конца тихих часов и соблюдает выбранную частоту).
 //! - Всё готовое к показу объединяется в одно уведомление. Неотправленное ждёт, пока состояние не восстановилось.
@@ -47,9 +47,15 @@ const OFF_RULES: [(&str, &[&str]); 4] = [
     ("windows_update", &["WU-001", "WU-007", "WU-010", "WU-011"]),
 ];
 
-/// Категории, по которым неполная проверка может только повышать состояние (находка high).
-fn raises_when_incomplete(category: &str) -> bool {
-    matches!(category, "firewall" | "smartscreen" | "windows_update")
+/// Категории защиты, у которых есть состояние «выключено». Открыто ради теста: он требует проверить каждую.
+pub fn protection() -> impl Iterator<Item = &'static str> {
+    OFF_RULES.into_iter().map(|(category, _)| category)
+}
+
+/// Защита категории прямо прочитана как включённая, хотя проверка неполная. Это не «в порядке». Сейчас такое значение
+/// есть в отчёте только у Defender: служба пишет `on` лишь по активному Defender с прочитанной защитой.
+fn read_as_on(report: &Value, category: &str) -> bool {
+    category == "defender" && report["defender_summary"]["realtime"].as_str() == Some("on")
 }
 
 /// Настройки окна. `normal` — ключи отметок «это нормально» (`apps/desktop/src/normal.ts`).
@@ -249,18 +255,26 @@ impl State {
                 rules.contains(&str_of(f, "rule_id"))
                     && matches!(str_of(f, "severity"), "high" | "critical")
             });
-            // T-0195, T-0204: неполная проверка обновлений, брандмауэра и SmartScreen доказывает только худшее — найденное
-            // high; остальное — «неизвестно».
-            // SmartScreen «проверен» не бывает (личные настройки не читаются): хватает того, что HKLM прочитан целиком.
+            // T-0205: одно правило для всех категорий — неполная проверка доказывает только худшее (найденное high),
+            // остальное — «неизвестно». Ожидающее предупреждение она не снимает.
+            // SmartScreen «проверен» не бывает (личные настройки не читаются): хватает того, что HKLM прочитан целиком —
+            // других причин неполноты нет.
+            let mut gaps = list(report, "incomplete_reasons")
+                .iter()
+                .filter(|g| str_of(g, "component") == category)
+                .map(|g| str_of(g, "reason"))
+                .peekable();
             let machine_read = category == "smartscreen"
-                && list(report, "incomplete_reasons").iter().any(|g| {
-                    str_of(g, "component") == category
-                        && str_of(g, "reason") == "user_profile_unread"
-                });
-            if !checked.iter().any(|c| c.as_str() == Some(category))
-                && !machine_read
-                && !(warning && raises_when_incomplete(category))
-            {
+                && gaps.peek().is_some()
+                && gaps.all(|reason| reason == "user_profile_unread");
+            if !warning && !machine_read && !checked.iter().any(|c| c.as_str() == Some(category)) {
+                // После «выключено» прочитанное «включено» — не «в порядке», но новое выключение снова новость.
+                if !off
+                    && read_as_on(report, category)
+                    && self.known.get(category).is_some_and(|k| k == "off")
+                {
+                    self.known.insert(category.into(), "read_on".into());
+                }
                 continue;
             }
             let before = self.known.get(category).map(String::as_str);
