@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ActionOutcome, Component, Confidence, ScanReport, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
+import { RecentChanges } from "./changes";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
@@ -120,6 +121,25 @@ export function Skeleton({ lines = 3 }: { lines?: number }) {
   );
 }
 
+/**
+ * Шаги «кнопка → подтверждение → итог» (T-0232): нажатая кнопка исчезает, и фокус ушёл бы на body. После шага по
+ * действию пользователя фокус получает появившийся элемент с этим `ref`; первый показ и опрос службы его не трогают.
+ */
+function useStep(initial: FixStep) {
+  const [step, setStep] = useState<FixStep>(initial);
+  const moved = useRef(false);
+  const ref = useCallback((el: HTMLElement | null) => {
+    if (!el || !moved.current) return;
+    moved.current = false;
+    el.focus();
+  }, []);
+  const go = (next: FixStep) => {
+    moved.current = true;
+    setStep(next);
+  };
+  return { step, go, setStep, ref };
+}
+
 /** Шаг исправления: кнопка → экран «что изменится» с подтверждением → выполнение → итог. */
 export type FixStep = "idle" | "confirm" | "running" | FixReply;
 
@@ -136,47 +156,50 @@ export function Fix({
   apply?: () => Promise<FixReply>;
   initial?: FixStep;
 }) {
-  const [step, setStep] = useState<FixStep>(initial);
+  const { step, go, setStep, ref } = useStep(initial);
+  const textId = useId();
   const t = FIX_TEXT[fix];
   if (step === "idle")
     return (
       <p>
-        <button type="button" className="primary" onClick={() => setStep("confirm")}>
+        <button ref={ref} type="button" className="primary" onClick={() => go("confirm")}>
           {t.button}
         </button>
       </p>
     );
   if (step === "confirm")
     return (
-      <div role="group" aria-label="Подтверждение исправления">
-        <p>
-          <strong>Что изменится:</strong> {t.change}
-        </p>
-        <p>
-          <strong>Окно Windows:</strong> {t.rights}
-        </p>
-        <p>
-          <strong>Как вернуть:</strong> {t.undo}
-        </p>
+      <div ref={ref} tabIndex={-1} role="group" aria-label="Подтверждение исправления" aria-describedby={textId}>
+        <div id={textId}>
+          <p>
+            <strong>Что изменится:</strong> {t.change}
+          </p>
+          <p>
+            <strong>Окно Windows:</strong> {t.rights}
+          </p>
+          <p>
+            <strong>Как вернуть:</strong> {t.undo}
+          </p>
+        </div>
         <p>
           <button
             type="button"
             className="primary"
             onClick={() => {
-              setStep("running");
+              go("running");
               void apply().then(setStep);
             }}
           >
             {t.confirm}
           </button>{" "}
-          <button type="button" onClick={() => setStep("idle")}>
+          <button type="button" onClick={() => go("idle")}>
             Не менять
           </button>
         </p>
       </div>
     );
   return (
-    <p role="status" aria-live="polite" className="fix-result">
+    <p ref={ref} tabIndex={-1} role="status" aria-live="polite" className="fix-result">
       {step === "running" ? "Ждём ответа в окне Windows и результата исправления…" : FIX_RESULT[step]}
     </p>
   );
@@ -451,6 +474,16 @@ function ReportView({
 }) {
   const { marks, update, mark, keys } = useMarks(report);
   const v: DashboardView = buildView(report, stale, running, keys);
+  const top = useRef<HTMLHeadingElement>(null);
+  const normal = useRef<HTMLHeadingElement>(null);
+  const onMark = (m: Mark) => {
+    top.current?.focus();
+    mark(m);
+  };
+  const restore = (key: string) => {
+    (marks.length > 1 ? normal : top).current?.focus(); // без отметок раздел отмеченного исчезает
+    update(marks.filter((x) => x.key !== key));
+  };
   return (
     <>
       <div className="home-main">
@@ -462,7 +495,9 @@ function ReportView({
           </p>
         </section>
         <section aria-labelledby="top-h">
-          <h2 id="top-h">Главные проблемы</h2>
+          <h2 id="top-h" ref={top} tabIndex={-1}>
+            Главные проблемы
+          </h2>
           {v.problems.length === 0 ? (
             <p>
               {v.hidden > 0
@@ -472,7 +507,7 @@ function ReportView({
           ) : (
             <ol className="problems">
               {v.problems.map((p) => (
-                <ProblemCard key={p.key} p={p} apply={apply} onMark={mark} />
+                <ProblemCard key={p.key} p={p} apply={apply} onMark={onMark} />
               ))}
             </ol>
           )}
@@ -486,7 +521,9 @@ function ReportView({
         </section>
         {marks.length > 0 && (
           <section aria-labelledby="normal-h">
-            <h2 id="normal-h">Отмечено вами как нормальное</h2>
+            <h2 id="normal-h" ref={normal} tabIndex={-1}>
+              Отмечено вами как нормальное
+            </h2>
             <p>
               Отмеченное не показывается в списке проблем и не вызывает уведомлений у вашей учётной записи. Оценку и итог
               проверки отметки не меняют. Если находка пропадёт из проверенного, отметка снимется.
@@ -499,7 +536,7 @@ function ReportView({
                   <button
                     type="button"
                     aria-label={`Вернуть в список: ${safeText(m.title, 120)}`}
-                    onClick={() => update(marks.filter((x) => x.key !== m.key))}
+                    onClick={() => restore(m.key)}
                   >
                     Вернуть в список
                   </button>
@@ -677,6 +714,8 @@ export function Dashboard({
   log: initialLog,
   getLog = actionLog,
   onReport,
+  history: initialHistory,
+  onHistory,
 }: {
   service: ServiceView;
   load: ReportLoad;
@@ -690,6 +729,10 @@ export function Dashboard({
   getLog?: () => Promise<LogLoad>;
   /** Переход в раздел «Отчёт». */
   onReport?: () => void;
+  /** Готовая история (стенд, тесты) — тогда службу не спрашиваем. */
+  history?: HistoryLoad;
+  /** Переход в раздел «История». */
+  onHistory?: () => void;
 }) {
   // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
   const [log, setLog] = useState<LogLoad>(initialLog ?? { kind: "loading" });
@@ -715,15 +758,23 @@ export function Dashboard({
   // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
   const tone = !v || (stale && v.verdict === "ok") ? "unknown" : v.verdict;
   const events = (
-    <Events
-      check={
-        v && load.kind === "report"
-          ? { tone, text: v.verdictText, at: load.report.generated_at }
-          : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
-      }
-      log={log}
-      onOpenLog={onOpenLog}
-    />
+    <>
+      {/* Отчёт попадает в историю к концу проверки: спрашиваем и при новом отчёте, и когда проверка кончилась. */}
+      <RecentChanges
+        load={initialHistory}
+        refresh={`${load.kind === "report" ? load.report.report_id : ""} ${scan.running}`}
+        onAll={onHistory}
+      />
+      <Events
+        check={
+          v && load.kind === "report"
+            ? { tone, text: v.verdictText, at: load.report.generated_at }
+            : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
+        }
+        log={log}
+        onOpenLog={onOpenLog}
+      />
+    </>
   );
   return (
     <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
@@ -898,6 +949,11 @@ function FullReport({
 }) {
   const [level, setLevel] = useState<Severity | null>(null);
   const { mark, keys } = useMarks(report);
+  const all = useRef<HTMLHeadingElement>(null);
+  const onMark = (m: Mark) => {
+    all.current?.focus();
+    mark(m);
+  };
   const v = buildView(report, stale, running, keys, Infinity);
   const count = (l: Severity) => v.problems.filter((p) => p.level === l).length;
   const shown = level ? v.problems.filter((p) => p.level === level) : v.problems;
@@ -931,7 +987,9 @@ function FullReport({
       </section>
       <div className="home-main">
         <section aria-labelledby="all-h">
-          <h2 id="all-h">Все проблемы: {v.problems.length}</h2>
+          <h2 id="all-h" ref={all} tabIndex={-1}>
+            Все проблемы: {v.problems.length}
+          </h2>
           {v.problems.length > 0 && (
             <div className="filters" role="group" aria-label="Важность">
               <button type="button" aria-pressed={level === null} onClick={() => setLevel(null)}>
@@ -953,7 +1011,7 @@ function FullReport({
           ) : (
             <ol className="problems">
               {shown.map((p) => (
-                <ProblemCard key={p.key} p={p} apply={apply} onMark={mark} />
+                <ProblemCard key={p.key} p={p} apply={apply} onMark={onMark} />
               ))}
             </ol>
           )}
@@ -1150,7 +1208,7 @@ const HISTORY_MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = 
   foreign: "Связь со службой заблокирована (см. тревогу на главной) — историю получить не удалось.",
 };
 
-const LEVEL_TONE: Record<Severity, [IconName, "ok" | "info" | "warn" | "danger"]> = {
+export const LEVEL_TONE: Record<Severity, [IconName, "ok" | "info" | "warn" | "danger"]> = {
   info: ["info", "info"],
   low: ["info", "info"],
   medium: ["warning", "warn"],
@@ -1174,23 +1232,27 @@ function HistoryText({ r }: { r: HistoryRow }) {
 
 /** Удаление истории: экран «что произойдёт» → окно UAC Windows → итог. */
 function ClearHistory({ apply, onDone }: { apply: () => Promise<FixReply>; onDone: () => void }) {
-  const [step, setStep] = useState<FixStep>("idle");
+  const { step, go, setStep, ref } = useStep("idle");
+  const textId = useId();
   if (step === "confirm")
     return (
-      <div role="group" aria-label="Подтверждение удаления истории">
-        <p>
-          <strong>Что произойдёт:</strong> все сохранённые отчёты будут удалены без возможности восстановления. Запись о
-          том, что историю удалили, останется в журнале действий. Текущее состояние защиты не изменится.
-        </p>
-        <p>
-          <strong>Окно Windows:</strong> удалять отчёты могут только администраторы, поэтому Windows спросит разрешение.
-        </p>
+      <div ref={ref} tabIndex={-1} role="group" aria-label="Подтверждение удаления истории" aria-describedby={textId}>
+        <div id={textId}>
+          <p>
+            <strong>Что произойдёт:</strong> все сохранённые отчёты будут удалены без возможности восстановления. Запись
+            о том, что историю удалили, останется в журнале действий. Текущее состояние защиты не изменится.
+          </p>
+          <p>
+            <strong>Окно Windows:</strong> удалять отчёты могут только администраторы, поэтому Windows спросит
+            разрешение.
+          </p>
+        </div>
         <p>
           <button
             type="button"
             className="danger"
             onClick={() => {
-              setStep("running");
+              go("running");
               void apply().then((reply) => {
                 setStep(reply);
                 onDone();
@@ -1199,7 +1261,7 @@ function ClearHistory({ apply, onDone }: { apply: () => Promise<FixReply>; onDon
           >
             Удалить историю
           </button>{" "}
-          <button type="button" onClick={() => setStep("idle")}>
+          <button type="button" onClick={() => go("idle")}>
             Не удалять
           </button>
         </p>
@@ -1208,12 +1270,12 @@ function ClearHistory({ apply, onDone }: { apply: () => Promise<FixReply>; onDon
   return (
     <>
       <p>
-        <button type="button" disabled={step === "running"} onClick={() => setStep("confirm")}>
+        <button ref={step === "idle" ? ref : undefined} type="button" disabled={step === "running"} onClick={() => go("confirm")}>
           Удалить историю…
         </button>
       </p>
       {step !== "idle" && (
-        <p role="status" aria-live="polite">
+        <p ref={ref} tabIndex={-1} role="status" aria-live="polite">
           {step === "running" ? "Ждём ответа в окне Windows…" : CLEAR_RESULT[step]}
         </p>
       )}
@@ -1435,6 +1497,10 @@ function ThreatData() {
   // `undefined` — ещё спрашиваем, `null` — служба не ответила.
   const [on, setOn] = useState<boolean | null>();
   const [step, setStep] = useState("idle");
+  const result = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (step === "running") result.current?.focus(); // кнопка станет недоступной или сменится
+  }, [step]);
   useEffect(() => {
     let alive = true;
     void threatData().then((v) => alive && setOn(v));
@@ -1461,8 +1527,9 @@ function ThreatData() {
         программы Guardian. Список ваших программ не отправляется: сравнение идёт на этом компьютере.
       </p>
       <p>
-        <strong>Объём:</strong> в первый раз около 270 МБ, затем около 5 МБ в день и раз в несколько дней — файлы
-        изменившихся лет (около 200 МБ). На диске — около 180 МБ.
+        <strong>Объём:</strong> в первый раз около 270 МБ, затем около 5 МБ в день. Если списки не обновлялись больше
+        недели, загружаются заново изменившиеся файлы — до 270 МБ. Если Windows сообщает, что подключение лимитное,
+        большие файлы не загружаются. На диске — примерно 180 МБ, со временем больше: изменения накапливаются.
       </p>
       <p>
         Если в вашей сети прокси-сервер требует вход, загрузка работать не будет: Guardian не отправляет прокси ни имя
@@ -1495,7 +1562,7 @@ function ThreatData() {
         может только администратор компьютера.
       </p>
       {step !== "idle" && (
-        <p role="status" aria-live="polite">
+        <p ref={result} tabIndex={-1} role="status" aria-live="polite">
           {step === "running" ? "Ждём ответа в окне Windows…" : step}
         </p>
       )}
