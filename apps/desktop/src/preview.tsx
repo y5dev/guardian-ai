@@ -66,6 +66,30 @@ export const STATES = {
   },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
+  defOn: { title: "Defender: вкл", load: show({ defender_summary: { realtime: "on", signature_age_days: 1 } }) },
+  defOff: {
+    title: "Defender: выкл, базы устарели",
+    load: show({
+      ...RISK,
+      findings: [RISK.findings[0], { rule_id: "DEF-003", severity: "medium", points: 5 }],
+      defender_summary: { realtime: "off", signature_age_days: 30 },
+    }),
+  },
+  defUnknown: { title: "Defender: неизвестно", load: show({ defender_summary: { realtime: "unknown" } }) },
+  defThird: {
+    title: "Сторонний антивирус подтверждён",
+    load: show({ findings: [{ rule_id: "DEF-006", severity: "info", points: 0 }], defender_summary: { realtime: "not_applicable" } }),
+  },
+  defPartial: {
+    title: "Сторонний антивирус подтверждён частично",
+    load: show({
+      score: 97,
+      status: "attention",
+      findings: [{ rule_id: "DEF-007", severity: "low", points: 3 }],
+      defender_summary: { realtime: "not_applicable" },
+    }),
+  },
+  defNone: { title: "Отчёт без сводки Defender", load: show() },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
   reportVulnerable: { title: "Отчёт: уязвимые программы", report: show({ status: "attention", vulnerabilities: vulnerabilitiesOf(25, 3) }) },
