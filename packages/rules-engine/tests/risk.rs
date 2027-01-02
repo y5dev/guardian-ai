@@ -197,6 +197,100 @@ fn events_of_one_object_form_one_incident() {
     assert_eq!(i.rule_ids, ["AUT-002", "NET-001"]);
 }
 
+/// T-0194: разные записи одного пути — один инцидент и та же оценка, что при одинаковой записи.
+#[test]
+fn spellings_of_one_path_form_one_incident() {
+    let events = |paths: [&str; 3]| {
+        [
+            autostart(paths[0]),
+            listen(paths[1], "low"),
+            listen(paths[2], "medium"),
+        ]
+    };
+    for (path, spellings) in [
+        (
+            r"C:\b.exe",
+            &[
+                r"C:\a\..\b.exe",
+                r"c:\B.EXE",
+                "C:/b.exe",
+                r"C:/a\./..\B.exe",
+                r"C:\b.exe.",
+                r"C:\b.exe::$DATA",
+            ][..],
+        ),
+        (
+            r"%USERPROFILE%\b.exe",
+            &[r"%userprofile%/a\..\B.exe", r"%USERPROFILE%\.\b.exe"],
+        ),
+        (
+            r"<COMPUTER>\share\b.exe",
+            &[r"<computer>/share/a/../B.exe", r"<COMPUTER>\share\..\b.exe"],
+        ),
+    ] {
+        let want = run(&events([path; 3]), &REQUIRED, &[]);
+        assert_eq!(want.incidents.len(), 1, "{}", show(&want));
+        for s in spellings {
+            let got = run(&events([s, path, s]), &REQUIRED, &[]);
+            assert_eq!(got, want, "{s}");
+        }
+    }
+}
+
+/// Нормализация не склеивает разные файлы, в том числе с `..`, и пути, которые не удалось разобрать.
+#[test]
+fn normalization_keeps_different_files_apart() {
+    let paths = [
+        r"C:\b.exe",
+        r"D:\b.exe",
+        r"C:\a\b.exe",
+        r"C:\a\..\c.exe",
+        r"C:\b.exe:stream",
+        r"C:b.exe",
+        r"C:..\b.exe",
+        r"\b.exe",
+        r"b.exe",
+        r"..\b.exe",
+        r"%USERPROFILE%\b.exe",
+        r"%PUBLIC%\b.exe",
+        r"%FOO%\b.exe",
+        r"%BAR%\b.exe",
+        r"<COMPUTER>\share\b.exe",
+        r"<COMPUTER>\other\b.exe",
+        r"<UNPARSED>",
+    ];
+    let events: Vec<Value> = paths.iter().map(|p| listen(p, "low")).collect();
+    let a = run(&events, &REQUIRED, &[]);
+    assert_eq!(a.incidents.len(), paths.len(), "{}", show(&a));
+}
+
+/// Лишние `..` Windows отбрасывает на корне диска: `C:\..\..\b.exe` — это `C:\b.exe`, а не файл другой папки или диска.
+#[test]
+fn path_above_drive_root_stays_on_its_drive() {
+    let above = r"C:\a\..\..\..\b.exe";
+    let incidents = |other: &str| {
+        run(
+            &[listen(above, "low"), listen(other, "low")],
+            &REQUIRED,
+            &[],
+        )
+        .incidents
+        .len()
+    };
+    assert_eq!(incidents(r"C:\b.exe"), 1);
+    for other in [
+        r"D:\b.exe",
+        r"C:\a\b.exe",
+        r"\b.exe",
+        r"..\b.exe",
+        "b.exe",
+        r"C:\",
+        r"%USERPROFILE%\b.exe",
+    ] {
+        assert_eq!(incidents(other), 2, "{other}");
+    }
+}
+
 /// Разные объекты не связываются, даже в одном компоненте; без пути группа — по компоненту, как в v1.
 #[test]
 fn different_objects_are_different_incidents() {
