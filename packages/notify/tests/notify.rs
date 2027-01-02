@@ -990,6 +990,48 @@ fn smartscreen_off_warns_once_and_again_after_recovery() {
     assert!(s.due(T0, NIGHT).unwrap().warning);
 }
 
+/// После предупреждения настройки компьютера прочитаны целиком и SmartScreen в них включён — это «в порядке», хотя
+/// компонент не «проверен»: новое выключение снова предупреждает.
+#[test]
+fn smartscreen_read_as_on_is_a_recovery() {
+    let w = vec!["smartscreen"];
+    let partly = report(&[("SS-001", "high"), ("CHK-005", "medium")], &[], &ALL);
+    for off in [partly, smartscreen(&[("SS-002", "high")])] {
+        let mut s = State::default();
+        s.set_prefs(quiet_prefs());
+        let seen = [smartscreen(&[]), off.clone(), smartscreen(&[])];
+        let said: Vec<_> = (0..)
+            .zip(&seen)
+            .map(|(i, r)| step(&mut s, r, T0 + i * DAY))
+            .collect();
+        assert_eq!(said, [NONE, w.clone(), NONE]);
+        let state = serde_json::to_value(&s).unwrap();
+        assert_eq!(state["known"]["smartscreen"], "ok");
+        s.observe(&off);
+        let t = s.due(T0 + 3 * DAY, NIGHT).unwrap();
+        assert!(t.warning);
+        assert_eq!(t.notices, w);
+
+        // Кроме личных настроек не прочитано что-то ещё — это «неизвестно», а не «снова включён».
+        for reasons in [
+            json!([]),
+            json!([{ "component": "smartscreen", "reason": "source_unread" }]),
+            json!([
+                { "component": "smartscreen", "reason": "user_profile_unread" },
+                { "component": "smartscreen", "reason": "source_unread" }
+            ]),
+            json!([{ "component": "autostart", "reason": "user_profile_unread" }]),
+        ] {
+            let mut unknown = smartscreen(&[]);
+            unknown["incomplete_reasons"] = reasons;
+            assert_eq!(
+                run(&[smartscreen(&[]), off.clone(), unknown, off.clone()]),
+                [NONE, w.clone(), NONE, NONE]
+            );
+        }
+    }
+}
+
 #[test]
 fn failed_smartscreen_check_keeps_the_state() {
     // Сбой чтения: причины `user_profile_unread` нет — это «неизвестно», а не «снова включён».
@@ -1101,9 +1143,10 @@ fn disabled_firewall_category_is_silent_for_an_incomplete_check() {
 
 // T-0205: одно правило неполной проверки для всех категорий защиты.
 /// Категория и её находка high; новая категория с состоянием «выключено» добавляется и сюда.
-const PROTECTION: [(&str, &str); 3] = [
+const PROTECTION: [(&str, &str); 4] = [
     ("defender", "DEF-001"),
     ("firewall", "FW-001"),
+    ("smartscreen", "SS-001"),
     ("windows_update", "WU-007"),
 ];
 /// Новая категория защиты без проверок общего правила роняет сборку.
@@ -1117,7 +1160,15 @@ fn incomplete(category: &str, findings: &[(&str, &str)]) -> Value {
     let checked: Vec<&str> = ALL.into_iter().filter(|c| *c != category).collect();
     report(findings, &[], &checked)
 }
-/// То же для Defender, с прочитанным состоянием защиты в реальном времени (`defender_summary`).
+/// Отчёт, по которому о `category` известно всё, что служба умеет читать.
+fn complete(category: &str, findings: &[(&str, &str)]) -> Value {
+    if category == "smartscreen" {
+        smartscreen(findings)
+    } else {
+        report(findings, &[], &ALL)
+    }
+}
+/// Как [`incomplete`] для Defender, с прочитанным состоянием защиты в реальном времени (`defender_summary`).
 fn defender_read(realtime: &str, findings: &[(&str, &str)]) -> Value {
     let mut r = incomplete("defender", findings);
     r["defender_summary"] = json!({ "realtime": realtime });
@@ -1129,29 +1180,30 @@ fn incomplete_check_only_raises_in_every_category() {
     for (c, rule) in PROTECTION {
         let w = vec![c];
         let high = incomplete(c, &[(rule, "high")]);
+        let (ok, bad) = (complete(c, &[]), complete(c, &[(rule, "high")]));
         // Одно предупреждение, и в тихие часы; повтор и полная проверка с тем же молчат.
         let mut s = State::default();
         s.set_prefs(quiet_prefs());
-        step(&mut s, &ok(), T0);
+        step(&mut s, &ok, T0);
         s.observe(&high);
         let t = s.due(T0, NIGHT).expect(c);
         assert!(t.warning, "{c}");
         assert_eq!(t.notices, w);
         s.shown(&t, T0);
-        for (i, r) in [&high, &high, &bad(rule)].into_iter().enumerate() {
+        for (i, r) in [&high, &high, &bad].into_iter().enumerate() {
             assert_eq!(step(&mut s, r, T0 + (i as u64 + 1) * DAY), NONE, "{c} {i}");
         }
         // Без high — молчание и прежнее состояние: и «в порядке», и «выключено».
         for quiet in [incomplete(c, &[]), incomplete(c, &[(rule, "medium")])] {
             assert_eq!(
-                run(&[ok(), quiet.clone(), high.clone(), quiet, high.clone()]),
+                run(&[ok.clone(), quiet.clone(), high.clone(), quiet, high.clone()]),
                 [NONE, NONE, w.clone(), NONE, NONE],
                 "{c}"
             );
         }
         // Восстановление подтверждает только полная проверка.
         assert_eq!(
-            run(&[ok(), high.clone(), ok(), high.clone()]),
+            run(&[ok.clone(), high.clone(), ok.clone(), high.clone()]),
             [NONE, w.clone(), NONE, w],
             "{c}"
         );
@@ -1161,7 +1213,7 @@ fn incomplete_check_only_raises_in_every_category() {
         let mut prefs = serde_json::to_value(Prefs::default()).unwrap();
         prefs[c] = json!(false);
         let prefs: Prefs = serde_json::from_value(prefs).unwrap();
-        assert_eq!(run_with(prefs, &[ok(), high]), [NONE, NONE], "{c}");
+        assert_eq!(run_with(prefs, &[ok, high]), [NONE, NONE], "{c}");
     }
 }
 

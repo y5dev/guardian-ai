@@ -257,12 +257,16 @@ impl State {
             });
             // T-0205: одно правило для всех категорий — неполная проверка доказывает только худшее (найденное high),
             // остальное — «неизвестно». Ожидающее предупреждение она не снимает.
-            // SmartScreen «проверен» не бывает (личные настройки не читаются): хватает того, что HKLM прочитан целиком.
+            // SmartScreen «проверен» не бывает (личные настройки не читаются): хватает того, что HKLM прочитан целиком —
+            // других причин неполноты нет.
+            let mut gaps = list(report, "incomplete_reasons")
+                .iter()
+                .filter(|g| str_of(g, "component") == category)
+                .map(|g| str_of(g, "reason"))
+                .peekable();
             let machine_read = category == "smartscreen"
-                && list(report, "incomplete_reasons").iter().any(|g| {
-                    str_of(g, "component") == category
-                        && str_of(g, "reason") == "user_profile_unread"
-                });
+                && gaps.peek().is_some()
+                && gaps.all(|reason| reason == "user_profile_unread");
             if !warning && !machine_read && !checked.iter().any(|c| c.as_str() == Some(category)) {
                 // После «выключено» прочитанное «включено» — не «в порядке», но новое выключение снова новость.
                 if !off
