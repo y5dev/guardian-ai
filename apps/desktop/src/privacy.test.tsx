@@ -53,7 +53,7 @@ describe("экран «Приватность» (T-0044)", () => {
       "Может уйти только с вашего согласия",
       "Учётные данные для облака",
       "Только проверка подписи при установке обновления",
-      "Загружается с вашего согласия (CISA, NVD)",
+      "Загружается с вашего согласия",
       "Не покидает этот компьютер",
     ]);
     const shown = groups.map((g) => [...g.querySelectorAll("li")].map((li) => li.textContent));
@@ -65,9 +65,9 @@ describe("экран «Приватность» (T-0044)", () => {
 
   it("загрузка CISA и NVD: что видят сайты и состояние согласия; без ответа службы — «неизвестно»", async () => {
     for (const [state, expected] of [
-      ["on", "Сейчас загрузка разрешена"],
-      ["off", "Сейчас загрузка выключена: запросов нет"],
-      ["unavailable", "разрешена ли загрузка, неизвестно"],
+      ["on", "Сейчас загрузка списков уязвимостей разрешена"],
+      ["off", "Сейчас загрузка списков уязвимостей выключена: запросов нет"],
+      ["unavailable", "разрешена ли загрузка списков уязвимостей, неизвестно"],
     ]) {
       mockIPC((cmd) => (cmd === "threat_data" ? { state } : null));
       await open();
@@ -78,6 +78,15 @@ describe("экран «Приватность» (T-0044)", () => {
       document.body.replaceChildren();
     }
     await open();
+  });
+
+  it("обновления (DI-027): запись в группе загрузок, своё согласие, сейчас запросов нет", async () => {
+    await open();
+    const group = [...document.querySelectorAll("#catalog-h ~ div")].find((g) => g.textContent!.includes("обновления Guardian"))!;
+    const entry = inventory.entries.find((e) => e.id === "DI-027")!;
+    expect([...group.querySelectorAll("li")].map((li) => li.textContent)).toContain(entry.title);
+    expect(group.textContent).toContain("у каждого своё согласие в окне Windows");
+    expect(group.textContent).toContain("Обновления сейчас не запрашиваются: адрес сервера ещё не задан");
   });
 
   it("экспорт — только после подтверждения с предупреждением; отмена ничего не делает", async () => {

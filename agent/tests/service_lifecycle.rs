@@ -307,6 +307,271 @@ fn staging_with_junction(outside: &Path) -> std::path::PathBuf {
     staging.to_path_buf()
 }
 
+/// Что передаёт скрипту действие MSI `id`: скрипт и ключи из `installer/Package.wxs` (без `-Exe`) и вид действия.
+fn msi_action(id: &str) -> (String, Vec<String>, String) {
+    let wxs = package_wxs();
+    let tag = wxs
+        .split("<CustomAction ")
+        .find(|t| t.starts_with(&format!("Id=\"{id}\"")))
+        .unwrap_or_else(|| panic!("нет действия {id}"));
+    let attr = |name: &str| {
+        let t = tag.split(&format!("{name}=\"")).nth(1).expect(name);
+        t.split('"').next().unwrap().to_owned()
+    };
+    let define = |name: &str| {
+        let t = wxs.split(&format!("<?define {name}='")).nth(1).expect(name);
+        t.split("'?>").next().unwrap().to_owned()
+    };
+    let command = attr("ExeCommand")
+        .replace("$(Inst)", &define("Inst"))
+        .replace("$(Uninst)", &define("Uninst"));
+    let mut words = command.split_whitespace().filter(|w| *w != "$(Run)");
+    let script = words.next().unwrap().trim_matches('"');
+    let script = script
+        .strip_prefix("[scriptsdir]")
+        .expect("скрипт из каталога установки");
+    let keys = words.filter(|w| *w != "-Exe" && !w.contains("[installfolder]"));
+    (
+        script.to_owned(),
+        keys.map(str::to_owned).collect(),
+        attr("Execute"),
+    )
+}
+
+fn package_wxs() -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer/Package.wxs"))
+        .unwrap()
+}
+
+/// T-0116: порядок действий MSI при обновлении — тот, который `failed_update_returns_previous_version` повторяет на
+/// настоящей службе.
+#[test]
+fn msi_update_actions_are_as_tested() {
+    let wxs = package_wxs();
+    assert!(wxs.contains(r#"<MajorUpgrade Schedule="afterInstallInitialize""#));
+    let sequence = [
+        r#"Action="RestoreService" Before="RemoveServiceKeepData" Condition="REMOVE=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE""#,
+        r#"Action="RemoveServiceKeepData" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND UPGRADINGPRODUCTCODE""#,
+        r#"Action="RollbackUpgrade" After="InstallFiles" Condition="NOT Installed AND WIX_UPGRADE_DETECTED""#,
+        r#"Action="UpgradeService" After="RollbackUpgrade" Condition="NOT Installed AND WIX_UPGRADE_DETECTED""#,
+    ];
+    for s in sequence {
+        assert!(wxs.contains(s), "{s}");
+    }
+    let (inst, uninst) = ("install-service.ps1", "uninstall-service.ps1");
+    for (id, script, keys, execute) in [
+        (
+            "RemoveServiceKeepData",
+            uninst,
+            &["-KeepFiles", "-KeepService"][..],
+            "deferred",
+        ),
+        (
+            "UpgradeService",
+            inst,
+            &["-Start", "-KeepFiles", "-KeepData"],
+            "deferred",
+        ),
+        (
+            "RollbackUpgrade",
+            uninst,
+            &["-KeepFiles", "-KeepService", "-OnlyIfInstalled"],
+            "rollback",
+        ),
+        (
+            "RestoreService",
+            inst,
+            &["-Start", "-KeepFiles", "-KeepData"],
+            "rollback",
+        ),
+    ] {
+        let want = keys.iter().map(|k| k.to_string()).collect();
+        assert_eq!(
+            msi_action(id),
+            (script.into(), want, execute.into()),
+            "{id}"
+        );
+    }
+}
+
+/// T-0116: неудачное обновление возвращает прежнюю версию. Действия MSI при обновлении (ключи — из Package.wxs) на
+/// настоящей службе: новая версия не запускается, после действий отката снова работает прежняя, её данные и ответ
+/// пользователя целы. Не вернулась (RestoreService не смог) — служба остаётся остановленной и отключённой, данные целы, а
+/// повторная настройка её чинит. Файлы вместо Windows Installer меняет тест; весь MSI проверяет S3 на ВМ (#170).
+fn failed_update_returns_previous_version() {
+    let exe = Path::new(r"C:\Program Files\GuardianAI\guardian-agent.exe");
+    let consent = Path::new(r"C:\ProgramData\GuardianAI\updates\consent");
+    let run = |id: &str| {
+        let (script, keys, _) = msi_action(id);
+        let mut args: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if script == "install-service.ps1" {
+            args.extend(["-Exe", exe.to_str().unwrap()]);
+        }
+        ps_ok(&script, &args)
+    };
+    // Exe только что остановленной службы бывает ещё занят.
+    let put = |data: &[u8]| {
+        let end = Instant::now() + Duration::from_secs(15);
+        while let Err(e) = std::fs::write(exe, data) {
+            assert!(Instant::now() < end, "замена exe: {e}");
+            sleep(Duration::from_millis(300));
+        }
+    };
+    let reports = || {
+        let dir = std::fs::read_dir(r"C:\ProgramData\GuardianAI\reports").unwrap();
+        dir.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    };
+    // Служба с ответом «да» (его дал scan_checks) при каждом запуске пишет эту строку: ключей выпуска в сборке нет.
+    const ALIVE: &str = "update: no release keys in this build, nothing is requested";
+    let alive = || agent_log().matches(ALIVE).count();
+
+    let (old, answer, history) = (
+        std::fs::read(exe).unwrap(),
+        std::fs::read(consent).unwrap(),
+        reports(),
+    );
+    assert!(!history.is_empty(), "отчёт прежней версии есть");
+    assert!(Command::new("sc.exe")
+        .args(["start", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("RUNNING");
+    wait_log(ALIVE);
+
+    // Служба не удаляется (T-0166), но и не работает: остановлена и отключена, данные и ответ на месте.
+    let parked = |step: &str| {
+        wait_state("STOPPED");
+        start_type("DISABLED");
+        assert_eq!(std::fs::read(consent).unwrap(), answer, "{step}: ответ");
+        let now = reports();
+        assert!(history.iter().all(|f| now.contains(f)), "{step}: отчёты");
+    };
+    assert!(run("RemoveServiceKeepData"), "прежняя версия остановлена");
+    parked("RemoveServiceKeepData");
+    put(&std::fs::read(r"C:\Windows\System32\whoami.exe").unwrap());
+    assert!(!run("UpgradeService"), "негодная новая версия не ставится");
+    parked("UpgradeService");
+    assert!(run("RollbackUpgrade"));
+    parked("RollbackUpgrade");
+    // Откат не вернул прежний файл: RestoreService не может запустить службу.
+    let before = alive();
+    assert!(!run("RestoreService"), "негодный файл службой не станет");
+    parked("RestoreService");
+    assert_eq!(alive(), before, "служба не запускалась");
+    put(&old);
+    assert!(run("RestoreService"), "прежняя версия вернулась");
+    wait_state("RUNNING");
+    start_type("AUTO_START");
+    let end = Instant::now() + Duration::from_secs(15);
+    while alive() == before {
+        assert!(
+            Instant::now() < end,
+            "прежняя версия не работает:\n{}",
+            agent_log()
+        );
+        sleep(Duration::from_millis(300));
+    }
+    assert_eq!(
+        std::fs::read(consent).unwrap(),
+        answer,
+        "ответ пользователя цел"
+    );
+    assert!(history.iter().all(|f| reports().contains(f)), "отчёты целы");
+    assert!(Command::new("sc.exe")
+        .args(["stop", NAME])
+        .status()
+        .unwrap()
+        .success());
+    wait_state("STOPPED");
+    assert_eq!(update_checks_by_helper(false), Some(0)); // дальше тест начинается с пустого updates
+}
+
+/// Помощник `guardian-fix.exe` с настоящим каталогом данных: тест идёт от администратора, окна UAC нет. Код выхода.
+/// Вне каталога установки помощник ничего не делает (код 50), поэтому запускается его копия там.
+fn update_checks_by_helper(on: bool) -> Option<i32> {
+    let arg = if on {
+        "update_checks_on"
+    } else {
+        "update_checks_off"
+    };
+    let run = |exe: &Path| {
+        let status = Command::new(exe).arg(arg).status();
+        status.expect("помощник запускается").code()
+    };
+    let built = Path::new(env!("CARGO_BIN_EXE_guardian-fix"));
+    assert_eq!(run(built), Some(50), "помощник вне каталога установки");
+    let installed = Path::new(r"C:\Program Files\GuardianAI\guardian-fix.exe");
+    std::fs::copy(built, installed).expect("помощник в каталоге установки");
+    let code = run(installed);
+    std::fs::remove_file(installed).expect("убрать помощника");
+    code
+}
+
+/// T-0116: обычный пользователь (настоящая учётная запись) не может ни разрешить проверку обновлений, ни запретить её,
+/// ни подменить файлы службы. Вход — в этом потоке, олицетворением.
+fn updates_are_closed_to_ordinary_user(user: &str, password: &str, updates: &Path) {
+    use std::fs::{self, File, OpenOptions};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_NETWORK,
+        LOGON32_PROVIDER_DEFAULT,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (u, d, p) = (wide(user), wide("."), wide(password));
+    let mut token = std::ptr::null_mut();
+    // SAFETY: строки живут до конца вызова; токен закрывается ниже.
+    let ok = unsafe {
+        LogonUserW(
+            u.as_ptr(),
+            d.as_ptr(),
+            p.as_ptr(),
+            LOGON32_LOGON_NETWORK,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut token,
+        )
+    };
+    assert_ne!(ok, 0, "вход: {}", std::io::Error::last_os_error());
+    let consent = updates.join("consent");
+    let as_user = |tries: &[(&'static str, &dyn Fn() -> std::io::Result<()>)]| {
+        // SAFETY: токен открыт; RevertToSelf — до любой проверки, которая может упасть.
+        assert_ne!(unsafe { ImpersonateLoggedOnUser(token) }, 0);
+        let control = File::open(r"C:\Windows\System32\drivers\etc\hosts").is_ok();
+        let got: Vec<_> = tries.iter().map(|(what, f)| (*what, f())).collect();
+        unsafe { RevertToSelf() };
+        assert!(control, "вход обычного пользователя работает");
+        for (what, r) in got {
+            let code = r.err().and_then(|e| e.raw_os_error());
+            assert_eq!(code, Some(5), "обычный пользователь: {what}");
+        }
+    };
+    let rename = || fs::rename(updates, updates.with_extension("old"));
+    as_user(&[
+        ("разрешить", &|| {
+            fs::write(&consent, "guardian update checks consent 1\n")
+        }),
+        ("подменить память службы", &|| {
+            fs::write(updates.join("state.json"), "{}")
+        }),
+        ("переименовать каталог", &rename),
+    ]);
+    assert!(!consent.exists());
+    assert_eq!(update_checks_by_helper(true), Some(0));
+    let given = fs::read(&consent).expect("согласие дал помощник");
+    as_user(&[
+        ("запретить удалением", &|| {
+            fs::remove_file(&consent)
+        }),
+        ("запретить записью", &|| {
+            OpenOptions::new().write(true).open(&consent).map(drop)
+        }),
+        ("прочитать", &|| File::open(&consent).map(drop)),
+        ("переименовать каталог", &rename),
+    ]);
+    assert_eq!(fs::read(&consent).unwrap(), given);
+    unsafe { CloseHandle(token) };
+}
+
 /// Сколько раз служба записала `msg` в журнал Application (источник GuardianAI не зарегистрирован, поэтому
 /// читаем XML события: текст лежит в `EventData/Data`, без файла сообщений).
 fn app_events(msg: &str) -> usize {
@@ -409,6 +674,12 @@ fn wait_state(state: &str) {
         sleep(Duration::from_millis(300));
     }
     panic!("служба не перешла в {state}: {}", sc(&["query", NAME]));
+}
+
+/// Тип запуска службы: `AUTO_START` или `DISABLED`.
+fn start_type(t: &str) {
+    let qc = sc(&["qc", NAME]);
+    assert!(qc.contains(t), "{qc}");
 }
 
 /// Убирает ссылки, которые тест ставит в каталоге данных (ссылки с чужими именами `uninstall-service.ps1` оставляет, а с
@@ -704,6 +975,26 @@ fn scan_checks() {
         guardian_ipc::pipe::action_log(),
         guardian_ipc::pipe::ServiceReply::Answer(vec![])
     );
+    // Обновления (T-0116): без согласия служба молчит; по IPC его не дать, а файл помощника она читает под своим настоящим
+    // токеном. Ключей выпуска в сборке нет, поэтому запросов нет и после «да».
+    {
+        use guardian_ipc::pipe::{update_status, ServiceReply};
+        use guardian_ipc::{UpdateChecks, UpdateResult, UpdateStatus};
+        let want = |checks| {
+            let s = UpdateStatus::new(checks, UpdateResult::Unconfirmed, None, None).unwrap();
+            ServiceReply::Answer(s)
+        };
+        wait_log("update: checks are not allowed, nothing is requested");
+        assert_eq!(update_status(), want(UpdateChecks::Off));
+        for (on, state) in [
+            (true, UpdateChecks::On),
+            (false, UpdateChecks::Off),
+            (true, UpdateChecks::On),
+        ] {
+            assert_eq!(update_checks_by_helper(on), Some(0));
+            assert_eq!(update_status(), want(state));
+        }
+    }
     let started = answer(rescan());
     assert!(
         matches!(
@@ -939,10 +1230,6 @@ fn held_handle_checks() {
     const PENDING: &str = "помечена к удалению";
     let exe = env!("CARGO_BIN_EXE_guardian-agent");
     let data = Path::new(r"C:\ProgramData\GuardianAI");
-    let start_type = |t: &str| {
-        let qc = sc(&["qc", NAME]);
-        assert!(qc.contains(t), "{qc}");
-    };
 
     // Удаление: предупреждение, код 0; дескриптор закрыт — службы нет.
     ps("install-service.ps1", &["-Exe", exe, "-Start"]);
@@ -1771,11 +2058,12 @@ fn install_start_stop_uninstall() {
 
     ipc_checks();
     scan_checks();
+    failed_update_returns_previous_version();
 
     // Запасной путь: каталога журналов нет → служба (write-restricted, LocalService) пишет в Event Log, Application.
     // Каталог — собственный, созданный установщиком; удаляем только известные файлы и пустой каталог.
     let dir = Path::new(r"C:\ProgramData\GuardianAI\logs");
-    for f in ["agent.log", "agent.log.old"] {
+    for f in ["agent.log", "agent.log.old", "actions.log"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     std::fs::remove_dir(dir).expect("удалить каталог журналов");
@@ -2047,6 +2335,7 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
         "у файла нет унаследованного OWNER RIGHTS только на чтение прав:\n{acl}"
     );
     threats_are_closed_to_ordinary_user("guardianit", &password, &data.join("threats"));
+    updates_are_closed_to_ordinary_user("guardianit", &password, &updates);
     // Убираем ссылки: дальше обычная очистка (учётную запись guardianit удаляет Cleanup).
     std::fs::remove_dir(&junction).expect("убрать junction");
     assert!(
@@ -2076,6 +2365,8 @@ $u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
     let staging = staging_with_junction(&staging_out);
     std::fs::write(updates.join("release-v1.json"), "{}").unwrap();
     std::fs::write(updates.join("GuardianAI-0.2.0.msi"), "x").unwrap();
+    std::fs::write(updates.join("state.json"), "{}").unwrap();
+    assert!(updates.join("consent").exists(), "согласие дано выше");
     assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
     // Каталог, переименованный обновлением, и junction с именем файла данных убираются, цель junction цела.
     assert!(old_dir.join("a.txt").is_file(), "обновления его не трогали");
