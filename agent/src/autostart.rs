@@ -491,27 +491,27 @@ pub fn decode_task_file(b: &[u8]) -> String {
     }
 }
 
-/// Папка «Автозагрузка» (общая): имена файлов. `Err(())` — не прочитана целиком (ошибка папки или записи, предел).
+/// Папка «Автозагрузка» (общая): имена файлов. `Err` — не прочитана целиком (ошибка папки или записи, предел).
 /// Папки нет — штатно пусто (общая папка есть в любой Windows; пользовательская здесь не читается, см.
 /// [`USER_SOURCES_COLLECTED`]).
-#[allow(clippy::result_unit_err)] // сбой источника несёт только факт; причину в журнал не пишем
+/// Ошибка — код Win32 для журнала; 0 — не код Windows (предел, ссылка).
 pub fn read_startup_dir(
     dir: &Path,
     src: Source,
     lim: &Limits,
     out: &mut Vec<RawEntry>,
-) -> Result<(), ()> {
+) -> Result<(), i32> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(()),
+        Err(e) => return Err(os(&e)),
     };
     let mut n = 0u32;
     for e in rd {
-        let e = e.map_err(|_| ())?;
+        let e = e.map_err(|e| os(&e))?;
         n += 1;
         if n > lim.max_items {
-            return Err(());
+            return Err(0);
         }
         // desktop.ini — служебный файл папки, не запись автозагрузки.
         let name = e.file_name().to_string_lossy().into_owned();
@@ -531,9 +531,8 @@ pub fn read_startup_dir(
 /// Каталог задач планировщика (`System32\Tasks`): обычные файлы читаются целиком как текст (не исполняются),
 /// их декодированный текст — содержимое записи. Сбоем источника считается всё, что нельзя прочитать честно:
 /// ошибка каталога или записи, предел числа/глубины, симлинк/junction/прочий не файл, файл больше предела или
-/// нечитаемый.
-#[allow(clippy::result_unit_err)]
-pub fn read_tasks_dir(root: &Path, lim: &Limits, out: &mut Vec<RawEntry>) -> Result<(), ()> {
+/// нечитаемый. Ошибка — как у [`read_startup_dir`].
+pub fn read_tasks_dir(root: &Path, lim: &Limits, out: &mut Vec<RawEntry>) -> Result<(), i32> {
     fn walk(
         root: &Path,
         dir: &Path,
@@ -541,23 +540,23 @@ pub fn read_tasks_dir(root: &Path, lim: &Limits, out: &mut Vec<RawEntry>) -> Res
         lim: &Limits,
         budget: &mut u32,
         out: &mut Vec<RawEntry>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), i32> {
         if depth > lim.max_depth {
-            return Err(());
+            return Err(0);
         }
-        for e in std::fs::read_dir(dir).map_err(|_| ())? {
-            let e = e.map_err(|_| ())?;
-            *budget = budget.checked_sub(1).ok_or(())?;
+        for e in std::fs::read_dir(dir).map_err(|e| os(&e))? {
+            let e = e.map_err(|e| os(&e))?;
+            *budget = budget.checked_sub(1).ok_or(0)?;
             let p = e.path();
-            let t = e.file_type().map_err(|_| ())?;
+            let t = e.file_type().map_err(|e| os(&e))?;
             if t.is_dir() {
                 walk(root, &p, depth + 1, lim, budget, out)?;
             } else if t.is_file() {
-                let len = std::fs::metadata(&p).map_err(|_| ())?.len();
+                let len = std::fs::metadata(&p).map_err(|e| os(&e))?.len();
                 if len > lim.max_task_bytes {
-                    return Err(());
+                    return Err(0);
                 }
-                let text = decode_task_file(&std::fs::read(&p).map_err(|_| ())?);
+                let text = decode_task_file(&std::fs::read(&p).map_err(|e| os(&e))?);
                 let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy();
                 out.push(RawEntry {
                     source: Source::Tasks,
@@ -567,7 +566,7 @@ pub fn read_tasks_dir(root: &Path, lim: &Limits, out: &mut Vec<RawEntry>) -> Res
                 });
             } else {
                 // Симлинк, junction, иная точка повторной обработки: не открываем и не пропускаем молча.
-                return Err(());
+                return Err(0);
             }
         }
         Ok(())
@@ -576,8 +575,13 @@ pub fn read_tasks_dir(root: &Path, lim: &Limits, out: &mut Vec<RawEntry>) -> Res
     walk(root, root, 0, lim, &mut budget, out)
 }
 
+/// Код Win32 ошибки чтения; 0 — кода нет.
+fn os(e: &std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(0)
+}
+
 #[cfg(windows)]
-pub use win::collect;
+pub use win::{collect, collect_noting};
 
 #[cfg(windows)]
 mod win {
@@ -613,7 +617,7 @@ mod win {
         src: Source,
         lim: &Limits,
         out: &mut Vec<RawEntry>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), i32> {
         let path = wide(sub);
         let mut k: HKEY = null_mut();
         // SAFETY: path завершён нулём, k — выходной параметр; ключ закрывается ниже.
@@ -630,7 +634,7 @@ mod win {
             return Ok(());
         }
         if rc != ERROR_SUCCESS {
-            return Err(());
+            return Err(rc as i32);
         }
         let mut res = Ok(());
         let mut finished = false;
@@ -659,7 +663,7 @@ mod win {
             }
             if rc != ERROR_SUCCESS {
                 // Значение не поместилось или нечитаемо: запись не теряем молча — источник считается сбойным.
-                res = Err(());
+                res = Err(rc as i32);
                 continue;
             }
             let command = (ty == REG_SZ || ty == REG_EXPAND_SZ)
@@ -677,17 +681,23 @@ mod win {
         if finished {
             res
         } else {
-            Err(())
+            Err(0)
         }
     }
 
     /// Снимок автозагрузки машины. Недоступный источник попадает в `failed`, остальные читаются дальше.
     /// Пользовательские источники не читаются ([`USER_SOURCES_COLLECTED`]). `system_drive` — из [`Identity`].
     pub fn collect(system_drive: char) -> Snapshot {
+        collect_noting(system_drive, |_, _| {})
+    }
+
+    /// То же, что [`collect`]; `report` получает непрочитанный источник и код Win32 (0 — не код Windows).
+    pub fn collect_noting(system_drive: char, mut report: impl FnMut(Source, i32)) -> Snapshot {
         let lim = Limits::default();
         let (mut raw, mut failed) = (Vec::new(), Vec::new());
-        let mut note = |ok: Result<(), ()>, s: Source| {
-            if ok.is_err() {
+        let mut note = |ok: Result<(), i32>, s: Source| {
+            if let Err(code) = ok {
+                report(s, code);
                 failed.push(s);
             }
         };
@@ -704,14 +714,14 @@ mod win {
         // По известной папке, а не по переменной окружения: её можно подменить в настройках службы.
         let common = crate::update::known_folder(&FOLDERID_ProgramData).map(|p| p.join(STARTUP));
         note(
-            common.map_or(Err(()), |d| {
+            common.map_or(Err(0), |d| {
                 read_startup_dir(&d, Source::StartupCommon, &lim, r)
             }),
             Source::StartupCommon,
         );
         let tasks = crate::update::windows_dir().map(|p| p.join(r"System32\Tasks"));
         note(
-            tasks.map_or(Err(()), |t| read_tasks_dir(&t, &lim, r)),
+            tasks.map_or(Err(0), |t| read_tasks_dir(&t, &lim, r)),
             Source::Tasks,
         );
         normalize_with(raw, failed, |p| crate::long_path::expand(p, system_drive))

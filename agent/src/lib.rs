@@ -4,6 +4,8 @@
 //! жизненный цикл службы и IPC для десктопа.
 
 pub mod access;
+#[cfg(windows)]
+pub mod access_log;
 pub mod actions;
 pub mod anonymize;
 pub mod autostart;
