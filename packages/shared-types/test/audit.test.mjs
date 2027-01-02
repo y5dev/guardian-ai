@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
-import { runs } from "./named-tests.mjs";
+import { closing, mask, runs } from "./named-tests.mjs";
 
 const root = new URL("../../../", import.meta.url);
 const docs = new URL("docs/", root);
@@ -39,13 +39,13 @@ const repoFile = (path, base = root) => {
   return url.href.startsWith(base.href) && existsSync(url) ? readFileSync(url, "utf8") : null;
 };
 
-/** Имена тестов в обратных кавычках есть в файле (путь — от docs/); тест Rust — ещё и работает. */
+/** Тесты, названные в обратных кавычках, есть в файле (путь — от docs/) и работают; для JS/TS годится и имя `describe`. */
 function checkNames(file, names, readFile = repoFile) {
   const path = posix.join("docs", file);
   const source = readFile(path);
   assert.ok(source !== null, `нет файла ${file}`);
   for (const [, name] of names.matchAll(/`([^`]+)`/g)) {
-    const found = path.endsWith(".rs") ? runs(path, source, name, readFile) !== null : source.includes(name);
+    const found = runs(path, source, name, readFile, true) !== null;
     assert.ok(found, `${file}: нет работающего теста «${name}»`);
   }
 }
@@ -72,33 +72,109 @@ const commandErrors = (text, commands) => tableErrors(text, "Команды IPC"
 const routeErrors = (text, routes) => tableErrors(text, "Маршруты облака", /^\| `(?:[A-Z]+ )?(\/[^`\s]*)` \|/gm, "маршрут", routes);
 
 /**
- * Полные пути маршрутов Hono: с префиксами вложенных роутеров из `x.route(префикс, роутер)`.
- * ponytail: поиск по тексту одного файла — путь из переменной не виден; роутер из другого файла даёт ошибку на префиксе.
+ * Полные пути маршрутов Hono и ошибки гейта. Роутер — переменная из `new Hono` и всё, что подключено через `route`;
+ * вызовы у других объектов (`c.get`, `byId.get`) — не маршруты.
+ * ponytail: разбор одного файла по тексту. Роутер, пришедший параметром или импортом и не названный в `route`, и вызов
+ * вида `(app).get` не видны; префикс подключённого роутера из другого файла требует своей строки в таблице.
  */
 function cloudRoutes(source) {
-  const strings = (s) => [...s.matchAll(/(["'`])([^"'`]*)\1/g)].map((m) => m[2]);
-  const verbs = /(?:\b(\w+))?\.(?:get|post|put|delete|patch|all|options)\(\s*(["'`])([^"'`]+)\2/g;
-  const on = /(?:\b(\w+))?\.on\(\s*(?:\[[^\]]*\]|["'`]\w+["'`])\s*,\s*(\[[^\]]*\]|(["'`])[^"'`]*\3)/g;
-  // Без `/` в начале — не путь: `c.get("tokenHash")`.
-  const routes = [
-    ...[...source.matchAll(verbs)].map((m) => ({ router: m[1], path: m[3] })),
-    ...[...source.matchAll(on)].flatMap((m) => strings(m[2]).map((path) => ({ router: m[1], path }))),
-  ].filter((r) => r.path.startsWith("/"));
-  const mounts = [...source.matchAll(/(?:\b(\w+))?\.route\(\s*(["'`])([^"'`]+)\2\s*,\s*(\w+)/g)].map((m) => ({ router: m[1], path: m[3], child: m[4] }));
+  const { code, strings } = mask(source, false);
+  const errors = [];
+  const back = (j) => {
+    while (j >= 0 && /[\s?!]/.test(code[j])) j--;
+    return j;
+  };
+  const opening = (j, open, close) => {
+    for (let depth = 0; j >= 0; j--) {
+      if (code[j] === close && code[j - 1] !== "=") depth++;
+      else if (code[j] === open && --depth === 0) break;
+    }
+    return j;
+  };
+  /** Имя переменной в начале цепочки вызовов перед точкой в `dot`; `new Hono()…` — его переменная или "". */
+  const receiver = (dot) => {
+    for (let j = back(dot - 1); ; ) {
+      const called = code[j] === ")";
+      if (called) {
+        j = back(opening(j, "(", ")") - 1);
+        if (code[j] === ">") j = back(opening(j, "<", ">") - 1);
+      }
+      const name = code.slice(0, j + 1).match(/[\w$]*$/)[0];
+      const before = back(j - name.length);
+      if (!name) return null;
+      if (code[before] === ".") {
+        if (!called) return null;
+        j = back(before - 1);
+      } else if (!called) return name;
+      else {
+        const head = code.slice(0, before + 1);
+        if (name !== "Hono" || !/\bnew$/.test(head)) return null;
+        return head.slice(0, -3).match(/(\w+)\s*(?::[^=;]*)?=\s*$/)?.[1] ?? "";
+      }
+    }
+  };
+  /** Аргументы (или элементы массива), открытых скобкой в `open`: начало и замаскированный текст каждого. */
+  const split = (open) => {
+    const to = closing(code, open);
+    const out = [];
+    for (let i = open + 1, from = i; i <= to; i++) {
+      if ("([{".includes(code[i]) && i < to) i = closing(code, i);
+      else if (i === to || code[i] === ",") {
+        const text = code.slice(from, i).trim();
+        if (text) out.push({ at: from + code.slice(from, i).search(/\S/), text });
+        from = i + 1;
+      }
+    }
+    return out;
+  };
+  /** Путь-литерал с `/` в начале; иначе ошибка гейта и null. */
+  const literal = (arg, what) => {
+    const value = arg && /^(["'`])\s*\1$/.test(arg.text) ? strings.get(arg.at) : undefined;
+    if (value?.startsWith("/") && !value.includes("${")) return value;
+    const got = arg ? source.slice(arg.at, arg.at + arg.text.length) : "";
+    errors.push(`${what}(${got}): маршрут без литерального пути — опишите его в AUDIT.md и объявите строкой`);
+    return null;
+  };
+
+  const calls = [...code.matchAll(/\.\s*(get|post|put|delete|patch|all|options|on|route|basePath)\s*(?:<[^()]*>)?\(/g)].map((m) => ({
+    method: m[1],
+    router: receiver(m.index),
+    args: split(m.index + m[0].length - 1),
+  }));
+  const declared = [...code.matchAll(/(\w+)\s*(?::[^=;]*)?=\s*new\s+Hono\b/g)].map((m) => m[1]);
+  const mounting = calls.filter((c) => c.method === "route" && c.router !== null && c.args.length === 2);
+  const routers = new Set(["", ...declared, ...mounting.flatMap((c) => [c.router, c.args[1].text])]);
+
+  const routes = [];
+  const mounts = [];
+  for (const { method, router, args } of calls.filter((c) => routers.has(c.router))) {
+    if (method === "basePath") errors.push("basePath(): префикс проверка не учитывает — задайте его через route");
+    else if (method === "route") {
+      const path = literal(args[0], method);
+      if (path) mounts.push({ router, path, child: args[1]?.text });
+    } else {
+      const arg = args[method === "on" ? 1 : 0];
+      for (const a of method === "on" && arg?.text.startsWith("[") ? split(arg.at) : [arg]) {
+        const path = literal(a, method);
+        if (path) routes.push({ router, path });
+      }
+    }
+  }
   const join = (prefix, path) => prefix.replace(/\/$/, "") + (path === "/" && prefix ? "" : path) || "/";
   const full = (router, path, seen = []) => {
     const up = mounts.filter((m) => m.child === router && !seen.includes(router));
     return up.length ? up.flatMap((m) => full(m.router, join(m.path, path), [...seen, router])) : [path];
   };
   const empty = mounts.filter((m) => !routes.some((r) => r.router === m.child) && !mounts.some((x) => x.router === m.child));
-  return [...new Set([...routes, ...empty].flatMap((r) => full(r.router, r.path)))];
+  return { routes: [...new Set([...routes, ...empty].flatMap((r) => full(r.router, r.path)))], errors };
 }
 
 test("названы все команды IPC и все маршруты облака", () => {
   const commands = (schema.$defs ?? schema.definitions).IpcCommand.enum;
   assert.ok(commands.length > 0);
   assert.deepEqual(commandErrors(audit.replaceAll("\r\n", "\n"), commands), []);
-  const routes = cloudRoutes(read("../services/cloud/src/core/app.ts"));
+  const { routes, errors } = cloudRoutes(read("../services/cloud/src/core/app.ts"));
+  assert.deepEqual(errors, []);
   assert.ok(routes.length > 0);
   assert.deepEqual(routeErrors(audit.replaceAll("\r\n", "\n"), routes), []);
 });
@@ -121,22 +197,62 @@ test("строка таблицы без команды в схеме — оши
 
 const routeTable = (...rows) => `\n### Маршруты облака\n\n${rows.map((r) => `| \`${r}\` | x |\n`).join("")}`;
 
+const hono = (code) => cloudRoutes(`const app = new Hono<{ Variables: { x: string } }>();\n${code}`);
+const paths = (code) => {
+  const { routes, errors } = hono(code);
+  assert.deepEqual(errors, [], code);
+  return routes;
+};
+
 test("маршрут любого метода, в любых кавычках и через on находится", () => {
   for (const method of ["get", "post", "put", "delete", "patch", "all", "options"])
-    for (const q of [`"`, "'", "`"]) assert.deepEqual(cloudRoutes(`  app.${method}(${q}/v1/x${q}, handler);`), ["/v1/x"], method + q);
-  assert.deepEqual(cloudRoutes(`app.on("PURGE", "/a", h); app.on(['PUT', 'DELETE'], ['/b', '/c'], h);`), ["/a", "/b", "/c"]);
-  assert.deepEqual(cloudRoutes(`c.get("tokenHash"); app.use(h);`), []);
+    for (const q of [`"`, "'", "`"]) assert.deepEqual(paths(`  app.${method}(${q}/v1/x${q}, handler);`), ["/v1/x"], method + q);
+  assert.deepEqual(paths(`app.on("PURGE", "/a", h); app.on(['PUT', 'DELETE'], ['/b', '/c'], h);`), ["/a", "/b", "/c"]);
+  assert.deepEqual(paths(`app.use(h).get("/a", h)\n  .post("/b", h);`), ["/a", "/b"]);
+  assert.deepEqual(cloudRoutes(`export default new Hono().get("/a", h);`).routes, ["/a"]);
   for (const source of [`app.patch("/v1/x", h)`, `app.get('/v1/x', h)`]) {
-    assert.equal(routeErrors(routeTable(), cloudRoutes(source)).length, 1, source);
-    assert.deepEqual(routeErrors(routeTable("PATCH /v1/x"), cloudRoutes(source)), [], source);
+    assert.equal(routeErrors(routeTable(), paths(source)).length, 1, source);
+    assert.deepEqual(routeErrors(routeTable("PATCH /v1/x"), paths(source)), [], source);
   }
 });
 
+test("маршрут без литерального пути — ошибка гейта", () => {
+  for (const source of [
+    `app.get("v1/x", h);`,
+    `app.get(PATH, h);`,
+    `app.all("*", h);`,
+    `app.get(\`/v1/\${x}\`, h);`,
+    `app.get("/v1/" + x, h);`,
+    `app.use(h).get(PATH, h);`,
+    `app.on("PUT", PATH, h);`,
+    `app.on("PUT", ["/a", PATH], h);`,
+    `app.route(PREFIX, sub);`,
+    `sub.get(PATH, h); app.route("/s", sub);`,
+  ]) {
+    const { errors } = hono(source);
+    assert.equal(errors.length, 1, source);
+    assert.match(errors[0], /без литерального пути — опишите его в AUDIT\.md и объявите строкой/, source);
+  }
+});
+
+test("вызовы не у роутера маршрутами не считаются", () => {
+  assert.deepEqual(paths(`c.get("tokenHash"); byId.get(id); app.use(h); deps.store.delete(key); c.req.get(x); // app.get(PATH, h)\nconst s = "app.get(PATH)";`), []);
+});
+
+test("basePath не пропускается молча", () => {
+  for (const source of [
+    `const api = new Hono().basePath("/api"); api.get("/x", h);`,
+    `app.basePath("/api").get("/x", h);`,
+    `const api = app.basePath("/api");`,
+  ])
+    assert.match(hono(source).errors.join(), /basePath/, source);
+});
+
 test("вложенный роутер даёт полный путь", () => {
-  assert.deepEqual(cloudRoutes(`v1.post("/report", h); app.route("/v1", v1);`), ["/v1/report"]);
-  assert.deepEqual(cloudRoutes(`a.get("/", h); b.route("/a", a); app.route("/b/", b);`), ["/b/a"]);
+  assert.deepEqual(paths(`v1.post("/report", h); app.route("/v1", v1);`), ["/v1/report"]);
+  assert.deepEqual(paths(`a.get("/", h); b.route("/a", a); app.route("/b/", b);`), ["/b/a"]);
   // Роутер, маршрутов которого здесь нет, — префикс сам требует строки.
-  assert.deepEqual(cloudRoutes(`app.route("/ext", imported);`), ["/ext"]);
+  assert.deepEqual(paths(`app.route("/ext", imported);`), ["/ext"]);
 });
 
 test("маршрут сверяется со строкой таблицы целиком, а не подстрокой", () => {
@@ -167,6 +283,40 @@ test("тест Rust засчитывается, только если он ра�
   check("#[test]\nfn one() {}\n");
   for (const source of ["fn one() {}", "// #[test]\n// fn one() {}", "#[test]\n#[ignore]\nfn one() {}", null])
     assert.throws(() => check(source), assert.AssertionError, String(source));
+});
+
+test("тест JS/TS засчитывается, только если он объявлен и работает", () => {
+  const check = (source, name = "один") => checkNames("../x/a.test.ts", `\`${name}\``, () => source);
+  const T = 'it("один", () => {});';
+  check(T);
+  for (const source of [
+    `// ${T}`,
+    `/* ${T} */`,
+    `const s = '${T}';`,
+    'it("другой", () => "один");',
+    'it.skip("один", () => {});',
+    'test.todo("один");',
+    `describe.skip("a", () => { ${T} });`,
+    `describe.skip("a", () => { describe("b", () => { ${T} }); });`,
+    `it.only("другой", () => {});\n${T}`,
+  ])
+    assert.throws(() => check(source), assert.AssertionError, source);
+
+  check(`describe("группа", () => { ${T} });`, "группа");
+  // Без `blocks` (так ищет security-tests.test.mjs) имя `describe` тестом не считается.
+  assert.equal(runs("a.test.ts", `describe("группа", () => { ${T} });`, "группа"), null);
+  for (const source of [
+    'describe("группа", () => {});',
+    'describe("группа", () => { it.skip("x", () => {}); });',
+    `describe.skip("группа", () => { ${T} });`,
+    `describe.skip("a", () => { describe("группа", () => { ${T} }); });`,
+    `describe("группа", () => {});\n${T}`,
+  ])
+    assert.throws(() => check(source, "группа"), assert.AssertionError, source);
+
+  const template = "it.each(x)(`${what} → 502`, () => {});";
+  check(template, "${what} → 502");
+  for (const name of ["${other} → 502", "${what} → 50", "502"]) assert.throws(() => check(template, name), assert.AssertionError, name);
 });
 
 test("нет имён пользователей в путях, идентификаторов и секретов", () => {
