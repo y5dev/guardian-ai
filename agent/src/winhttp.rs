@@ -86,26 +86,38 @@ impl WinHttp {
     }
 
     fn open(ep: &Endpoint, timeout: Duration) -> Result<Self, NetError> {
-        Self::open_via(ep, timeout, None)
-    }
-
-    /// `proxy` задают только тесты (адрес заглушки); `None` — системный прокси.
-    fn open_via(ep: &Endpoint, timeout: Duration, proxy: Option<&str>) -> Result<Self, NetError> {
         let agent = wide("GuardianAI");
-        let (access, name) = match proxy {
-            None => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None),
-            Some(p) => (WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(wide(p))),
-        };
-        // SAFETY: строки живут до конца вызова; у системного прокси имя и исключения — null.
+        // SAFETY: строки живут до конца вызова; прокси — системный (null для имени и исключений).
         let session = open(unsafe {
             WinHttpOpen(
                 agent.as_ptr(),
-                access,
-                name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                std::ptr::null(),
                 std::ptr::null(),
                 0,
             )
         })?;
+        Self::with_session(session, ep, timeout)
+    }
+
+    /// Только тесты: прокси-заглушка вместо системного.
+    #[cfg(test)]
+    fn open_via(ep: &Endpoint, timeout: Duration, proxy: &str) -> Result<Self, NetError> {
+        let (agent, proxy) = (wide("GuardianAI"), wide(proxy));
+        // SAFETY: строки живут до конца вызова.
+        let session = open(unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                proxy.as_ptr(),
+                std::ptr::null(),
+                0,
+            )
+        })?;
+        Self::with_session(session, ep, timeout)
+    }
+
+    fn with_session(session: Handle, ep: &Endpoint, timeout: Duration) -> Result<Self, NetError> {
         let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: дескриптор сессии открыт.
         if unsafe { WinHttpSetTimeouts(session.0, ms, ms, ms, ms) } == 0 {
@@ -629,7 +641,7 @@ mod tests {
             port: 443,
         };
         let proxy = format!("{}:{}", proxy.host, proxy.port);
-        WinHttp::open_via(&site, TIMEOUT, Some(&proxy)).unwrap()
+        WinHttp::open_via(&site, TIMEOUT, &proxy).unwrap()
     }
 
     /// Прокси требует вход (407) или не строит туннель: связи нет, учётная запись не уходит, а ответ прокси не выдаётся

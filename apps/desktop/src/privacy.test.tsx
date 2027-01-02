@@ -75,7 +75,7 @@ describe("экран «Приватность» (T-0044)", () => {
       mockIPC((cmd) => (cmd === "threat_data" ? { state } : null));
       await open();
       const group = [...document.querySelectorAll("#catalog-h ~ div")].find((g) => g.textContent!.includes("CISA"))!;
-      expect(group.textContent).toContain("сайты видят IP-адрес и время");
+      expect(group.textContent).toContain("сайты источников видят IP-адрес, время и имя программы в запросе файлов");
       expect(group.querySelector('[role="status"]')?.textContent).toContain(expected);
       act(() => root.unmount());
       document.body.replaceChildren();
