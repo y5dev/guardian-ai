@@ -3,6 +3,7 @@ use guardian_agent::firewall::{
     classify, classify_with_active, FirewallStatus, Profile, RawProfile, Unavailable,
 };
 use guardian_rules_engine::Engine;
+use guardian_shared_types::{EventKind, Severity};
 
 const NOW: &str = "2026-12-20T10:00:00Z";
 
@@ -198,4 +199,61 @@ fn public_allowing_inbound_active_or_unknown_is_fw002_only() {
             "{active:?}"
         );
     }
+}
+
+/// T-0205: инвариант для уведомлений: непрочитанное значение профиля не даёт находку high — только прямо прочитанное
+/// «выключен».
+#[test]
+fn incomplete_check_gives_high_only_from_read_values() {
+    let mut states = Vec::new();
+    for enabled in [None, Some(0), Some(1), Some(2)] {
+        for default_inbound in [None, Some(2), Some(4)] {
+            states.push((enabled, default_inbound));
+        }
+    }
+    let row = |name: &str, (enabled, default_inbound): (Option<u32>, Option<u32>)| RawProfile {
+        name: name.into(),
+        enabled,
+        default_inbound,
+    };
+    let engine = Engine::builtin();
+    let (mut incomplete, mut high_seen) = (0, 0);
+    for public in &states {
+        for other in &states {
+            let rows = [
+                row("Domain", (Some(1), Some(4))),
+                row("Private", *other),
+                row("Public", *public),
+            ];
+            for active in [
+                None,
+                Some(&[Profile::Private][..]),
+                Some(&[Profile::Public][..]),
+            ] {
+                let mut n = 0u32;
+                let events = classify_with_active(&rows, active)
+                    .to_events(NOW, || {
+                        n += 1;
+                        format!("00000000-0000-4000-8000-{n:012}")
+                    })
+                    .unwrap();
+                if !events.iter().any(|e| e.kind() == EventKind::CheckFailed) {
+                    continue;
+                }
+                incomplete += 1;
+                let found = engine.evaluate_events(&events);
+                if found
+                    .iter()
+                    .any(|f| matches!(f.severity, Severity::High | Severity::Critical))
+                {
+                    high_seen += 1;
+                    assert!(
+                        rows.iter().any(|r| r.enabled == Some(0)),
+                        "{rows:?} {active:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(incomplete > 0 && high_seen > 0);
 }
