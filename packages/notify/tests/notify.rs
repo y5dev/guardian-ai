@@ -263,7 +263,10 @@ fn unmarkable_keys_do_not_mute() {
         ("AUT-002", "critical", "autostart"),
         ("CHK-003", "medium", "autostart"),
         ("FW-002", "medium", "autostart"),
-        ("SS-003", "medium", "smartscreen"),
+        // Правило, а не только серьёзность: medium тоже не глушит.
+        ("SS-001", "medium", "smartscreen"),
+        ("SS-002", "medium", "smartscreen"),
+        ("CHK-005", "medium", "smartscreen"),
         ("AUT-002", "info", "nonsense"),
     ] {
         let mut r = added(&["a"]);
@@ -829,7 +832,8 @@ fn stopped(subjects: &[&str]) -> Value {
 fn window_mark_keys_mute_exactly_their_finding() {
     let all = marks();
     for (i, (finding, event, _)) in all.iter().enumerate() {
-        let mut r = ok();
+        // База — с прочитанными настройками SmartScreen: без этого SS-003 не учитывается вовсе.
+        let mut r = smartscreen(&[]);
         r["findings"] = json!([finding]);
         r["events"] = json!([event]);
         for (j, (_, _, key)) in all.iter().enumerate() {
@@ -837,7 +841,9 @@ fn window_mark_keys_mute_exactly_their_finding() {
                 normal: vec![key.clone()],
                 ..Prefs::default()
             };
-            let said = run_with(prefs, &[ok(), r.clone()]).pop().unwrap();
+            let said = run_with(prefs, &[smartscreen(&[]), r.clone()])
+                .pop()
+                .unwrap();
             assert_eq!(said.is_empty(), i == j, "находка {i}, ключ {key}");
         }
     }
@@ -1030,6 +1036,45 @@ fn smartscreen_read_as_on_is_a_recovery() {
             );
         }
     }
+}
+
+#[test]
+fn marked_edge_smartscreen_is_quiet_and_does_not_hide_the_others() {
+    let w = vec!["smartscreen"];
+    let (finding, event, key) = mark("smartscreen_edge_off_policy");
+    let with = |other: Option<&str>| {
+        let mut r = smartscreen(&[]);
+        r["findings"] = json!([finding]);
+        r["events"] = json!([event]);
+        if let Some(rule) = other {
+            r["findings"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "rule_id": rule, "severity": "high", "points": 25 }));
+        }
+        r
+    };
+    let prefs = Prefs {
+        normal: vec![key],
+        ..Prefs::default()
+    };
+    for rule in ["SS-001", "SS-002"] {
+        let both = with(Some(rule));
+        assert_eq!(
+            run_with(
+                prefs.clone(),
+                &[smartscreen(&[]), with(None), both.clone(), with(None), both]
+            ),
+            [NONE, NONE, w.clone(), NONE, w.clone()],
+            "{rule}"
+        );
+    }
+    // Отметку поставили, пока рекомендация ждала: она больше не придёт.
+    let mut s = State::default();
+    s.observe(&smartscreen(&[]));
+    s.observe(&with(None));
+    s.set_prefs(prefs);
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
 }
 
 #[test]
