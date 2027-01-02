@@ -332,6 +332,7 @@ describe("прежний отчёт не выглядит текущим", () =>
     expect(text({})).toContain("программы, процессы и автозагрузка из профиля пользователя");
     expect(text({}, true)).toContain("прежний отчёт");
     expect(text({ truncated: true })).toContain("Показано не всё");
+    expect(text({ other_account_data: true })).toContain("Проверено не всё");
     // Сеть не проверена — это не «чисто».
     expect(buildView(report()).next.text).not.toContain("Срочных действий нет");
   });
