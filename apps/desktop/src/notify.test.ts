@@ -18,6 +18,7 @@ describe("настройки уведомлений", () => {
     expect(DEFAULT_SETTINGS).toEqual({
       defender: true,
       firewall: true,
+      smartscreen: true,
       windows_update: true,
       autostart: true,
       programs: true,
@@ -45,7 +46,7 @@ describe("настройки уведомлений", () => {
   it("хранилища нет или оно падает — без исключений", () => {
     expect(loadSettings(undefined)).toEqual(DEFAULT_SETTINGS);
     expect(() => saveSettings(DEFAULT_SETTINGS, { setItem: () => { throw new Error("quota"); } })).not.toThrow();
-    expect(CATEGORIES).toHaveLength(5);
+    expect(CATEGORIES).toHaveLength(6);
   });
 
   it("ядру уходят настройки и только ключи отметок; в ответ — число уведомлений", async () => {
