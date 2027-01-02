@@ -11,8 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 guardian-agent = { path = "../../agent" }
+guardian-ipc = { path = "../../packages/ipc" }
 guardian-rules-engine = { path = "../../packages/rules-engine" }
 guardian-shared-types = { path = "../../packages/shared-types/rust" }
-
-[target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

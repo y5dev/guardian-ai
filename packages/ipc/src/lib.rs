@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};
 
+pub mod elevation;
 pub mod fix;
 #[cfg(windows)]
 pub mod pipe;
