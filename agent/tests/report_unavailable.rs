@@ -108,6 +108,7 @@ fn collector_that_did_not_run_is_not_checked() {
 fn healthy_defender_needs_a_mark_to_count() {
     let ev = DefenderStatus {
         mode: guardian_agent::defender::Mode::Active,
+        mode_assumed: false,
         antivirus_enabled: Some(true),
         realtime_enabled: Some(true),
         signature_age_days: Some(0),
