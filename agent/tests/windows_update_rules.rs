@@ -100,6 +100,10 @@ fn esu_fixtures_give_expected_findings() {
     assert_eq!(ids(&r), ["WU-012"]);
     r.esu_year = Val::Set(3);
     assert_eq!(ids(&r), ["WU-013"]);
+    // Лицензия есть, обновлений ESU нет: исправления не приходят.
+    r.ubr = Val::Set(6466);
+    assert_eq!(ids(&r), ["WU-004"]);
+    r.ubr = Val::Set(7943);
     // ESU не отменяет остальные проверки.
     r.service_start = Some(4);
     r.last_install_day = Some(TODAY - 90);

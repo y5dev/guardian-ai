@@ -674,34 +674,33 @@ fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
         .map_or(OsSupport::Unsupported, |e| esu_support(raw, e, today))
 }
 
-/// Обычная поддержка закончилась: есть ли ESU. Подтверждает только действующая лицензия корпоративной программы из
-/// службы лицензирования Windows. Домашнюю программу документированно узнать нельзя, а её следы в HKCU меняет сам
-/// пользователь, поэтому их не читаем. Установленное обновление ESU лицензию не доказывает (его можно поставить
-/// вручную) — это «не удалось определить». Если же ни одного обновления после окончания поддержки нет, исправления не
-/// приходят независимо от подписки: остаётся `os_unsupported`.
+/// Обычная поддержка закончилась: есть ли ESU. Решают установленные обновления: ревизия ниже первой ESU — исправления не
+/// приходят, даже если лицензия активирована, остаётся `os_unsupported`. Подтверждает ESU только такая ревизия вместе с
+/// действующей лицензией корпоративной программы из службы лицензирования Windows. Домашнюю программу документированно
+/// узнать нельзя, а её следы в HKCU меняет сам пользователь, поэтому их не читаем. Одно обновление ESU без лицензии
+/// подписку не доказывает (его можно поставить вручную) — это «не удалось определить», как и непрочитанная ревизия.
 fn esu_support(raw: &RawUpdate, esu: &Esu, today: i64) -> OsSupport {
     let year = match raw.esu_year {
         Val::Set(n @ 1..=3) => Some(&esu.years[n as usize - 1]),
         _ => None,
     };
-    if let Some(y) = year {
-        // Лицензия последнего оплаченного года закончилась.
-        if today > y.end {
-            return OsSupport::Unsupported;
-        }
-        if let Some(label) = y.label {
-            return OsSupport::Esu(label);
-        }
-    }
     let home = raw
         .edition
         .as_deref()
         .is_some_and(|e| e.starts_with("Core"));
-    let last = if home { esu.home_end } else { esu.years[2].end };
-    if today > last || matches!(raw.ubr, Val::Set(u) if u < esu.first_ubr) {
-        OsSupport::Unsupported
-    } else {
-        OsSupport::EsuUnknown
+    // Последний день: по лицензии последнего оплаченного года, без неё — последней возможной программы.
+    let end = match year {
+        Some(y) => y.end,
+        None if home => esu.home_end,
+        None => esu.years[2].end,
+    };
+    if today > end {
+        return OsSupport::Unsupported;
+    }
+    match (raw.ubr, year.and_then(|y| y.label)) {
+        (Val::Set(u), _) if u < esu.first_ubr => OsSupport::Unsupported,
+        (Val::Set(_), Some(label)) => OsSupport::Esu(label),
+        _ => OsSupport::EsuUnknown,
     }
 }
 
@@ -732,7 +731,7 @@ fn policy_pause_end(flag: Val<u32>, start: Val<i64>, today: Option<i64>) -> Val<
     }
 }
 
-/// Какое поле [`RawUpdate`] дало «неизвестно» и тем самым `check_failed`. Только фиксированное имя варианта: значения,
+/// Какое поле [`RawUpdate`] дало «неизвестно» и тем самым `check_failed` (кроме [`Self::EsuLicense`]). Только фиксированное имя варианта: значения,
 /// пути и тексты ОС в причину не попадают (журнал службы публичен для локальных администраторов, DI-004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnknownField {
@@ -756,6 +755,9 @@ pub enum UnknownField {
     HostsBlocksUpdates,
     LastInstallDay,
     RebootPending,
+    /// Служба лицензирования не ответила про ESU. Не `check_failed`, а «неполно» ([`RawUpdate::is_incomplete`]): так в
+    /// журнале и отчёте сбой отличается от «подписку определить нельзя».
+    EsuLicense,
 }
 
 impl UnknownField {
@@ -782,6 +784,7 @@ impl UnknownField {
             Self::HostsBlocksUpdates => "windows_update: unknown HostsBlocksUpdates",
             Self::LastInstallDay => "windows_update: unknown LastInstallDay",
             Self::RebootPending => "windows_update: unknown RebootPending",
+            Self::EsuLicense => "windows_update: unknown EsuLicense",
         }
     }
 }
@@ -797,10 +800,11 @@ pub fn journal_lines(last: &mut Vec<UnknownField>, now: &[UnknownField]) -> Vec<
 }
 
 impl RawUpdate {
-    /// Результат неполон: правила брандмауэра не прочитались, признак «серверы закрыты брандмауэром» не проверен.
+    /// Результат неполон: правила брандмауэра не прочитались (признак «серверы закрыты брандмауэром» не проверен) или
+    /// служба лицензирования не ответила про ESU.
     /// Это не «здорово»: компонент не отмечается проверенным, а находки по остальным признакам сохраняются.
     pub fn is_incomplete(&self) -> bool {
-        self.firewall_blocks_updates == Val::Unknown
+        self.firewall_blocks_updates == Val::Unknown || self.esu_year == Val::Unknown
     }
 
     /// Находки в формате схемы. Исправное состояние — пустой список. `now` — метка `…Z`; `new_id` даёт UUID
@@ -822,7 +826,7 @@ impl RawUpdate {
         self.analyze(now, new_id, mdm_verified).map(|(e, _)| e)
     }
 
-    /// Находки и поля, давшие «неизвестно» (причина `check_failed`; пусто — события без `check_failed`).
+    /// Находки и поля, давшие «неизвестно»: причины `check_failed` и, отдельно от него, [`UnknownField::EsuLicense`].
     fn analyze(
         &self,
         now: &str,
@@ -1032,6 +1036,10 @@ impl RawUpdate {
         if !unknown.is_empty() {
             found.push((EventKind::CheckFailed, Severity::Info, None));
         }
+        // После `check_failed`: сбой службы лицензирования его не вызывает.
+        if self.esu_year == Val::Unknown {
+            unknown.push(UnknownField::EsuLicense);
+        }
         let events = found
             .into_iter()
             .map(|(kind, sev, subject)| event(kind, sev, subject, now, new_id()))
@@ -1095,7 +1103,7 @@ pub fn report_part<E>(
     report_part_noting(result, now, new_id, |_| {})
 }
 
-/// То же, что [`report_part`]; `note` получает поля, давшие `check_failed` (пусто — их нет). `Err` сборщика
+/// То же, что [`report_part`]; `note` получает непрочитанные поля ([`UnknownField`]; пусто — их нет). `Err` сборщика
 /// полей не даёт: `check_failed` там от сбоя чтения целиком, а не от одного поля.
 pub fn report_part_noting<E>(
     result: Result<RawUpdate, E>,
@@ -2582,11 +2590,18 @@ mod tests {
             (2, ymd(2027, 10, 12), SUBJECT_OS_ESU_2027),
             (3, ymd(2028, 10, 10), SUBJECT_OS_ESU_2028),
         ] {
-            // Ревизия не важна: лицензия подтверждает сама.
-            for ubr in [Val::Set(6456), Val::Set(7943), Val::Unknown] {
+            // Лицензия подтверждает ESU только вместе с установленным обновлением ESU.
+            for (ubr, last_day) in [
+                (Val::Set(6575), OsSupport::Esu(label)),
+                (Val::Set(7943), OsSupport::Esu(label)),
+                (Val::Set(6574), OsSupport::Unsupported),
+                (Val::Set(6456), OsSupport::Unsupported),
+                (Val::Unknown, OsSupport::EsuUnknown),
+                (Val::Unset, OsSupport::EsuUnknown),
+            ] {
                 let r = win10("Professional", ubr, Val::Set(year));
-                assert_eq!(os_support(&r, end), OsSupport::Esu(label));
-                assert_eq!(os_support(&r, end + 1), OsSupport::Unsupported);
+                assert_eq!(os_support(&r, end), last_day, "{ubr:?}");
+                assert_eq!(os_support(&r, end + 1), OsSupport::Unsupported, "{ubr:?}");
             }
         }
         let r = win10("Professional", Val::Set(7943), Val::Set(2));
@@ -2648,6 +2663,28 @@ mod tests {
             let r = win10(edition, Val::Set(7943), Val::Unset);
             assert_eq!(os_support(&r, end), OsSupport::EsuUnknown, "{edition}");
             assert_eq!(os_support(&r, end + 1), OsSupport::Unsupported, "{edition}");
+        }
+    }
+
+    /// Сбой службы лицензирования и домашняя ESU дают одну находку, но сбой виден как «неполно» и в журнале.
+    #[test]
+    fn licensing_failure_is_incomplete_and_journaled() {
+        let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+        for (lic, failed) in [(Val::Unknown, true), (Val::Unset, false)] {
+            let r = win10("Core", Val::Set(7943), lic);
+            assert_eq!(subjects(&r), [SUBJECT_OS_ESU_UNKNOWN]);
+            let mut fields = None;
+            let p =
+                report_part_noting::<()>(Ok(r), NOW, id, |f| fields = Some(f.to_vec())).unwrap();
+            let gap = (Component::WindowsUpdate, IncompleteReason::SourceUnread);
+            assert_eq!(p.incomplete, if failed { vec![gap] } else { vec![] });
+            assert_eq!(p.checked, (!failed).then_some(Component::WindowsUpdate));
+            let want = if failed {
+                vec![UnknownField::EsuLicense]
+            } else {
+                vec![]
+            };
+            assert_eq!(fields, Some(want));
         }
     }
 
