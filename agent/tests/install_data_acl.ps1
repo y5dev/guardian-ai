@@ -260,6 +260,24 @@ foreach ($o in 'O:SY', 'O:BA', "O:$($KeyOwners[2])") { Check (Test-Key "$o$dacl"
 foreach ($bad in "O:BU$dacl", $dacl, 'O:SYD:', 'O:SYD:NO_ACCESS_CONTROL', "O:SY$dacl(A;;0x2;;;BU)", "O:SY$dacl(A;;0x4;;;WD)", "O:SY$dacl(A;;0x20;;;AU)", "O:SY$dacl(A;;SD;;;BU)", "O:SY$dacl(A;;WD;;;IU)", "O:SY$dacl(A;;WO;;;LS)", "O:SY$dacl(A;CIIO;GA;;;BU)", "O:SY$dacl(A;CIIO;GW;;;BU)", 'O:SYD:(A;;KA;;;SY)(A;CI;KA;;;CO)') {
     Check (-not (Test-Key $bad)) "раздел службы: отказ для $bad"
 }
+
+# 5з. Значения раздела службы сверяются с заданными. Раздел заменён объектом в памяти, реестр не трогаем.
+$ServicePrivileges = 'SeChangeNotifyPrivilege'
+function Test-Values([hashtable]$change) {
+    $v = @{ Type = 16; ServiceSidType = 3; RequiredPrivileges = [string[]]@('SeChangeNotifyPrivilege'); FailureCommand = ''
+        FailureActions = [byte[]](@(128, 81, 1, 0) + @(0) * 8 + @(3, 0, 0, 0, 20, 0, 0, 0) + @(1, 0, 0, 0, 96, 234, 0, 0) * 3) }
+    foreach ($n in $change.Keys) { $v[$n] = $change[$n] }
+    $k = New-Object psobject -Property @{ V = $v } | Add-Member -PassThru ScriptMethod GetValue { param($n) , $this.V[$n] }
+    try { Assert-ServiceValues $k; $true } catch { $script:why = "$_"; $false }
+}
+Check (Test-Values @{}) "значения службы в порядке $script:why"
+foreach ($bad in @{ Type = 32 }, @{ ServiceSidType = 1 }, @{ ServiceSidType = $null }, @{ ServiceSidType = '3' }, @{ RequiredPrivileges = $null },
+    @{ RequiredPrivileges = [string[]]@('SeChangeNotifyPrivilege', 'SeSystemtimePrivilege') }, @{ RequiredPrivileges = 'SeChangeNotifyPrivilege' },
+    @{ FailureCommand = 'cmd.exe' }, @{ FailureCommand = '0' }, @{ RebootMessage = 'x' }, @{ FailureActionsOnNonCrashFailures = 1 }, @{ FailureActions = $null },
+    @{ FailureActions = [byte[]](@(128, 81, 1, 0) + @(0) * 8 + @(3, 0, 0, 0, 20, 0, 0, 0) + @(3, 0, 0, 0, 96, 234, 0, 0) * 3) }) {
+    $n = @($bad.Keys)[0]
+    Check (-not (Test-Values $bad) -and $script:why -ceq "Значение $n службы не то") "значения службы: отказ для $n = $($bad[$n])"
+}
 $progDir = $Work
 Initialize-GuardianKey
 Check ([bool]('GuardianKey' -as [type]) -and -not (Get-ChildItem -LiteralPath $Work -Filter 'key-*')) 'удаление подразделов реестра: код собран, временный каталог убран'
