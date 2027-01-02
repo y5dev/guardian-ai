@@ -17,7 +17,7 @@
 | `guardian-agent.exe service` — служба `GuardianAI` | `NT AUTHORITY\LocalService`, токен write-restricted, единственное право — `SeChangeNotifyPrivilege` | Читает состояние Windows, строит отчёт, обслуживает IPC. Систему не меняет | [main.rs](../agent/src/main.rs), [service.rs](../agent/src/service.rs) |
 | `guardian-agent.exe update` — короткий запуск | Администратор, через окно UAC; манифест exe — `asInvoker` | Проверяет выпуск из каталога `updates` и запускает `msiexec`. Сейчас отвергает любой выпуск | [update.rs](../agent/src/update.rs), [update_manifest.rs](../agent/src/update_manifest.rs) |
 | `guardian-fix.exe` — помощник | Администратор, через окно UAC; манифест `requireAdministrator` | Одно действие за запуск: включить брандмауэр или удалить историю | [guardian-fix.rs](../agent/src/bin/guardian-fix.rs), [actions.rs](../agent/src/actions.rs) |
-| `guardian-desktop.exe` — приложение (Tauri, WebView2) | Вошедший пользователь, без повышения | Показывает отчёт, шлёт уведомления, запускает помощника | [lib.rs](../apps/desktop/src-tauri/src/lib.rs) |
+| `guardian-desktop.exe` — приложение (Tauri, WebView2) | Вошедший пользователь; повышения не просит (манифест `asInvoker`), отказ при запуске с повышенными правами — #402 | Показывает отчёт, шлёт уведомления, запускает помощника | [lib.rs](../apps/desktop/src-tauri/src/lib.rs) |
 | `guardian` — консольный прототип, в MSI не входит | Пользователь; с повышенным токеном отказывается работать | Разовая диагностика, JSON в профиль пользователя | [main.rs](../apps/cli/src/main.rs): `elevated_token_is_refused_with_own_code` |
 | MSI и скрипты службы | Установка — администратор; скрипты MSI запускает от SYSTEM | Раскладывают файлы, настраивают службу и права | [Package.wxs](../installer/Package.wxs), [install-service.ps1](../agent/scripts/install-service.ps1), [uninstall-service.ps1](../agent/scripts/uninstall-service.ps1) |
 | Облако (Cloudflare Worker, D1) | Среда Workers; не развёрнуто, служба к нему не обращается | Учётные данные устройств, статус доступа, проверка событий, ИИ-отчёт | [app.ts](../services/cloud/src/core/app.ts), [index.ts](../services/cloud/src/platform/index.ts) |
@@ -61,8 +61,8 @@
 | `rescan` | — | Запускает проверку: одна за раз, не раньше 60 с после прошлой |
 | `cancel_scan` | — | Просит остановить идущую проверку |
 | `action_log` | — | Отдаёт до 20 последних записей журнала действий |
-| `history` | — | Отдаёт историю находок по своим отчётам |
-| `export_history` | `offset`, целое 0–5000 | Отдаёт страницу своих отчётов |
+| `history` | — | Отдаёт историю находок по всем сохранённым отчётам службы |
+| `export_history` | `offset`, целое 0–5000 | Отдаёт страницу из всех сохранённых отчётов службы |
 | `forget_device` | — | Удаляет файл учётных данных облака; сети нет |
 
 - Канал открыт SYSTEM и пользователю консольной сессии, экземпляр один, клиент проверяется до первого сообщения —
@@ -172,7 +172,8 @@
   [winhttp.rs](../agent/src/winhttp.rs): `untrusted_expired_or_wrong_name_certificate_is_rejected`, `redirect_is_not_followed`,
   `large_response_is_cut_off`. Прокси — системный. Ключ сервера не закреплён ([ADR 0004](adr/0004-device-auth.md)).
 - Проверка подписи файлов службой берёт данные об отзыве только из кэша Windows — [trust_ffi.rs](../agent/src/trust_ffi.rs).
-- Окно грузит только упакованные файлы, адрес `localhost:1420` — для разработки —
+- Сборка выпуска (фича `tauri/custom-protocol`, её включает [build.ps1](../installer/build.ps1)) грузит только упакованный
+  `frontendDist`; обработчик навигации в выпуске разрешает только `tauri.localhost` и внутреннюю схему `tauri:` —
   [nav.rs](../apps/desktop/src-tauri/tests/nav.rs): `navigation_is_local_only`.
 - Собственные запросы среды WebView2 и Windows этот репозиторий не задаёт и не проверяет.
 

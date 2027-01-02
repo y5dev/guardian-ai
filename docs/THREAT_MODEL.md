@@ -435,8 +435,10 @@ installer/README). Тесты: `agent/src/actions.rs`
 **Меры:** см. раздел «Недоверенные входные данные для LLM» ниже. Ключевое: вывод модели не может изменить систему,
 вердикт или текст «что изменится».
 
-**Статус:** реализовано (частично: модель не подключена). Движок правил — PR #94, #364: враждебные имена не меняют итог и не
+**Статус:** реализовано (частично: модель не подключена). Движок правил — PR #94, #364, #398: враждебные строки не меняют итог и не
 попадают в находки (`packages/rules-engine/tests/hostile_input.rs`: `hostile_strings_do_not_change_status_score_or_findings`).
+Тест подменяет имя, издателя и путь у `program_installed`, `autostart_added` и `threat_detected`, а у `unusual_connection` —
+только издателя и путь (имя там — наша метка); строки событий других видов не подменяются.
 Облако — PR #279, #340: в запрос идут только перечни и метки, ответ вне схемы или перечня действий отбрасывается целиком
 (`services/cloud/test/report.test.ts`: `в данных модели — только поля ModelFinding`). Экран ИИ-отчёта — PR #355, только
 простой текст. Поставщик модели не выбран, служба ответа от облака не получает: с настоящей моделью меры не проверялись.
@@ -640,8 +642,9 @@ DACL службы, права её раздела реестра, действи
 - **CSP** задана явно в `tauri.conf.json` точной строкой: `default-src 'self'; script-src 'self'; style-src 'self';
   img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none';
   frame-ancestors 'none'`. Без `unsafe-inline` и `unsafe-eval`; `dangerousDisableAssetCspModification` не включается.
-- **Источник содержимого.** Окно грузит только упакованный `frontendDist`; `devUrl` — только в debug-сборке.
-  Навигация на внешние адреса и `window.open` блокируются в обработчике навигации ядра. DevTools в release
+- **Источник содержимого.** Сборка выпуска (фича `tauri/custom-protocol`, её включает `installer/build.ps1`) грузит только
+  упакованный `frontendDist`; обработчик навигации в выпуске разрешает только `tauri.localhost` и внутреннюю схему `tauri:`.
+  Навигация на внешние адреса и `window.open` блокируются в ядре. DevTools в release
   выключены, feature `devtools` не подключается.
 - **React.** `dangerouslySetInnerHTML` запрещён правилом линтера (ошибка в CI); недоверенные строки выводятся только
   как текст; ссылок из данных нет (УГ-17).
@@ -651,7 +654,8 @@ DACL службы, права её раздела реестра, действи
 - Служба всё равно сама проверяет каждую команду и требует согласия (УГ-01, УГ-03).
 
 **Статус:** реализовано. Каркас, CSP, права окна и навигация — PR #79, #312 (`apps/desktop/src-tauri/tests/config.rs`: `config_is_locked_down`,
-`no_devtools_and_single_plugin`; `apps/desktop/src-tauri/tests/wiring.rs`: `main_window_blocks_navigation_and_new_windows`);
+`no_devtools_and_single_plugin`; `apps/desktop/src-tauri/tests/wiring.rs`: `main_window_blocks_navigation_and_new_windows`;
+`apps/desktop/src-tauri/tests/nav.rs`: `navigation_is_local_only`);
 isolation — PR #109 (`apps/desktop/src/isolation.test.ts`: `аргументы к команде отклоняются`); строки из системы и текст модели —
 только текст — PR #355, #364 (`apps/desktop/src/app.test.tsx`: `не используют dangerouslySetInnerHTML, innerHTML и eval`).
 Единственный плагин — уведомления: его вызывает ядро, у окна прав на него нет. Меры действуют для всех следующих PR; при

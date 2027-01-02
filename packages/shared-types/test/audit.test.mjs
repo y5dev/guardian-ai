@@ -51,6 +51,15 @@ test("нет имён пользователей в путях, идентифи
     assert.doesNotMatch(audit, re);
 });
 
+/** Статус раздела — тот же, что в таблице, целиком: после него точка или конец, а не уточнение в скобках. */
+const sameStatus = (cell, status) => status.startsWith(cell) && /^(\.|$)/.test(status.slice(cell.length));
+
+test("уточнение статуса только в разделе — расхождение", () => {
+  assert.ok(sameStatus("реализовано", "реализовано. Каркас — PR #79"));
+  assert.ok(sameStatus("реализовано", "реализовано"));
+  assert.ok(!sameStatus("реализовано", "реализовано (частично: модель не подключена). PR #94"));
+});
+
 // Только угрозы, сверенные с кодом в T-0188: у остальных раздел описывает статус своими словами.
 test("статусы угроз в таблице и в разделе совпадают, «реализовано» — с PR и тестом", () => {
   for (const id of ["УГ-10", "УГ-11", "УГ-12", "УГ-13", "УГ-18", "УГ-21"]) {
@@ -58,7 +67,7 @@ test("статусы угроз в таблице и в разделе совп�
     const section = model.split(`\n### ${id}. `)[1]?.split(/\n##+ /)[0];
     const status = section?.split("**Статус:** ")[1]?.replace(/\s+/g, " ");
     assert.ok(cell && status, id);
-    assert.ok(status.startsWith(cell), `${id}: в таблице «${cell}», в разделе «${status.slice(0, 80)}»`);
+    assert.ok(sameStatus(cell, status), `${id}: в таблице «${cell}», в разделе «${status.slice(0, 80)}»`);
     if (cell.startsWith("реализовано")) {
       assert.match(status, /PR #\d+/, id);
       const tests = [...status.matchAll(/`([\w./-]+\.\w+)`:((?:,?\s+`[^`]+`)+)/g)];
