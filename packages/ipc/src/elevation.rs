@@ -22,8 +22,9 @@ const TYPE_DEFAULT: i32 = 1;
 const TYPE_FULL: i32 = 2;
 const TYPE_LIMITED: i32 = 3;
 
-/// Решение по `TokenElevation` и `TokenElevationType`; `None` — прочитать не удалось.
-fn classify(elevated: Option<bool>, kind: Option<i32>) -> Rights {
+/// Решение по `TokenElevation` и `TokenElevationType`; `None` — прочитать не удалось. Общее для всех ОС: тест идёт и
+/// на Linux.
+pub fn classify(elevated: Option<bool>, kind: Option<i32>) -> Rights {
     match (elevated, kind) {
         (Some(false), Some(TYPE_DEFAULT | TYPE_LIMITED)) => Rights::Standard,
         (Some(true), Some(TYPE_FULL)) => Rights::Elevated,
