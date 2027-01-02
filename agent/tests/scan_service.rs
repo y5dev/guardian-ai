@@ -176,6 +176,7 @@ fn unusual_connection_stays_in_every_report() {
                 label: Label::UnsignedUnusualOutbound,
                 path: None,
                 key: "UnsignedUnusualOutbound|<no-path>|443".into(),
+                foreign: false,
             }],
             unverified: false,
         }
