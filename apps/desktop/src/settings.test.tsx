@@ -4,7 +4,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it } from "vitest";
-import { loadSettings } from "./notify";
+import { CATEGORIES, loadSettings } from "./notify";
 import { Settings } from "./pages";
 
 beforeAll(() => {
@@ -29,20 +29,98 @@ async function open() {
   return { host, close };
 }
 
-it("переключатель — нативный чекбокс: управляется мышью и пробелом, выбор сохраняется", async () => {
+const SINCE = "2027-01-02T10:00:00Z";
+/** Служба: что выключено; `confirm` — ответ в системном окне ядра. */
+function service(confirm: () => boolean, off: string[] = []) {
+  const calls: unknown[] = [];
+  mockIPC((cmd, args) => {
+    if (cmd === "notify_prefs") return 0;
+    if (!cmd.startsWith("notifications")) return null;
+    const { category } = (args ?? {}) as { category?: string };
+    calls.push(category ? [cmd, args] : cmd);
+    const which = category === "all" ? [...CATEGORIES] : [category!];
+    if (cmd === "notifications_off") {
+      if (!confirm()) return { state: "cancelled" };
+      off = [...new Set([...off, ...which])];
+    }
+    if (cmd === "notifications_on") off = off.filter((c) => !which.includes(c));
+    return { state: "ok", off: off.map((c) => ({ category: c, since: SINCE })) };
+  });
+  return calls;
+}
+
+it("категория — нативный чекбокс: управляется мышью и пробелом, показывает ответ службы", async () => {
+  const calls = service(() => true);
   const { host, close } = await open();
   const box = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   const label = box.closest("label")!;
-  const saved = () => Object.values(loadSettings())[0];
   const user = userEvent.setup();
-  const initial = box.checked;
-
+  expect(box.checked).toBe(true);
   await act(() => user.click(label));
-  expect([box.checked, saved()]).toEqual([!initial, !initial]);
-
+  expect(box.checked).toBe(false);
   act(() => box.focus());
   await act(() => user.keyboard(" "));
-  expect([box.checked, saved()]).toEqual([initial, initial]);
+  expect(box.checked).toBe(true);
+  // Ровно категория: параметра «подтверждено» у команд нет.
+  expect(calls).toEqual(["notifications", ["notifications_off", { category: "defender" }], ["notifications_on", { category: "defender" }]]);
+  close();
+});
+
+it("отказ в системном окне — уведомления остаются включены, и это сказано", async () => {
+  service(() => false);
+  const { host, close } = await open();
+  const box = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  const user = userEvent.setup();
+  await act(() => user.click(box));
+  expect(box.checked).toBe(true);
+  expect(host.textContent).toContain("Уведомления остались включены.");
+  close();
+});
+
+it("«Выключить все» и «Включить все»", async () => {
+  service(() => true);
+  const { host, close } = await open();
+  const user = userEvent.setup();
+  const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === text);
+  const on = () => [...host.querySelectorAll<HTMLInputElement>('section[aria-labelledby="notify-h"] input')].map((b) => b.checked);
+  expect(button("Включить все")).toBeUndefined();
+  await act(() => user.click(button("Выключить все…")!));
+  expect(on()).toEqual(Array(6).fill(false));
+  await act(() => user.click(button("Включить все")!));
+  expect(on()).toEqual(Array(6).fill(true));
+  close();
+});
+
+it.each([
+  ["not_saved", "не смогла сделать запись в журнале действий"],
+  ["too_often", "слишком часто"],
+  ["unavailable", "изменилась ли настройка, неизвестно"],
+])("отказ службы %s — причина на экране, категория остаётся включённой", async (state, text) => {
+  mockIPC((cmd) => (cmd === "notifications_off" ? { state } : cmd === "notifications" ? { state: "ok", off: [] } : null));
+  const { host, close } = await open();
+  const box = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  await act(() => userEvent.setup().click(box));
+  expect(box.checked).toBe(true);
+  expect(host.textContent).toContain(text);
+  close();
+});
+
+it("служба не ответила — переключатели недоступны, а не «всё включено»", async () => {
+  mockIPC(() => ({ state: "unavailable" }));
+  const { host, close } = await open();
+  for (const b of host.querySelectorAll<HTMLInputElement>('section[aria-labelledby="notify-h"] input'))
+    expect([b.checked, b.disabled]).toEqual([false, true]);
+  expect(host.textContent).toContain("какие уведомления выключены, неизвестно");
+  close();
+});
+
+it("экран не обещает того, чего нет: выключенная категория молчит и о выключенной защите", async () => {
+  service(() => true);
+  const { host, close } = await open();
+  const text = host.textContent!;
+  expect(text).toContain("предупреждение о выключенной защите по ней тоже не придёт");
+  expect(text).toContain("во включённых категориях приходят и в тихие часы");
+  expect(text).not.toMatch(/приходят всегда/);
   close();
 });
 
@@ -76,6 +154,7 @@ it("загрузка данных об уязвимостях: что уходи
   const sent: string[] = [];
   mockIPC((cmd) => {
     if (cmd === "notify_prefs") return 0;
+    if (cmd.startsWith("notifications")) return { state: "ok", off: [] };
     sent.push(cmd);
     if (cmd === "threat_data") return { state: on ? "on" : "off" };
     on = cmd === "threat_data_on";

@@ -31,7 +31,7 @@ const finding = (rule_id: string, severity: ReportFinding["severity"], n: number
 const report = (events: SecurityEvent[], findings: ReportFinding[]): ScanReport => ({
   schema_version: "2.0",
   report_id: "22222222-2222-4222-8222-222222222222",
-  generated_at: "2026-12-24T10:00:00Z",
+  generated_at: new Date().toISOString(),
   score: 90,
   status: "attention",
   events,

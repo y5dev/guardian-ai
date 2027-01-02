@@ -3,7 +3,7 @@
 // текстом JSX, не сохраняется и не попадает в журнал. Итог, важность, названия находок и действия — из локального отчёта.
 import type { ActionId, Component, ModelAdvice, ScanReport } from "../../../packages/shared-types/src/generated";
 import { Fix, Plaque, Skeleton } from "./pages";
-import { buildView, safeText, SEVERITIES, type Problem } from "./report";
+import { buildView, isOutdated, safeText, SEVERITIES, type Problem } from "./report";
 import { enableFirewall, type FixReply } from "./service";
 
 /** Что отдаёт источник ИИ-отчёта. `reply` — ещё не проверенный ответ, поэтому `unknown`. */
@@ -74,7 +74,7 @@ export function AiReportPage({
   apply?: () => Promise<FixReply>;
   onReport?: () => void;
 }) {
-  const v = buildView(report, false, false, new Set(), Infinity);
+  const v = buildView(report, false, false, new Set(), Infinity, isOutdated(report));
   // По важности локальной находки: порядок ответа ничего не решает.
   const problems = v.problems
     .flatMap((p) => [p, ...p.related])
@@ -118,7 +118,9 @@ export function AiReportPage({
           {/* Все локальные находки и кнопки — всегда: ответ модели не может ничего из них скрыть. */}
           <section aria-labelledby="list-h">
             <h2 id="list-h">{ai ? "Находки" : "Шаблонное объяснение"}</h2>
-            {problems.length === 0 && <p>В проверенном проблем не найдено.</p>}
+            {problems.length === 0 && (
+              <p>{v.outdated ? "Отчёт устарел: есть ли проблемы сейчас, неизвестно." : "В проверенном проблем не найдено."}</p>
+            )}
             <ol className="problems">
               {problems.map((p) => {
                 const explanation = ai?.explanations.get(p.key);

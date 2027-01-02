@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ActionRecord, History, ScanReport } from "../../../packages/shared-types/src/generated";
+import type { ActionRecord, History, NotificationChoice, NotificationOff, ScanReport } from "../../../packages/shared-types/src/generated";
+import { CATEGORIES } from "./notify";
 import { ACTION_NAME, FIX_RESULT, OUTCOME_SHORT, TARGET_TEXT } from "./report";
 
 /** Что показать о службе. `alarm` — тревожное состояние (выделяется и объявляется экранным диктором). */
@@ -336,6 +337,32 @@ export async function clearHistory(): Promise<FixReply> {
     return "unknown";
   }
 }
+
+const NOTICE_FAIL = ["cancelled", "too_often", "not_saved", "unavailable", "foreign"] as const;
+/** Ответ об уведомлениях (T-0196): что выключено и с какого времени — по словам службы, или код отказа. */
+export type NoticesReply = { state: "ok"; off: NotificationOff[] } | { state: (typeof NOTICE_FAIL)[number] };
+
+export function parseNotices(raw: unknown): NoticesReply {
+  const x = raw as { state?: unknown; off?: unknown } | null;
+  const known = (o: unknown): o is NotificationOff =>
+    isObj(o) && CATEGORIES.some((c) => c === o.category) && typeof o.since === "string" && TIME.test(o.since);
+  if (x?.state === "ok" && Array.isArray(x.off) && x.off.length <= CATEGORIES.length && x.off.every(known))
+    return { state: "ok", off: x.off };
+  return { state: NOTICE_FAIL.find((c) => c === x?.state) ?? "unavailable" };
+}
+
+async function askNotices(cmd: string, args?: { category: NotificationChoice }): Promise<NoticesReply> {
+  try {
+    return parseNotices(await invoke<unknown>(cmd, args));
+  } catch {
+    return { state: "unavailable" };
+  }
+}
+
+export const notices = () => askNotices("notifications");
+/** Выключение подтверждает системное окно, которое показывает ядро; включение — без подтверждения. */
+export const setNotices = (category: NotificationChoice, enabled: boolean) =>
+  askNotices(enabled ? "notifications_on" : "notifications_off", { category });
 
 /** Согласие на загрузку данных об уязвимостях; `null` — служба недоступна, состояние неизвестно. */
 export async function threatData(): Promise<boolean | null> {

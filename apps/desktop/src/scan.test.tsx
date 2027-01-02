@@ -297,7 +297,7 @@ describe("прежний отчёт не выглядит текущим", () =>
 
   it("отмена, когда проверка уже закончилась: после not_running на экране новый отчёт и уведомление", () => {
     let s = run(idleWithOld, "scan_running", "poll", { progress: 90 });
-    const fresh = report({ report_id: "33333333-3333-4333-8333-333333333333", generated_at: "2026-12-21T09:00:00Z" });
+    const fresh = report({ report_id: "33333333-3333-4333-8333-333333333333", generated_at: new Date().toISOString() });
     s = run(s, "not_running", "cancel");
     expect(s.notice).toBe("nothing_to_cancel");
     s = run(s, "report", "refresh", { report: fresh });
@@ -311,7 +311,7 @@ describe("прежний отчёт не выглядит текущим", () =>
 
   it("too_often, когда новую проверку провёл другой пользователь: свежий отчёт и уведомление", () => {
     let s = run(idleWithOld, "too_often", "rescan");
-    const fresh = report({ report_id: "44444444-4444-4444-8444-444444444444", generated_at: "2026-12-21T09:30:00Z" });
+    const fresh = report({ report_id: "44444444-4444-4444-8444-444444444444", generated_at: new Date().toISOString() });
     s = run(s, "report", "refresh", { report: fresh });
     expect(s.load).toEqual({ kind: "report", report: fresh });
     const h = view(s);

@@ -13,30 +13,25 @@ beforeEach(() => localStorage.clear());
 afterEach(() => clearMocks());
 
 describe("настройки уведомлений", () => {
-  it("по умолчанию категории включены, тихие часы выключены; мусор в хранилище — тоже значения по умолчанию", () => {
+  it("по умолчанию тихие часы выключены; мусор в хранилище — тоже значения по умолчанию", () => {
     expect(loadSettings(store())).toEqual(DEFAULT_SETTINGS);
     expect(DEFAULT_SETTINGS).toEqual({
-      defender: true,
-      firewall: true,
-      smartscreen: true,
-      windows_update: true,
-      autostart: true,
-      programs: true,
       quiet: false,
       quiet_from: 22,
       quiet_to: 8,
       gap_minutes: 10,
     });
-    for (const raw of ["{", "null", "[]", '"x"', '{"defender":0,"quiet":1,"quiet_from":24,"quiet_to":1.5,"gap_minutes":1}']) {
+    for (const raw of ["{", "null", "[]", '"x"', '{"quiet":1,"quiet_from":24,"quiet_to":1.5,"gap_minutes":1}']) {
       expect(loadSettings({ getItem: () => raw })).toEqual(DEFAULT_SETTINGS);
     }
   });
 
   it("настройки прежней версии и выбранные значения читаются", () => {
-    expect(loadSettings({ getItem: () => '{"firewall":false}' })).toEqual({ ...DEFAULT_SETTINGS, firewall: false });
-    // T-0157: файл прежней версии без новой настройки — она включена; выключенная читается.
-    expect(loadSettings({ getItem: () => '{"autostart":false}' }).programs).toBe(true);
-    expect(loadSettings({ getItem: () => '{"programs":false}' }).programs).toBe(false);
+    // T-0196: категории хранит служба; переключатели прежней версии из профиля не читаются и ядру не уходят.
+    expect(loadSettings({ getItem: () => '{"firewall":false,"programs":false,"quiet":true}' })).toEqual({
+      ...DEFAULT_SETTINGS,
+      quiet: true,
+    });
     const s = store();
     const chosen = { ...DEFAULT_SETTINGS, quiet: true, quiet_from: 0, quiet_to: 23, gap_minutes: 1440 as const };
     saveSettings(chosen, s);

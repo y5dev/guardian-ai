@@ -215,6 +215,8 @@ export const ACTION_NAME: Record<RecordedAction, string> = {
   clear_history: "удалить историю проверок",
   threat_data_on: "разрешить загрузку данных об уязвимостях",
   threat_data_off: "запретить загрузку данных об уязвимостях",
+  notifications_on: "включить уведомления",
+  notifications_off: "выключить уведомления",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
@@ -222,6 +224,13 @@ export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_public: "публичный профиль",
   history: "сохранённые отчёты",
   threat_data: "сайты CISA и NVD",
+  notify_all: "все категории",
+  notify_defender: "защита Defender",
+  notify_firewall: "брандмауэр",
+  notify_smartscreen: "SmartScreen",
+  notify_windows_update: "обновления Windows",
+  notify_autostart: "автозагрузка",
+  notify_programs: "новые программы",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",
@@ -342,12 +351,31 @@ export function formatReportTime(raw: string, now = new Date()): string {
   return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`;
 }
 
+/** Отчёт старше двух часов ничего не говорит о защите сейчас (T-0196); ровно два часа — ещё не устарел. */
+export const OUTDATED_MS = 2 * 60 * 60 * 1000;
+
+/** Отчёт устарел: старше двух часов, из будущего (часы переводили) или с непонятным временем. */
+export function isOutdated(r: Pick<ScanReport, "generated_at">, now = Date.now()): boolean {
+  const age = now - Date.parse(r.generated_at);
+  return !(age >= 0 && age <= OUTDATED_MS);
+}
+
+/** Дата и время для «выключены с …», по местным часам. Строку не по форме не цитируем. */
+export function formatSince(raw: string): string {
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return "неизвестной даты";
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}, ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
 export type Verdict = "ok" | "attention" | "risk";
 
 export type DashboardView = {
   score: number;
-  verdict: Verdict;
+  /** `unknown` — отчёт устарел: прежний вердикт о защите сейчас ничего не говорит. */
+  verdict: Verdict | "unknown";
   verdictText: string;
+  outdated: boolean;
   infected: boolean;
   diagnosticOnly: boolean;
   infectionText: string;
@@ -419,9 +447,9 @@ function realtimeTile(state: string, has: (rule: string) => boolean): Tile {
 
 /**
  * Плашки блока итога (T-0138). Без сводки (старый отчёт) плашек Defender нет; прежний отчёт (`stale`) и урезанный (для
- * баз: DEF-003 мог выпасть) зелёным не показываем. `note` — находка DEF-007 рядом: в топ проблем она может не попасть.
+ * баз: DEF-003 мог выпасть) зелёным не показываем, а устаревший (`outdated`) не говорит «вкл» вовсе. `note` — находка DEF-007 рядом: в топ проблем она может не попасть.
  */
-export function buildTiles(r: ScanReport | null, stale: boolean, service: ServiceView): { tiles: Tile[]; note?: string } {
+export function buildTiles(r: ScanReport | null, stale: boolean, service: ServiceView, outdated = false): { tiles: Tile[]; note?: string } {
   const tiles: Tile[] = [];
   let note: string | undefined;
   const d = r?.defender_summary;
@@ -450,11 +478,14 @@ export function buildTiles(r: ScanReport | null, stale: boolean, service: Servic
     value: running ? "работает" : checking ? "проверка…" : "недоступна",
     tone: running ? "ok" : checking ? "unknown" : "warn",
   });
-  return { tiles: stale ? tiles.map((t) => (t.tone === "ok" && t.id !== "service" ? { ...t, tone: "unknown" } : t)) : tiles, note };
+  const old = (t: Tile): Tile =>
+    t.tone === "ok" && t.id !== "service" ? { ...t, tone: "unknown", value: outdated ? "неизвестно" : t.value } : t;
+  return { tiles: stale || outdated ? tiles.map(old) : tiles, note };
 }
 
 /**
  * `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим.
+ * `outdated` — отчёт устарел (`isOutdated`): вердикт — «неизвестно», каким бы ни был прежний.
  * `limit` — сколько инцидентов показать: на главной TOP, на экране «Отчёт» — все (`Infinity`).
  */
 export function buildView(
@@ -463,6 +494,7 @@ export function buildView(
   running = false,
   normal: ReadonlySet<string> = new Set(),
   limit = TOP,
+  outdated = false,
 ): DashboardView {
   const infected = r.infection_assessment === "indicators_found";
   const components = SHOWN.map(([id, name]) => {
@@ -497,7 +529,7 @@ export function buildView(
     : problems.length > 0
       ? { text: problems[0].todo, from: problems[0].title }
       : {
-          text: stale
+          text: stale || outdated
             ? running
               ? NEXT_WAIT
               : NEXT_STALE
@@ -515,8 +547,9 @@ export function buildView(
         };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
-    verdict,
-    verdictText: VERDICT_TEXT[verdict],
+    verdict: outdated ? "unknown" : verdict,
+    verdictText: outdated ? (running ? "Проверяем состояние защиты…" : "Состояние защиты неизвестно") : VERDICT_TEXT[verdict],
+    outdated,
     infected,
     diagnosticOnly: unsupportedOs(r),
     infectionText: infected

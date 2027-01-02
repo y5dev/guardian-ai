@@ -3,6 +3,7 @@ import { Icon, type IconName, Logo } from "./icons";
 import { itemReport } from "./history";
 import { expireByHistory, loadNormal, NORMAL_CHANGED, normalKey, saveNormal, syncNormal } from "./normal";
 import { syncPrefs } from "./notify";
+import { isOutdated } from "./report";
 import { ActionLog, Dashboard, HistoryPage, Report, Settings } from "./pages";
 import { Privacy } from "./privacy";
 import {
@@ -34,6 +35,9 @@ declare const __APP_VERSION__: string;
 
 /** Пока идёт проверка, спрашиваем у службы её состояние раз в секунду. */
 const POLL_MS = 1000;
+/** Раз в минуту — не устарел ли отчёт; отчёт перечитывается раз в 15 минут, а устаревший и после сна — сразу. */
+const TICK_MS = 60_000;
+const REFRESH_MS = 15 * TICK_MS;
 
 export function App() {
   const [page, setPage] = useState<PageId>("dashboard");
@@ -113,6 +117,23 @@ export function App() {
     return () => clearTimeout(t);
   }, [screen, run]);
 
+  // Отчёт устаревает, пока окно открыто (T-0196). Разрыв между тиками больше двух минут — компьютер спал.
+  const [, tick] = useState(0);
+  const last = useRef({ tick: Date.now(), read: Date.now() });
+  useEffect(() => {
+    const t = setInterval(() => {
+      const now = Date.now();
+      const slept = now - last.current.tick > 2 * TICK_MS;
+      last.current.tick = now;
+      tick((n) => n + 1);
+      const old = screen.load.kind === "report" && isOutdated(screen.load.report, now);
+      if (screen.running || !(slept || old || now - last.current.read >= REFRESH_MS)) return;
+      last.current.read = now;
+      void run(latestReport, "poll");
+    }, TICK_MS);
+    return () => clearInterval(t);
+  }, [screen, run]);
+
   return (
     <div className="shell">
       <div className="sidebar">
@@ -145,7 +166,7 @@ export function App() {
             onReport={() => setPage("report")}
           />
         )}
-        {page === "report" && <Report service={status} load={screen.load} scan={screen} />}
+        {page === "report" && <Report service={status} load={screen.load} scan={screen} onRescan={() => void run(rescan, "rescan")} />}
         {page === "history" && <HistoryPage />}
         {page === "actions" && <ActionLog />}
         {page === "privacy" && <Privacy />}

@@ -3,10 +3,15 @@ import type { AiReport, Component, History, ScanReport, SecurityEvent } from "..
 
 export const ALL_COMPONENTS = ["defender", "firewall", "windows_update", "autostart", "program", "process"] as const;
 
+/** Отчёт по умолчанию — свежий: через два часа он считается устаревшим (T-0196). */
+export const FRESH = new Date().toISOString();
+/** Отчёт, который давно устарел. */
+export const LONG_AGO = "2026-12-20T10:05:00Z";
+
 export const report = (o: Partial<ScanReport> = {}): ScanReport => ({
   schema_version: "2.0",
   report_id: "22222222-2222-4222-8222-222222222222",
-  generated_at: "2026-12-20T10:05:00Z",
+  generated_at: FRESH,
   score: 100,
   status: "ok",
   events: [],

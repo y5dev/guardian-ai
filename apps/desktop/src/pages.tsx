@@ -1,9 +1,9 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { ActionOutcome, Component, Confidence, ScanReport, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Component, Confidence, NotificationChoice, NotificationOff, ScanReport, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
-import { CATEGORIES, CATEGORY_LABEL, FAKE_WARNING, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
+import { CATEGORIES, CATEGORY_LABEL, CATEGORY_SHORT, FAKE_WARNING, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
 import {
   actionLog,
   clearHistory,
@@ -11,11 +11,14 @@ import {
   threatData,
   enableFirewall,
   history,
+  notices,
+  setNotices,
   SLOW_TICKS,
   type FixReply,
   type HistoryLoad,
   type LogLoad,
   type Notice,
+  type NoticesReply,
   type ReportLoad,
   type Screen,
   type ServiceView,
@@ -31,6 +34,8 @@ import {
   FIX_RESULT,
   FIX_TEXT,
   formatReportTime,
+  formatSince,
+  isOutdated,
   OTHER_ACCOUNT,
   OUTCOME_SHORT,
   safeText,
@@ -67,6 +72,13 @@ const MESSAGES: Record<"none" | "unavailable" | "foreign" | "error", string> = {
   foreign: "Состояние защиты неизвестно: связь со службой заблокирована (см. тревогу выше).",
   error: "Не удалось получить отчёт. Состояние защиты неизвестно — попробуйте ещё раз.",
 };
+
+const outdatedText = (r: ScanReport, running: boolean) =>
+  `Данные устарели: отчёт от ${formatReportTime(r.generated_at)}. ` +
+  (Date.parse(r.generated_at) > Date.now()
+    ? "Это позже часов компьютера — проверьте дату и время. "
+    : "Текущим считается отчёт не старше двух часов. ") +
+  (running ? "Проверяем, что сейчас." : "Что с защитой сейчас, неизвестно — запустите проверку.");
 
 type PlaqueKind = "loading" | "empty" | "none" | "notice" | "stale" | "unavailable" | "error" | "foreign";
 const PLAQUE_ICON: Record<PlaqueKind, [IconName, "info" | "warn" | "danger"]> = {
@@ -197,7 +209,7 @@ function MarkNormal({ p, onMark }: { p: Problem; onMark: (m: Mark) => void }) {
   );
 }
 
-const SCORE_WORD: Record<Verdict, string> = { ok: "проблем не найдено", attention: "требует внимания", risk: "под риском" };
+const SCORE_WORD: Record<DashboardView["verdict"], string> = { unknown: "неизвестно", ok: "проблем не найдено", attention: "требует внимания", risk: "под риском" };
 
 // Значок состояния компонента; смысл несёт текст рядом.
 const STATE_ICON: Record<ComponentState, [IconName, "ok" | "info" | "warn"]> = {
@@ -209,7 +221,9 @@ const STATE_ICON: Record<ComponentState, [IconName, "ok" | "info" | "warn"]> = {
 };
 
 /** Оценка защиты: кольцо по `score`, цвет — как у щита итога. Без отчёта — «нет данных», а не 0 или 100. */
-function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
+function ScoreCard({ v: view, tone }: { v: DashboardView | null; tone: string }) {
+  // Устаревшая оценка о защите сейчас ничего не говорит: число не показываем.
+  const v = view?.outdated ? null : view;
   const label = v
     ? `Оценка ${v.score} из 100, ${SCORE_WORD[v.verdict]}${v.partial ? ", только по проверенному" : ""}`
     : "Оценка защиты: нет данных";
@@ -251,7 +265,11 @@ function ScoreCard({ v, tone }: { v: DashboardView | null; tone: string }) {
               <p>{v.infectionText}</p>
             </>
           ) : (
-            <p className="muted">Оценка появится, когда будет отчёт проверки. Без него оценки нет — это не 0 и не 100.</p>
+            <p className="muted">
+              {view
+                ? "Отчёт устарел: оценка появится после новой проверки. Сейчас оценки нет — это не 0 и не 100."
+                : "Оценка появится, когда будет отчёт проверки. Без него оценки нет — это не 0 и не 100."}
+            </p>
           )}
         </div>
       </div>
@@ -410,14 +428,15 @@ function Checked({ v }: { v: DashboardView }) {
       <h2 id="comp-h">Что проверено</h2>
       <ul className="rows">
         {v.components.map((c) => {
-          const [icon, tone] = STATE_ICON[c.state];
+          const fresh = !(v.outdated && c.state === "checked");
+          const [icon, tone] = fresh ? STATE_ICON[c.state] : (["clock", "info"] as const);
           return (
             <li key={c.id}>
               <span className={`row-icon tone-${tone}`}>
                 <Icon name={icon} size={20} />
               </span>
               <span className="row-text">
-                {c.name}: <span className={`state state-${c.state}`}>{c.text}</span>
+                {c.name}: <span className={fresh ? `state state-${c.state}` : "state"}>{c.text}{fresh ? "" : " раньше"}</span>
                 {c.note && <span className="row-note">{c.note}</span>}
               </span>
             </li>
@@ -449,7 +468,7 @@ function ReportView({
   onReport?: () => void;
 }) {
   const { marks, update, mark, keys } = useMarks(report);
-  const v: DashboardView = buildView(report, stale, running, keys);
+  const v: DashboardView = buildView(report, stale, running, keys, undefined, isOutdated(report));
   return (
     <>
       <div className="home-main">
@@ -464,7 +483,9 @@ function ReportView({
           <h2 id="top-h">Главные проблемы</h2>
           {v.problems.length === 0 ? (
             <p>
-              {v.hidden > 0
+              {v.outdated
+                ? "Отчёт устарел: есть ли проблемы сейчас, неизвестно."
+                : v.hidden > 0
                 ? "Кроме отмеченного вами как нормальное, проблем в проверенном не найдено."
                 : "Проблем в проверенном не найдено."}
             </p>
@@ -507,7 +528,7 @@ function ReportView({
             </ul>
           </section>
         )}
-        <SeverityCard report={report} onAll={onReport} />
+        <SeverityCard report={v.outdated && report.findings.length === 0 ? null : report} onAll={onReport} />
       </div>
       <div className="home-side">
         {events}
@@ -562,7 +583,7 @@ function Progress({ scan, onCancel }: { scan: Scan; onCancel?: () => void }) {
 // «слишком часто» или «нечего отменять» его не отменяют).
 const endedBadly = (scan: Scan) => !scan.running && (scan.lastEnd === "canceled" || scan.lastEnd === "failed");
 
-const CHECK_ICON: Record<Verdict | "unknown", [IconName, "ok" | "info" | "warn" | "danger"]> = {
+const CHECK_ICON: Record<DashboardView["verdict"], [IconName, "ok" | "info" | "warn" | "danger"]> = {
   ok: ["check-circle", "ok"],
   attention: ["warning", "warn"],
   risk: ["warning", "danger"],
@@ -609,7 +630,7 @@ function Events({
   log,
   onOpenLog,
 }: {
-  check: { tone: Verdict | "unknown"; text: string; at?: string };
+  check: { tone: DashboardView["verdict"]; text: string; at?: string };
   log: LogLoad;
   onOpenLog?: () => void;
 }) {
@@ -665,6 +686,69 @@ function Events({
   );
 }
 
+const NOTICE_REFUSAL: Record<Exclude<NoticesReply["state"], "ok">, string> = {
+  cancelled: "Уведомления остались включены.",
+  too_often: "Не изменено: слишком часто. Подождите немного и повторите.",
+  not_saved: "Не изменено: служба не смогла сделать запись в журнале действий.",
+  unavailable: "Служба не ответила: изменилась ли настройка, неизвестно.",
+  foreign: "Не изменено: связь со службой заблокирована.",
+};
+
+/**
+ * Какие уведомления выключены — по словам службы (T-0196). `undefined` — ещё спрашиваем, `null` — служба не ответила.
+ * `refresh` — спросить заново, когда значение сменилось.
+ */
+function useNotices(initial?: NotificationOff[], refresh?: unknown) {
+  const [off, setOff] = useState<NotificationOff[] | null | undefined>(initial);
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState("");
+  // Служба замолчала — остаётся последнее, что она сказала: плашка «выключены» не должна пропадать.
+  const read = async () => {
+    const r = await notices();
+    setOff((prev) => (r.state === "ok" ? r.off : (prev ?? null)));
+  };
+  useEffect(() => {
+    if (!initial) void read();
+  }, [initial, refresh]);
+  const change = async (category: NotificationChoice, enabled: boolean) => {
+    setBusy(true);
+    setRefusal("");
+    const r = await setNotices(category, enabled);
+    if (r.state === "ok") setOff(r.off);
+    else {
+      setRefusal(NOTICE_REFUSAL[r.state]);
+      await read();
+    }
+    setBusy(false);
+  };
+  return { off, busy, refusal, change };
+}
+
+/** Постоянная плашка: что выключено и с какого времени (по журналу службы). */
+function NoticesOff({ off, busy, refusal, change }: ReturnType<typeof useNotices>) {
+  if (!off?.length) return null;
+  const all = off.length === CATEGORIES.length && off.every((o) => o.since === off[0].since);
+  return (
+    <Plaque
+      kind="stale"
+      role="status"
+      action={
+        <>
+          <button type="button" disabled={busy} onClick={() => void change("all", true)}>
+            Включить
+          </button>
+          {refusal && <p>{refusal}</p>}
+        </>
+      }
+    >
+      {all
+        ? `Уведомления выключены с ${formatSince(off[0].since)}.`
+        : `Уведомления выключены: ${off.map((o) => `${CATEGORY_SHORT[o.category]} — с ${formatSince(o.since)}`).join("; ")}.`}{" "}
+      Если здесь что-то изменится, вы узнаете об этом, только открыв Guardian.
+    </Plaque>
+  );
+}
+
 export function Dashboard({
   service,
   load,
@@ -676,6 +760,7 @@ export function Dashboard({
   log: initialLog,
   getLog = actionLog,
   onReport,
+  noticesOff,
 }: {
   service: ServiceView;
   load: ReportLoad;
@@ -689,7 +774,10 @@ export function Dashboard({
   getLog?: () => Promise<LogLoad>;
   /** Переход в раздел «Отчёт». */
   onReport?: () => void;
+  /** Готовый ответ службы о выключенных уведомлениях (стенд, тесты). */
+  noticesOff?: NotificationOff[];
 }) {
+  const mute = useNotices(noticesOff, load.kind === "report" ? load.report.report_id : load.kind);
   // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
   const [log, setLog] = useState<LogLoad>(initialLog ?? { kind: "loading" });
   const [fixes, setFixes] = useState(0);
@@ -710,14 +798,19 @@ export function Dashboard({
   const first = load.kind === "none" && !scan.running;
   const ended = endedBadly(scan);
   const stale = load.kind === "report" && (scan.running || ended);
-  const v = load.kind === "report" ? buildView(load.report, stale, scan.running) : null;
+  const outdated = load.kind === "report" && isOutdated(load.report);
+  const v = load.kind === "report" ? buildView(load.report, stale, scan.running, undefined, undefined, outdated) : null;
+  // «Проблем не найдено» при выключенных уведомлениях — ещё не «всё в порядке».
+  const muted = v?.verdict === "ok" && !!mute.off?.length;
+  const verdict = muted ? "attention" : v?.verdict;
+  const verdictText = muted ? `${v.verdictText} Но уведомления выключены.` : v?.verdictText;
   // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
-  const tone = !v || (stale && v.verdict === "ok") ? "unknown" : v.verdict;
+  const tone = !v || !verdict || (stale && v.verdict === "ok") ? "unknown" : verdict;
   const events = (
     <Events
       check={
         v && load.kind === "report"
-          ? { tone, text: v.verdictText, at: load.report.generated_at }
+          ? { tone, text: v.outdated ? (scan.running ? "идёт сейчас" : "данные устарели") : v.verdictText, at: load.report.generated_at }
           : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
       }
       log={log}
@@ -757,12 +850,17 @@ export function Dashboard({
               )}
               {load.kind === "loading" && <Plaque kind="loading">Загрузка отчёта…</Plaque>}
               {load.kind !== "loading" && load.kind !== "report" && <Plaque kind={load.kind}>{MESSAGES[load.kind]}</Plaque>}
-              {stale && v && (
-                <Plaque kind="stale">Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</Plaque>
+              {outdated ? (
+                <Plaque kind="stale">{outdatedText(load.report, scan.running)}</Plaque>
+              ) : (
+                stale && v && (
+                  <Plaque kind="stale">Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.</Plaque>
+                )
               )}
             </div>
-            <h2 id="hero-h" className={v ? `verdict verdict-${v.verdict}` : "verdict"}>
-              {v ? v.verdictText : first ? "Первая проверка" : "Состояние защиты неизвестно"}
+            <NoticesOff {...mute} />
+            <h2 id="hero-h" className={verdict ? `verdict verdict-${verdict}` : "verdict"}>
+              {v ? verdictText : first ? "Первая проверка" : "Состояние защиты неизвестно"}
             </h2>
             {first && (
               <>
@@ -781,7 +879,7 @@ export function Dashboard({
                 оставлены).
               </p>
             )}
-            <Tiles {...buildTiles(load.kind === "report" ? load.report : null, stale, service)} />
+            <Tiles {...buildTiles(load.kind === "report" ? load.report : null, stale, service, outdated)} />
             <p>
               <button
                 type="button"
@@ -846,18 +944,20 @@ export function Report({
   load,
   scan = IDLE,
   onFix,
+  onRescan,
 }: {
   service: ServiceView;
   load: ReportLoad;
   scan?: Scan;
   onFix?: () => Promise<FixReply>;
+  onRescan?: () => void;
 }) {
   const stale = load.kind === "report" && (scan.running || endedBadly(scan));
   return (
     <section aria-labelledby="report-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="report-h">Отчёт</h1>
       {load.kind === "report" ? (
-        <FullReport report={load.report} stale={stale} running={scan.running} apply={onFix} />
+        <FullReport report={load.report} stale={stale} running={scan.running} apply={onFix} onRescan={onRescan} />
       ) : (
         <section>
           {/* Тревогу объявляет строка состояния (App): здесь только текст. */}
@@ -885,25 +985,41 @@ function FullReport({
   stale,
   running,
   apply,
+  onRescan,
 }: {
   report: Parameters<typeof buildView>[0];
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
+  onRescan?: () => void;
 }) {
   const [level, setLevel] = useState<Severity | null>(null);
   const { mark, keys } = useMarks(report);
-  const v = buildView(report, stale, running, keys, Infinity);
+  const v = buildView(report, stale, running, keys, Infinity, isOutdated(report));
   const count = (l: Severity) => v.problems.filter((p) => p.level === l).length;
   const shown = level ? v.problems.filter((p) => p.level === level) : v.problems;
   return (
     <div className="home report">
       <section className="hero" aria-labelledby="rep-verdict-h">
         <div>
-          {stale && (
-            <Plaque kind="stale" role="status">
-              Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.
+          {v.outdated ? (
+            <Plaque
+              kind="stale"
+              role="status"
+              action={
+                <button type="button" onClick={onRescan} disabled={running}>
+                  {running ? "Проверка…" : "Проверить ещё раз"}
+                </button>
+              }
+            >
+              {outdatedText(report, running)}
             </Plaque>
+          ) : (
+            stale && (
+              <Plaque kind="stale" role="status">
+                Ниже прежний отчёт от {v.generatedAt}: новой полной проверки он не отражает.
+              </Plaque>
+            )
           )}
           {v.infected && (
             <p role="alert" className="alarm">
@@ -914,7 +1030,8 @@ function FullReport({
             {v.verdictText}
           </h2>
           <p className="muted">
-            Отчёт от {v.generatedAt} · оценка {v.score} из 100{v.partial ? ", только по проверенному" : ""}
+            Отчёт от {v.generatedAt}
+            {v.outdated ? "" : ` · оценка ${v.score} из 100${v.partial ? ", только по проверенному" : ""}`}
           </p>
           {v.otherAccount && <p role="note">{OTHER_ACCOUNT}</p>}
           {v.truncated && (
@@ -941,7 +1058,9 @@ function FullReport({
           )}
           {v.problems.length === 0 ? (
             <p>
-              {v.hidden > 0
+              {v.outdated
+                ? "Отчёт устарел: есть ли проблемы сейчас, неизвестно."
+                : v.hidden > 0
                 ? "Кроме отмеченного вами как нормальное, проблем в проверенном не найдено."
                 : "Проблем в проверенном не найдено."}
             </p>
@@ -1081,7 +1200,8 @@ export function ActionLog({ load: initial, get = actionLog }: { load?: LogLoad; 
       <section>
         <p>
           Здесь — изменения, которые помощник Guardian пытался сделать по вашему подтверждению в окне Windows, и чем
-          это кончилось. Журнал хранится там, куда без прав администратора записать нельзя; удалить записи из программы
+          это кончилось. Ещё здесь — выключение и включение уведомлений: эти записи делает служба. Журнал общий для
+          компьютера, и чья учётная запись это сделала, в нём не указано. Он хранится там, куда без прав администратора записать нельзя; удалить записи из программы
           нельзя.
         </p>
       </section>
@@ -1480,7 +1600,8 @@ function ThreatData() {
   );
 }
 
-export function Settings() {
+export function Settings({ noticesOff }: { noticesOff?: NotificationOff[] } = {}) {
+  const { off, busy, refusal, change: turn } = useNotices(noticesOff);
   const [prefs, setPrefs] = useState(() => loadSettings());
   const [shown, setShown] = useState<number | null>(null);
   useEffect(() => {
@@ -1500,14 +1621,24 @@ export function Settings() {
         <p>
           Guardian напоминает, когда между двумя проверками что-то изменилось, пока приложение открыто. Несколько
           изменений приходят одним уведомлением, нажатие на него открывает главные проблемы. В уведомлении — только тип
-          изменения, без имён файлов и программ. Настройка хранится на этом компьютере.
+          изменения, без имён файлов и программ.
+        </p>
+        <p>
+          Выключенная категория молчит полностью: предупреждение о выключенной защите по ней тоже не придёт, и вы узнаете
+          об этом, только открыв Guardian. Поэтому выключение нужно подтвердить в отдельном окне Windows. Что выключено,
+          хранит служба — отдельно для каждой учётной записи; выключение и включение остаются в журнале действий.
         </p>
         <p role="note">{FAKE_WARNING}</p>
         <ul className="rows">
           {CATEGORIES.map((c) => (
             <li key={c}>
               <label className="switch">
-                <input type="checkbox" checked={prefs[c]} onChange={() => change({ [c]: !prefs[c] })} />{" "}
+                <input
+                  type="checkbox"
+                  checked={!!off && !off.some((o) => o.category === c)}
+                  disabled={!off || busy}
+                  onChange={(e) => void turn(c, e.target.checked)}
+                />{" "}
                 <span>
                   {CATEGORY_LABEL[c]}
                   {c === "autostart" && (
@@ -1518,11 +1649,31 @@ export function Settings() {
             </li>
           ))}
         </ul>
+        {off && (
+          <p>
+            {off.length < CATEGORIES.length && (
+              <button type="button" disabled={busy} onClick={() => void turn("all", false)}>
+                Выключить все…
+              </button>
+            )}{" "}
+            {off.length > 0 && (
+              <button type="button" disabled={busy} onClick={() => void turn("all", true)}>
+                Включить все
+              </button>
+            )}
+          </p>
+        )}
+        <p role="status" aria-live="polite">
+          {busy
+            ? "Ждём ответа…"
+            : refusal || (off === null ? "Служба не ответила: какие уведомления выключены, неизвестно." : "")}
+        </p>
       </section>
       <section aria-labelledby="noise-h">
         <h2 id="noise-h">Тихие часы и частота</h2>
         <p>
-          Действуют на рекомендации. Предупреждения (защита выключена) приходят всегда, не чаще раза в 10 минут.
+          Действуют на рекомендации. Предупреждения о выключенной защите во включённых категориях приходят и в тихие часы,
+          не чаще раза в 10 минут. По выключенным категориям не приходит ничего.
         </p>
         <ul className="rows">
           <li>
