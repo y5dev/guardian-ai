@@ -215,6 +215,8 @@ export const ACTION_NAME: Record<RecordedAction, string> = {
   clear_history: "удалить историю проверок",
   threat_data_on: "разрешить загрузку данных об уязвимостях",
   threat_data_off: "запретить загрузку данных об уязвимостях",
+  update_checks_on: "разрешить проверку обновлений программы",
+  update_checks_off: "запретить проверку обновлений программы",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
@@ -222,6 +224,7 @@ export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_public: "публичный профиль",
   history: "сохранённые отчёты",
   threat_data: "сайты CISA и NVD",
+  updates: "обновления Guardian AI",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",
