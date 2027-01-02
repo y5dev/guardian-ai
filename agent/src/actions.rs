@@ -471,22 +471,7 @@ mod win {
     /// `%ProgramData%\GuardianAI\logs` по известной папке Windows, а не по переменной окружения (её задаёт
     /// вызывающий).
     fn log_dir() -> Option<PathBuf> {
-        use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
-        let mut p = std::ptr::null_mut();
-        // SAFETY: p — выход; строку освобождаем CoTaskMemFree и в любом исходе.
-        let hr =
-            unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut p) };
-        let path = (hr >= 0 && !p.is_null()).then(|| {
-            // SAFETY: успешный вызов вернул строку с завершающим нулём.
-            let n = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
-            PathBuf::from(std::ffi::OsString::from_wide(unsafe {
-                std::slice::from_raw_parts(p, n)
-            }))
-        });
-        unsafe { CoTaskMemFree(p.cast()) };
-        Some(path?.join("GuardianAI").join("logs"))
+        Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("logs"))
     }
 
     /// Точка входа `guardian-fix.exe`. Первым делом — поиск DLL только в System32 (до любой отложенной загрузки).
@@ -498,6 +483,7 @@ mod win {
         if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
             return fix::exit_code(ActionOutcome::Failed);
         }
+        crate::update::restore_system_env();
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         // Удаление истории — не действие над системой: COM и брандмауэр не нужны.
         if matches!(args.as_slice(), [a] if a == fix::CLEAR_HISTORY) {

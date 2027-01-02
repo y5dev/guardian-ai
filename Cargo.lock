@@ -347,9 +347,9 @@ name = "guardian-cli"
 version = "0.0.0"
 dependencies = [
  "guardian-agent",
+ "guardian-ipc",
  "guardian-rules-engine",
  "guardian-shared-types",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
