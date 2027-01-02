@@ -999,6 +999,18 @@ if ($args[0] -eq 'failureflag') {{ {args} | Out-Null; if ($LASTEXITCODE) {{ thro
         ),
         (bad_dacl, "DACL службы не тот"),
         (GRANT_KEY.into(), "Раздел службы могут менять посторонние"),
+        (
+            "[Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\GuardianAI', 'ServiceSidType', 1, 'DWord')".into(),
+            "Значение ServiceSidType службы не то",
+        ),
+        (
+            "[Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\GuardianAI', 'FailureCommand', 'cmd.exe /c rem')".into(),
+            "Значение FailureCommand службы не то",
+        ),
+        (
+            "[Microsoft.Win32.Registry]::SetValue('HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\GuardianAI', 'FailureActions', [byte[]](@(0) * 44), 'Binary')".into(),
+            "Значение FailureActions службы не то",
+        ),
     ];
     for (args, why) in &bad {
         ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);
@@ -1043,15 +1055,15 @@ if (-not $global:held) {{ $global:held = [Microsoft.Win32.Registry]::LocalMachin
         (bad[2].0.clone(), "DACL службы не тот"),
         (
             "$global:held.SetValue('ServiceSidType', 0, 'DWord')".into(),
-            "Настройки службы изменились после сверки",
+            "Значение ServiceSidType службы не то",
         ),
         (
             "$global:held.SetValue('RequiredPrivileges', [string[]]@('SeChangeNotifyPrivilege', 'SeSystemtimePrivilege'), 'MultiString')".into(),
-            "Настройки службы изменились после сверки",
+            "Значение RequiredPrivileges службы не то",
         ),
         (
             "$global:held.SetValue('FailureCommand', 'cmd.exe /c rem')".into(),
-            "Настройки службы изменились после сверки",
+            "Значение FailureCommand службы не то",
         ),
     ];
     for (change, why) in &late_bad {

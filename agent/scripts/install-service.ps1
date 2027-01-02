@@ -179,6 +179,21 @@ function Reset-ServiceKey {
         foreach ($v in $k.GetValueNames()) { if ($KeyValues -notcontains $v) { $k.DeleteValue($v) } }
     } finally { $k.Close() }
 }
+# Значения раздела, от которых зависят права процесса службы и действия при сбое, — с тем, что задаёт этот скрипт.
+function Assert-ServiceValues($k) {
+    foreach ($e in @(@('Type', 0x10), @('ServiceSidType', 3))) {
+        if ($k.GetValue($e[0]) -isnot [int] -or $k.GetValue($e[0]) -ne $e[1]) { throw "Значение $($e[0]) службы не то" }
+    }
+    $p = $k.GetValue('RequiredPrivileges')
+    if ($p -isnot [string[]] -or $p.Count -ne 1 -or $p[0] -cne $ServicePrivileges) { throw 'Значение RequiredPrivileges службы не то' }
+    foreach ($n in 'FailureCommand', 'RebootMessage') { if ("$($k.GetValue($n))" -ne '') { throw "Значение $n службы не то" } }
+    if ("$($k.GetValue('FailureActionsOnNonCrashFailures'))" -notin '', '0') { throw 'Значение FailureActionsOnNonCrashFailures службы не то' }
+    # SERVICE_FAILURE_ACTIONS: срок сброса 86400 с; байты 4–11 (указатели) не значат ничего; 3 действия со смещения 20:
+    # перезапуск (1) через 60000 мс.
+    $f = $k.GetValue('FailureActions')
+    $want = '128,81,1,0,3,0,0,0,20,0,0,0' + ',1,0,0,0,96,234,0,0' * 3
+    if ($f -isnot [byte[]] -or $f.Count -ne 44 -or (($f[0..3] + $f[12..43]) -join ',') -cne $want) { throw 'Значение FailureActions службы не то' }
+}
 # Сверка настроенной службы: после настройки и ещё раз перед запуском. Реестр и SDDL, а не текст `sc qc`: он зависит от
 # языка Windows.
 function Assert-ServiceConfig {
@@ -196,17 +211,10 @@ function Assert-ServiceConfig {
     if ($accountSid -ne 'S-1-5-19') { throw "Учётная запись службы не та: $account" }
     $depends = @($k.GetValue('DependOnService')) + @($k.GetValue('DependOnGroup')) | Where-Object { $_ }
     if ($depends) { throw "У службы есть зависимости: $depends" }
+    Assert-ServiceValues $k
     $sddl = (& sc.exe sdshow $name) -join ''
     if ($LASTEXITCODE -ne 0) { throw 'sc sdshow' }
     if ((Get-DaclContent $sddl) -cne (Get-DaclContent $ServiceSddl)) { throw "DACL службы не тот: $sddl" }
-}
-# Все значения раздела службы, кроме типа запуска: его меняет последний шаг. Снимок после сверки сравнивается перед запуском —
-# так видна подмена любого значения, в том числе sidtype, списка прав и действий при сбое.
-function Get-ServiceValues {
-    $k = Get-Item -LiteralPath $svcKey
-    @($k.GetValueNames() | Where-Object { $_ -notin 'Start', 'DelayedAutostart' } | Sort-Object | ForEach-Object {
-        '{0}={1}:{2}' -f $_, $k.GetValueKind($_), ($k.GetValue($_, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -join ',')
-    }) -join "`n"
 }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
 # (без запуска, остановки и смены конфигурации).
@@ -253,7 +261,6 @@ if (($privs -join '/') -cne $ServicePrivileges) { throw "Права службы
 Invoke-Sc "failure $name reset= 86400 reboot= `"`" command= `"`" actions= restart/60000/restart/60000/restart/60000" 'sc failure'
 & sc.exe failureflag $name 0 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failureflag' }
-$checked = Get-ServiceValues
 Assert-ServiceConfig
 
 # Каталог журналов: создаётся сразу с защищённым ACL (без окна, когда он доступен обычным пользователям): SYSTEM и
@@ -503,7 +510,6 @@ if ($LASTEXITCODE -ne 0) { throw 'sc config start' }
 if ((Get-Item -LiteralPath $svcKey).GetValue('DelayedAutostart') -eq 1) { throw 'Отложенный автозапуск службы не сброшен' }
 # Ещё раз, последним перед запуском: раздел мог изменить тот, кто открыл его до сброса прав.
 Assert-ServiceConfig
-if ((Get-ServiceValues) -cne $checked) { throw 'Настройки службы изменились после сверки' }
 if ($Start) { Start-Service -Name $name }
 } catch {
     # Откат тем же uninstall-service.ps1: служба, источник событий, каталог установки; каталог данных — только если его
