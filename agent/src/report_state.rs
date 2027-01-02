@@ -8,10 +8,11 @@
 //! брандмауэра до неё лишь запоминается — иначе «отчёт» состоял бы из одного компонента.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
+use crate::owner::{OwnedReport, Owner};
 use crate::part::ReportPart;
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
-use guardian_rules_engine::Engine;
-use guardian_shared_types::{DefenderSummary, Error, ScanReport};
+use guardian_rules_engine::{vulns, Engine};
+use guardian_shared_types::{DefenderSummary, Error, ScanReport, VulnerabilityCheck};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -22,6 +23,10 @@ pub struct Parts {
     pub other: Vec<ReportPart>,
     /// Сводка Defender этой проверки (T-0137); `None` — сводки нет, в отчёте поля не будет.
     pub defender: Option<DefenderSummary>,
+    /// Сопоставление программ с данными об уязвимостях (T-0155); `None` — согласия на загрузку нет.
+    pub vulnerabilities: Option<VulnerabilityCheck>,
+    /// Чьи данные пользователя в этой проверке (УГ-13); по умолчанию — неизвестно.
+    pub owner: Owner,
 }
 
 #[derive(Default)]
@@ -30,9 +35,13 @@ struct Inner {
     other: Option<Vec<ReportPart>>,
     /// Сводка Defender последней полной проверки (перепроверка брандмауэра её не меняет).
     defender: Option<DefenderSummary>,
+    /// Уязвимости программ из последней полной проверки (перепроверка брандмауэра их не меняет).
+    vulnerabilities: Option<VulnerabilityCheck>,
     /// Вклад брандмауэра и метка его сбора: побеждает более свежая.
     firewall: Option<(u64, ReportPart)>,
-    report: Option<Arc<ScanReport>>,
+    /// Владелец данных последней полной проверки: перепроверка брандмауэра читает только данные компьютера.
+    owner: Owner,
+    report: Option<Arc<OwnedReport>>,
     /// Время последней полной проверки: перепроверка брандмауэра обновляет только его вклад, остальное в отчёте
     /// остаётся от этой проверки — `generated_at` не должен выдавать его за свежее.
     scanned_at: String,
@@ -54,6 +63,7 @@ fn assemble(
     other: &[ReportPart],
     firewall: Option<&ReportPart>,
     defender: Option<&DefenderSummary>,
+    vulnerabilities: Option<&VulnerabilityCheck>,
     now: &str,
     report_id: String,
 ) -> Result<ScanReport, Error> {
@@ -62,7 +72,7 @@ fn assemble(
         p.clone()
             .merge_into(&mut events, &mut checked, &mut incomplete);
     }
-    build_report(
+    let report = build_report(
         &Engine::builtin(),
         &Weights::builtin(),
         ReportInput {
@@ -73,7 +83,11 @@ fn assemble(
             incomplete,
             defender_summary: defender.cloned(),
         },
-    )
+    )?;
+    match vulnerabilities {
+        Some(v) => vulns::attach(&report, v.clone()),
+        None => Ok(report),
+    }
 }
 
 impl LiveReport {
@@ -95,7 +109,8 @@ impl LiveReport {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub fn latest(&self) -> Option<Arc<ScanReport>> {
+    /// Последний отчёт целиком — для службы; клиенту — только `OwnedReport::for_viewer`.
+    pub fn latest(&self) -> Option<Arc<OwnedReport>> {
         self.lock().report.clone()
     }
 
@@ -106,21 +121,25 @@ impl LiveReport {
         parts: Parts,
         now: &str,
         new_id: impl FnOnce() -> String,
-    ) -> Result<Arc<ScanReport>, Error> {
+    ) -> Result<Arc<OwnedReport>, Error> {
         let mut g = self.lock();
         let firewall = match (parts.firewall, g.firewall.clone()) {
             (Some(new), Some(old)) => Some(if new.0 >= old.0 { new } else { old }),
             (new, old) => new.or(old),
         };
-        let report = Arc::new(assemble(
+        let report = assemble(
             &parts.other,
             firewall.as_ref().map(|(_, p)| p),
             parts.defender.as_ref(),
+            parts.vulnerabilities.as_ref(),
             now,
             new_id(),
-        )?);
+        )?;
+        let report = Arc::new(OwnedReport::new(report, parts.owner.clone()));
+        g.owner = parts.owner;
         g.other = Some(parts.other);
         g.defender = parts.defender;
+        g.vulnerabilities = parts.vulnerabilities;
         g.scanned_at = now.to_owned();
         g.firewall = firewall;
         g.report = Some(report.clone());
@@ -135,19 +154,23 @@ impl LiveReport {
         at: u64,
         part: ReportPart,
         new_id: impl FnOnce() -> String,
-    ) -> Result<Option<Arc<ScanReport>>, Error> {
+    ) -> Result<Option<Arc<OwnedReport>>, Error> {
         let mut g = self.lock();
         if g.firewall.as_ref().is_some_and(|(cur, _)| at < *cur) {
             return Ok(None);
         }
         let report = match &g.other {
-            Some(other) => Some(Arc::new(assemble(
-                other,
-                Some(&part),
-                g.defender.as_ref(),
-                &g.scanned_at,
-                new_id(),
-            )?)),
+            Some(other) => Some(Arc::new(OwnedReport::new(
+                assemble(
+                    other,
+                    Some(&part),
+                    g.defender.as_ref(),
+                    g.vulnerabilities.as_ref(),
+                    &g.scanned_at,
+                    new_id(),
+                )?,
+                g.owner.clone(),
+            ))),
             None => None,
         };
         g.firewall = Some((at, part));
@@ -191,6 +214,8 @@ mod tests {
                 ..ReportPart::default()
             }],
             defender: None,
+            vulnerabilities: None,
+            owner: Owner::default(),
         }
     }
 
@@ -205,7 +230,7 @@ mod tests {
         assert!(s.latest().is_none());
         // Запомненный вклад войдёт в первый отчёт.
         let r = s.complete(scan(None), NOW, id).unwrap();
-        assert!(firewall_checked(&r));
+        assert!(firewall_checked(r.whole()));
     }
 
     /// T-0137: сводка Defender полной проверки — в отчёте; перепроверка брандмауэра её не теряет; проверка без
@@ -218,21 +243,36 @@ mod tests {
         let mut parts = scan(None);
         parts.defender = Some(sum.clone());
         let r = s.complete(parts, NOW, id).unwrap();
-        assert_eq!(r.defender_summary(), Some(&sum));
+        assert_eq!(r.whole().defender_summary(), Some(&sum));
         let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
-        assert_eq!(fresh.defender_summary(), Some(&sum));
+        assert_eq!(fresh.whole().defender_summary(), Some(&sum));
         let next = s.complete(scan(None), NOW, id).unwrap();
-        assert_eq!(next.defender_summary(), None);
+        assert_eq!(next.whole().defender_summary(), None);
+    }
+
+    /// T-0155: уязвимости — в отчёте, перепроверка брандмауэра их не теряет; проверка без согласия — отчёт без них.
+    #[test]
+    fn vulnerabilities_go_into_report_and_survive_firewall_recheck() {
+        let s = LiveReport::new();
+        let check = vulns::check(&[], None, &[], 0).unwrap();
+        let mut parts = scan(None);
+        parts.vulnerabilities = Some(check.clone());
+        let r = s.complete(parts, NOW, id).unwrap();
+        assert_eq!(r.whole().vulnerabilities(), Some(&check));
+        let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
+        assert_eq!(fresh.whole().vulnerabilities(), Some(&check));
+        let next = s.complete(scan(None), NOW, id).unwrap();
+        assert_eq!(next.whole().vulnerabilities(), None);
     }
 
     #[test]
     fn rechecked_firewall_replaces_stale_assessment() {
         let s = LiveReport::new();
         let first = s.complete(scan(Some((10, fw_failed()))), NOW, id).unwrap();
-        assert!(!firewall_checked(&first));
+        assert!(!firewall_checked(first.whole()));
         let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
-        assert!(firewall_checked(&fresh));
-        assert!(firewall_checked(&s.latest().unwrap()));
+        assert!(firewall_checked(fresh.whole()));
+        assert!(firewall_checked(s.latest().unwrap().whole()));
     }
 
     #[test]
@@ -241,13 +281,13 @@ mod tests {
         s.complete(scan(Some((20, fw_ok()))), NOW, id).unwrap();
         // Перепроверка, собранная раньше, пришла позже.
         assert_eq!(s.publish_firewall(10, fw_failed(), id).unwrap(), None);
-        assert!(firewall_checked(&s.latest().unwrap()));
+        assert!(firewall_checked(s.latest().unwrap().whole()));
         // И наоборот: проверка со старым брандмауэром не затирает свежую перепроверку.
         s.publish_firewall(30, fw_failed(), id).unwrap();
-        assert!(!firewall_checked(&s.latest().unwrap()));
+        assert!(!firewall_checked(s.latest().unwrap().whole()));
         let r = s.complete(scan(Some((25, fw_ok()))), NOW, id).unwrap();
         assert!(
-            !firewall_checked(&r),
+            !firewall_checked(r.whole()),
             "перепроверка (30) свежее проверки (25)"
         );
     }
@@ -272,7 +312,7 @@ mod tests {
             scan_thread.join().unwrap();
             recheck.join().unwrap();
             let r = s.latest().expect("полная проверка завершилась");
-            assert!(!firewall_checked(&r), "победила более старая оценка");
+            assert!(!firewall_checked(r.whole()), "победила более старая оценка");
         }
     }
 

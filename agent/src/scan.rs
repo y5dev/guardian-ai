@@ -35,19 +35,24 @@ use crate::clock;
 use crate::firewall::FirewallStatus;
 use crate::history;
 use crate::network::{self, Analysis};
+use crate::owner::OwnedReport;
 use crate::part::{self, ReportPart};
 use crate::process::{self, ProcessInfo};
 use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
+use crate::threat_data;
 use guardian_ipc::{ReportAnswer, ReportBackend};
+use guardian_rules_engine::vulns;
 use guardian_shared_types::{
-    Component, Error, History, IncompleteGap, IncompleteReason, ReportState, ScanReport,
+    Component, Error, History, IncompleteGap, IncompleteReason, InstalledProgram, ReportState,
+    ScanReport, VulnerabilityCheck,
 };
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -77,6 +82,7 @@ pub enum Stage {
     Programs,
     Processes,
     Network,
+    Vulnerabilities,
 }
 
 /// Ключи мест перепроверки при смене сети — отдельный набор, не пересекающийся с [`Stage`].
@@ -243,6 +249,8 @@ impl Control {
     }
 }
 
+// Одно значение на проверку и сразу разбирается: упаковка в Box ничего не сбережёт.
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Done(Parts),
     Canceled,
@@ -449,6 +457,7 @@ pub fn firewall_part(
     new_id: impl FnMut() -> String,
 ) -> Result<ReportPart, Error> {
     Ok(ReportPart {
+        foreign: vec![],
         events: status.to_events_with(third_party, now, new_id)?,
         checked: Some(Component::Firewall),
         incomplete: vec![],
@@ -514,8 +523,26 @@ pub fn new_id() -> String {
     guardian_ipc::new_uuid().unwrap_or_default()
 }
 
+/// Сопоставление программ с загруженными данными (T-0155). `None` — согласия на загрузку нет, в отчёте поля не будет.
+/// Перечня программ нет (или этап сбился) — источники «недоступны», а не «уязвимостей нет».
+pub fn vulnerabilities(
+    dir: &Path,
+    programs: Option<&[InstalledProgram]>,
+    now: u64,
+) -> Result<Option<VulnerabilityCheck>, Error> {
+    if !threat_data::consented(dir) {
+        return Ok(None);
+    }
+    let Some(programs) = programs else {
+        return vulns::check(&[], None, &[], now).map(Some);
+    };
+    threat_data::load(dir, programs)
+        .map(|(kev, nvd)| vulns::check(programs, kev.as_ref(), &nvd, now))
+        .transpose()
+}
+
 type Job = dyn Fn(&Run) -> Outcome + Send + Sync;
-type OnReport = dyn Fn(&ScanReport) + Send + Sync;
+type OnReport = dyn Fn(&OwnedReport) + Send + Sync;
 
 struct Shared {
     control: Control,
@@ -526,6 +553,8 @@ struct Shared {
     baseline: OnceLock<Arc<Baseline>>,
     /// История по сохранённым отчётам (команда `history`).
     history: OnceLock<history::Reader>,
+    /// Каталог данных об уязвимостях: по нему отвечает команда `threat_data`.
+    threats: OnceLock<PathBuf>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -553,6 +582,7 @@ impl Scanner {
             on_report,
             baseline: OnceLock::new(),
             history: OnceLock::new(),
+            threats: OnceLock::new(),
         }))
     }
 
@@ -564,6 +594,11 @@ impl Scanner {
     /// Повторный вызов ничего не меняет.
     pub fn watch_history(&self, reader: history::Reader) {
         let _ = self.0.history.set(reader);
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_threats(&self, dir: PathBuf) {
+        let _ = self.0.threats.set(dir);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -617,19 +652,24 @@ impl ReportBackend for Scanner {
         }
     }
 
-    fn history(&self) -> History {
+    fn history(&self, client_sid: &str) -> History {
         match self.0.history.get() {
-            Some(h) => h.history(),
-            None => History::new(Vec::new(), Vec::new(), false).expect("пустая история"),
+            Some(h) => h.history(client_sid),
+            None => History::new(Vec::new(), Vec::new(), false, None).expect("пустая история"),
         }
     }
 
-    fn latest_report(&self) -> ReportAnswer {
+    fn threat_data(&self) -> bool {
+        let dir = self.0.threats.get();
+        dir.is_some_and(|d| threat_data::consented(d))
+    }
+
+    fn latest_report(&self, client_sid: &str) -> ReportAnswer {
         let sh = &self.0;
         // Сначала состояние проверки, потом отчёт: `complete()` всегда раньше `end()`. Если проверка кончится между
         // чтениями, отчёт окажется новее состояния («идёт», с новым отчётом) — но не наоборот («report» со старым).
         let (progress, last) = (sh.control.progress(), sh.control.last());
-        let report = sh.live.latest().map(|r| (*r).clone());
+        let report = sh.live.latest().map(|r| r.for_viewer(client_sid));
         let (state, progress) = match (progress, last) {
             (Some(p), _) => (ReportState::ScanRunning, Some(p)),
             // Отменённая или упавшая проверка не выдаётся за завершённую; прежний полный отчёт, если он есть,
@@ -695,6 +735,7 @@ mod win {
     use super::*;
     use crate::baseline::Baseline;
     use crate::com::ComSecurity;
+    use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
     use guardian_shared_types::IncompleteReason;
@@ -712,7 +753,7 @@ mod win {
 
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 8;
+    const STAGES: usize = 9;
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
@@ -727,6 +768,9 @@ mod win {
         let now = clock::now();
         let secs = clock::now_secs();
         let ident = Arc::new(Identity::from_system());
+        // Чей это сеанс (УГ-13): SID пользователя консоли до и после сбора.
+        let console = || guardian_ipc::pipe::console_user().ok().map(|p| p.user_sid);
+        let before = console();
         run_stages(run, STAGES, |st| {
             let mut parts = Parts::default();
             // У Центра безопасности нет своего компонента: не прочитан — сторонние продукты «неизвестно» (строже).
@@ -753,6 +797,7 @@ mod win {
                     Err(e) => defender::events_from_check(Err(e), &t, new_id),
                 }?;
                 let part = ReportPart {
+                    foreign: vec![],
                     events,
                     checked,
                     incomplete: vec![],
@@ -795,13 +840,22 @@ mod win {
                 },
             )?);
 
-            let (id, base) = (ident.clone(), baseline.clone());
+            let (id, base, who) = (ident.clone(), baseline.clone(), before.clone());
             parts.other.push(st.part(
                 Stage::Autostart,
                 Component::Autostart,
                 STAGE_TIMEOUT,
                 &now,
-                move || autostart::report_part(&base, &autostart::collect(), secs, &id, new_id),
+                move || {
+                    autostart::report_part(
+                        &base,
+                        &autostart::collect(),
+                        secs,
+                        who.as_deref(),
+                        &id,
+                        new_id,
+                    )
+                },
             )?);
 
             // Перечень нужен и после этапа — для событий о новом ПО. Этап не уложился в предел — событий нет.
@@ -820,8 +874,9 @@ mod win {
                 &now,
                 ident.clone(),
             )?;
-            if let (Some(inv), Some(part)) = (lock(&seen).take(), inventory.first_mut()) {
-                let (events, over) = programs::changes(baseline, &inv, secs, &ident, new_id)?;
+            let listed = lock(&seen).take();
+            if let (Some(inv), Some(part)) = (&listed, inventory.first_mut()) {
+                let (events, over) = programs::changes(baseline, inv, secs, &ident, new_id)?;
                 part.events.extend(events);
                 if over {
                     part.incomplete
@@ -830,6 +885,20 @@ mod win {
             }
             parts.other.extend(inventory);
             parts.other.push(baseline.reset_part());
+
+            let clean = listed.map(|i| programs::redacted(&i.programs, &ident));
+            if let Some(dir) = threat_data::default_dir() {
+                let threats = dir.clone();
+                let found = st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, move || {
+                    vulnerabilities(&threats, clean.as_deref(), secs)
+                })?;
+                parts.vulnerabilities = match found {
+                    Some(v) => v,
+                    None => vulnerabilities(&dir, None, secs)?,
+                };
+            }
+            let foreign = parts.other.iter().flat_map(|p| p.foreign.clone()).collect();
+            parts.owner = Owner::new(Owner::of_session(before, console()), foreign);
             Ok(parts)
         })
     }
@@ -1263,8 +1332,10 @@ mod tests {
             firewall: Some((10, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
             defender: None,
+            vulnerabilities: None,
+            owner: Default::default(),
         };
-        assert!(checked(&live.complete(healthy, NOW, id).unwrap()));
+        assert!(checked(live.complete(healthy, NOW, id).unwrap().whole()));
 
         let (_release, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
@@ -1280,10 +1351,10 @@ mod tests {
         assert_eq!(stale.checked, None);
         let report = live.publish_firewall(at, stale, id).unwrap().unwrap();
         assert!(
-            !checked(&report),
+            !checked(report.whole()),
             "прежний результат не должен оставаться свежим"
         );
-        assert!(!checked(&live.latest().unwrap()));
+        assert!(!checked(live.latest().unwrap().whole()));
     }
 
     /// Откат «неизвестно → здорово» невозможен: R1 завис и опубликовал `check_failed`(10), полная проверка прочитала
@@ -1301,18 +1372,24 @@ mod tests {
             firewall: Some((at, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
             defender: None,
+            vulnerabilities: None,
+            owner: Default::default(),
         };
-        assert!(checked(&live.complete(healthy(15), NOW, id).unwrap()));
+        assert!(checked(
+            live.complete(healthy(15), NOW, id).unwrap().whole()
+        ));
 
         let (at, failed) = recheck_part(Got::Busy, 20, NOW, id).unwrap();
         assert_eq!(at, 20);
         let report = live.publish_firewall(at, failed, id).unwrap().unwrap();
-        assert!(!checked(&report), "«здорово»(15) старше попытки(20)");
+        assert!(!checked(report.whole()), "«здорово»(15) старше попытки(20)");
 
         // Более свежее «здорово» (25) попытку(20) переживает.
-        assert!(checked(&live.complete(healthy(25), NOW, id).unwrap()));
+        assert!(checked(
+            live.complete(healthy(25), NOW, id).unwrap().whole()
+        ));
         let (at, failed) = recheck_part(Got::Busy, 20, NOW, id).unwrap();
         assert!(live.publish_firewall(at, failed, id).unwrap().is_none());
-        assert!(checked(&live.latest().unwrap()));
+        assert!(checked(live.latest().unwrap().whole()));
     }
 }

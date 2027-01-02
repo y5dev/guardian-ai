@@ -26,6 +26,7 @@ pub mod log;
 pub mod monitor;
 pub mod network;
 pub mod network_watch;
+pub mod owner;
 pub mod part;
 pub mod process;
 pub mod programs;
@@ -38,6 +39,10 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod threat_data;
+pub mod threat_parse;
+#[cfg(windows)]
+pub mod threat_sandbox;
 #[cfg(windows)]
 mod trust_ffi;
 #[cfg(windows)]

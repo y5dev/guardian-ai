@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import type { ActionOutcome, Component, ScanReport, Severity } from "../../../packages/shared-types/src/generated";
+import type { ActionOutcome, Component, Confidence, ScanReport, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
@@ -7,6 +7,8 @@ import { CATEGORIES, CATEGORY_LABEL, FAKE_WARNING, GAPS, loadSettings, saveSetti
 import {
   actionLog,
   clearHistory,
+  setThreatData,
+  threatData,
   enableFirewall,
   history,
   SLOW_TICKS,
@@ -24,10 +26,12 @@ import {
   buildView,
   CLEAR_RESULT,
   compName,
+  consentResult,
   countSeverity,
   FIX_RESULT,
   FIX_TEXT,
   formatReportTime,
+  OTHER_ACCOUNT,
   OUTCOME_SHORT,
   safeText,
   SEVERITIES,
@@ -315,6 +319,7 @@ function SeverityCard({ report, onAll }: { report: ScanReport | null; onAll?: ()
               ))}
             </ul>
           </div>
+          {report?.other_account_data === true && <p role="note">Данные другой учётной записи не показаны.</p>}
           {cut && <p role="note">Отчёт урезан по размеру — показано не всё.</p>}
           <button type="button" className="link" onClick={onAll}>
             Все проблемы
@@ -738,8 +743,7 @@ export function Dashboard({
             {v?.diagnosticOnly && (
               <p role="alert" className="alarm">
                 Эта версия Windows не поддерживается, поэтому Guardian работает в режиме диагностики: показывает состояние
-                защиты и ничего не исправляет. Перейдите на поддерживаемую версию Windows или подключите расширенные
-                обновления (ESU), если это возможно.
+                защиты и ничего не исправляет. Перейдите на поддерживаемую версию Windows.
               </p>
             )}
             <div role="status" aria-live="polite">
@@ -770,6 +774,7 @@ export function Dashboard({
               </>
             )}
             {v && <p className="muted">Отчёт от {v.generatedAt}</p>}
+            {v?.otherAccount && <p role="note">{OTHER_ACCOUNT}</p>}
             {v?.truncated && (
               <p role="note">
                 Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные
@@ -911,6 +916,7 @@ function FullReport({
           <p className="muted">
             Отчёт от {v.generatedAt} · оценка {v.score} из 100{v.partial ? ", только по проверенному" : ""}
           </p>
+          {v.otherAccount && <p role="note">{OTHER_ACCOUNT}</p>}
           {v.truncated && (
             <p role="note">
               Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные оставлены).
@@ -948,12 +954,65 @@ function FullReport({
           )}
           {v.hidden > 0 && <p className="muted">Отмеченное вами как нормальное не показано: вернуть его можно на главной.</p>}
         </section>
+        {report.vulnerabilities && <Vulnerable check={report.vulnerabilities} />}
       </div>
       <div className="home-side">
         <Checked v={v} />
       </div>
       <p className="home-foot">Программа ничего не изменяет на компьютере без вашего подтверждения.</p>
     </div>
+  );
+}
+
+const CONFIDENCE_TEXT: Record<Confidence, string> = {
+  high: "версия уязвима, издатель совпал",
+  medium: "версия уязвима, но издатель не подтверждён или есть дополнительные условия",
+  low: "совпало только название, версия не проверялась",
+};
+const SOURCE_NAME = { cisa_kev: "CISA KEV", nvd: "NVD" } as const;
+const SOURCE_TEXT: Record<ThreatSourceState, string> = {
+  fresh: "данные свежие",
+  partial: "часть данных устарела и не использована",
+  expired: "данные старше 7 дней и не использованы",
+  unavailable: "данных нет",
+};
+const FIRST_MATCHES = 20;
+
+/** Совпадения установленных программ с CISA KEV и NVD (T-0155). Имена программ — недоверенный текст. */
+function Vulnerable({ check }: { check: NonNullable<ScanReport["vulnerabilities"]> }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? check.items : check.items.slice(0, FIRST_MATCHES);
+  const total = check.items.length + check.omitted;
+  return (
+    <section aria-labelledby="vuln-h">
+      <h2 id="vuln-h">Уязвимые программы: {total}</h2>
+      <p>
+        {total > 0
+          ? "Совпадения установленных программ с открытыми списками уязвимостей. Это повод обновить программу, а не доказательство, что компьютер взломан."
+          : "Совпадений не найдено. Это не значит, что уязвимостей нет: в списках есть не всё."}
+      </p>
+      <ul>
+        {shown.map((m, i) => (
+          <li key={i}>
+            <strong>
+              {safeText(m.program)} {safeText(m.version ?? "", 60)}
+            </strong>{" "}
+            — {safeText(m.cve, 30)}
+            {m.known_exploited ? ", уже используется в атаках" : ""} ({SOURCE_NAME[m.source]};{" "}
+            {CONFIDENCE_TEXT[m.confidence]})
+          </li>
+        ))}
+      </ul>
+      {shown.length < check.items.length && (
+        <button type="button" onClick={() => setAll(true)}>
+          Показать все ({check.items.length})
+        </button>
+      )}
+      {check.omitted > 0 && <p>Ещё {check.omitted} не показано: список ограничен, самые важные — в начале.</p>}
+      <p className="muted">
+        {check.sources.map((s) => `${SOURCE_NAME[s.source]}: ${SOURCE_TEXT[s.state]}`).join("; ")}.
+      </p>
+    </section>
   );
 }
 
@@ -1208,6 +1267,9 @@ export function HistoryPage({
             </div>
           </section>
           <section aria-label="Находки">
+            {load.history.other_account_data === true && (
+              <p role="note">Показано не всё: часть находок относится к другой учётной записи этого компьютера.</p>
+            )}
             {load.history.truncated && all.length > 0 && <p role="note">Показана не вся история.</p>}
             {found.length === 0 ? (
               all.length > 0 ? (
@@ -1316,6 +1378,79 @@ function HourSelect({
   );
 }
 
+/** Согласие на загрузку данных об уязвимостях (T-0155): что уходит в сеть → окно UAC Windows → итог. */
+function ThreatData() {
+  // `undefined` — ещё спрашиваем, `null` — служба не ответила.
+  const [on, setOn] = useState<boolean | null>();
+  const [step, setStep] = useState("idle");
+  useEffect(() => {
+    let alive = true;
+    void threatData().then((v) => alive && setOn(v));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const change = (next: boolean) => {
+    setStep("running");
+    void setThreatData(next).then(async (reply) => {
+      setStep(consentResult(next, reply));
+      setOn(await threatData());
+    });
+  };
+  return (
+    <section aria-labelledby="threat-h">
+      <h2 id="threat-h">Уязвимые программы</h2>
+      <p>
+        Guardian может сравнить установленные программы с открытыми списками известных уязвимостей. Для этого служба
+        загружает файлы с официальных сайтов США: CISA (cisa.gov) и NVD (nvd.nist.gov). По умолчанию загрузка выключена.
+      </p>
+      <p>
+        <strong>Что уходит в сеть:</strong> только запросы этих файлов — сайты видят ваш IP-адрес, время и название
+        программы Guardian. Список ваших программ не отправляется: сравнение идёт на этом компьютере.
+      </p>
+      <p>
+        <strong>Объём:</strong> в первый раз около 270 МБ, затем около 5 МБ в день и раз в несколько дней — файлы
+        изменившихся лет (около 200 МБ). На диске — около 180 МБ.
+      </p>
+      <p>
+        Если в вашей сети прокси-сервер требует вход, загрузка работать не будет: Guardian не отправляет прокси ни имя
+        компьютера, ни учётную запись.
+      </p>
+      <p role="status">
+        {on === undefined
+          ? "Узнаём состояние…"
+          : on === null
+            ? "Служба недоступна — разрешена ли загрузка, неизвестно."
+            : on
+              ? "Загрузка разрешена."
+              : "Загрузка выключена: запросов нет."}
+      </p>
+      {/* Служба не ответила — запретить всё равно можно: отзыв от неё не зависит. */}
+      <p>
+        {on === false && (
+          <button type="button" disabled={step === "running"} onClick={() => change(true)}>
+            Разрешить загрузку…
+          </button>
+        )}
+        {(on === true || on === null) && (
+          <button type="button" disabled={step === "running"} onClick={() => change(false)}>
+            Запретить и удалить данные…
+          </button>
+        )}
+      </p>
+      <p className="muted">
+        Windows спросит разрешение администратора: настройка действует для всего компьютера. Отозвать согласие тоже
+        может только администратор компьютера.
+      </p>
+      {step !== "idle" && (
+        <p role="status" aria-live="polite">
+          {step === "running" ? "Ждём ответа в окне Windows…" : step}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function Settings() {
   const [prefs, setPrefs] = useState(() => loadSettings());
   const [shown, setShown] = useState<number | null>(null);
@@ -1401,6 +1536,7 @@ export function Settings() {
         </ul>
         {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
       </section>
+      <ThreatData />
     </section>
   );
 }

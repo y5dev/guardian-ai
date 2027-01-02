@@ -7,13 +7,14 @@
 //! В отчёт службы попадают только новые программы ([`changes`], T-0037) — событиями через `anonymize::event`.
 // data-inventory: DI-006 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::scoped;
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::baseline::Baseline;
 use crate::clock;
 use crate::part::{self, ReportPart};
 use guardian_shared_types::{
-    Component, Error, EventKind, HiddenReason, IncompleteReason, InstalledProgram, ProgramSource,
-    SecurityEvent, Severity,
+    Component, DataScope, Error, EventKind, HiddenReason, IncompleteReason, InstalledProgram,
+    ProgramSource, SecurityEvent, Severity,
 };
 
 const MAX_NAME_CHARS: usize = 256;
@@ -54,6 +55,25 @@ pub struct Inventory {
     pub programs: Vec<InstalledProgram>,
     /// Пусто — оба вида HKLM прочитаны. Раздел пользователя сюда не входит: см. [`USER_SOURCE_COLLECTED`].
     pub missing: Vec<MissingSource>,
+}
+
+/// Перечень для сопоставления с данными об уязвимостях: имена обезличены, как в отчёте. Запись, не прошедшая схему,
+/// пропускается.
+pub fn redacted(programs: &[InstalledProgram], id: &Identity) -> Vec<InstalledProgram> {
+    let clean = |s| anonymize::redact(s, id);
+    programs
+        .iter()
+        .filter_map(|p| {
+            InstalledProgram::new(
+                clean(p.name()),
+                p.publisher().map(clean),
+                p.source(),
+                p.hidden(),
+                p.version().map(clean),
+            )
+            .ok()
+        })
+        .collect()
 }
 
 impl Inventory {
@@ -222,7 +242,10 @@ pub fn changes(
                 )
             };
             // Метки вместо имён могут удлинить строку сверх схемы — программа не теряется и проверку не роняет.
-            event(p.name(), p.publisher()).or_else(|_| event("<invalid>", None))
+            event(p.name(), p.publisher())
+                .or_else(|_| event("<invalid>", None))
+                // Только записи HKLM (фильтр выше) — программы для всех пользователей.
+                .and_then(|e| scoped(&e, DataScope::Machine))
         })
         .collect::<Result<_, _>>()?;
     Ok((events, over))

@@ -91,7 +91,7 @@ fn action_outcome_and_log_reach_the_ui_as_codes() {
 #[test]
 fn history_goes_to_ui_as_is_or_not_at_all() {
     use guardian_ipc::pipe::ServiceReply;
-    let h = History::new(vec![], vec!["2026-12-24T10:00:00Z".into()], false).unwrap();
+    let h = History::new(vec![], vec!["2026-12-24T10:00:00Z".into()], false, None).unwrap();
     assert_eq!(
         answer::history_answer(ServiceReply::Answer(h)),
         serde_json::json!({ "state": "history", "history": {
@@ -140,4 +140,42 @@ fn forget_device_result_reaches_the_ui_as_a_code() {
         answer::forget_answer(ServiceReply::Foreign)["state"],
         "foreign"
     );
+}
+
+/// Отзыв согласия не ждёт минуту, но и не засыпает окнами UAC: одно окно одновременно и пауза после него.
+#[test]
+fn consent_prompts_are_one_at_a_time_with_a_pause_after() {
+    use std::time::Duration;
+    let gate = std::sync::Mutex::new(None);
+    let (pause, done) = (answer::PROMPT_GAP, || answer::only("done"));
+    let first = answer::one_prompt(&gate, pause, || {
+        // Пока окно открыто, второе не запускается.
+        assert_eq!(
+            answer::one_prompt(&gate, Duration::ZERO, || unreachable!()),
+            answer::only("too_often")
+        );
+        done()
+    });
+    assert_eq!(first, answer::only("done"));
+    assert_eq!(
+        answer::one_prompt(&gate, pause, || unreachable!()),
+        answer::only("too_often")
+    );
+    assert_eq!(
+        answer::one_prompt(&gate, Duration::ZERO, done),
+        answer::only("done")
+    );
+}
+
+#[test]
+fn threat_data_answer_is_on_off_or_no_answer() {
+    use guardian_ipc::pipe::ServiceReply;
+    for (reply, state) in [
+        (ServiceReply::Answer(true), "on"),
+        (ServiceReply::Answer(false), "off"),
+        (ServiceReply::Unavailable, "unavailable"),
+        (ServiceReply::Foreign, "foreign"),
+    ] {
+        assert_eq!(answer::threat_data_answer(reply), answer::only(state));
+    }
 }

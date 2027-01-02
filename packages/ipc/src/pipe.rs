@@ -672,9 +672,10 @@ fn serve_one(
     if unsafe { GetNamedPipeClientSessionId(h, &mut session) } == 0 || session != peer.session {
         return Err("ipc: client rejected: session");
     }
-    if client_user(h).as_deref() != Some(peer.user_sid.as_str()) {
-        return Err("ipc: client rejected: user");
-    }
+    // Дальше данные пользователя отдаются по этому SID — из токена подключения (УГ-13).
+    let client_sid = client_user(h)
+        .filter(|sid| *sid == peer.user_sid)
+        .ok_or("ipc: client rejected: user")?;
     if unsafe { GetNamedPipeClientProcessId(h, &mut pid) } == 0 || pid == 0 {
         return Err("ipc: client rejected: pid");
     }
@@ -686,7 +687,7 @@ fn serve_one(
     send_within(h, &hello, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io")?;
     let req =
         recv_within(h, MAX_MESSAGE, left()).map_err(|_| "ipc: client rejected: io or oversized")?;
-    let resp = s.answer_with(&req, &snapshot(), reports, journal, local);
+    let resp = s.answer_with(&req, &snapshot(), &client_sid, reports, journal, local);
     let out = serde_json::to_vec(&resp).map_err(|_| "ipc: client rejected: internal")?;
     // Увеличенный предел — только у ответа с отчётом, историей или страницей выгрузки; все остальные сообщения ≤
     // MAX_MESSAGE.
@@ -1097,6 +1098,11 @@ pub fn forget_device() -> ServiceReply<CloudDevice> {
 /// История находок (`history`): служба строит её по своим отчётам.
 pub fn history() -> ServiceReply<History> {
     service_request(IpcCommand::History, None, crate::history)
+}
+
+/// Согласие на загрузку данных об уязвимостях (`threat_data`): дано ли оно, по словам службы.
+pub fn threat_data() -> ServiceReply<bool> {
+    service_request(IpcCommand::ThreatData, None, crate::threat_data)
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
@@ -1633,7 +1639,9 @@ mod tests {
                 assert_eq!(report, &self.0);
                 self.1.fetch_add(1, Ordering::Relaxed);
             }
-            fn latest_report(&self) -> crate::ReportAnswer {
+            fn latest_report(&self, sid: &str) -> crate::ReportAnswer {
+                // УГ-13: учётная запись — из токена подключения.
+                assert_eq!(sid, current_user().unwrap().user_sid);
                 crate::ReportAnswer {
                     state: guardian_shared_types::ReportState::Report,
                     report: Some(self.0.clone()),
@@ -1704,17 +1712,18 @@ mod tests {
     fn large_history_travels_whole_over_the_pipe() {
         struct Long(guardian_shared_types::History);
         impl ReportBackend for Long {
-            fn history(&self) -> guardian_shared_types::History {
+            fn history(&self, sid: &str) -> guardian_shared_types::History {
+                assert_eq!(sid, current_user().unwrap().user_sid);
                 self.0.clone()
             }
-            fn latest_report(&self) -> crate::ReportAnswer {
+            fn latest_report(&self, _: &str) -> crate::ReportAnswer {
                 crate::ReportAnswer::state(guardian_shared_types::ReportState::NoReport)
             }
             fn rescan(&self) -> crate::ReportAnswer {
-                self.latest_report()
+                self.latest_report("")
             }
             fn cancel_scan(&self) -> crate::ReportAnswer {
-                self.latest_report()
+                self.latest_report("")
             }
         }
         let items = (0..200)
@@ -1727,7 +1736,7 @@ mod tests {
                 guardian_shared_types::HistoryItem::new(f, None, at.clone(), at, None).unwrap()
             })
             .collect();
-        let h = guardian_shared_types::History::new(items, vec![], false).unwrap();
+        let h = guardian_shared_types::History::new(items, vec![], false, None).unwrap();
         assert!(serde_json::to_vec(&h).unwrap().len() > MAX_MESSAGE * 2);
         let n = name();
         let srv = spawn_with(

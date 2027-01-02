@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AiReportPage, type AiLoad } from "./ai";
-import { AI_REPLY, aiSample, historyOf, report } from "./fixtures";
+import { AI_REPLY, aiSample, historyOf, report, vulnerabilitiesOf } from "./fixtures";
 import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
 import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
@@ -56,6 +56,7 @@ export const STATES = {
     load: show({ checked_components: ["defender"], incomplete_components: ["firewall", "process"] }),
   },
   unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
+  otherAccount: { title: "Данные другой учётной записи", load: show({ ...RISK, other_account_data: true }) },
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
   severity: {
     title: "Много находок по важности",
@@ -94,6 +95,7 @@ export const STATES = {
   defNone: { title: "Отчёт без сводки Defender", load: show() },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
+  reportVulnerable: { title: "Отчёт: уязвимые программы", report: show({ status: "attention", vulnerabilities: vulnerabilitiesOf(25, 3) }) },
   reportNone: { title: "Отчёт: проверки не было", report: { kind: "none" } },
   reportForeign: { title: "Отчёт: тревога связи", report: { kind: "foreign" }, service: describeService("foreign") },
   reportLoading: { title: "Отчёт: загрузка", report: { kind: "loading" } },

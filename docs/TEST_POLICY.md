@@ -38,7 +38,7 @@
    - тест меняет на машине только это, и всё это убирает очистка (`Cleanup`) даже при падении теста:
      - служба `GuardianAI` и её источник событий `GuardianAI` в журнале Application
        (`HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\GuardianAI`);
-     - `%ProgramData%\GuardianAI` с подкаталогами (`logs`, `reports`, `updates`) и каталог установки
+     - `%ProgramData%\GuardianAI` с подкаталогами (`logs`, `reports`, `updates`, `threats`) и каталог установки
        `%ProgramFiles%\GuardianAI` (с `staging`);
      - запись `HKLM\SOFTWARE\GuardianAI\Update`;
      - `%TEMP%\guardian-it-outside` и `%TEMP%\guardian-it-staging-outside` — цели ссылок, по которым скрипты не

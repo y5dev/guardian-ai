@@ -138,6 +138,15 @@ pub enum Component {
     Network,
 }
 
+/// Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataScope {
+    #[serde(rename = "machine")]
+    Machine,
+    #[serde(rename = "user")]
+    User,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
     #[serde(rename = "info")]
@@ -389,6 +398,8 @@ pub struct SecurityEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<Subject>,
     anonymized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<DataScope>,
 }
 
 #[derive(Deserialize)]
@@ -403,6 +414,8 @@ struct SecurityEventRaw {
     #[serde(default)]
     subject: Option<Subject>,
     anonymized: bool,
+    #[serde(default)]
+    scope: Option<DataScope>,
 }
 
 impl TryFrom<SecurityEventRaw> for SecurityEvent {
@@ -418,6 +431,7 @@ impl TryFrom<SecurityEventRaw> for SecurityEvent {
             severity: r.severity,
             subject: r.subject,
             anonymized: r.anonymized,
+            scope: r.scope,
         };
         v.validate()?;
         Ok(v)
@@ -426,8 +440,8 @@ impl TryFrom<SecurityEventRaw> for SecurityEvent {
 
 impl SecurityEvent {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool) -> Result<Self, Error> {
-        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized };
+    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool, scope: Option<DataScope>) -> Result<Self, Error> {
+        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized, scope };
         v.validate()?;
         Ok(v)
     }
@@ -476,6 +490,10 @@ if !check_timestamp(v) { return Err(err("occurred_at", "не соответст�
 
     pub fn anonymized(&self) -> bool {
         self.anonymized
+    }
+
+    pub fn scope(&self) -> Option<DataScope> {
+        self.scope
     }
 }
 
@@ -1181,6 +1199,8 @@ pub struct ScanReport {
     truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     defender_summary: Option<DefenderSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_account_data: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1203,6 +1223,8 @@ struct ScanReportRaw {
     truncated: Option<bool>,
     #[serde(default)]
     defender_summary: Option<DefenderSummary>,
+    #[serde(default)]
+    other_account_data: Option<bool>,
 }
 
 impl TryFrom<ScanReportRaw> for ScanReport {
@@ -1224,6 +1246,7 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             vulnerabilities: r.vulnerabilities,
             truncated: r.truncated,
             defender_summary: r.defender_summary,
+            other_account_data: r.other_account_data,
         };
         v.validate()?;
         Ok(v)
@@ -1232,8 +1255,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, vulnerabilities: Option<VulnerabilityCheck>, truncated: Option<bool>, defender_summary: Option<DefenderSummary>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, vulnerabilities, truncated, defender_summary };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, vulnerabilities: Option<VulnerabilityCheck>, truncated: Option<bool>, defender_summary: Option<DefenderSummary>, other_account_data: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, vulnerabilities, truncated, defender_summary, other_account_data };
         v.validate()?;
         Ok(v)
     }
@@ -1336,6 +1359,10 @@ if v.len() > 1000 { return Err(err("findings", "больше 1000 элемент
 
     pub fn defender_summary(&self) -> Option<&DefenderSummary> {
         self.defender_summary.as_ref()
+    }
+
+    pub fn other_account_data(&self) -> Option<bool> {
+        self.other_account_data
     }
 }
 
@@ -1665,7 +1692,7 @@ pub fn parse_ai_report(s: &str) -> Result<AiReport, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети).
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1684,6 +1711,8 @@ pub enum IpcCommand {
     ExportHistory,
     #[serde(rename = "forget_device")]
     ForgetDevice,
+    #[serde(rename = "threat_data")]
+    ThreatData,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -1708,7 +1737,7 @@ pub enum CloudDevice {
     Failed,
 }
 
-/// Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость.
+/// Действие в журнале помощника: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв). Последние три не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordedAction {
     #[serde(rename = "enable_defender_realtime")]
@@ -1719,6 +1748,10 @@ pub enum RecordedAction {
     EnableFirewall,
     #[serde(rename = "clear_history")]
     ClearHistory,
+    #[serde(rename = "threat_data_on")]
+    ThreatDataOn,
+    #[serde(rename = "threat_data_off")]
+    ThreatDataOff,
 }
 
 /// Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.
@@ -1825,6 +1858,8 @@ pub struct History {
     items: Vec<HistoryItem>,
     unread: Vec<String>,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_account_data: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1833,6 +1868,8 @@ struct HistoryRaw {
     items: Vec<HistoryItem>,
     unread: Vec<String>,
     truncated: bool,
+    #[serde(default)]
+    other_account_data: Option<bool>,
 }
 
 impl TryFrom<HistoryRaw> for History {
@@ -1843,6 +1880,7 @@ impl TryFrom<HistoryRaw> for History {
             items: r.items,
             unread: r.unread,
             truncated: r.truncated,
+            other_account_data: r.other_account_data,
         };
         v.validate()?;
         Ok(v)
@@ -1851,8 +1889,8 @@ impl TryFrom<HistoryRaw> for History {
 
 impl History {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool) -> Result<Self, Error> {
-        let v = Self { items, unread, truncated };
+    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>) -> Result<Self, Error> {
+        let v = Self { items, unread, truncated, other_account_data };
         v.validate()?;
         Ok(v)
     }
@@ -1881,6 +1919,10 @@ if v.len() > 100 { return Err(err("unread", "больше 100 элементов
     pub fn truncated(&self) -> bool {
         self.truncated
     }
+
+    pub fn other_account_data(&self) -> Option<bool> {
+        self.other_account_data
+    }
 }
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
@@ -1891,7 +1933,7 @@ pub fn parse_history(s: &str) -> Result<History, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра или история проверок), а не строка от вызывающего.
+/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionTarget {
     #[serde(rename = "firewall_domain")]
@@ -1902,6 +1944,8 @@ pub enum ActionTarget {
     FirewallPublic,
     #[serde(rename = "history")]
     History,
+    #[serde(rename = "threat_data")]
+    ThreatData,
 }
 
 /// Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.
@@ -2196,7 +2240,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports или cloud_device) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device или threat_data) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -2224,6 +2268,8 @@ pub struct IpcResponse {
     export_next: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cloud_device: Option<CloudDevice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threat_data: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -2253,6 +2299,8 @@ struct IpcResponseRaw {
     export_next: Option<u32>,
     #[serde(default)]
     cloud_device: Option<CloudDevice>,
+    #[serde(default)]
+    threat_data: Option<bool>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -2273,6 +2321,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             export_total: r.export_total,
             export_next: r.export_next,
             cloud_device: r.cloud_device,
+            threat_data: r.threat_data,
         };
         v.validate()?;
         Ok(v)
@@ -2281,8 +2330,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>, threat_data: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device, threat_data };
         v.validate()?;
         Ok(v)
     }
@@ -2362,6 +2411,10 @@ if *v > 5000 { return Err(err("export_next", "больше 5000")); }
 
     pub fn cloud_device(&self) -> Option<CloudDevice> {
         self.cloud_device
+    }
+
+    pub fn threat_data(&self) -> Option<bool> {
+        self.threat_data
     }
 }
 

@@ -649,7 +649,9 @@ fn scan_checks() {
     use guardian_rules_engine::report::Weights;
     use guardian_shared_types::{Component, EventKind, ReportState};
 
-    set_image_path("service --dev-any-client");
+    // Ключ записи обновлений — с теми же правами, что создаёт `update`: процесс разбора не должен его прочитать.
+    assert!(guardian_agent::update::create_record_key(), "ключ записи");
+    set_image_path("service --dev-any-client --dev-check-threat-parser");
     assert!(Command::new("sc.exe")
         .args(["start", NAME])
         .status()
@@ -657,6 +659,20 @@ fn scan_checks() {
         .success());
     wait_state("RUNNING");
     wait_log("ipc: dev mode");
+    // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
+    // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
+    wait_log("threat data: parser sandbox ok");
+    let log = wait_log("threat data: no consent, nothing is downloaded");
+    assert!(!log.contains("threat data: update"), "{log}");
+    // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
+    // закрыты.
+    for probe in guardian_agent::threat_sandbox::PROBES {
+        assert!(
+            log.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{log}"
+        );
+    }
+    assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
     let end = Instant::now() + Duration::from_secs(15);
     while Conn::open(PIPE_NAME, guardian_ipc::pipe::is_guardian_service).is_err() {
         assert!(Instant::now() < end, "канал службы не появился");
@@ -666,6 +682,10 @@ fn scan_checks() {
         ReportReply::Answer(a) => *a,
         other => panic!("служба не ответила по схеме: {other:?}"),
     };
+    assert_eq!(
+        guardian_ipc::pipe::threat_data(),
+        guardian_ipc::pipe::ServiceReply::Answer(false)
+    );
     // Отчёта до первой проверки нет — это не «в порядке».
     assert_eq!(answer(latest_report()).state, ReportState::NoReport);
     // Журнал действий (T-0033) — по настоящему каналу. Служба действий не выполняет (команды нет в схеме), журнал
@@ -703,6 +723,10 @@ fn scan_checks() {
         sleep(Duration::from_millis(500));
     };
     let report = done.report.expect("отчёт");
+    assert!(
+        report.vulnerabilities().is_none(),
+        "согласия на загрузку нет"
+    );
     perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
@@ -782,9 +806,12 @@ fn scan_checks() {
     // Файл отчёта записан и разбирается тем же парсером.
     let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join(format!("report-{}.json", report.report_id()));
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("файл отчёта {path:?}: {e}"));
-    let saved = guardian_shared_types::parse_scan_report(&text).expect("файл отчёта разбирается");
+    let saved = guardian_agent::report_store::read_report(&path).expect("файл отчёта разбирается");
+    // УГ-13: владелец данных пользователя — учётная запись этого сеанса; в ответе службы SID нет.
+    let me = guardian_ipc::pipe::current_user().unwrap().user_sid;
+    assert!(saved.owner().is(&me), "владелец отчёта не определён");
+    assert!(!serde_json::to_string(&report).unwrap().contains(&me));
+    let saved = saved.for_viewer(&me);
     assert_eq!(saved.report_id(), report.report_id());
     assert_eq!(
         saved.incomplete_components(),
@@ -801,6 +828,66 @@ fn scan_checks() {
         .success());
     wait_state("STOPPED");
     set_image_path("service");
+}
+
+/// T-0155: обычный пользователь (настоящая учётная запись) не может ни изменить загруженные данные, ни дать согласие за
+/// владельца компьютера, ни прочитать их. Вход — в этом потоке, олицетворением.
+fn threats_are_closed_to_ordinary_user(user: &str, password: &str, threats: &Path) {
+    use std::fs::{self, File, OpenOptions};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, LOGON32_LOGON_NETWORK,
+        LOGON32_PROVIDER_DEFAULT,
+    };
+    let set = format!("kev-{}.jsonl", "a".repeat(64));
+    for f in [&set, "index.json"] {
+        fs::write(threats.join(f), "x").unwrap();
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (u, d, p) = (wide(user), wide("."), wide(password));
+    let mut token = std::ptr::null_mut();
+    // SAFETY: строки живут до конца вызова; токен закрывается ниже.
+    let ok = unsafe {
+        LogonUserW(
+            u.as_ptr(),
+            d.as_ptr(),
+            p.as_ptr(),
+            LOGON32_LOGON_NETWORK,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut token,
+        )
+    };
+    assert_ne!(ok, 0, "вход: {}", std::io::Error::last_os_error());
+    // SAFETY: токен открыт; RevertToSelf — до любой проверки, которая может упасть.
+    assert_ne!(unsafe { ImpersonateLoggedOnUser(token) }, 0);
+    let control = File::open(r"C:\Windows\System32\drivers\etc\hosts").is_ok();
+    let write = |n: &str| {
+        OpenOptions::new()
+            .write(true)
+            .open(threats.join(n))
+            .map(drop)
+    };
+    let tried = [
+        ("изменить набор", write(&set)),
+        ("изменить индекс", write("index.json")),
+        ("удалить набор", fs::remove_file(threats.join(&set))),
+        ("дать согласие", fs::write(threats.join("consent"), "x")),
+        ("прочитать набор", File::open(threats.join(&set)).map(drop)),
+        (
+            "переименовать каталог",
+            fs::rename(threats, threats.with_extension("old")),
+        ),
+    ];
+    unsafe {
+        RevertToSelf();
+        CloseHandle(token);
+    }
+    assert!(control, "вход обычного пользователя работает");
+    for (what, r) in tried {
+        let code = r.err().and_then(|e| e.raw_os_error());
+        assert_eq!(code, Some(5), "обычный пользователь: {what}");
+    }
+    assert!(threats.join(&set).exists() && !threats.join("consent").exists());
 }
 
 /// T-0166: удаление и обновление, когда дескриптор службы держит другой процесс (например, открыто `services.msc`), —
@@ -1592,7 +1679,7 @@ fn install_start_stop_uninstall() {
     // по IPC (start_stop, ipc_checks, scan_checks).
     let privs = sc(&["qprivs", NAME]);
     assert_eq!(privileges(&privs), ["SeChangeNotifyPrivilege"], "{privs}");
-    // updates: те же права, что у reports (после имени каталога), обычным пользователям доступа нет.
+    // updates и threats: те же права, что у reports (после имени каталога), обычным пользователям доступа нет.
     let data_acl = |d: &str| {
         let p = format!(r"C:\ProgramData\GuardianAI\{d}");
         // Строки продолжения icacls выровнены по длине пути: сравниваем слова.
@@ -1603,6 +1690,7 @@ fn install_start_stop_uninstall() {
             .join(" ")
     };
     assert_eq!(data_acl("updates"), data_acl("reports"));
+    assert_eq!(data_acl("threats"), data_acl("reports"));
     for who in [
         "BUILTIN\\Users",
         "Everyone",
@@ -1838,20 +1926,24 @@ fn install_start_stop_uninstall() {
         .join("reports")
         .join("report-11111111-1111-4111-8111-111111111111.json");
     std::fs::write(&owned, "{}").unwrap();
-    // Пароль случайный и не покидает процесс PowerShell: ни в командной строке, ни в выводе. Удаляет учётку Cleanup.
+    // Пароль случайный: PowerShell отдаёт его только этому тесту через перехваченный stdout (нужен для входа, T-0155) —
+    // ни в командной строке, ни в логе его нет. Удаляет учётку Cleanup.
     // ADSI, а не New-LocalUser/ConvertTo-SecureString: модули 5.1 не грузятся под PSModulePath от pwsh 7 (шаг CI).
     let add_user = "$ErrorActionPreference = 'Stop'; $b = [byte[]]::new(18)
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
 $u = ([ADSI]('WinNT://' + [Environment]::MachineName + ',computer')).Create('User', 'guardianit')
-$u.SetPassword('Aa1!' + [Convert]::ToBase64String($b)); $u.SetInfo()";
+$p = 'Aa1!' + [Convert]::ToBase64String($b)
+$u.SetPassword($p); $u.SetInfo(); [Console]::Out.Write($p)";
+    let added = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", add_user])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .unwrap();
     assert!(
-        Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", add_user])
-            .status()
-            .unwrap()
-            .success(),
+        added.status.success(),
         "учётная запись guardianit не создана"
     );
+    let password = String::from_utf8(added.stdout).expect("пароль — ASCII");
     cmd(&["icacls", owned.to_str().unwrap(), "/setowner", "guardianit"]);
     // updates — ссылка (каталог есть, но это junction): обновление отказывает и не оставляет службу.
     let updates = data.join("updates");
@@ -1911,6 +2003,7 @@ $u.SetPassword('Aa1!' + [Convert]::ToBase64String($b)); $u.SetInfo()";
         acl.contains("OWNER RIGHTS:(I)(OI)(CI)(Rc,S)") && !acl.contains("BUILTIN\\Users"),
         "у файла нет унаследованного OWNER RIGHTS только на чтение прав:\n{acl}"
     );
+    threats_are_closed_to_ordinary_user("guardianit", &password, &data.join("threats"));
     // Убираем ссылки: дальше обычная очистка (учётную запись guardianit удаляет Cleanup).
     std::fs::remove_dir(&junction).expect("убрать junction");
     assert!(
@@ -1959,6 +2052,10 @@ $u.SetPassword('Aa1!' + [Convert]::ToBase64String($b)); $u.SetInfo()";
     assert!(foreign.exists(), "чужой файл не удаляется");
     assert!(!marker.exists(), "-PurgeLogs удаляет и отчёты");
     assert!(!updates.exists(), "-PurgeLogs удаляет updates");
+    assert!(
+        !data.join("threats").exists(),
+        "-PurgeLogs удаляет данные об уязвимостях"
+    );
     assert!(!staging.exists(), "полное удаление убирает staging");
     assert!(
         staging_out.join("keep.txt").exists(),
