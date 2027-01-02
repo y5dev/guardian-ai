@@ -1041,6 +1041,18 @@ if (-not $global:held) {{ $global:held = [Microsoft.Win32.Registry]::LocalMachin
             "В разделе службы лишнее: Parameters",
         ),
         (bad[2].0.clone(), "DACL службы не тот"),
+        (
+            "$global:held.SetValue('ServiceSidType', 0, 'DWord')".into(),
+            "Настройки службы изменились после сверки",
+        ),
+        (
+            "$global:held.SetValue('RequiredPrivileges', [string[]]@('SeChangeNotifyPrivilege', 'SeSystemtimePrivilege'), 'MultiString')".into(),
+            "Настройки службы изменились после сверки",
+        ),
+        (
+            "$global:held.SetValue('FailureCommand', 'cmd.exe /c rem')".into(),
+            "Настройки службы изменились после сверки",
+        ),
     ];
     for (change, why) in &late_bad {
         ps("uninstall-service.ps1", &["-KeepFiles", "-KeepService"]);

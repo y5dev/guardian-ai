@@ -160,7 +160,7 @@ public static class GuardianKey {
 # Раздел службы — как у новой: наследуемые от Services права и только те значения, что бывают после чистой установки
 # (их ниже задаёт или сбрасывает sc.exe). Подразделы удаляются все: Security заново создаст `sc sdset`. Сначала и ещё раз
 # после смены прав: прежние могли пускать посторонних. Дескриптор, открытый ими раньше, прав не теряет:
-# изменения через него до запуска ловит повторная Assert-ServiceConfig, после неё — ничто (docs/THREAT_MODEL.md, УГ-12).
+# изменения через него до запуска ловит повторная сверка, после неё — ничто (docs/THREAT_MODEL.md, УГ-12).
 $KeyValues = 'Type', 'Start', 'ErrorControl', 'ImagePath', 'DisplayName', 'Description', 'ObjectName', 'DependOnService',
     'DependOnGroup', 'Group', 'DelayedAutostart', 'ServiceSidType', 'RequiredPrivileges', 'FailureActions',
     'FailureActionsOnNonCrashFailures', 'FailureCommand', 'RebootMessage'
@@ -199,6 +199,14 @@ function Assert-ServiceConfig {
     $sddl = (& sc.exe sdshow $name) -join ''
     if ($LASTEXITCODE -ne 0) { throw 'sc sdshow' }
     if ((Get-DaclContent $sddl) -cne (Get-DaclContent $ServiceSddl)) { throw "DACL службы не тот: $sddl" }
+}
+# Все значения раздела службы, кроме типа запуска: его меняет последний шаг. Снимок после сверки сравнивается перед запуском —
+# так видна подмена любого значения, в том числе sidtype, списка прав и действий при сбое.
+function Get-ServiceValues {
+    $k = Get-Item -LiteralPath $svcKey
+    @($k.GetValueNames() | Where-Object { $_ -notin 'Start', 'DelayedAutostart' } | Sort-Object | ForEach-Object {
+        '{0}={1}:{2}' -f $_, $k.GetValueKind($_), ($k.GetValue($_, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -join ',')
+    }) -join "`n"
 }
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
 # (без запуска, остановки и смены конфигурации).
@@ -245,6 +253,7 @@ if (($privs -join '/') -cne $ServicePrivileges) { throw "Права службы
 Invoke-Sc "failure $name reset= 86400 reboot= `"`" command= `"`" actions= restart/60000/restart/60000/restart/60000" 'sc failure'
 & sc.exe failureflag $name 0 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failureflag' }
+$checked = Get-ServiceValues
 Assert-ServiceConfig
 
 # Каталог журналов: создаётся сразу с защищённым ACL (без окна, когда он доступен обычным пользователям): SYSTEM и
@@ -494,6 +503,7 @@ if ($LASTEXITCODE -ne 0) { throw 'sc config start' }
 if ((Get-Item -LiteralPath $svcKey).GetValue('DelayedAutostart') -eq 1) { throw 'Отложенный автозапуск службы не сброшен' }
 # Ещё раз, последним перед запуском: раздел мог изменить тот, кто открыл его до сброса прав.
 Assert-ServiceConfig
+if ((Get-ServiceValues) -cne $checked) { throw 'Настройки службы изменились после сверки' }
 if ($Start) { Start-Service -Name $name }
 } catch {
     # Откат тем же uninstall-service.ps1: служба, источник событий, каталог установки; каталог данных — только если его
