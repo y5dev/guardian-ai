@@ -138,6 +138,15 @@ pub enum Component {
     Network,
 }
 
+/// Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataScope {
+    #[serde(rename = "machine")]
+    Machine,
+    #[serde(rename = "user")]
+    User,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
     #[serde(rename = "info")]
@@ -389,6 +398,8 @@ pub struct SecurityEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<Subject>,
     anonymized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<DataScope>,
 }
 
 #[derive(Deserialize)]
@@ -403,6 +414,8 @@ struct SecurityEventRaw {
     #[serde(default)]
     subject: Option<Subject>,
     anonymized: bool,
+    #[serde(default)]
+    scope: Option<DataScope>,
 }
 
 impl TryFrom<SecurityEventRaw> for SecurityEvent {
@@ -418,6 +431,7 @@ impl TryFrom<SecurityEventRaw> for SecurityEvent {
             severity: r.severity,
             subject: r.subject,
             anonymized: r.anonymized,
+            scope: r.scope,
         };
         v.validate()?;
         Ok(v)
@@ -426,8 +440,8 @@ impl TryFrom<SecurityEventRaw> for SecurityEvent {
 
 impl SecurityEvent {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool) -> Result<Self, Error> {
-        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized };
+    pub fn new(schema_version: SchemaVersion, event_id: String, occurred_at: String, kind: EventKind, component: Component, severity: Severity, subject: Option<Subject>, anonymized: bool, scope: Option<DataScope>) -> Result<Self, Error> {
+        let v = Self { schema_version, event_id, occurred_at, kind, component, severity, subject, anonymized, scope };
         v.validate()?;
         Ok(v)
     }
@@ -476,6 +490,10 @@ if !check_timestamp(v) { return Err(err("occurred_at", "не соответст�
 
     pub fn anonymized(&self) -> bool {
         self.anonymized
+    }
+
+    pub fn scope(&self) -> Option<DataScope> {
+        self.scope
     }
 }
 
@@ -1181,6 +1199,8 @@ pub struct ScanReport {
     truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     defender_summary: Option<DefenderSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_account_data: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1203,6 +1223,8 @@ struct ScanReportRaw {
     truncated: Option<bool>,
     #[serde(default)]
     defender_summary: Option<DefenderSummary>,
+    #[serde(default)]
+    other_account_data: Option<bool>,
 }
 
 impl TryFrom<ScanReportRaw> for ScanReport {
@@ -1224,6 +1246,7 @@ impl TryFrom<ScanReportRaw> for ScanReport {
             vulnerabilities: r.vulnerabilities,
             truncated: r.truncated,
             defender_summary: r.defender_summary,
+            other_account_data: r.other_account_data,
         };
         v.validate()?;
         Ok(v)
@@ -1232,8 +1255,8 @@ impl TryFrom<ScanReportRaw> for ScanReport {
 
 impl ScanReport {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, vulnerabilities: Option<VulnerabilityCheck>, truncated: Option<bool>, defender_summary: Option<DefenderSummary>) -> Result<Self, Error> {
-        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, vulnerabilities, truncated, defender_summary };
+    pub fn new(schema_version: SchemaVersion, report_id: String, generated_at: String, score: u32, status: ReportStatus, events: Vec<SecurityEvent>, checked_components: Vec<Component>, incomplete_components: Vec<Component>, incomplete_reasons: Vec<IncompleteGap>, findings: Vec<ReportFinding>, infection_assessment: InfectionAssessment, vulnerabilities: Option<VulnerabilityCheck>, truncated: Option<bool>, defender_summary: Option<DefenderSummary>, other_account_data: Option<bool>) -> Result<Self, Error> {
+        let v = Self { schema_version, report_id, generated_at, score, status, events, checked_components, incomplete_components, incomplete_reasons, findings, infection_assessment, vulnerabilities, truncated, defender_summary, other_account_data };
         v.validate()?;
         Ok(v)
     }
@@ -1336,6 +1359,10 @@ if v.len() > 1000 { return Err(err("findings", "больше 1000 элемент
 
     pub fn defender_summary(&self) -> Option<&DefenderSummary> {
         self.defender_summary.as_ref()
+    }
+
+    pub fn other_account_data(&self) -> Option<bool> {
+        self.other_account_data
     }
 }
 
@@ -1825,6 +1852,8 @@ pub struct History {
     items: Vec<HistoryItem>,
     unread: Vec<String>,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_account_data: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1833,6 +1862,8 @@ struct HistoryRaw {
     items: Vec<HistoryItem>,
     unread: Vec<String>,
     truncated: bool,
+    #[serde(default)]
+    other_account_data: Option<bool>,
 }
 
 impl TryFrom<HistoryRaw> for History {
@@ -1843,6 +1874,7 @@ impl TryFrom<HistoryRaw> for History {
             items: r.items,
             unread: r.unread,
             truncated: r.truncated,
+            other_account_data: r.other_account_data,
         };
         v.validate()?;
         Ok(v)
@@ -1851,8 +1883,8 @@ impl TryFrom<HistoryRaw> for History {
 
 impl History {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool) -> Result<Self, Error> {
-        let v = Self { items, unread, truncated };
+    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>) -> Result<Self, Error> {
+        let v = Self { items, unread, truncated, other_account_data };
         v.validate()?;
         Ok(v)
     }
@@ -1880,6 +1912,10 @@ if v.len() > 100 { return Err(err("unread", "больше 100 элементов
 
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    pub fn other_account_data(&self) -> Option<bool> {
+        self.other_account_data
     }
 }
 

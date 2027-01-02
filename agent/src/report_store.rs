@@ -7,6 +7,9 @@
 //! Запись атомарна: данные пишутся во временный файл рядом (`create_new`, не следует ссылкам), сбрасываются на диск
 //! и переименовываются поверх; читатель видит либо старый файл, либо новый целиком. Сеть не используется:
 //! отчёт с устройства не уходит (отправка — отдельное решение владельца).
+//! Владелец данных пользователя (УГ-13) хранится в том же файле рядом с отчётом: `{"owner_sid", "foreign_events",
+//! "report"}`. Владелец неизвестен — файл содержит один отчёт, как в прежнем формате: из него выдаются только данные
+//! компьютера.
 //! `save` и `prune` содержимое файлов не разбирают: отчёт старой версии схемы (1.0) им не мешает — он не
 //! читается (отклоняется `parse_scan_report`) и удаляется по сроку как обычный. Миграции нет: релиза не было.
 //! История: файлы старше [`RETENTION_DAYS`] удаляет [`ReportStore::prune`] (срок — решение владельца, DI-011).
@@ -19,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::journal::pin;
+use crate::owner::{OwnedReport, Owner};
+use serde::{Deserialize, Serialize};
 
 /// Срок хранения истории снимков (решение владельца).
 pub const RETENTION_DAYS: u64 = 90;
@@ -48,6 +53,27 @@ pub(crate) fn has_reports(dir: &Path) -> bool {
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     }
 }
+
+/// Файл отчёта с известным владельцем.
+#[derive(Serialize)]
+struct StoredRef<'a> {
+    owner_sid: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    foreign_events: &'a [String],
+    report: &'a ScanReport,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    owner_sid: String,
+    #[serde(default)]
+    foreign_events: Vec<String>,
+    report: ScanReport,
+}
+
+/// Запас к пределу документа на поля [`Stored`] рядом с отчётом: SID и id событий (не больше 1000 по 36 символов).
+const OWNER_BYTES: usize = 64 * 1024;
 
 fn bad(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
@@ -90,15 +116,32 @@ impl ReportStore {
     }
 
     /// Атомарно сохраняет отчёт; возвращает путь файла. Отчёт уже проверен схемой (`ScanReport` собрать
-    /// непроверенным нельзя).
+    /// непроверенным нельзя). Владелец данных пользователя в файле не указан (CLI).
     pub fn save(&self, report: &ScanReport) -> io::Result<PathBuf> {
+        self.write(report, &Owner::default())
+    }
+
+    /// То же с владельцем данных пользователя (служба).
+    pub fn save_owned(&self, report: &OwnedReport) -> io::Result<PathBuf> {
+        self.write(report.whole(), report.owner())
+    }
+
+    fn write(&self, report: &ScanReport, owner: &Owner) -> io::Result<PathBuf> {
         self.check_dir()?;
         let name = format!("report-{}.json", report.report_id());
         if !is_ours(&name) {
             return Err(bad("неверный report_id"));
         }
         let (tmp, dest) = (self.dir.join(format!("{name}.tmp")), self.dir.join(&name));
-        let json = serde_json::to_vec_pretty(report).map_err(|_| bad("сериализация"))?;
+        let json = match owner.sid() {
+            Some(owner_sid) => serde_json::to_vec_pretty(&StoredRef {
+                owner_sid,
+                foreign_events: owner.foreign(),
+                report,
+            }),
+            None => serde_json::to_vec_pretty(report),
+        }
+        .map_err(|_| bad("сериализация"))?;
         // create_new: чужой или остаточный временный файл не перезаписывается, ссылка не открывается.
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         let done = f
@@ -158,9 +201,10 @@ impl ReportStore {
     /// начиная с файла номер `offset`, пока сумма размеров прочитанных файлов не больше `budget` (хотя бы один файл).
     /// Файл читает [`read_report`] (не ссылка, предел документа, `parse_scan_report`); файл, который не разобрался
     /// (старая схема, порча, больше предела документа), пропускается — номер страницы идёт по файлам.
+    /// Отчёты — такие, какими их видит учётная запись `viewer` (SID клиента, [`OwnedReport::for_viewer`]).
     /// ponytail: файлы перечисляются заново на каждой странице; появился или удалён файл между страницами — отчёт
     /// может повториться или выпасть (клиент убирает повторы по `report_id`). Снимок списка — если это станет заметно.
-    pub fn page(&self, offset: usize, budget: usize) -> io::Result<HistoryPage> {
+    pub fn page(&self, viewer: &str, offset: usize, budget: usize) -> io::Result<HistoryPage> {
         self.check_dir()?;
         let files: Vec<_> = self
             .files()?
@@ -174,7 +218,7 @@ impl ReportStore {
             }
             used += len;
             if let Some(r) = read_report(path) {
-                reports.push((i, r));
+                reports.push((i, r.for_viewer(viewer)));
             }
             i += 1;
         }
@@ -304,14 +348,23 @@ fn child_of(_: &fs::File, _: &fs::File) -> bool {
 /// Читает отчёт с диска. Содержимое — недоверенный вход, несмотря на ACL каталога: только обычный файл (не ссылка),
 /// не больше предела документа, разбор и проверка те же, что у IPC (`parse_scan_report`, в нём `validate()`).
 /// Это единственное место службы, где отчёт (и события в нём) разбирается из строки. `None` — не прочитан.
-pub fn read_report(path: &Path) -> Option<ScanReport> {
+/// Файл прежнего формата (без владельца) читается с неизвестным владельцем.
+pub fn read_report(path: &Path) -> Option<OwnedReport> {
     let f = crate::log::open_checked(path, false)?;
     let mut text = String::new();
-    let limit = MAX_DOCUMENT_BYTES as u64;
+    let limit = (MAX_DOCUMENT_BYTES + OWNER_BYTES) as u64;
     f.take(limit + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > limit {
+        return None;
+    }
+    if let Ok(s) = serde_json::from_str::<Stored>(&text) {
+        let owner = Owner::new(Some(s.owner_sid), s.foreign_events);
+        return Some(OwnedReport::new(s.report, owner));
+    }
     parse_scan_report(&text)
         .ok()
         .or_else(|| parse_scan_report(&with_reasons(&text)?).ok())
+        .map(OwnedReport::from)
 }
 
 /// Отчёт 2.0, записанный до появления `incomplete_reasons`: каждому неполному компоненту — `source_unread`
@@ -352,6 +405,7 @@ mod tests {
             vec![],
             vec![],
             InfectionAssessment::NotAssessed,
+            None,
             None,
             None,
             None,
@@ -486,7 +540,7 @@ mod tests {
         fs::write(d.join(format!("report-{ID}.json.tmp")), "x").unwrap();
         fs::write(d.join("notes.json"), "x").unwrap();
 
-        let all = s.page(0, usize::MAX).unwrap();
+        let all = s.page("", 0, usize::MAX).unwrap();
         let got: Vec<_> = all
             .reports
             .iter()
@@ -504,12 +558,12 @@ mod tests {
         // Бюджет меньше одного файла — по файлу на страницу; испорченный файл даёт пустую страницу, а не конец.
         let (mut offset, mut pages) = (Some(0), vec![]);
         while let Some(o) = offset {
-            let p = s.page(o, 1).unwrap();
+            let p = s.page("", o, 1).unwrap();
             pages.push(p.reports.len());
             offset = p.next;
         }
         assert_eq!(pages, vec![1, 0, 1, 1]);
-        assert_eq!(s.page(9, usize::MAX).unwrap().reports.len(), 0);
+        assert_eq!(s.page("", 9, usize::MAX).unwrap().reports.len(), 0);
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -622,6 +676,7 @@ mod tests {
         fs::write(&p, v.to_string()).unwrap();
         let r = read_report(&p).expect("старый отчёт читается");
         let got: Vec<_> = r
+            .whole()
             .incomplete_reasons()
             .iter()
             .map(|g| (g.component(), g.reason()))
