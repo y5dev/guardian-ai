@@ -325,8 +325,8 @@ fn wait_state(state: &str) {
     panic!("служба не перешла в {state}: {}", sc(&["query", NAME]));
 }
 
-/// Убирает ссылки, которые тест ставит в каталоге данных (`uninstall-service.ps1` по ссылкам не ходит и каталог с ними
-/// оставляет). Удаляется только сама ссылка, не её цель: `remove_dir` у junction, `remove_file` у жёсткой ссылки.
+/// Убирает ссылки, которые тест ставит в каталоге данных (ссылки с чужими именами `uninstall-service.ps1` оставляет, а с
+/// ними и каталог). Удаляется только сама ссылка, не её цель: `remove_dir` у junction, `remove_file` у жёсткой ссылки.
 fn remove_test_links(data: &Path) {
     for dir in [data.join("reports").join("jct"), data.join("updates")] {
         if dir.is_symlink() {
@@ -1298,6 +1298,14 @@ fn install_start_stop_uninstall() {
     let staging_out = std::env::temp_dir().join("guardian-it-staging-outside");
     let staging = staging_with_junction(&staging_out);
     assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    // Данные и каталог, переименованный прошлым обновлением, без -PurgeLogs тоже остаются.
+    let data = Path::new(r"C:\ProgramData\GuardianAI");
+    let device = data.join("cloud-device.bin");
+    let old_dir = data.join("cloud-device.bin.moved-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&old_dir).unwrap();
+    for f in [&device, &old_dir.join("a.txt")] {
+        std::fs::write(f, "x").unwrap();
+    }
     ps("uninstall-service.ps1", &["-KeepFiles"]);
     assert!(staging.join("abc").exists(), "обновление: staging остаётся");
     assert!(
@@ -1305,6 +1313,10 @@ fn install_start_stop_uninstall() {
         "обновление: запись HKLM остаётся"
     );
     ps("uninstall-service.ps1", &[]);
+    assert!(
+        device.is_file() && old_dir.join("a.txt").is_file(),
+        "без -PurgeLogs данные и переименованный каталог остаются"
+    );
     assert!(
         sc(&["query", NAME]).contains("1060"),
         "служба должна быть удалена"
@@ -1332,7 +1344,6 @@ fn install_start_stop_uninstall() {
     std::fs::write(&marker, "{}").expect("файл истории");
     // «Пользователям» (S-1-5-32-545) выдано изменение на три каталога и явное право на файл истории с отключённым
     // наследованием: после -KeepData этих прав быть не должно нигде.
-    let data = Path::new(r"C:\ProgramData\GuardianAI");
     std::fs::create_dir_all(data.join("logs")).expect("logs");
     // Владелец — Администраторы, как у каталога установщика (иначе Assert-Trusted справедливо откажет).
     assert!(Command::new("icacls.exe")
@@ -1566,14 +1577,28 @@ $u.SetPassword('Aa1!' + [Convert]::ToBase64String($b)); $u.SetInfo()";
     std::fs::write(updates.join("release-v1.json"), "{}").unwrap();
     std::fs::write(updates.join("GuardianAI-0.2.0.msi"), "x").unwrap();
     assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
+    // Каталог, переименованный обновлением, и junction с именем файла данных убираются, цель junction цела.
+    assert!(old_dir.join("a.txt").is_file(), "обновления его не трогали");
+    let _ = std::fs::remove_file(&device);
+    assert!(Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .args([&device, &staging_out])
+        .status()
+        .unwrap()
+        .success());
     ps("uninstall-service.ps1", &["-PurgeLogs", "-KeepFiles"]);
+    assert!(!old_dir.exists(), "-PurgeLogs убирает <имя>.moved-<guid>");
+    assert!(
+        device.symlink_metadata().is_err(),
+        "-PurgeLogs убирает ссылку с именем файла данных"
+    );
     assert!(foreign.exists(), "чужой файл не удаляется");
     assert!(!marker.exists(), "-PurgeLogs удаляет и отчёты");
     assert!(!updates.exists(), "-PurgeLogs удаляет updates");
     assert!(!staging.exists(), "полное удаление убирает staging");
     assert!(
         staging_out.join("keep.txt").exists(),
-        "уборка staging прошла по junction наружу"
+        "уборка staging или данных прошла по junction наружу"
     );
     assert!(
         !reg_ok(&["query", UPDATE_KEY]),
