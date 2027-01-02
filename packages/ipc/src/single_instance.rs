@@ -5,18 +5,17 @@
 //! data-inventory: DI-018 (путь exe процесса окна — только для сравнения со своим)
 
 use crate::pipe::process_image;
-use std::path::PathBuf;
-use std::ptr::null;
+use std::path::Path;
+use std::ptr::{null, null_mut};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    ShowWindowAsync, SW_RESTORE,
 };
 
 /// Имя мьютекса.
@@ -63,41 +62,36 @@ fn run_named(name: &str, open: impl FnOnce()) {
     }
 }
 
-struct Search {
-    exe: PathBuf,
-    found: Option<HWND>,
-}
-
-/// Видимое (в том числе свёрнутое) окно с нашим заголовком у процесса с тем же путём exe.
-unsafe extern "system" fn matches(window: HWND, param: LPARAM) -> BOOL {
-    // SAFETY: param — указатель на Search, живущий весь вызов EnumWindows; буфер и pid — локальные.
-    unsafe {
-        let search = &mut *(param as *mut Search);
-        let mut title = [0u16; 64];
-        let len = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
+/// Видимое (в том числе свёрнутое) окно с нашим заголовком у процесса `exe`. Заголовки сравнивает сама Windows:
+/// тексты чужих окон в наш процесс не попадают.
+fn find_window(exe: &Path) -> Option<HWND> {
+    let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+    let mut window: HWND = null_mut();
+    loop {
+        // SAFETY: строка с нулём живёт весь вызов; прежнее окно (или ноль) задаёт, откуда продолжать.
+        window = unsafe { FindWindowExW(null_mut(), window, null(), title.as_ptr()) };
+        if window.is_null() {
+            return None;
+        }
         let mut pid = 0;
-        GetWindowThreadProcessId(window, &mut pid);
-        if IsWindowVisible(window) != 0
-            && String::from_utf16_lossy(&title[..len.max(0) as usize]) == TITLE
-            && process_image(pid).as_ref() == Some(&search.exe)
-        {
-            search.found = Some(window);
-            return 0;
+        // SAFETY: pid — локальная переменная; функции принимают и уже закрытое окно.
+        let visible = unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+            IsWindowVisible(window) != 0
+        };
+        if visible && process_image(pid).as_deref() == Some(exe) {
+            return Some(window);
         }
     }
-    1
 }
 
 fn activate_running() -> bool {
     let Some(exe) = process_image(std::process::id()) else {
         return false;
     };
-    let mut search = Search { exe, found: None };
     let end = Instant::now() + WAIT;
     loop {
-        // SAFETY: callback получает указатель на search только на время вызова.
-        unsafe { EnumWindows(Some(matches), &mut search as *mut Search as LPARAM) };
-        if let Some(window) = search.found {
+        if let Some(window) = find_window(&exe) {
             // SAFETY: функции принимают и уже закрытое окно. Async — зависший первый не подвесит нас.
             unsafe {
                 if IsIconic(window) != 0 {
