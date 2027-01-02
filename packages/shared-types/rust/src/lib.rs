@@ -8,6 +8,34 @@ mod generated;
 pub use generated::*;
 pub mod path;
 
+/// Чьи данные в событии (УГ-13, перечень — `DataScope` в схеме). Всё, что не отнесено к данным компьютера явно, —
+/// данные пользователя. `match` по виду события без `_`: новый вид не скомпилируется, пока его не отнесут к группе.
+pub fn data_scope(e: &SecurityEvent) -> DataScope {
+    if e.scope() == Some(DataScope::User) {
+        return DataScope::User;
+    }
+    let machine = match e.kind() {
+        EventKind::CheckFailed => e.subject().is_none(),
+        EventKind::ProtectionStateChanged | EventKind::UpdateMissing => matches!(
+            e.component(),
+            Component::Defender
+                | Component::Firewall
+                | Component::Smartscreen
+                | Component::WindowsUpdate
+        ),
+        // Вид сам не говорит, чья это запись: нужна отметка сборщика.
+        EventKind::ProgramInstalled | EventKind::AutostartAdded | EventKind::ThreatDetected => {
+            e.scope() == Some(DataScope::Machine)
+        }
+        EventKind::UnusualConnection => false,
+    };
+    if machine {
+        DataScope::Machine
+    } else {
+        DataScope::User
+    }
+}
+
 // Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики
 // пишут их в события, правила движка (`subject_name`) сверяют по точному совпадению. Сбой проверки — не метка,
 // а kind события `check_failed`.
@@ -21,6 +49,12 @@ pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
 pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
 /// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
 pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
+/// Обычная поддержка закончилась, но активирована лицензия расширенных обновлений (ESU) до 12 октября 2027 года.
+pub const SUBJECT_OS_ESU_2027: &str = "os_esu_2027";
+/// То же, до 10 октября 2028 года.
+pub const SUBJECT_OS_ESU_2028: &str = "os_esu_2028";
+/// Обычная поддержка закончилась, есть ли расширенные обновления (ESU) — определить не удалось.
+pub const SUBJECT_OS_ESU_UNKNOWN: &str = "os_esu_unknown";
 /// Обновления перенаправлены на свой сервер (`UseWUServer = 1` и задан `WUServer`/`WUStatusServer`). Адрес не передаётся.
 pub const SUBJECT_UPDATES_REDIRECTED: &str = "updates_redirected";
 /// Политика `DisableWindowsUpdateAccess` закрывает доступ к функциям Windows Update.
@@ -112,6 +146,49 @@ mod tests {
         for (n, j) in examples("invalid") {
             assert!(!parses(&n, &j), "{n} должен отклоняться");
         }
+    }
+
+    /// Перечень групп (УГ-13): без явного отнесения — данные пользователя.
+    #[test]
+    fn unclassified_events_are_user_data() {
+        let scope = |kind: &str, component: &str, extra: &str| {
+            let e = parse_security_event(&format!(
+                r#"{{"schema_version":"2.0","event_id":"11111111-1111-4111-8111-111111111111","occurred_at":"2026-12-20T10:00:00Z","kind":"{kind}","component":"{component}","severity":"info",{extra}"anonymized":true}}"#
+            ))
+            .unwrap();
+            data_scope(&e)
+        };
+        let (machine, user) = (r#""scope":"machine","#, r#""scope":"user","#);
+        for c in ["defender", "firewall", "smartscreen", "windows_update"] {
+            for k in ["protection_state_changed", "update_missing", "check_failed"] {
+                assert_eq!(scope(k, c, ""), DataScope::Machine, "{k} {c}");
+                assert_eq!(scope(k, c, user), DataScope::User, "{k} {c}");
+            }
+        }
+        for (k, c) in [
+            ("program_installed", "program"),
+            ("autostart_added", "autostart"),
+            ("threat_detected", "defender"),
+        ] {
+            assert_eq!(scope(k, c, ""), DataScope::User, "{k}");
+            assert_eq!(scope(k, c, user), DataScope::User, "{k}");
+            assert_eq!(scope(k, c, machine), DataScope::Machine, "{k}");
+        }
+        for c in ["autostart", "program", "process", "network"] {
+            assert_eq!(scope("check_failed", c, ""), DataScope::Machine, "{c}");
+            // Сочетание, которого сборщики не выпускают, к данным компьютера не относится.
+            assert_eq!(
+                scope("protection_state_changed", c, machine),
+                DataScope::User,
+                "{c}"
+            );
+        }
+        let named = r#""subject":{"name":"x"},"#;
+        assert_eq!(scope("check_failed", "program", named), DataScope::User);
+        assert_eq!(
+            scope("unusual_connection", "network", machine),
+            DataScope::User
+        );
     }
 
     #[test]

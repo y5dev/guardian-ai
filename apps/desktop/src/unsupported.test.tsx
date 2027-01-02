@@ -31,6 +31,7 @@ describe("неподдерживаемая Windows — режим диагнос
   it("предупреждение есть, исправлений нет", () => {
     const h = dash(old());
     expect(h).toContain("режиме диагностики");
+    expect(h).not.toContain("ESU");
     expect(h).not.toContain("Исправить:");
     expect(buildView(old()).problems[0].fix).toBeUndefined();
   });
@@ -49,6 +50,14 @@ describe("неподдерживаемая Windows — режим диагнос
     const r = old({ events: [event(1, "firewall", "Public"), fake] });
     expect(dash(r)).not.toContain("режиме диагностики");
     expect(dash(r)).toContain("Исправить:");
+  });
+
+  it("ESU подтверждены или не определились — не режим диагностики", () => {
+    for (const name of ["os_esu_2027", "os_esu_2028", "os_esu_unknown"]) {
+      const h = dash(old({ events: [event(1, "firewall", "Public"), event(2, "windows_update", name)] }));
+      expect(h).not.toContain("режиме диагностики");
+      expect(h).toContain("Исправить:");
+    }
   });
 
   it("на поддерживаемой Windows — без предупреждения, исправление на месте", () => {

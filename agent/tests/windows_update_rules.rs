@@ -11,6 +11,8 @@ fn healthy() -> RawUpdate {
         major: Some(10),
         build: Some(26200),
         edition: Some("Core".into()),
+        ubr: Val::Set(6456),
+        esu_year: Val::Unset,
         policy_no_auto_update: None,
         policy_au_options: None,
         policy_unknown: false,
@@ -86,6 +88,26 @@ fn windows_update_fixtures_give_expected_findings() {
     r.service_start = Some(4);
     r.reboot_pending = Some(true);
     assert_eq!(ids(&r), ["WU-004", "WU-001", "WU-003"]);
+}
+
+#[test]
+fn esu_fixtures_give_expected_findings() {
+    let mut r = healthy();
+    r.build = Some(19045);
+    r.ubr = Val::Set(7943);
+    assert_eq!(ids(&r), ["WU-014"]); // определить не удалось
+    r.esu_year = Val::Set(2);
+    assert_eq!(ids(&r), ["WU-012"]);
+    r.esu_year = Val::Set(3);
+    assert_eq!(ids(&r), ["WU-013"]);
+    // Лицензия есть, обновлений ESU нет: исправления не приходят.
+    r.ubr = Val::Set(6466);
+    assert_eq!(ids(&r), ["WU-004"]);
+    r.ubr = Val::Set(7943);
+    // ESU не отменяет остальные проверки.
+    r.service_start = Some(4);
+    r.last_install_day = Some(TODAY - 90);
+    assert_eq!(ids(&r), ["WU-001", "WU-002", "WU-013"]);
 }
 
 #[test]
