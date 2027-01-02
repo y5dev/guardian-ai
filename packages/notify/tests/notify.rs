@@ -437,7 +437,7 @@ fn prefs_from_the_window_are_strict() {
 
 #[test]
 fn texts_are_calm_and_fixed() {
-    for c in &CATEGORIES[..4] {
+    for c in &CATEGORIES[..6] {
         for warning in [false, true] {
             let (title, body) = guardian_notify::text(c, warning).expect(c);
             assert!(!title.is_empty());
@@ -458,4 +458,142 @@ fn texts_are_calm_and_fixed() {
         guardian_notify::text("third_party_av", false).unwrap().1,
         "Защиту теперь обеспечивает другой антивирус. Если вы его не устанавливали, откройте Guardian."
     );
+}
+
+// T-0157: сброс базы мониторинга и новые программы.
+fn reset() -> Value {
+    let mut r = ok();
+    r["incomplete_reasons"] = json!([
+        { "component": "autostart", "reason": "baseline_reset" },
+        { "component": "program", "reason": "baseline_reset" }
+    ]);
+    r
+}
+fn installed(ids: &[&str]) -> Value {
+    let mut r = added(ids);
+    for e in r["events"].as_array_mut().unwrap() {
+        e["kind"] = json!("program_installed");
+        e["component"] = json!("program");
+        e["subject"] = json!({ "name": "SecretTool", "publisher": "Acme" });
+    }
+    r
+}
+
+#[test]
+fn baseline_reset_notifies_once_per_reset() {
+    let r = reset();
+    assert_eq!(
+        run(&[r.clone(), r.clone(), r.clone(), ok(), r]),
+        [
+            vec!["baseline_reset"],
+            NONE,
+            NONE,
+            NONE,
+            vec!["baseline_reset"]
+        ]
+    );
+}
+
+#[test]
+fn baseline_reset_is_silent_only_when_both_settings_are_off() {
+    for (autostart, programs, want) in [
+        (true, false, vec!["baseline_reset"]),
+        (false, true, vec!["baseline_reset"]),
+        (false, false, NONE),
+    ] {
+        let prefs = Prefs {
+            autostart,
+            programs,
+            ..Prefs::default()
+        };
+        assert_eq!(run_with(prefs, &[reset()]), [want]);
+    }
+}
+
+#[test]
+fn new_program_is_announced_once_including_the_first_report() {
+    assert_eq!(
+        run(&[installed(&["a"]), installed(&["a"]), installed(&["a", "b"])]),
+        [vec!["programs"], NONE, vec!["programs"]]
+    );
+    let mut s = State::default();
+    s.observe(&installed(&["a", "b", "c"]));
+    let t = s.due(T0, NOON).unwrap();
+    assert_eq!(t.notices, ["programs"]);
+    assert!(!t.warning);
+    assert!(!format!("{} {}", t.title, t.body).contains("SecretTool"));
+    assert!(!format!("{} {}", t.title, t.body).contains("Acme"));
+}
+
+#[test]
+fn programs_and_reset_wait_out_restart() {
+    let path =
+        std::env::temp_dir().join(format!("guardian-notify-157-{}.json", std::process::id()));
+    let mut s = State::default();
+    s.observe(&installed(&["a"]));
+    s.observe(&reset());
+    s.save(&path).unwrap();
+    let mut again = State::load(&path);
+    assert_eq!(
+        deliver(&mut again, T0, NOON),
+        ["programs", "baseline_reset"]
+    );
+    // Тот же сброс в следующем отчёте после перезапуска — не новый.
+    again.save(&path).unwrap();
+    let mut third = State::load(&path);
+    assert_eq!(step(&mut third, &reset(), T0 + DAY), NONE);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn programs_setting_and_normal_mark_mute() {
+    let off = Prefs {
+        programs: false,
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(off.clone(), &[installed(&["a"])]), [NONE]);
+    // Выключили, пока ждало, — пропадает и не возвращается.
+    let mut s = State::default();
+    s.observe(&installed(&["a"]));
+    s.set_prefs(off);
+    s.set_prefs(Prefs::default());
+    assert_eq!(step(&mut s, &installed(&["a"]), T0), NONE);
+    let mut r = installed(&["a"]);
+    r["findings"] = json!([{ "rule_id": "PRG-001", "severity": "info", "points": 0, "event_id": "a", "component": "program" }]);
+    let marked = Prefs {
+        normal: vec![r#"["program","PRG-001","info","SecretTool","","a"]"#.into()],
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(marked.clone(), &[r.clone()]), [NONE]);
+    let mut s = State::default();
+    s.observe(&r);
+    s.set_prefs(marked);
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+}
+
+#[test]
+fn programs_and_reset_obey_quiet_hours_and_frequency() {
+    let mut s = State::default();
+    s.set_prefs(Prefs {
+        quiet: true,
+        gap_minutes: 1440,
+        ..Prefs::default()
+    });
+    s.observe(&installed(&["a"]));
+    s.observe(&reset());
+    assert_eq!(deliver(&mut s, T0, NIGHT), NONE);
+    assert_eq!(deliver(&mut s, T0, NOON), ["programs", "baseline_reset"]);
+    s.observe(&installed(&["a", "b"]));
+    assert_eq!(deliver(&mut s, T0 + MIN_GAP, NOON), NONE);
+    assert_eq!(deliver(&mut s, T0 + DAY, NOON), ["programs"]);
+}
+
+#[test]
+fn old_files_without_the_new_setting_count_it_as_on() {
+    let p: Prefs = serde_json::from_value(json!({ "autostart": false })).unwrap();
+    assert!(p.programs);
+    let old: State =
+        serde_json::from_value(json!({ "prefs": { "autostart": true }, "started": true })).unwrap();
+    let mut s = old;
+    assert_eq!(step(&mut s, &installed(&["a"]), T0), ["programs"]);
 }

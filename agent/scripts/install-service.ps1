@@ -241,12 +241,12 @@ function Remove-DataEntry($f) {
         catch { Write-Warning "Каталог с именем файла данных остался на месте, переименовать не удалось: $p. $_" }
     }
 }
-# Учётные данные облака (T-0030, ADR 0004): права файла не чиним, а удаляем его. Блоб DPAPI машинной области
+# Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): права файла не чиним, а удаляем его. Блоб DPAPI машинной области
 # расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами, ссылка или жёсткая ссылка недопустимы;
 # служба просто зарегистрируется заново. $d удерживает вызывающий.
 function Remove-CloudDevice([string]$d) {
     foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
-        if ($f.Name -match '^cloud-device\.bin(\.tmp)?$') { Remove-DataEntry $f }
+        if ($f.Name -match '^(cloud-device|access-status)\.bin(\.tmp)?$') { Remove-DataEntry $f }
     }
 }
 function Reset-DataFiles([string]$d, [string]$pattern) {

@@ -197,18 +197,19 @@ Check (-not $threw -and [bool]($out -match 'остался на месте')) '�
 Check ((Get-Content -LiteralPath (Join-Path $inner 'a.txt')) -eq 'keep') 'каталог не переименовался: содержимое на месте'
 Check (-not (Marked $later)) 'каталог не переименовался: остальные файлы обработаны'
 
-# 5в. Учётные данные облака: файл, жёсткая ссылка и junction с этими именами удаляются, цели целы, другие имена на месте;
+# 5в. Учётные данные облака и статус доступа: файл, жёсткая ссылка и junction с этими именами удаляются, цели целы, другие имена на месте;
 # непустой каталог переименован.
 $cloud = Join-Path $Work 'cloud'
 New-Dir $cloud
 Set-Content -LiteralPath (Join-Path $cloud 'cloud-device.bin') -Value x
+Set-Content -LiteralPath (Join-Path $cloud 'access-status.bin') -Value x
 New-Item -ItemType Junction -Path (Join-Path $cloud 'cloud-device.bin.tmp') -Target $outer | Out-Null
 Set-Content -LiteralPath (Join-Path $cloud 'other.bin') -Value x
 Remove-CloudDevice $cloud
 Check ((@(Get-ChildItem -LiteralPath $cloud -Force | ForEach-Object { $_.Name }) -join '/') -eq 'other.bin') 'учётные данные облака: файл и junction удалены, чужое имя на месте'
 Check ((Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $ext)) 'учётные данные облака: содержимое цели junction цело'
 New-Item -ItemType HardLink -Path (Join-Path $cloud 'cloud-device.bin') -Target $target | Out-Null
-New-Dir (Join-Path $cloud 'cloud-device.bin.tmp')
+New-Dir (Join-Path $cloud 'access-status.bin.tmp')
 Remove-CloudDevice $cloud
 Check (@(Get-ChildItem -LiteralPath $cloud -Force).Count -eq 1 -and (Get-Content -LiteralPath $target) -eq 'keep') 'учётные данные облака: жёсткая ссылка и пустой каталог удалены, цель цела'
 $inner = Join-Path $cloud 'cloud-device.bin'
