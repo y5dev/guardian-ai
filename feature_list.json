@@ -107,7 +107,7 @@
         "F007"
       ],
       "status": "passing",
-      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass.",
+      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass. 2027-01-02, T-0194 (issue #404): разные записи одного пути — один инцидент (тесты spellings_of_one_path_form_one_incident, normalization_keeps_different_files_apart, path_above_drive_root_stays_on_its_drive), Windows, cargo test -p guardian-rules-engine — все pass.",
       "notes": "Набор синтетический, на реальных устройствах доля ложных срабатываний не измерялась."
     },
     {
