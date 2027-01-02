@@ -7,6 +7,7 @@ use guardian_rules_engine::report::{
 };
 use guardian_rules_engine::risk::{assess, Assessment, Category, RiskConfig};
 use guardian_rules_engine::{Engine, Finding};
+use guardian_shared_types::path::object_key;
 use guardian_shared_types::{
     parse_security_event, Component, IncompleteReason, ScanReport, Subject,
 };
@@ -357,7 +358,7 @@ fn hostile_strings_do_not_change_status_score_or_findings() {
                 .iter_mut()
                 .filter_map(|i| i.object.as_mut())
             {
-                *object = hostile_path(&objects, object, text).to_lowercase();
+                *object = object_key(&hostile_path(&objects, object, text));
             }
             assert_eq!(got_assessment, expected, "{name}: {text}");
             assert_eq!(
