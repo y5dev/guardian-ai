@@ -77,6 +77,7 @@ pub enum Stage {
     SecurityCenter,
     Defender,
     Firewall,
+    Smartscreen,
     WindowsUpdate,
     Autostart,
     Programs,
@@ -84,6 +85,10 @@ pub enum Stage {
     Network,
     Vulnerabilities,
 }
+
+/// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
+/// порядка не зависят — они у каждого этапа по его ключу.
+pub const STAGES: usize = 10;
 
 /// Ключи мест перепроверки при смене сети — отдельный набор, не пересекающийся с [`Stage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -753,7 +758,7 @@ mod win {
     use crate::com::ComSecurity;
     use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
-    use crate::{autostart, defender, firewall, windows_update};
+    use crate::{autostart, defender, firewall, smartscreen, windows_update};
     use guardian_shared_types::IncompleteReason;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
@@ -767,9 +772,15 @@ mod win {
         }
     }
 
-    /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
-    /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 9;
+    /// Вид полей SmartScreen → журнал службы (без значений), только когда он изменился с прошлой проверки.
+    fn note_smartscreen(raw: &smartscreen::RawSmartScreen) {
+        static LAST: Mutex<Option<[&str; 3]>> = Mutex::new(None);
+        let lines = smartscreen::journal_lines(raw);
+        if lock(&LAST).replace(lines) != Some(lines) {
+            let log = crate::log::Log::new(&crate::service::log_dir());
+            lines.into_iter().for_each(|l| log.line(l));
+        }
+    }
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
@@ -839,6 +850,19 @@ mod win {
                 move || firewall_part(&firewall::collect(com), fw, &t, new_id),
             )?;
             parts.firewall = Some((live.stamp(), f));
+
+            let t = now.clone();
+            parts.other.push(st.part(
+                Stage::Smartscreen,
+                Component::Smartscreen,
+                STAGE_TIMEOUT,
+                &now,
+                move || {
+                    let raw = smartscreen::collect();
+                    note_smartscreen(&raw);
+                    smartscreen::report_part(&raw, &t, new_id)
+                },
+            )?);
 
             let t = now.clone();
             parts.other.push(st.part(
@@ -923,6 +947,16 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    /// Два PR, добавившие по этапу, сливаются без конфликта: число должно совпадать с перечнем, иначе прогресс врёт.
+    #[test]
+    fn stages_counts_every_stage() {
+        let src = include_str!("scan.rs");
+        let body = src.split("pub enum Stage {").nth(1).unwrap();
+        let body = body.split('}').next().unwrap();
+        let variants = body.lines().filter(|l| l.trim().ends_with(',')).count();
+        assert_eq!(variants, STAGES, "{body}");
     }
 
     #[test]
