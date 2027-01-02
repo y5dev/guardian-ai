@@ -366,6 +366,11 @@ pub fn run_update_checks(on: bool, log_dir: Option<&Path>, updates: &Path, now: 
     if consented(updates) {
         return code(ActionOutcome::AlreadyDone);
     }
+    // У службы есть запись в `updates`: пустой каталог она могла бы превратить в junction прямо перед созданием файла.
+    // Служебный файл внутри не даёт этого, пока согласие не записано (как у журнала).
+    let Some(_guard) = journal::hold(updates) else {
+        return code(ActionOutcome::Failed);
+    };
     // Файл есть, но согласием не считается (обрыв записи, стёртое содержимое) — заменяется.
     if exists && !report_store::remove_in(&held, &file) || !note(ActionOutcome::Done) {
         return code(ActionOutcome::Failed);
@@ -1023,6 +1028,36 @@ mod tests {
         let busy = hold(0x1);
         assert_eq!(set(false), Some(ActionOutcome::Failed));
         drop(busy);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Без служебного файла, который не даёт подменить пустой каталог на junction, согласие не пишется; после записи он
+    /// исчезает.
+    #[cfg(windows)]
+    #[test]
+    fn update_consent_is_written_only_under_the_guard() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp("upd-guard");
+        let (logs, updates) = (d.join("logs"), d.join("updates"));
+        for p in [&logs, &updates] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let set = || {
+            fix::outcome(run_update_checks(
+                true,
+                Some(&logs),
+                &updates,
+                SystemTime::now(),
+            ))
+        };
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false).share_mode(0);
+        let taken = o.open(updates.join(journal::GUARD)).unwrap();
+        assert_eq!(set(), Some(ActionOutcome::Failed));
+        assert!(!updates.join(CONSENT).exists());
+        drop(taken);
+        assert_eq!(set(), Some(ActionOutcome::Done));
+        assert!(consented(&updates) && !updates.join(journal::GUARD).exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 
