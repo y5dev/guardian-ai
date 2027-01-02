@@ -321,3 +321,35 @@ fn licensing_failure_does_not_mute_update_notifications() {
         );
     }
 }
+
+/// T-0204: два способа блокировки серверов обновлений — две находки, оценка ниже на 20.
+#[test]
+fn both_ways_of_blocking_updates_lower_the_score_by_20() {
+    let score = |hosts: bool, firewall: bool| {
+        let mut r = healthy();
+        r.hosts_blocks_updates = Val::Set(hosts);
+        r.firewall_blocks_updates = Val::Set(firewall);
+        let mut n = 0u32;
+        let events = r
+            .to_events(NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap();
+        build_report(
+            &Engine::builtin(),
+            &Weights::builtin(),
+            ReportInput {
+                report_id: "22222222-2222-4222-8222-222222222222".into(),
+                generated_at: NOW.into(),
+                events,
+                checked: vec![Component::WindowsUpdate],
+                incomplete: vec![],
+                defender_summary: None,
+            },
+        )
+        .unwrap()
+        .score()
+    };
+    assert_eq!(score(false, false) - score(true, true), 20);
+}

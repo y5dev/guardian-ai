@@ -57,6 +57,25 @@ pub struct Inventory {
     pub missing: Vec<MissingSource>,
 }
 
+/// Перечень для сопоставления с данными об уязвимостях: имена обезличены, как в отчёте. Запись, не прошедшая схему,
+/// пропускается.
+pub fn redacted(programs: &[InstalledProgram], id: &Identity) -> Vec<InstalledProgram> {
+    let clean = |s| anonymize::redact(s, id);
+    programs
+        .iter()
+        .filter_map(|p| {
+            InstalledProgram::new(
+                clean(p.name()),
+                p.publisher().map(clean),
+                p.source(),
+                p.hidden(),
+                p.version().map(clean),
+            )
+            .ok()
+        })
+        .collect()
+}
+
 impl Inventory {
     pub fn is_complete(&self) -> bool {
         self.missing.is_empty()

@@ -43,5 +43,12 @@ fn main() {
                 println!("cargo:rustc-link-arg-bin={bin}={a}");
             }
         }
+        // Процесс разбора (T-0155) — этот же exe в контейнере: user32.dll при загрузке открывает оконную станцию службы,
+        // куда контейнеру нельзя, и процесс не стартует (0xC0000142). Тянут её эти DLL; разбору они не нужны и
+        // загружаются при первом вызове — только из System32: `restrict_dll_search` первой строкой `main`.
+        for dll in ["shell32", "ole32", "msi"] {
+            println!("cargo:rustc-link-arg-bin=guardian-agent=/DELAYLOAD:{dll}.dll");
+        }
+        println!("cargo:rustc-link-arg-bin=guardian-agent=delayimp.lib");
     }
 }
