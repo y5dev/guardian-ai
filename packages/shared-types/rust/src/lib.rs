@@ -21,6 +21,12 @@ pub const SUBJECT_UPDATES_DISABLED: &str = "updates_disabled";
 pub const SUBJECT_REBOOT_PENDING: &str = "reboot_pending";
 /// Версия Windows (по номеру сборки) больше не получает обновлений безопасности.
 pub const SUBJECT_OS_UNSUPPORTED: &str = "os_unsupported";
+/// Обычная поддержка закончилась, но активирована лицензия расширенных обновлений (ESU) до 12 октября 2027 года.
+pub const SUBJECT_OS_ESU_2027: &str = "os_esu_2027";
+/// То же, до 10 октября 2028 года.
+pub const SUBJECT_OS_ESU_2028: &str = "os_esu_2028";
+/// Обычная поддержка закончилась, есть ли расширенные обновления (ESU) — определить не удалось.
+pub const SUBJECT_OS_ESU_UNKNOWN: &str = "os_esu_unknown";
 /// Обновления перенаправлены на свой сервер (`UseWUServer = 1` и задан `WUServer`/`WUStatusServer`). Адрес не передаётся.
 pub const SUBJECT_UPDATES_REDIRECTED: &str = "updates_redirected";
 /// Политика `DisableWindowsUpdateAccess` закрывает доступ к функциям Windows Update.

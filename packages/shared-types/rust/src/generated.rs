@@ -565,6 +565,12 @@ pub enum SubjectLabel {
     RebootPending,
     #[serde(rename = "os_unsupported")]
     OsUnsupported,
+    #[serde(rename = "os_esu_2027")]
+    OsEsu2027,
+    #[serde(rename = "os_esu_2028")]
+    OsEsu2028,
+    #[serde(rename = "os_esu_unknown")]
+    OsEsuUnknown,
     #[serde(rename = "updates_redirected")]
     UpdatesRedirected,
     #[serde(rename = "updates_access_disabled")]
