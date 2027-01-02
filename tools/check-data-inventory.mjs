@@ -51,7 +51,7 @@ const DESKTOP = /^apps\/desktop\//i;
 const WIN32_MODULE = /(::|\{|,)\s*(Registry|Wmi|SecurityCenter|Services|TaskScheduler|UpdateAgent|ApplicationInstallationAndServicing|ToolHelp|Threading|ProcessStatus|WindowsFirewall|WinTrust)\b/;
 // Имена функций и интерфейсов — не зависят от формы импорта. Журнал событий: только чтение; запись своего
 // журнала (ReportEventW) — не сбор.
-const READ_FN = /\b(RegOpenKeyEx|RegQueryValueEx|RegEnumKeyEx|CreateToolhelp32Snapshot|EnumProcesses|QueryFullProcessImageName|IWbemLocator|WinVerifyTrust|OpenSCManager|EnumServicesStatusEx|ITaskService|IUpdateSession|INetFwPolicy2|EvtQuery|EvtSubscribe|EvtNext|OpenEventLog|ReadEventLog)|\b(winreg|wmi)::/;
+const READ_FN = /\b(RegOpenKeyEx|RegQueryValueEx|RegEnumKeyEx|CreateToolhelp32Snapshot|EnumProcesses|QueryFullProcessImageName|IWbemLocator|WinVerifyTrust|OpenSCManager|EnumServicesStatusEx|ITaskService|IUpdateSession|INetFwPolicy2|EvtQuery|EvtSubscribe|EvtNext|OpenEventLog|ReadEventLog|GetLongPathName)|\b(winreg|wmi)::/;
 const SHELL = new RegExp([
   String.raw`\bGet-(Mp[A-Za-z]+|NetFirewall[A-Za-z]+|CimInstance|WmiObject|WinEvent|EventLog|ItemProperty|ScheduledTask|AuthenticodeSignature|Process)\b`,
   String.raw`\b(wevtutil|schtasks|tasklist)\b`,
