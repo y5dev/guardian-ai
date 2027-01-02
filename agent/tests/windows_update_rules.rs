@@ -112,10 +112,12 @@ fn esu_fixtures_give_expected_findings() {
     r.edition = Some("EnterpriseS".into());
     r.ubr = Val::Set(9688);
     assert_eq!(ids(&r), ["WU-017"]);
+    r.esu_year = Val::Unknown;
+    assert_eq!(ids(&r), ["WU-014"]); // служба лицензирования не ответила
     r.esu_year = Val::Unset;
-    assert_eq!(ids(&r), ["WU-014"]);
-    r.ubr = Val::Set(9615);
-    assert_eq!(ids(&r), ["WU-004"]);
+    assert_eq!(ids(&r), ["WU-004"]); // лицензии нет, домашней программы у LTSB не бывает
+    (r.ubr, r.esu_year) = (Val::Set(9615), Val::Set(3));
+    assert_eq!(ids(&r), ["WU-004"]); // лицензия есть, обновлений ESU нет
     r.build = Some(19045);
     r.edition = Some("Core".into());
     (r.ubr, r.esu_year) = (Val::Set(7943), Val::Set(3));
