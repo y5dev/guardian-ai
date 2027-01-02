@@ -721,14 +721,13 @@ enum OsSupport {
 }
 
 /// Программа ESU для сборки и редакции. У сборок с линейкой LTSB/LTSC она только для этой линейки: обычным редакциям
-/// ничего не даёт. Нераспознанная редакция может быть LTSB/LTSC, поэтому ей программа не закрыта.
+/// ничего не даёт. Нераспознанной редакции тоже: пока линейка не подтверждена, ESU не засчитываются.
 fn esu_for(build: u32, edition: Option<&str>) -> Option<&'static Esu> {
     let row = SUPPORT.iter().find(|r| r.build == build)?;
-    let ltsc_only = row.ltsc.is_some();
-    match edition_from_id(edition) {
-        Edition::HomePro | Edition::Enterprise | Edition::NoTerm if ltsc_only => None,
-        _ => row.esu.as_ref(),
+    if row.ltsc.is_some() && edition_from_id(edition) != Edition::Ltsc {
+        return None;
     }
+    row.esu.as_ref()
 }
 
 fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
@@ -2929,6 +2928,24 @@ mod tests {
             // IoT Enterprise LTSC: срок по-прежнему неизвестен.
             let r = ltsc(build, "IoTEnterpriseS", Val::Set(60_000), Val::Set(3));
             assert_eq!(subjects(&r), [CHECK_FAILED]);
+        }
+    }
+
+    /// Редакция не прочиталась или нестандартная: срок берётся самый поздний, но программы ESU у неё нет.
+    #[test]
+    fn ltsc_esu_does_not_apply_to_unrecognized_edition() {
+        for (build, _, free, _) in LTSC_ESU {
+            for edition in [None, Some("Foo")] {
+                assert!(esu_for(build, edition).is_none(), "{build} {edition:?}");
+                for lic in [Val::Set(3), Val::Unset, Val::Unknown] {
+                    let r = RawUpdate {
+                        edition: edition.map(Into::into),
+                        ..ltsc(build, "", Val::Set(60_000), lic)
+                    };
+                    assert_eq!(os_support(&r, free), OsSupport::Supported);
+                    assert_eq!(os_support(&r, free + 1), OsSupport::Unsupported);
+                }
+            }
         }
     }
 
