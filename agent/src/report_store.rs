@@ -331,6 +331,28 @@ pub(crate) fn remove_in(_dir: &fs::File, path: &Path) -> bool {
         && fs::remove_file(path).is_ok()
 }
 
+/// Делает файл пустым, если его нельзя удалить (кто-то держит его открытым без права удаления). Проверки — как у
+/// [`remove_in`].
+pub(crate) fn blank_in(dir: &fs::File, path: &Path) -> bool {
+    let mut o = OpenOptions::new();
+    o.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(0x0020_0000); // OPEN_REPARSE_POINT
+    }
+    // ponytail: на Unix (только тесты) проверка ссылки не атомарна с открытием.
+    #[cfg(unix)]
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    o.open(path).is_ok_and(|f| {
+        crate::log::is_plain_file(&f)
+            && child_of(&f, dir)
+            && f.set_len(0).and_then(|()| f.sync_all()).is_ok()
+    })
+}
+
 #[cfg(windows)]
 use crate::journal::child_of;
 

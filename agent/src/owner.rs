@@ -37,11 +37,16 @@ impl Owner {
         }
     }
 
-    /// Учётная запись сеанса по опросам пользователя консоли до и после сбора: сменился или неизвестен — `None`.
+    /// Учётная запись сеанса по опросам консоли (номер сеанса, SID) до и после сбора: сменились или неизвестны — `None`.
     // ponytail: два опроса; уход и возврат того же пользователя внутри одной проверки не виден — опрашивать у каждого
     // этапа, если понадобится.
-    pub fn of_session(before: Option<String>, after: Option<String>) -> Option<String> {
-        before.filter(|b| after.as_ref() == Some(b) && is_user_sid(b))
+    pub fn of_session(
+        before: Option<(u32, String)>,
+        after: Option<(u32, String)>,
+    ) -> Option<String> {
+        before
+            .filter(|b| after.as_ref() == Some(b) && is_user_sid(&b.1))
+            .map(|(_, sid)| sid)
     }
 
     pub fn sid(&self) -> Option<&str> {
@@ -59,6 +64,38 @@ impl Owner {
 
     fn sees(&self, viewer: &str, event: Option<&str>) -> bool {
         self.is(viewer) && event.is_none_or(|id| !self.foreign.iter().any(|f| f == id))
+    }
+}
+
+/// Сеансы, открытые во время сбора: одно правило для всех источников, у данных которых есть процесс или сеанс (УГ-13).
+/// Номера живут только в памяти: в событие, отчёт и журнал не попадают.
+pub struct Sessions {
+    console: Option<u32>,
+    /// Кроме сеанса консоли и служб, других сеансов не было ни в одном снимке.
+    alone: bool,
+}
+
+impl Sessions {
+    /// `snapshots` — номера сеансов всех процессов в каждом снимке. Снимок без сеанса консоли не прочитан: он не
+    /// доказывает, что других сеансов нет.
+    pub fn new(console: Option<u32>, snapshots: &[Vec<u32>]) -> Self {
+        let alone = console.is_some_and(|c| {
+            !snapshots.is_empty()
+                && snapshots
+                    .iter()
+                    .all(|s| s.contains(&c) && s.iter().all(|n| *n == 0 || *n == c))
+        });
+        Self { console, alone }
+    }
+
+    /// Данные не той учётной записи, что за консолью, или неизвестно чьи. Сеанс 0 (службы) — по `data_scope`, как
+    /// прочие данные проверки. `session` не определён — «значит, текущий пользователь», только если сеанс один.
+    pub fn is_foreign(&self, session: Option<u32>) -> bool {
+        match (self.console, session) {
+            (None, _) => true,
+            (Some(c), Some(s)) => s != 0 && s != c,
+            (Some(_), None) => !self.alone,
+        }
     }
 }
 
@@ -125,12 +162,39 @@ mod tests {
 
     #[test]
     fn owner_is_known_only_if_the_session_did_not_change() {
-        let s = |v: &str| Some(v.to_owned());
-        assert_eq!(Owner::of_session(s(A), s(A)), s(A));
+        let s = |v: &str| Some((1, v.to_owned()));
+        assert_eq!(Owner::of_session(s(A), s(A)), Some(A.to_owned()));
+        // Тот же пользователь в другом сеансе.
+        assert_eq!(Owner::of_session(s(A), Some((2, A.to_owned()))), None);
         assert_eq!(Owner::of_session(s(A), s(B)), None);
         assert_eq!(Owner::of_session(s(A), None), None);
         assert_eq!(Owner::of_session(None, s(A)), None);
         assert_eq!(Owner::of_session(None, None), None);
+    }
+
+    #[test]
+    fn unknown_session_is_own_only_if_no_other_is_open() {
+        let one = Sessions::new(Some(1), &[vec![0, 1], vec![1, 0, 1]]);
+        assert!(!one.is_foreign(Some(1)) && !one.is_foreign(Some(0)) && !one.is_foreign(None));
+        assert!(one.is_foreign(Some(2)));
+        for snapshots in [
+            &[vec![0, 1, 2], vec![0, 1]][..],
+            &[vec![0, 1], vec![0, 1, 2]],
+            // Снимок не прочитан.
+            &[vec![0, 1], vec![]],
+            &[vec![0], vec![0, 1]],
+            &[],
+        ] {
+            let s = Sessions::new(Some(1), snapshots);
+            assert!(
+                s.is_foreign(None) && !s.is_foreign(Some(1)),
+                "{snapshots:?}"
+            );
+        }
+        let nobody = Sessions::new(None, &[vec![0, 1], vec![0, 1]]);
+        assert!(
+            nobody.is_foreign(Some(1)) && nobody.is_foreign(Some(0)) && nobody.is_foreign(None)
+        );
     }
 
     #[test]
