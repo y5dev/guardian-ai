@@ -1,13 +1,18 @@
 # Собирает неподписанный MSI Guardian AI v0: installer\out\GuardianAI-<версия>-unsigned.msi. Секретов не требует.
 # -WithDesktop: эта сборка проверяет только упаковку; с приложением она не работает (десктоп и служба не подписаны, а релизная
 # служба пускает по IPC лишь клиента с той же подписью). Ключей и режима «разрешить неподписанное» в релизе нет и не будет.
-#   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]
+#   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop] [-Lab]
+# -Lab: лабораторная сборка S5 (docs/TEST_LAB.md) с `--cfg guardian_lab` в RUSTFLAGS; exe печатает метку -lab, MSI —
+# GuardianAI-<версия>-lab-unsigned.msi. Без -Lab этот cfg не допускается.
 # Номер версии один — `version` в agent/Cargo.toml: MSI получает номер, который печатает собранный guardian-agent.exe (с ним
 # `update` сравнивает манифест). -Version — только сверка: не совпала с exe — сборка падает.
+# Время сборки MSI (ADR 0003): SOURCE_DATE_EPOCH (секунды Unix) — то же значение, что build.rs кладёт в exe. Из него
+# берутся времена файлов в cab и «создан»/«сохранён» в сводке MSI. Без переменной времена — текущие, как их ставит WiX.
 # Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
     [string]$Version,
-    [switch]$WithDesktop
+    [switch]$WithDesktop,
+    [switch]$Lab
 )
 $ErrorActionPreference = 'Stop'
 $WixVersion = '4.0.6'
@@ -15,6 +20,18 @@ $root = Split-Path $PSScriptRoot
 $out = Join-Path $PSScriptRoot 'out'
 $tools = Join-Path $out 'wix'
 New-Item -ItemType Directory -Force $out | Out-Null
+if (-not $Lab -and "$env:RUSTFLAGS $env:CARGO_ENCODED_RUSTFLAGS" -match 'guardian_lab') {
+    throw 'В RUSTFLAGS или CARGO_ENCODED_RUSTFLAGS есть guardian_lab: это лабораторная сборка, она собирается только с -Lab.'
+}
+$buildTime = $null
+if ($env:SOURCE_DATE_EPOCH) {
+    # Как в agent/build.rs: пробелы обрезаются, а время раньше FLOOR (2026-12-24T00:00:00Z) поднимается до него.
+    $epoch = $env:SOURCE_DATE_EPOCH.Trim()
+    if ($epoch -notmatch '^[0-9]{1,10}$' -or [long]$epoch -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 86400) {
+        throw "SOURCE_DATE_EPOCH — секунды Unix не позже чем через сутки от текущего времени, а задано '$env:SOURCE_DATE_EPOCH'"
+    }
+    $buildTime = [DateTimeOffset]::FromUnixTimeSeconds([Math]::Max([long]$epoch, 1798070400))
+}
 
 function Invoke-Native([string]$exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "$exe $($a -join ' ') — код $LASTEXITCODE" } }
 
@@ -35,8 +52,13 @@ try {
         }
     }
     # Exe без параметров печатает «guardian-agent <версия>». MSI принимает только x.y.z (ProductVersion).
-    $exeVersion = ((& (Join-Path $root 'target\release\guardian-agent.exe')) -split ' ')[-1]
-    if ($LASTEXITCODE -ne 0 -or $exeVersion -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { throw "Версия guardian-agent.exe не x.y.z: '$exeVersion'" }
+    $label = ((& (Join-Path $root 'target\release\guardian-agent.exe')) -split ' ')[-1]
+    if ($LASTEXITCODE -ne 0 -or $label -notmatch '^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5})(-lab)?$') { throw "Версия guardian-agent.exe не x.y.z: '$label'" }
+    $exeVersion = $Matches[1]
+    # Метка берётся из самого exe: так ловится cfg guardian_lab, заданный мимо RUSTFLAGS (настройки cargo пользователя).
+    if ([bool]$Matches[2] -ne [bool]$Lab) {
+        throw "guardian-agent.exe печатает '$label', а -Lab: $([bool]$Lab). Лабораторная сборка — -Lab и --cfg guardian_lab в RUSTFLAGS, боевая — без них."
+    }
     if ($Version -and $Version -ne $exeVersion) {
         throw "Версия MSI ($Version) не равна версии guardian-agent.exe ($exeVersion). Номер задаётся в agent/Cargo.toml (version), затем cargo update -w."
     }
@@ -59,11 +81,43 @@ try {
         }
         $defs += "-dDesktopExe=$desktopExe"
     }
+    if ($buildTime) {
+        # Cab хранит время изменения файла-источника. Меняем его у копий: у файлов репозитория и target (cargo) не трогаем.
+        $stage = Join-Path $out 'stage'
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        New-Item -ItemType Directory $stage | Out-Null
+        $defs = foreach ($def in $defs) {
+            $name, $path = $def -split '=', 2
+            if ($name -eq '-dVersion') { $def; continue }
+            Copy-Item -LiteralPath $path -Destination $stage -Recurse
+            "$name=$(Join-Path $stage (Split-Path $path -Leaf))"
+        }
+        foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) { $file.LastWriteTimeUtc = $buildTime.UtcDateTime }
+    }
     if (-not (Test-Path (Join-Path $tools 'wix.exe'))) {
         Invoke-Native dotnet @('tool', 'install', 'wix', '--version', $WixVersion, '--tool-path', $tools)
     }
-    $msi = Join-Path $out "GuardianAI-$Version-unsigned.msi"
+    $msi = Join-Path $out "GuardianAI-$Version$(if ($Lab) { '-lab' })-unsigned.msi"
     Invoke-Native (Join-Path $tools 'wix.exe') (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
+    if ($buildTime) {
+        # Сводка MSI: 12 — «создан», 13 — «последнее сохранение» (WiX ставит туда текущее время).
+        $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 1)
+        $summary = $db.SummaryInformation(2)
+        foreach ($id in 12, 13) { $summary.Property($id) = $buildTime.LocalDateTime }
+        $summary.Persist()
+        $db.Commit()
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($summary)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+        # Сверка по файлу: после Persist прежний объект сводки значений не отдаёт.
+        $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 0)
+        $summary = $db.SummaryInformation(0)
+        foreach ($id in 12, 13) {
+            $time = $summary.Property($id)
+            if (-not $time -or $time.ToUniversalTime() -ne $buildTime.UtcDateTime) { throw "Время в сводке MSI (свойство $id) не равно SOURCE_DATE_EPOCH: '$time'." }
+        }
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($summary)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    }
     # Сверка готового MSI (не только параметра): ProductVersion внутри равен версии exe.
     $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 0)
     $view = $db.OpenView("SELECT Value FROM Property WHERE Property='ProductVersion'")
