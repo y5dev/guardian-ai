@@ -1130,7 +1130,7 @@ pub fn set_notifications(
 
 /// Состояние обновлений программы (`update_status`).
 pub fn update_status() -> ServiceReply<crate::UpdateStatus> {
-    service_request(IpcCommand::UpdateStatus, None, crate::update_status)
+    service_request(IpcCommand::UpdateStatus, None, None, crate::update_status)
 }
 
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
