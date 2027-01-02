@@ -982,9 +982,16 @@ fn incomplete_firewall_check_with_high_warns_once_even_in_quiet_hours() {
 fn incomplete_firewall_check_warns_after_a_weakened_recommendation() {
     let off = fw_partly(&[("FW-001", "high")]);
     assert_eq!(
-        run(&[ok(), found("FW-002", "medium"), off.clone(), off]),
+        run(&[ok(), found("FW-002", "medium"), off.clone(), off.clone()]),
         [NONE, vec!["firewall"], vec!["firewall"], NONE]
     );
+    // Сразу после показанной рекомендации предупреждение ждёт предела частоты.
+    let mut s = State::default();
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &found("FW-002", "medium"), T0), ["firewall"]);
+    s.observe(&off);
+    assert_eq!(s.due(T0 + 1, NOON), None);
+    assert!(s.due(T0 + MIN_GAP, NOON).unwrap().warning);
 }
 
 #[test]
