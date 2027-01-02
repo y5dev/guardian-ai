@@ -1,8 +1,9 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { checkInventory, checkCollectors, renderInventory, renderTrust, syncDoc } from './check-data-inventory.mjs';
 
-const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status'];
+const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status', 'status_public'];
 const e = (o) => ({ id: 'DI-001', leaves_device: 'never', ...Object.fromEntries(FIELDS.map((k) => [k, 'x'])), ...o });
 const inv = (entries, not_collected = ['пароли']) => ({ entries, not_collected });
 
@@ -74,17 +75,21 @@ test('doc block is generated from inventory and must be in sync', () => {
   assert.strictEqual(syncDoc('без маркеров', data), null);
 });
 
-test('trust page list is generated from inventory: planned is not shown as collected', () => {
+test('trust page list is generated from inventory: public wording only, planned is not shown as collected', () => {
   const data = inv([
-    e({ title: 'Журнал', status: 'implemented', retention: '1 год' }),
-    e({ id: 'DI-002', title: 'Будущее', status: 'planned', leaves_device: 'on_consent', schema: 'kind=x' }),
-    e({ id: 'DI-003', title: 'Часть', status: 'implemented частично: только CLI' }),
+    e({ title: 'Журнал', status: 'implemented (agent/src/x.rs, T-0001)', status_public: 'реализовано', retention: '1 год' }),
+    e({ id: 'DI-002', title: 'Будущее', status_public: 'пока не собирается', leaves_device: 'on_consent', retention: 'до отзыва (#330)', retention_public: 'до отзыва', schema: 'SecurityEvent: component=x, kind=update_missing (T-0002) или check_failed' }),
   ]);
   const out = renderTrust(data);
   assert.ok(out.includes('DI-001. Журнал') && out.includes('1 год') && out.includes('нет, никогда'));
-  assert.ok(out.includes('**Сейчас:** пока не собирается (план)'));
-  assert.ok(out.includes('**Сейчас:** реализовано частично: только CLI'));
-  assert.ok(out.includes('**Событие:** kind=x') && out.includes('пароли'));
+  assert.ok(out.includes('**Сейчас:** пока не собирается') && out.includes('**Сколько хранится:** до отзыва\n'));
+  assert.ok(out.includes('**События:** давно не ставились обновления; не удалось проверить') && out.includes('пароли'));
+  assert.doesNotMatch(out, /T-\d{4}|#\d|\.rs|SecurityEvent/);
   const doc = '<!-- inventory:begin -->\n<!-- inventory:end -->\n';
   assert.strictEqual(syncDoc(doc, data, renderTrust), `<!-- inventory:begin -->\n${out}<!-- inventory:end -->\n`);
+});
+
+test('published trust list has no internal references', () => {
+  const real = JSON.parse(readFileSync(new URL('../docs/data-inventory.json', import.meta.url), 'utf8'));
+  assert.doesNotMatch(renderTrust(real), /T-\d{4}|#\d|\.rs\b|agent\/|ADR|SecurityEvent|ScanReport/);
 });

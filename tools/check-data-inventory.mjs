@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 const JSON_PATH = 'docs/data-inventory.json';
 const DOC_PATH = 'docs/DATA_INVENTORY.md';
 const TRUST_PATH = 'docs/trust/DATA.md';
-const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status'];
+const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status', 'status_public'];
 const LEAVES = {
   never: 'нет, никогда — даже при включённом облаке',
   on_consent: 'по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя',
@@ -96,17 +96,29 @@ export function renderInventory(inv) {
   return sections.join('\n\n') + '\n';
 }
 
-// Перечень для страницы доверия: без внутренних подробностей, но «план» не выдаётся за собираемое.
-const STATUS_RU = [[/^implemented/, 'реализовано'], [/^planned/, 'пока не собирается (план)']];
+// Перечень для страницы доверия: только пользовательские формулировки (status_public, при нужде retention_public),
+// из поля schema — лишь виды событий. Внутренние подробности остаются в DATA_INVENTORY.md.
+const EVENTS = {
+  protection_state_changed: 'изменилось состояние защиты',
+  update_missing: 'давно не ставились обновления',
+  check_failed: 'не удалось проверить',
+  threat_detected: 'обнаружена угроза',
+  autostart_added: 'новая запись в автозапуске',
+  program_installed: 'установлена программа',
+  unusual_connection: 'необычное соединение',
+};
 
 export function renderTrust(inv) {
-  const now = (s) => STATUS_RU.reduce((v, [re, ru]) => v.replace(re, ru), s);
   const row = (k, v) => `- **${k}:** ${v}`;
-  const sections = inv.entries.map((x) => [
-    `### ${x.id}. ${x.title}`, '',
-    row('Сейчас', now(x.status)), row('Уходит ли с устройства', LEAVES[x.leaves_device] ?? x.leaves_device),
-    row('Сколько хранится', x.retention), ...(x.schema ? [row('Событие', x.schema)] : []),
-  ].join('\n'));
+  const sections = inv.entries.map((x) => {
+    const kinds = Object.keys(EVENTS).filter((k) => new RegExp(`\\b${k}\\b`).test(x.schema ?? ''));
+    return [
+      `### ${x.id}. ${x.title}`, '',
+      row('Сейчас', x.status_public), row('Уходит ли с устройства', LEAVES[x.leaves_device] ?? x.leaves_device),
+      row('Сколько хранится', x.retention_public ?? x.retention),
+      ...(kinds.length ? [row('События', kinds.map((k) => EVENTS[k]).join('; '))] : []),
+    ].join('\n');
+  });
   sections.push(['### Что не собирается', '', ...inv.not_collected.map((s) => `- ${s}`)].join('\n'));
   return sections.join('\n\n') + '\n';
 }
