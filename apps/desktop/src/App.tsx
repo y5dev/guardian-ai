@@ -88,22 +88,41 @@ export function App() {
     void run(latestReport, "poll");
   }, [run]);
 
-  // Нажатие на уведомление: ядро ставит `#problems` — открываем главные проблемы со свежим отчётом.
-  const [jump, setJump] = useState(0);
+  // Переход из содержимого экрана или по уведомлению переносит фокус на заголовок (T-0227): нажатая кнопка исчезает
+  // вместе с разделом. Заголовка может ещё не быть (нет отчёта) — ждём его; если пользователь сам перевёл фокус, не трогаем.
+  const pending = useRef<{ target: string; from: Element | null } | null>(null);
+  const focusLater = useCallback((target: string) => {
+    pending.current = { target, from: document.activeElement };
+  }, []);
   useEffect(() => {
-    const open = () => {
+    const p = pending.current;
+    const el = p && document.querySelector<HTMLElement>(p.target);
+    if (!p || !el) return;
+    pending.current = null;
+    if (document.activeElement !== p.from && document.activeElement !== document.body) return;
+    el.tabIndex = -1;
+    el.scrollIntoView?.();
+    el.focus({ preventScroll: true });
+  });
+  const open = (id: PageId) => {
+    focusLater("main h1");
+    setPage(id);
+  };
+
+  // Нажатие на уведомление: ядро ставит `#problems` — открываем главные проблемы со свежим отчётом.
+  const [, setJump] = useState(0); // счётчик: перерисовка, даже если главная уже открыта
+  useEffect(() => {
+    const onHash = () => {
       if (window.location.hash !== "#problems") return;
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      focusLater("#top-h");
       setPage("dashboard");
       setJump((n) => n + 1);
       void run(latestReport, "poll");
     };
-    window.addEventListener("hashchange", open);
-    return () => window.removeEventListener("hashchange", open);
-  }, [run]);
-  useEffect(() => {
-    if (jump) document.getElementById("top-h")?.scrollIntoView?.();
-  }, [jump]);
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [run, focusLater]);
 
   // Опрос идущей проверки (в том числе запущенной другим пользователем или после отмены, пока этап дорабатывает).
   useEffect(() => {
@@ -125,7 +144,10 @@ export function App() {
         </div>
         <nav aria-label="Разделы">
           {(Object.keys(PAGES) as PageId[]).map((id) => (
-            <button type="button" key={id} aria-current={id === page ? "page" : undefined} onClick={() => setPage(id)}>
+            <button type="button" key={id} aria-current={id === page ? "page" : undefined} onClick={() => {
+              pending.current = null;
+              setPage(id);
+            }}>
               <Icon name={PAGES[id][1]} />
               {PAGES[id][0]}
             </button>
@@ -141,8 +163,8 @@ export function App() {
             scan={screen}
             onRescan={() => void run(rescan, "rescan")}
             onCancel={() => void run(cancelScan, "cancel")}
-            onOpenLog={() => setPage("actions")}
-            onReport={() => setPage("report")}
+            onOpenLog={() => open("actions")}
+            onReport={() => open("report")}
           />
         )}
         {page === "report" && <Report service={status} load={screen.load} scan={screen} />}
