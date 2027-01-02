@@ -24,7 +24,7 @@
       "depends_on": ["F001"],
       "status": "passing",
       "evidence": "2026-12-20 @6d625a3: PR #79 (T-0019), Tauri v2 + React/TS: bash init.sh в CI зелёный (npm ci --ignore-scripts, eslint, tsc + vite build, vitest, cargo fmt/clippy/test Tauri на windows-latest) — https://github.com/y5dev/guardian-ai/actions/runs/50655320817",
-      "notes": "Каркас apps/desktop; окно в CI не запускается — только сборка и тесты. T-0192 (issue #402): с правами администратора, при выключенном UAC или непрочитанном токене приложение показывает сообщение и завершается до создания окна и связи со службой (packages/ipc/src/elevation.rs, apps/desktop/src-tauri/tests/startup.rs, tests/wiring.rs); отказ на настоящем повышенном токене вручную не проверялся."
+      "notes": "Каркас apps/desktop; окно в CI не запускается — только сборка и тесты. T-0192 (issue #402): с правами администратора, при выключенном UAC или непрочитанном токене приложение показывает сообщение и завершается до создания окна и связи со службой (packages/ipc/src/elevation.rs, apps/desktop/src-tauri/tests/startup.rs, tests/wiring.rs); отказ на настоящем повышенном токене вручную не проверялся. T-0229 (issue #473): исключение при отрисовке не оставляет пустое окно — фиксированный экран сбоя с кнопкой «Открыть заново» (apps/desktop/src/crash.tsx, crash.test.tsx, скриншот docs/design/screenshots/t-0229-crash-960.png); в окне Tauri вручную не проверялось."
     },
     {
       "id": "F003",
