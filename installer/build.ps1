@@ -94,11 +94,17 @@ try {
         }
         foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) { $file.LastWriteTimeUtc = $buildTime.UtcDateTime }
     }
-    if (-not (Test-Path (Join-Path $tools 'wix.exe'))) {
+    $wix = Join-Path $tools 'wix.exe'
+    if (-not (Test-Path $wix)) {
         Invoke-Native dotnet @('tool', 'install', 'wix', '--version', $WixVersion, '--tool-path', $tools)
     }
+    # Уже лежащий wix.exe мог остаться от другой версии: `wix --version` печатает «4.0.6+хеш».
+    $wixHave = "$(& $wix --version)" -replace '\+.*$'
+    if ($LASTEXITCODE -ne 0 -or $wixHave -ne $WixVersion) {
+        throw "$wix — версия '$wixHave', а нужна $WixVersion. Удалите каталог $tools и запустите сборку снова."
+    }
     $msi = Join-Path $out "GuardianAI-$Version$(if ($Lab) { '-lab' })-unsigned.msi"
-    Invoke-Native (Join-Path $tools 'wix.exe') (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
+    Invoke-Native $wix (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
     if ($buildTime) {
         # Сводка MSI: 12 — «создан», 13 — «последнее сохранение» (WiX ставит туда текущее время).
         $db = (New-Object -ComObject WindowsInstaller.Installer).OpenDatabase($msi, 1)
@@ -127,5 +133,12 @@ try {
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
+    # Проверка MSI (все ICE) той же закреплённой версией WiX; -wx: предупреждение тоже останавливает сборку.
+    # Отключать ICE — только поимённо (-sice), причина — в README.
+    try { Invoke-Native $wix @('msi', 'validate', '-wx', $msi) }
+    catch { Remove-Item -LiteralPath $msi; throw }
+    Write-Host 'Проверка MSI (wix msi validate) пройдена.'
+    try { & (Join-Path $PSScriptRoot 'check-shortcut.ps1') -Msi $msi -WithDesktop:$WithDesktop }
+    catch { Remove-Item -LiteralPath $msi; throw }
     Write-Host "Готово: $msi"
 } finally { Pop-Location }

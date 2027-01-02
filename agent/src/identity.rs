@@ -40,9 +40,8 @@ impl Identity {
     /// пользователя без входа в систему не загружен (или закрыт ACL) — тогда остаются корень профиля и `redact`.
     pub fn from_system() -> Identity {
         let mut id = Identity::default();
-        if let Some(d) = std::env::var("SystemDrive")
-            .ok()
-            .and_then(|s| s.chars().next())
+        if let Some(d) = crate::update::windows_dir()
+            .and_then(|p| p.to_str()?.chars().next())
             .filter(char::is_ascii_alphabetic)
         {
             id.system_drive = d.to_ascii_uppercase();

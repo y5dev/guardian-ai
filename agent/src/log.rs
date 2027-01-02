@@ -182,6 +182,13 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// Папка данных неизвестна (`service::log_dir` — пустой путь): файла в текущем каталоге не появляется.
+    #[test]
+    fn empty_dir_does_not_mean_current_dir() {
+        Log::new(Path::new("")).line("x");
+        assert!(!Path::new("agent.log").exists());
+    }
+
     /// Каталог отсекает сама проверка, а не то, что без `BACKUP_SEMANTICS` его не открыть.
     #[test]
     fn directory_is_not_a_plain_file() {

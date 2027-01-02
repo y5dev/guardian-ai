@@ -608,13 +608,6 @@ mod win {
         raw_table().map(|raw| join(raw, procs))
     }
 
-    fn system_drive() -> char {
-        std::env::var("SystemDrive")
-            .ok()
-            .and_then(|s| s.chars().next())
-            .unwrap_or('C')
-    }
-
     /// Снимок → необычные соединения (подпись — `signature::inspect`), оставляя только новые относительно `seen`.
     pub fn scan(procs: &[ProcessInfo], seen: &mut HashSet<String>) -> io::Result<Analysis> {
         let conns = collect(procs)?;
@@ -622,7 +615,7 @@ mod win {
         let id = Identity::from_system();
         let started = std::time::Instant::now();
         let mut budget = SignatureBudget::new(SIGNATURE_BUDGET);
-        let found = analyze_uncapped(&conns, system_drive(), |c| {
+        let found = analyze_uncapped(&conns, id.system_drive, |c| {
             let known = c.process.as_ref()?.subject.path()?;
             // Сырой путь — заново и только для проверки; нормализованный полный путь обязан совпасть с путём из
             // снимка процессов (PID мог смениться между снимком и запросом).

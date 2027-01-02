@@ -71,11 +71,13 @@ impl ReportStore {
         Self { dir: dir.into() }
     }
 
-    /// Стандартный каталог данных службы: `%ProgramData%\GuardianAI\reports`.
-    pub fn default_dir() -> PathBuf {
-        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
-            .join("GuardianAI")
-            .join("reports")
+    /// Стандартный каталог данных службы: `%ProgramData%\GuardianAI\reports` по известной папке Windows, а не по
+    /// переменной окружения. `None` — папку узнать не удалось (запасного пути нет) или это не Windows.
+    pub fn default_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        return Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("reports"));
+        #[cfg(not(windows))]
+        None
     }
 
     /// Каталог должен существовать и не быть ссылкой (symlink/junction): иначе запись ушла бы не туда.
