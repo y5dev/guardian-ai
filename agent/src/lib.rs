@@ -28,6 +28,7 @@ pub mod network_watch;
 pub mod part;
 pub mod process;
 pub mod programs;
+pub mod release_pins;
 pub mod report_journal;
 pub mod report_state;
 pub mod report_store;

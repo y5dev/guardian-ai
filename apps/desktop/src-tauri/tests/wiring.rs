@@ -1,0 +1,99 @@
+// УГ-18: главное окно создаётся с запретом внешней навигации и новых окон. Саму `is_local` проверяет tests/nav.rs,
+// здесь — что lib.rs её подключает. По тексту, без линковки tauri (на Windows тестовый exe с tauri требует manifest).
+use std::path::Path;
+
+const NAVIGATION: &str =
+    ".on_navigation(|url|{nav::is_local(url.scheme(),url.host_str(),cfg!(debug_assertions))})";
+const NEW_WINDOW: &str = ".on_new_window(|_,_|NewWindowResponse::Deny)";
+
+/// Код без строчных комментариев и пробелов: закомментированный вызов вызовом не считается.
+fn compact(src: &str) -> String {
+    src.lines()
+        .map(|l| l.split("//").next().unwrap())
+        .flat_map(|l| l.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// Окно одно, и в его цепочке — ровно по одному нужному обработчику (второй вызов заменил бы первый).
+fn check(src: &str) -> Result<(), String> {
+    let code = compact(src);
+    if code.contains("/*") {
+        return Err("блочный комментарий: проверка его не разбирает".into());
+    }
+    if code.matches("WindowBuilder::").count() != 1 || code.contains("WebviewBuilder") {
+        return Err("окно создаётся не в одном месте".into());
+    }
+    let chain = code
+        .split_once("WebviewWindowBuilder::new(app,\"main\",WebviewUrl::default())")
+        .and_then(|(_, rest)| rest.split_once(".build()"))
+        .ok_or("главное окно не найдено")?
+        .0;
+    for (call, want) in [
+        (".on_navigation(", NAVIGATION),
+        (".on_new_window(", NEW_WINDOW),
+    ] {
+        if chain.matches(call).count() != 1 || !chain.contains(want) {
+            return Err(want.into());
+        }
+    }
+    Ok(())
+}
+
+/// Весь код десктопа: окно, созданное в другом файле, тоже попадает под проверку.
+fn sources() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = String::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        assert!(p.is_file(), "подкаталог src/ проверка не читает: {p:?}");
+        out += &std::fs::read_to_string(p).unwrap();
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn main_window_blocks_navigation_and_new_windows() {
+    check(&sources()).unwrap();
+}
+
+#[test]
+fn window_without_handlers_fails() {
+    let ok = r#"WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+        .on_navigation(|url| {
+            nav::is_local(url.scheme(), url.host_str(), cfg!(debug_assertions))
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()?;"#;
+    check(ok).unwrap();
+    let nav_call = "nav::is_local(url.scheme(), url.host_str(), cfg!(debug_assertions))";
+    for (what, bad) in [
+        (
+            "нет on_navigation",
+            ok.replace(".on_navigation(", ".other("),
+        ),
+        (
+            "нет on_new_window",
+            ok.replace(".on_new_window(", ".other("),
+        ),
+        (
+            "on_new_window в комментарии",
+            ok.replace(".on_new_window(", "// .on_new_window("),
+        ),
+        ("навигация разрешена всегда", ok.replace(nav_call, "true")),
+        (
+            "отладочный режим в релизе",
+            ok.replace("cfg!(debug_assertions)", "true"),
+        ),
+        ("новые окна разрешены", ok.replace("::Deny", "::Allow")),
+        (
+            "второй обработчик отменяет первый",
+            ok.replace(".build()", ".on_navigation(|_| true).build()"),
+        ),
+        ("второе окно", format!("{ok}\n{ok}")),
+        ("окна нет", String::new()),
+    ] {
+        assert!(check(&bad).is_err(), "{what}");
+    }
+}

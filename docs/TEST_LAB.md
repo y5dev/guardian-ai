@@ -690,7 +690,7 @@ public static class Scm {
       Get-FileHash C:\lab-msi\*.msi -Algorithm SHA256 | Select-Object Hash, @{n='File';e={Split-Path $_.Path -Leaf}}
    }
    ```
-**Перед каждым откатом** (после шагов 1, 3, 4, 6 и 7) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
+**Перед каждым откатом** (после шагов 1, 3, 4, 6, 7 и 8) откат стирает `C:\lab-logs` и вывод на экране: сначала перенесите `C:\lab-logs` и вывод блока на хост (вывод — копированием текста или снимком экрана). Канал гость → хост в этом документе не описан (Guest Service Interface и общие папки выключены), способ выбирает владелец в рамках TEST_POLICY; журналы на хосте остаются у владельца и в тикет не попадают.
 
 1. **Шаг 4 README (отказ при занятом `C:\ProgramData\GuardianAI`)** — на `golden-msi`; после блока — сохранение журналов и вывода (см. «Перед каждым откатом»), затем откат на `golden-msi`. Ожидание: `msiexec` 1603, службы нет, `%ProgramFiles%\GuardianAI` нет.
    ```powershell
@@ -741,7 +741,7 @@ public static class Scm {
       Test-Path C:\ProgramData\GuardianAI\reports\report-00000000-0000-4000-8000-000000000001.json
    }
    ```
-4. **Обязательный откат на `s3-installed` перед 5в** (после 5б состояние другое). **5в**: служба пишет `agent.log` в `logs`, поэтому её останавливают, `logs` заменяют junction на пустой каталог и ставят настоящий 0.2.0. Остановленная служба обновлению не мешает: старая версия сама останавливает и удаляет службу, а скрипт новой версии отвергает junction вместо `logs`. Ожидание: 1603, файлы 0.1.0 на месте, **службы нет**.
+4. **Обязательный откат на `s3-installed` перед 5в** (после 5б состояние другое). **5в**: служба пишет `agent.log` в `logs`, поэтому её останавливают, `logs` заменяют junction на пустой каталог и ставят настоящий 0.2.0. Остановленная служба обновлению не мешает: старая версия сама останавливает и отключает службу, а скрипт новой версии отвергает junction вместо `logs`. Ожидание: 1603, файлы 0.1.0 на месте, служба **`Stopped`** и отключена.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
@@ -820,8 +820,42 @@ public static class Scm {
    }
    ```
 
+8. **Дескриптор службы держит другой процесс** (README, шаг 6б; T-0166). Две части, каждая — со своего отката на
+   `s3-installed`; дескриптор держит сам блок (`ServiceHandle`).
+   а) Обновление и удаление. Ожидание: обновление 0, служба `Running`; удаление 0, служба ещё видна; после закрытия
+   дескриптора её нет.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $s = Get-Service GuardianAI; $h = $s.ServiceHandle
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\held-upgrade.log' -Wait -PassThru
+      "обновление: $($p.ExitCode); служба: $((Get-Service GuardianAI -ErrorAction SilentlyContinue).Status)"
+      $p = Start-Process msiexec -ArgumentList '/x','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\held-remove.log' -Wait -PassThru
+      "удаление: $($p.ExitCode); служба видна: $([bool](Get-Service GuardianAI -ErrorAction SilentlyContinue))"
+      $h.Close(); $s.Close(); Start-Sleep 5
+      "после закрытия: $([bool](Get-Service GuardianAI -ErrorAction SilentlyContinue))"
+   }
+   ```
+   б) Служба помечена к удалению до обновления. Ожидание: `msiexec` 1603, в журнале — «Служба GuardianAI помечена к
+   удалению…», установлена 0.1.0, служба `Running`.
+   ```powershell
+   & {
+      $ErrorActionPreference = 'Stop'
+      $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
+      if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $s = Get-Service GuardianAI; $h = $s.ServiceHandle
+      sc.exe delete GuardianAI
+      $p = Start-Process msiexec -ArgumentList '/i','C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qn','/l*v','C:\lab-logs\pending.log' -Wait -PassThru
+      "msiexec: $($p.ExitCode); служба: $((Get-Service GuardianAI -ErrorAction SilentlyContinue).Status)"
+      Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'Guardian AI' | Select-Object DisplayName, DisplayVersion
+      $h.Close(); $s.Close()
+   }
+   ```
+
 **Что записать** (в комментарий к #170; имя машины и пользователей не писать): ID ВМ и строку матрицы, сборку Windows гостя
-(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б, 5в и шага 7 (а, б) — «пройдено/не пройдено», код выхода
+(`winver`), коммит и SHA-256 каждого MSI, для установки, удаления, обновления, 5б, 5в и шагов 7 и 8 (а, б) — «пройдено/не пройдено», код выхода
 `msiexec` и вывод блоков без имён машины и пользователей. Журналы `C:\lab-logs\*.log` (`/l*v`) содержат имя машины, имя
 пользователя и пути, а репозиторий публичный: **в тикет их не прикладывать**, хранить у владельца; в тикет — только код
 выхода и нужные строки журнала, из которых имена вычищены. Каждое расхождение с ожиданием — отдельный тикет через PM со
@@ -862,13 +896,17 @@ public static class Scm {
    <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем `Guardian AI Lab`; ещё два
    сертификата `Guardian AI Lab` от `Guardian Lab Root`: один с прошедшим сроком (`-NotAfter` в прошлом), другой
    (`$revoked`) отзывается после подписи в шаге 3.
-2. В локальной копии (не коммитить): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
+2. В локальной копии (не коммитить; `agent/src/release_pins.rs` — боевой allowlist, его **не трогать**): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
    `lab.pub`; `PUBLISHER` в `agent/src/update.rs` — `name: "Guardian AI Lab"` и отпечаток корня:
    `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7). С ключами
    при версии крейта `0.0.0` сборка не компилируется (ADR 0003, «До вставки настоящих ключей и издателя»): перед каждой
    сборкой шага 3 `version` в `agent/Cargo.toml` — та же, что `-Version`, затем `cargo check -p guardian-agent`
-   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт).
-3. `installer\build.ps1 -Version 0.1.0` (ставится как прошлая версия) и `-Version 0.2.0` (обновление). Подписать
+   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт). Лабораторные pins компилируются только с
+   `--cfg guardian_lab` — задайте в окне сборки **до** `cargo check` (`+crt-static` обязателен: `RUSTFLAGS` заменяет
+   флаги из `.cargo/config.toml`), а после сборки уберите (`Remove-Item Env:RUSTFLAGS`):
+   `$env:RUSTFLAGS = '--cfg guardian_lab -C target-feature=+crt-static'`.
+3. `installer\build.ps1 -Lab -Version 0.1.0` (ставится как прошлая версия) и `-Lab -Version 0.2.0` (обновление); файлы —
+   `installer\out\GuardianAI-<версия>-lab-unsigned.msi`, exe печатает `<версия>-lab`. Подписать
    0.2.0 **пять раз** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
    оговорённого: `good` (`Guardian AI Lab` от `Guardian Lab Root`), `evil` (от `Guardian Lab Evil`), `expired`
    (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине), `revoked`
