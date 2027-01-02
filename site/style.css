@@ -1,0 +1,65 @@
+/* Цвета проверяет packages/shared-types/test/site.test.mjs: контраст в обеих темах. */
+:root {
+  color-scheme: light dark;
+  --bg: #f7f9fc;
+  --surface: #ffffff;
+  --border: #c9d4e3;
+  --text: #14202f;
+  --muted: #465569;
+  --accent: #0b5cad;
+  --focus: #0b5cad;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #07101d;
+    --surface: #0f1b2e;
+    --border: #25395a;
+    --text: #e8eff8;
+    --muted: #9fb1c9;
+    --accent: #4da3ff;
+    --focus: #8ac6ff;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  color: var(--text);
+  background: var(--bg);
+  overflow-wrap: break-word;
+}
+header, main, footer { max-width: 60rem; margin: 0 auto; padding: 1rem; }
+a { color: var(--accent); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+.skip { position: absolute; left: -999rem; }
+.skip:focus { position: static; display: inline-block; margin: .5rem; }
+
+nav ul { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin: 0; padding: 0; list-style: none; }
+h1 { font-size: clamp(1.75rem, 5vw, 2.5rem); line-height: 1.2; margin: 1.5rem 0 .5rem; }
+h2 { font-size: 1.5rem; line-height: 1.3; margin: 2.5rem 0 .75rem; }
+h3 { font-size: 1.125rem; margin: 0 0 .25rem; }
+
+.notice, .card, details, figure {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.notice, .card { padding: .75rem 1rem; }
+.notice { border-left: 4px solid var(--accent); }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
+.card ul { margin: .25rem 0; padding-left: 1.25rem; }
+
+dl { margin: 0; }
+dt { font-weight: 600; margin-top: 1rem; }
+dd { margin: 0; }
+
+figure { margin: 1rem 0; padding: .5rem; }
+img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+figcaption, footer { color: var(--muted); font-size: .9375rem; }
+figcaption { padding: .5rem .25rem 0; }
+
+details { margin: .5rem 0; padding: .5rem 1rem; }
+summary { cursor: pointer; font-weight: 600; }
