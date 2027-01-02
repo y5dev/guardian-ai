@@ -131,7 +131,7 @@
 | Сети | Отпечаток подключённых сетей (Network List Manager) | [network_watch.rs](../agent/src/network_watch.rs) |
 | Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
 | Данные об уязвимостях | Ответы `www.cisa.gov` и `nvd.nist.gov` (gzip, JSON, `.meta`); в `threats` — согласие, индекс и наборы | [threat_data.rs](../agent/src/threat_data.rs): `bad_file_is_dropped_and_previous_set_stays`, `damaged_store_gives_no_source` |
-| Обновления (служба) | Ответы сервера выпусков (адрес — заглушка): `release-v1.json`, подписи, MSI; в `updates` — согласие, `state.json` и скачанное | [update_download.rs](../agent/src/update_download.rs) |
+| Обновления (служба) | Ответы GitHub (выпуск `app-updates`): `release-v1.json`, подписи, MSI; в `updates` — согласие, `state.json` и скачанное | [update_download.rs](../agent/src/update_download.rs) |
 | Вход `update` | `release-v1.json`, подписи `.minisig` и MSI из `updates`; запись в HKLM | [update.rs](../agent/src/update.rs): `links_in_updates_are_refused`, `package_copy_is_bound_to_manifest_hash` |
 | Помощник | Профили брандмауэра, `ROOT\SecurityCenter2`, `actions.log`; при удалении истории — каталог отчётов | [actions.rs](../agent/src/actions.rs): `clear_history_fails_when_reports_or_data_dir_is_a_link` |
 | CLI | Те же источники, что у службы, но под пользователем; файлы CISA KEV и NVD из `--threat-data` | [main.rs](../apps/cli/src/main.rs) |
