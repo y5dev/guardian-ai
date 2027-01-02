@@ -327,7 +327,9 @@
         "items": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/HistoryItem" } },
         "unread": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/Timestamp" } },
         "truncated": { "type": "boolean" },
-        "other_account_data": { "description": "true — часть находок относится к другой учётной записи и не показана (см. ScanReport.other_account_data). Нет поля — ничего не скрыто.", "type": "boolean" }
+        "other_account_data": { "description": "true — часть находок относится к другой учётной записи и не показана (см. ScanReport.other_account_data). Нет поля — ничего не скрыто.", "type": "boolean" },
+        "earliest_report_at": { "description": "Время самой ранней прочитанной проверки, собранной в сеансе этой учётной записи: находки с first_seen не позже него новыми не считаются. Проверки других учётных записей сюда не входят. Нет поля — таких проверок нет, сравнивать не с чем.", "$ref": "#/$defs/Timestamp" },
+        "clock_changed": { "description": "true — время проверок идёт не в том порядке, в каком записаны их файлы: часы компьютера переводили, first_seen, last_seen и gone_at ненадёжны. Нет поля — расхождений не найдено.", "type": "boolean" }
       }
     },
     "ActionTarget": {

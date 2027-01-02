@@ -311,6 +311,8 @@ export function parseHistory(raw: unknown): HistoryLoad {
     typeof h.truncated === "boolean" &&
     Array.isArray(h.unread) &&
     h.unread.every((t) => typeof t === "string") &&
+    (h.earliest_report_at === undefined || typeof h.earliest_report_at === "string") &&
+    (h.clock_changed === undefined || typeof h.clock_changed === "boolean") &&
     Array.isArray(h.items) &&
     h.items.every(
       (i) => isObj(i) && isObj(i.finding) && typeof i.first_seen === "string" && typeof i.last_seen === "string",

@@ -281,7 +281,7 @@ progress { display: block; width: 100%; height: var(--space-2); margin-top: var(
 .plaque button { margin-top: var(--space-2); }
 .plaque.alarm { padding-left: var(--space-4); background: color-mix(in srgb, var(--danger) 14%, var(--surface-raised)); border-color: var(--danger); }
 .plaque.alarm > div { color: var(--text); }
-.events .plaque { margin: var(--space-3) 0 0; }
+.events .plaque, .changes .plaque { margin: var(--space-3) 0 0; }
 
 /* Скелет на время загрузки: приглушённые полосы; мягкая пульсация выключается при prefers-reduced-motion (ниже). */
 .skeleton { display: grid; gap: var(--space-3); }

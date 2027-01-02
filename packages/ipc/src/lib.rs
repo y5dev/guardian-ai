@@ -54,7 +54,8 @@ pub trait ReportBackend: Sync {
     fn cancel_scan(&self) -> ReportAnswer;
     /// История находок по сохранённым отчётам (T-0039). Без хранилища — пустая.
     fn history(&self, _client_sid: &str) -> History {
-        History::new(Vec::new(), Vec::new(), false, None).expect("пустая история проходит схему")
+        History::new(Vec::new(), Vec::new(), false, None, None, None)
+            .expect("пустая история проходит схему")
     }
     /// Дано ли согласие на загрузку данных об уязвимостях (T-0155).
     fn threat_data(&self) -> bool {
@@ -403,6 +404,8 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             h.unread().to_vec(),
             h.truncated() || keep < h.items().len(),
             h.other_account_data(),
+            h.earliest_report_at().map(str::to_owned),
+            h.clock_changed(),
         )
         .expect("части проверенной истории проходят схему");
         let r = IpcResponse::new(
@@ -1415,11 +1418,21 @@ mod tests {
             let at = "2026-12-24T10:00:00Z".to_string();
             HistoryItem::new(f, None, at.clone(), at, None).unwrap()
         };
-        let h = History::new((0..8).map(item).collect(), vec![], false, Some(true)).unwrap();
+        let h = History::new(
+            (0..8).map(item).collect(),
+            vec![],
+            false,
+            Some(true),
+            Some("2026-12-01T10:00:00Z".into()),
+            Some(true),
+        )
+        .unwrap();
         let cut = history_response(&snap(), h.clone(), 600);
         let got = history(&cut).unwrap();
         assert!(got.truncated() && !got.items().is_empty() && got.items().len() < 8);
         assert_eq!(got.items()[0], h.items()[0]);
+        assert_eq!(got.earliest_report_at(), h.earliest_report_at());
+        assert_eq!(got.clock_changed(), Some(true));
         let full = history_response(&snap(), h.clone(), MAX_REPORT_MESSAGE);
         assert_eq!(history(&full), Some(h));
     }
