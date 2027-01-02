@@ -219,7 +219,7 @@ impl Service {
     }
 
     fn file(&self) -> PathBuf {
-        let latest = self.scanner.live().latest().unwrap();
+        let latest = self.scanner.live().latest().unwrap().for_viewer("");
         self.dir.join(format!("report-{}.json", latest.report_id()))
     }
 
@@ -360,8 +360,8 @@ fn report_without_owner_gives_machine_data_only() {
     let s = Service::new();
     s.scan(parts(events(), None));
     // Прежний формат — сам отчёт, без полей рядом с ним; отметок `scope` в нём нет.
-    let latest = s.scanner.live().latest().unwrap();
-    let mut old = serde_json::to_value(&**latest).unwrap();
+    let mut old: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(s.file()).unwrap()).unwrap();
     for e in old["events"].as_array_mut().unwrap() {
         e.as_object_mut().unwrap().remove("scope");
     }
@@ -479,8 +479,11 @@ fn sid_stays_in_the_service_file() {
     assert_eq!(text.matches(A).count(), 1);
     let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(stored["owner_sid"], A);
-    assert!(!serde_json::to_string(&**latest).unwrap().contains(A));
     assert!(!format!("{latest:?}").contains(A));
+    // Владелец видит отчёт целиком — и SID в нём нет.
+    let latest = latest.for_viewer(A);
+    assert_eq!(latest.events().len(), 7);
+    assert!(!serde_json::to_string(&latest).unwrap().contains(A));
     let batches = cloud_events::batches(true, latest.events());
     assert!(!batches.is_empty());
     assert!(!serde_json::to_string(&batches).unwrap().contains("S-1-"));

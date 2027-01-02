@@ -1283,7 +1283,7 @@ mod tests {
             defender: None,
             owner: Default::default(),
         };
-        assert!(checked(&live.complete(healthy, NOW, id).unwrap()));
+        assert!(checked(live.complete(healthy, NOW, id).unwrap().whole()));
 
         let (_release, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
@@ -1299,10 +1299,10 @@ mod tests {
         assert_eq!(stale.checked, None);
         let report = live.publish_firewall(at, stale, id).unwrap().unwrap();
         assert!(
-            !checked(&report),
+            !checked(report.whole()),
             "прежний результат не должен оставаться свежим"
         );
-        assert!(!checked(&live.latest().unwrap()));
+        assert!(!checked(live.latest().unwrap().whole()));
     }
 
     /// Откат «неизвестно → здорово» невозможен: R1 завис и опубликовал `check_failed`(10), полная проверка прочитала
@@ -1322,17 +1322,21 @@ mod tests {
             defender: None,
             owner: Default::default(),
         };
-        assert!(checked(&live.complete(healthy(15), NOW, id).unwrap()));
+        assert!(checked(
+            live.complete(healthy(15), NOW, id).unwrap().whole()
+        ));
 
         let (at, failed) = recheck_part(Got::Busy, 20, NOW, id).unwrap();
         assert_eq!(at, 20);
         let report = live.publish_firewall(at, failed, id).unwrap().unwrap();
-        assert!(!checked(&report), "«здорово»(15) старше попытки(20)");
+        assert!(!checked(report.whole()), "«здорово»(15) старше попытки(20)");
 
         // Более свежее «здорово» (25) попытку(20) переживает.
-        assert!(checked(&live.complete(healthy(25), NOW, id).unwrap()));
+        assert!(checked(
+            live.complete(healthy(25), NOW, id).unwrap().whole()
+        ));
         let (at, failed) = recheck_part(Got::Busy, 20, NOW, id).unwrap();
         assert!(live.publish_firewall(at, failed, id).unwrap().is_none());
-        assert!(checked(&live.latest().unwrap()));
+        assert!(checked(live.latest().unwrap().whole()));
     }
 }

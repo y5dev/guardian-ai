@@ -7,7 +7,6 @@
 use guardian_rules_engine::report::visible_report;
 use guardian_shared_types::ScanReport;
 use std::fmt;
-use std::ops::Deref;
 
 /// Кому принадлежат данные пользователя одного отчёта.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -91,6 +90,12 @@ impl OwnedReport {
         &self.owner
     }
 
+    /// Отчёт целиком, с данными пользователя, — только для самой службы (запись в файл, журнал, сборка). Наружу его
+    /// отдавать нельзя, поэтому вне крейта он недоступен, и неявно (`Deref`) отчёт не раскрывается.
+    pub(crate) fn whole(&self) -> &ScanReport {
+        &self.report
+    }
+
     /// Отчёт для учётной записи `viewer` (SID клиента из токена подключения). Скрытое отмечено `other_account_data`.
     pub fn for_viewer(&self, viewer: &str) -> ScanReport {
         visible_report(&self.report, |event| self.owner.sees(viewer, event))
@@ -101,13 +106,6 @@ impl OwnedReport {
 impl From<ScanReport> for OwnedReport {
     fn from(report: ScanReport) -> Self {
         Self::new(report, Owner::default())
-    }
-}
-
-impl Deref for OwnedReport {
-    type Target = ScanReport;
-    fn deref(&self) -> &ScanReport {
-        &self.report
     }
 }
 

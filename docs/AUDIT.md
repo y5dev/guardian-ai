@@ -57,12 +57,12 @@
 | Команда | Параметр | Что делает служба |
 |---|---|---|
 | `service_status` | — | Отвечает, что работает |
-| `latest_report` | — | Отдаёт последний отчёт и состояние проверки |
+| `latest_report` | — | Отдаёт последний отчёт и состояние проверки; данные пользователя — только его учётной записи |
 | `rescan` | — | Запускает проверку: одна за раз, не раньше 60 с после прошлой |
 | `cancel_scan` | — | Просит остановить идущую проверку |
-| `action_log` | — | Отдаёт до 20 последних записей журнала действий |
-| `history` | — | Отдаёт историю находок по всем сохранённым отчётам службы |
-| `export_history` | `offset`, целое 0–5000 | Отдаёт страницу из всех сохранённых отчётов службы |
+| `action_log` | — | Отдаёт до 20 последних записей журнала действий; это данные компьютера, учётной записи в них нет |
+| `history` | — | Отдаёт историю находок по сохранённым отчётам службы; находки пользователя — только его учётной записи |
+| `export_history` | `offset`, целое 0–5000 | Отдаёт страницу сохранённых отчётов службы; данные пользователя в них — только его учётной записи |
 | `forget_device` | — | Удаляет файл учётных данных облака; сети нет |
 
 - Канал открыт SYSTEM и пользователю консольной сессии, экземпляр один, клиент проверяется до первого сообщения —
@@ -73,6 +73,10 @@
 - Одноразовый токен и снимок; команд, меняющих систему, нет — [lib.rs](../packages/ipc/src/lib.rs):
   `replay_from_another_connection_is_rejected`, `stale_or_foreign_snapshot_is_rejected`, `service_executes_no_actions_over_ipc`,
   `offset_is_accepted_only_with_export_history`.
+- Данные компьютера видят все проверенные клиенты, данные пользователя — только их учётная запись; её SID служба берёт из
+  токена клиента, в запросе такого поля нет. О скрытом говорит только пометка `other_account_data` —
+  [user_data.rs](../agent/tests/user_data.rs): `user_data_goes_only_to_its_account_in_every_command`,
+  `sid_or_name_in_the_request_is_rejected`, `report_without_owner_gives_machine_data_only`.
 - Десктоп проверяет, что сервер канала — процесс службы — [pipe.rs](../packages/ipc/src/pipe.rs): `client_rejects_foreign_server`.
 
 ### Команды окна ядру десктопа
@@ -184,7 +188,7 @@
 | `%ProgramFiles%\GuardianAI` | Exe и скрипты | SYSTEM и администраторы — полный доступ; LocalService и пользователи — чтение и запуск |
 | `%ProgramFiles%\GuardianAI\staging` | Копия MSI, `update.log`, журнал `msiexec` | Только SYSTEM и администраторы |
 | `%ProgramData%\GuardianAI\logs` | `agent.log`, `actions.log`, их `.old` | Права каталога данных — ниже |
-| `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней, `baseline.json` | То же |
+| `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней (рядом с отчётом — SID учётной записи, в сеансе которой шла проверка), `baseline.json` | То же |
 | `%ProgramData%\GuardianAI\updates` | Входящие обновления; сейчас пусто | То же |
 | `%ProgramData%\GuardianAI\cloud-device.bin`, `access-status.bin` | Секрет устройства и статус доступа; сейчас не создаются | То же, плюс шифрование DPAPI |
 | `HKLM\SOFTWARE\GuardianAI\Update` | Номер принятого манифеста; сейчас не создаётся | Наследуются от HKLM: запись — администраторы и SYSTEM |
@@ -218,7 +222,7 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 | Все проверки, что идут в CI | `bash init.sh` ([init.sh](../init.sh)) |
 | То же с Rust-частью десктопа (Windows) | `GUARDIAN_DESKTOP_RUST=1 bash init.sh` |
 | Неподписанный MSI | `pwsh installer/build.ps1 -WithDesktop` ([описание](../installer/README.md)) |
-| Установка и удаление на ВМ | Сценарии S3, S5 и S12 в [TEST_LAB](TEST_LAB.md) |
+| Установка и удаление на ВМ | Сценарии S3, S5, S12 и S13 в [TEST_LAB](TEST_LAB.md) |
 
 - На Linux Windows-код не собирается и его тесты не идут: для аудита нужен прогон на Windows.
 - `GUARDIAN_SERVICE_IT=1` ставит настоящую службу. Тест сам отказывается работать вне одноразового раннера GitHub —
@@ -242,5 +246,5 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 | Меры УГ-13 (доступ к хранилищу) и УГ-21 (права десктопа) | Реализованы частично (#401, #402) | [THREAT_MODEL](THREAT_MODEL.md) |
 | SmartScreen | Не проверяется | [data-inventory.json](data-inventory.json), DI-003 |
 | Откат исправления по просьбе пользователя | Нет | [actions.rs](../agent/src/actions.rs) |
-| Прогоны на ВМ | Установка MSI (#170), чтение под токеном службы (#95), `update` (S5), подписанная сборка (S12) — результатов нет | [TEST_LAB](TEST_LAB.md) |
+| Прогоны на ВМ | Установка MSI (#170), чтение под токеном службы (#95), `update` (S5), подписанная сборка (S12), два пользователя (S13) — результатов нет | [TEST_LAB](TEST_LAB.md) |
 | Закрепление действий CI по SHA | Не все (#239) | [ci.yml](../.github/workflows/ci.yml) |

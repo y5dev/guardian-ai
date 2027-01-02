@@ -123,7 +123,7 @@ impl ReportStore {
 
     /// То же с владельцем данных пользователя (служба).
     pub fn save_owned(&self, report: &OwnedReport) -> io::Result<PathBuf> {
-        self.write(report, report.owner())
+        self.write(report.whole(), report.owner())
     }
 
     fn write(&self, report: &ScanReport, owner: &Owner) -> io::Result<PathBuf> {
@@ -676,6 +676,7 @@ mod tests {
         fs::write(&p, v.to_string()).unwrap();
         let r = read_report(&p).expect("старый отчёт читается");
         let got: Vec<_> = r
+            .whole()
             .incomplete_reasons()
             .iter()
             .map(|g| (g.component(), g.reason()))

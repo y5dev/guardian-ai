@@ -90,7 +90,7 @@ impl Journal {
     /// Новый завершённый отчёт. Сбой записи не ломает проверку; метка окна — только после успешной записи.
     pub fn offer(&self, report: &OwnedReport, now: Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let cur = (report.status(), serious(report));
+        let cur = (report.whole().status(), serious(report.whole()));
         let worse = st
             .seen
             .as_ref()

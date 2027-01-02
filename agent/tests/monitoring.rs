@@ -361,6 +361,7 @@ fn gaps(b: &Baseline) -> Vec<(Component, IncompleteReason)> {
         )
         .unwrap();
     report
+        .for_viewer("")
         .incomplete_reasons()
         .iter()
         .map(|g| (g.component(), g.reason()))

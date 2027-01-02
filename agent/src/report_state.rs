@@ -217,7 +217,7 @@ mod tests {
         assert!(s.latest().is_none());
         // Запомненный вклад войдёт в первый отчёт.
         let r = s.complete(scan(None), NOW, id).unwrap();
-        assert!(firewall_checked(&r));
+        assert!(firewall_checked(r.whole()));
     }
 
     /// T-0137: сводка Defender полной проверки — в отчёте; перепроверка брандмауэра её не теряет; проверка без
@@ -230,21 +230,21 @@ mod tests {
         let mut parts = scan(None);
         parts.defender = Some(sum.clone());
         let r = s.complete(parts, NOW, id).unwrap();
-        assert_eq!(r.defender_summary(), Some(&sum));
+        assert_eq!(r.whole().defender_summary(), Some(&sum));
         let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
-        assert_eq!(fresh.defender_summary(), Some(&sum));
+        assert_eq!(fresh.whole().defender_summary(), Some(&sum));
         let next = s.complete(scan(None), NOW, id).unwrap();
-        assert_eq!(next.defender_summary(), None);
+        assert_eq!(next.whole().defender_summary(), None);
     }
 
     #[test]
     fn rechecked_firewall_replaces_stale_assessment() {
         let s = LiveReport::new();
         let first = s.complete(scan(Some((10, fw_failed()))), NOW, id).unwrap();
-        assert!(!firewall_checked(&first));
+        assert!(!firewall_checked(first.whole()));
         let fresh = s.publish_firewall(20, fw_ok(), id).unwrap().unwrap();
-        assert!(firewall_checked(&fresh));
-        assert!(firewall_checked(&s.latest().unwrap()));
+        assert!(firewall_checked(fresh.whole()));
+        assert!(firewall_checked(s.latest().unwrap().whole()));
     }
 
     #[test]
@@ -253,13 +253,13 @@ mod tests {
         s.complete(scan(Some((20, fw_ok()))), NOW, id).unwrap();
         // Перепроверка, собранная раньше, пришла позже.
         assert_eq!(s.publish_firewall(10, fw_failed(), id).unwrap(), None);
-        assert!(firewall_checked(&s.latest().unwrap()));
+        assert!(firewall_checked(s.latest().unwrap().whole()));
         // И наоборот: проверка со старым брандмауэром не затирает свежую перепроверку.
         s.publish_firewall(30, fw_failed(), id).unwrap();
-        assert!(!firewall_checked(&s.latest().unwrap()));
+        assert!(!firewall_checked(s.latest().unwrap().whole()));
         let r = s.complete(scan(Some((25, fw_ok()))), NOW, id).unwrap();
         assert!(
-            !firewall_checked(&r),
+            !firewall_checked(r.whole()),
             "перепроверка (30) свежее проверки (25)"
         );
     }
@@ -284,7 +284,7 @@ mod tests {
             scan_thread.join().unwrap();
             recheck.join().unwrap();
             let r = s.latest().expect("полная проверка завершилась");
-            assert!(!firewall_checked(&r), "победила более старая оценка");
+            assert!(!firewall_checked(r.whole()), "победила более старая оценка");
         }
     }
 

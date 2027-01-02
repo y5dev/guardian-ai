@@ -192,16 +192,20 @@ fn unusual_connection_stays_in_every_report() {
             .count()
     };
     for round in 1..=3 {
-        let Outcome::Done(parts) = run_stages(&Default::default(), 3, |st| {
+        let Outcome::Done(mut parts) = run_stages(&Default::default(), 3, |st| {
             inventory_steps(st, || Ok(inventory(true)), || Ok(proc_list(3, 0)), scan)
         }) else {
             panic!("проверка не завершилась")
         };
+        // Соединения — данные пользователя (УГ-13): их видит владелец.
+        const ME: &str = "S-1-5-21-1-2-3-1001";
+        parts.owner = guardian_agent::owner::Owner::new(Some(ME.into()), vec![]);
         let r = live
             .complete(parts, NOW, || {
                 format!("00000000-0000-4000-8000-{round:012}")
             })
-            .unwrap();
+            .unwrap()
+            .for_viewer(ME);
         assert_eq!(unusual(&r), 1, "проверка {round}");
     }
 }
