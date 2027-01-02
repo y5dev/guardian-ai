@@ -8,11 +8,14 @@
 //!   (`winhttp::WinHttp::get`): список программ с устройства не уходит, сравнение — здесь.
 //! - **Разбор** — в отдельном процессе без прав и сети (`threat_sandbox`); его вывод проверяет `threat_set::read`.
 //! - **Замена целиком.** Файл набора назван своим SHA-256 и появляется переименованием; действуют только файлы,
-//!   названные в [`INDEX`], а он заменяется одной операцией. Любой сбой — действует прежний индекс. Все файлы NVD
-//!   меняются вместе; уже скачанные до сбоя файлы при повторе заново не качаются.
-//! - **Свежесть.** KEV и `modified` — по дате внутри файла. Годовой файл NVD пересобирается, только когда в нём что-то
-//!   изменилось (у старых лет — раз в месяцы), поэтому его срок считается от момента, когда `.meta` подтвердил, что
-//!   SHA-256 прежний. Изменения после этого момента приносит `modified` (последние 8 дней — больше срока в 7).
+//!   названные в [`INDEX`], а он заменяется одной операцией. Любой сбой — действует прежний индекс. Уже скачанные до
+//!   сбоя файлы при повторе заново не качаются.
+//! - **NVD: основа и изменения.** Годовые файлы скачиваются один раз; дальше каждый `modified` (изменения за 8 дней)
+//!   добавляется к накопленным (`threat_set::merge`) — так советует NVD. Годовые файлы проверяются заново, только если
+//!   после последнего применённого `modified` прошло больше [`GAP`] или набор на диске повреждён; тогда накопленное
+//!   начинается с нового `modified`.
+//! - **Свежесть.** KEV и `modified` — по дате внутри файла; годовые файлы — по дате последнего применённого `modified`.
+//! - **Лимитное подключение.** Годовые файлы не запрашиваются; KEV и `modified` — около 5 МБ в сутки — загружаются.
 
 use crate::clock;
 use crate::cloud_client::NetError;
@@ -21,6 +24,7 @@ use guardian_rules_engine::threat_set::{self, is_sha256, Kind, Wanted};
 use guardian_rules_engine::vulns::{Feed, FUTURE_SLACK_SECS};
 use guardian_shared_types::InstalledProgram;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -43,9 +47,8 @@ const KEV_PATH: &str = "/sites/default/files/feeds/known_exploited_vulnerabiliti
 const FIRST_YEAR: u16 = 2002;
 
 const DAY: u64 = 86_400;
-/// KEV и `modified` — раз в сутки; годовые файлы подтверждаются раз в 5 дней: до конца срока в 7 дней остаётся запас.
-const DAILY: u64 = DAY;
-const YEARLY: u64 = 5 * DAY;
+/// Наибольший перерыв между применёнными `modified`. Файл охватывает 8 дней; сутки — запас.
+const GAP: u64 = 7 * DAY;
 const RETRY: Duration = Duration::from_secs(3600);
 const TICK: Duration = Duration::from_secs(60);
 
@@ -132,6 +135,7 @@ pub fn web(host: &str, path: &str, limit: u64, sink: Chunk) -> Result<u16, NetEr
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    /// Имя набора: SHA-256 исходного файла, а у накопленных изменений — [`chain`].
     sha256: String,
     /// Дата содержимого, секунды Unix: более старый файл на место нового не ставится.
     content: u64,
@@ -200,6 +204,13 @@ fn index(dir: &Path) -> Index {
     read().unwrap_or_default()
 }
 
+/// Имя накопленных изменений: прежний набор + новый `modified`. Одно имя — всегда одно содержимое, поэтому набор,
+/// оставшийся от прерванной попытки, нельзя принять за другой.
+fn chain(old: &str, new: &str) -> String {
+    let hash = Sha256::digest(format!("{old}+{new}"));
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Чтение набора проверкой и его замена не пересекаются.
 static SETS: Mutex<()> = Mutex::new(());
 
@@ -239,7 +250,7 @@ pub fn load(dir: &Path, programs: &[InstalledProgram]) -> Option<(Option<Feed>, 
     let modified = index.files.get("modified").map_or(0, |e| e.content);
     let read = |(name, e): (&String, &Entry)| {
         let f = open(&dir.join(set_name(name, &e.sha256)))?;
-        let confirmed = clock::utc(e.confirmed);
+        let confirmed = clock::utc(modified);
         let yearly = !matches!(name.as_str(), "kev" | "modified");
         // Запись, исправленная в годовом файле новее `modified`, отменяет его запись, даже если сама не подходит.
         let keep_ids = !yearly || e.content > modified;
@@ -262,6 +273,8 @@ pub enum Fail {
     /// `.meta` без SHA-256 или размера, они не сошлись, файл не разобран или старше имеющегося.
     Data,
     Disk,
+    /// Нужны годовые файлы, а подключение лимитное.
+    Metered,
 }
 
 impl Fail {
@@ -272,6 +285,7 @@ impl Fail {
             Self::Status => "threat data: update failed (server response), previous data kept",
             Self::Data => "threat data: update failed (file rejected), previous data kept",
             Self::Disk => "threat data: update failed (disk), previous data kept",
+            Self::Metered => "threat data: metered connection, NVD yearly files postponed",
         }
     }
 }
@@ -307,6 +321,8 @@ pub struct Updater<'a> {
     pub parse: &'a Parse<'a>,
     /// Служба работает (не останавливается).
     pub running: &'a (dyn Fn() -> bool + Sync),
+    /// Подключение лимитное. Узнать не удалось — `false` (docs/THREAT_SOURCES.md).
+    pub metered: &'a (dyn Fn() -> bool + Sync),
 }
 
 impl Updater<'_> {
@@ -327,6 +343,9 @@ impl Updater<'_> {
         if !self.go() {
             return Err(Fail::Stopped);
         }
+        if matches!(s, Source::Year(_)) && (self.metered)() {
+            return Err(Fail::Metered);
+        }
         let (deadline, mut why) = (Instant::now() + FILE_TIME, Fail::Network);
         let got = (self.get)(s.host(), path, limit, &mut |b| {
             if !self.go() {
@@ -343,8 +362,15 @@ impl Updater<'_> {
         got.map_err(|_| why)
     }
 
-    /// Скачивает, разбирает и проверяет один файл; в индекс вносит вызывающий. `expected` — `.meta`.
-    fn download(&self, s: Source, expected: Option<&Meta>, now: u64) -> Result<Entry, Fail> {
+    /// Скачивает, разбирает и проверяет один файл; в индекс вносит вызывающий. `expected` — `.meta`, `add_to` —
+    /// накопленные изменения, к которым добавить этот `modified`.
+    fn download(
+        &self,
+        s: Source,
+        expected: Option<&Meta>,
+        add_to: Option<&Entry>,
+        now: u64,
+    ) -> Result<Entry, Fail> {
         // Версии этого файла от неудачных попыток не копятся: остаётся только действующая.
         remove_except(self.dir, &index(self.dir), &format!("{}-", s.name())).map_err(disk)?;
         let mut raw = BufWriter::new(self.tmp(DOWNLOAD_TMP)?);
@@ -371,13 +397,31 @@ impl Updater<'_> {
         let set = set.into_inner().map_err(|_| Fail::Disk)?;
         set.sync_all().map_err(disk)?;
         drop((set, input));
-        let entry = self.entry(&self.dir.join(PARSED_TMP), now)?;
+        let mut entry = self.entry(&self.dir.join(PARSED_TMP), now)?;
         if expected.is_some_and(|m| m.sha256 != entry.sha256) {
             return Err(Fail::Data);
         }
+        let mut ready = PARSED_TMP;
+        if let Some(old) = add_to {
+            // Между файлами не должно быть дней, которых нет ни в одном (часы компьютера могут отставать).
+            if entry.content > old.content + GAP {
+                return Err(Fail::Data);
+            }
+            let open = |n: &str| open(&self.dir.join(n)).map(BufReader::new);
+            let new = open(PARSED_TMP).ok_or(Fail::Disk)?;
+            let was = open(&set_name(&s.name(), &old.sha256)).ok_or(Fail::Disk)?;
+            // Скачанный файл уже разобран — его место занимает результат.
+            ready = DOWNLOAD_TMP;
+            let mut out = BufWriter::new(self.tmp(ready)?);
+            threat_set::merge(new, was, &mut out).map_err(|_| Fail::Data)?;
+            let out = out.into_inner().map_err(|_| Fail::Disk)?;
+            out.sync_all().map_err(disk)?;
+            entry.sha256 = chain(&old.sha256, &entry.sha256);
+        }
         let to = self.dir.join(set_name(&s.name(), &entry.sha256));
-        fs::rename(self.dir.join(PARSED_TMP), to).map_err(disk)?;
+        fs::rename(self.dir.join(ready), to).map_err(disk)?;
         let _ = fs::remove_file(self.dir.join(DOWNLOAD_TMP));
+        let _ = fs::remove_file(self.dir.join(PARSED_TMP));
         Ok(entry)
     }
 
@@ -401,8 +445,15 @@ impl Updater<'_> {
     }
 
     /// Текущая версия файла у источника: прежняя (SHA-256 из `.meta` не изменился) или скачанная. `None` — файла ещё
-    /// нет (404 у года, который только начался).
-    fn current(&self, s: Source, old: Option<&Entry>, now: u64) -> Result<Option<Entry>, Fail> {
+    /// нет (404 у года, который только начался). `add` — добавить `modified` к накопленным изменениям `old`.
+    fn current(
+        &self,
+        s: Source,
+        old: Option<&Entry>,
+        add: bool,
+        now: u64,
+    ) -> Result<Option<Entry>, Fail> {
+        let add_to = old.filter(|_| add && s == Source::Modified);
         let (mut expected, mut have) = (None, None);
         if let Some(path) = s.meta_path() {
             let mut meta = Vec::new();
@@ -412,15 +463,24 @@ impl Updater<'_> {
                 _ => return Err(Fail::Status),
             }
             let meta = Meta::read(&meta).ok_or(Fail::Data)?;
-            // Файл с этим SHA-256 уже есть: действующий или скачанный до сбоя прошлой попытки.
-            let set = self.dir.join(set_name(&s.name(), &meta.sha256));
-            have = self.entry(&set, now).ok();
-            have = have.filter(|e| e.sha256 == meta.sha256);
+            // Файл с этим SHA-256 уже есть: действующий или скачанный до сбоя прошлой попытки. В конце набора —
+            // SHA-256 исходного файла, у накопленных изменений — последнего `modified`.
+            let found = |name: String| {
+                let e = self.entry(&self.dir.join(set_name(&s.name(), &name)), now);
+                let e = e.ok().filter(|e| e.sha256 == meta.sha256)?;
+                Some(Entry { sha256: name, ..e })
+            };
+            have = match add_to {
+                Some(o) => {
+                    found(o.sha256.clone()).or_else(|| found(chain(&o.sha256, &meta.sha256)))
+                }
+                None => found(meta.sha256.clone()),
+            };
             expected = Some(meta);
         }
         let new = match have {
             Some(e) => e,
-            None => self.download(s, expected.as_ref(), now)?,
+            None => self.download(s, expected.as_ref(), add_to, now)?,
         };
         // Дата «из будущего» в списке — не точка отсчёта: иначе настоящий файл не приняли бы до этой даты.
         if old.is_some_and(|o| new.content < o.content && o.content <= now + FUTURE_SLACK_SECS) {
@@ -441,22 +501,36 @@ impl Updater<'_> {
         fs::rename(self.dir.join(INDEX_TMP), self.dir.join(INDEX)).map_err(disk)
     }
 
-    /// Источники, которые пора проверить. Время ушло назад — тоже пора.
-    fn due(&self, index: &Index, now: u64) -> (bool, bool, bool) {
-        let old = |e: &Entry, age| e.confirmed > now || now - e.confirmed >= age;
-        let missing = |n: &str| index.files.get(n).is_none_or(|e| old(e, DAILY));
-        let mut years = index.files.iter().filter(|(n, _)| n.len() == 4).peekable();
-        let yearly = years.peek().is_none() || years.any(|(_, e)| old(e, YEARLY));
-        (missing("kev"), yearly || missing("modified"), yearly)
+    /// Можно ли продолжить накопление: основа и изменения есть, целы, и перерыв не больше [`GAP`]. Дата «из будущего» —
+    /// не точка отсчёта.
+    fn continues(&self, index: &Index, now: u64) -> bool {
+        let Some(modified) = index.files.get("modified") else {
+            return false;
+        };
+        let recent = modified.content <= now + FUTURE_SLACK_SECS
+            && now.saturating_sub(modified.content) <= GAP;
+        let mut nvd = index.files.iter().filter(|(n, _)| *n != "kev");
+        recent
+            && nvd.clone().any(|(n, _)| n != "modified")
+            // Наборы читаются раз в сутки: повреждённый иначе остался бы на диске навсегда.
+            && nvd.all(|(n, e)| {
+                let set = self.entry(&self.dir.join(set_name(n, &e.sha256)), now);
+                set.is_ok_and(|s| n == "modified" || s.sha256 == e.sha256)
+            })
     }
 
     /// Один проход: что пора — проверить и заменить. KEV и NVD независимы: сбой одного не мешает другому. `Ok(false)` —
     /// обновлять рано.
     pub fn pass(&self, now: u64) -> Result<bool, Fail> {
         let mut index = index(self.dir);
-        let (kev, nvd, yearly) = self.due(&index, now);
+        // KEV и `modified` — раз в сутки. Время ушло назад — тоже пора.
+        let due = |n: &str| {
+            let fresh = |e: &Entry| e.confirmed <= now && now - e.confirmed < DAY;
+            !index.files.get(n).is_some_and(fresh)
+        };
+        let (kev, nvd) = (due("kev"), due("modified"));
         let kev_done = if kev {
-            self.replace(&mut index, &[Source::Kev], now)
+            self.replace(&mut index, &[Source::Kev], false, now)
         } else {
             Ok(())
         };
@@ -464,13 +538,18 @@ impl Updater<'_> {
             return Err(Fail::Stopped);
         }
         if nvd {
+            let add = self.continues(&index, now);
             let mut sources = vec![];
-            if yearly {
+            if !add {
                 sources.extend((FIRST_YEAR..=year(now)).map(Source::Year));
             }
             // Последним: записи, изменённые за время загрузки годовых файлов, уже в нём.
             sources.push(Source::Modified);
-            self.replace(&mut index, &sources, now)?;
+            match self.replace(&mut index, &sources, add, now) {
+                // Это не сбой, и он не должен скрыть сбой KEV.
+                Err(Fail::Metered) => return Err(kev_done.err().unwrap_or(Fail::Metered)),
+                r => r?,
+            }
         }
         if kev || nvd {
             let _sets = SETS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -480,11 +559,17 @@ impl Updater<'_> {
         Ok(kev || nvd)
     }
 
-    fn replace(&self, index: &mut Index, sources: &[Source], now: u64) -> Result<(), Fail> {
+    fn replace(
+        &self,
+        index: &mut Index,
+        sources: &[Source],
+        add: bool,
+        now: u64,
+    ) -> Result<(), Fail> {
         let mut next = index.clone();
         for &s in sources {
             let name = s.name();
-            match self.current(s, index.files.get(&name), now)? {
+            match self.current(s, index.files.get(&name), add, now)? {
                 Some(e) => next.files.insert(name, e),
                 None => next.files.remove(&name),
             };
@@ -493,6 +578,38 @@ impl Updater<'_> {
         *index = next;
         Ok(())
     }
+}
+
+/// Лимитное ли подключение к интернету сейчас (`INetworkCostManager`, только чтение). Ошибка — код HRESULT.
+#[cfg(windows)]
+fn metered() -> Result<bool, i32> {
+    use windows::Win32::Networking::NetworkListManager::{
+        INetworkCostManager, NetworkListManager, NLM_CONNECTION_COST_FIXED,
+        NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING,
+        NLM_CONNECTION_COST_VARIABLE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
+    };
+    crate::com::init().map_err(|_| -1)?;
+    let mut cost = 0u32;
+    // SAFETY: COM уже инициализирован (MTA, `com::init`); `cost` живёт весь вызов, адрес назначения не задан.
+    unsafe {
+        CoCreateInstance(
+            &NetworkListManager,
+            None,
+            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+        )
+        .and_then(|m: INetworkCostManager| m.GetCost(&mut cost, std::ptr::null()))
+    }
+    .map_err(|e| e.code().0)?;
+    let limited = [
+        NLM_CONNECTION_COST_FIXED,
+        NLM_CONNECTION_COST_VARIABLE,
+        NLM_CONNECTION_COST_OVERDATALIMIT,
+        NLM_CONNECTION_COST_ROAMING,
+    ];
+    Ok(limited.iter().any(|f| cost & f.0 as u32 != 0))
 }
 
 /// Без согласия данных нет: отозвали — удаляются.
@@ -566,9 +683,26 @@ pub fn start(log: crate::log::Log) -> Updates {
         };
         // Флаг в ImagePath (его задаёт только администратор) и только в debug-сборке: проверка песочницы под учётной
         // записью службы без согласия и без сети (`tests/service_lifecycle.rs`).
+        let known = AtomicBool::new(true);
+        let metered = || {
+            metered().unwrap_or_else(|code| {
+                // Один раз: спрашиваем перед каждым запросом годового файла.
+                if known.swap(false, Ordering::Relaxed) {
+                    log.line_code(
+                        "threat data: connection cost unknown, treated as unmetered",
+                        code,
+                    );
+                }
+                false
+            })
+        };
         #[cfg(debug_assertions)]
         if std::env::args().any(|a| a == "--dev-check-threat-parser") {
             ready();
+            metered();
+            if known.load(Ordering::Relaxed) {
+                log.line("threat data: connection cost readable");
+            }
             use crate::threat_sandbox::{run_probe, PROBES};
             match run_probe(&exe) {
                 Ok(codes) => PROBES
@@ -588,6 +722,7 @@ pub fn start(log: crate::log::Log) -> Updates {
             get: &web,
             parse,
             running: &|| !flag.load(Ordering::Relaxed),
+            metered: &metered,
         };
         let wait = |d| sleep.recv_timeout(d) == Err(mpsc::RecvTimeoutError::Timeout);
         run(&updater, ready, wait, |m| log.line(m));
@@ -638,6 +773,8 @@ pub fn run(
                     }
                     Err(e) => {
                         log(e.line());
+                        // Сеть может смениться в любой момент, а проверка почти ничего не стоит: раз в час.
+                        fails = if e == Fail::Metered { 0 } else { fails };
                         retry = (e != Fail::Stopped).then(|| Instant::now() + pause(fails));
                         fails += 1;
                     }
@@ -683,9 +820,25 @@ mod tests {
     }
 
     fn nvd(ts: u64, cve: &str, before: &str) -> Vec<u8> {
+        nvd_list(ts, &[(cve, Some(before))])
+    }
+
+    /// Файл NVD: (CVE, «уязвимо до версии»); `None` — CVE отклонена.
+    fn nvd_list(ts: u64, items: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let items: Vec<_> = items
+            .iter()
+            .map(|(cve, before)| match before {
+                Some(before) => format!(
+                    r#"{{"cve":{{"id":"{cve}","vulnStatus":"Analyzed","configurations":[{{"nodes":[{{"operator":"OR","cpeMatch":[{{"vulnerable":true,"criteria":"cpe:2.3:a:example:editor:*:*:*:*:*:*:*:*","versionEndExcluding":"{before}"}}]}}]}}]}}}}"#
+                ),
+                None => format!(r#"{{"cve":{{"id":"{cve}","vulnStatus":"Rejected"}}}}"#),
+            })
+            .collect();
+        let ts = clock::utc(ts);
+        let ts = ts.trim_end_matches('Z');
         format!(
-            r#"{{"timestamp":"{}","vulnerabilities":[{{"cve":{{"id":"{cve}","configurations":[{{"nodes":[{{"operator":"OR","cpeMatch":[{{"vulnerable":true,"criteria":"cpe:2.3:a:example:editor:*:*:*:*:*:*:*:*","versionEndExcluding":"{before}"}}]}}]}}]}}}}]}}"#,
-            clock::utc(ts).trim_end_matches('Z')
+            r#"{{"timestamp":"{ts}","vulnerabilities":[{}]}}"#,
+            items.join(",")
         )
         .into_bytes()
     }
@@ -773,12 +926,22 @@ mod tests {
     }
 
     fn pass(dir: &Path, site: &Site, now: u64) -> Result<bool, Fail> {
+        pass_on(dir, site, now, &|| false)
+    }
+
+    fn pass_on(
+        dir: &Path,
+        site: &Site,
+        now: u64,
+        metered: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, Fail> {
         let get = |h: &str, p: &str, l: u64, s: Chunk| site.get(h, p, l, s);
         Updater {
             dir,
             get: &get,
             parse: &parse,
             running: &|| true,
+            metered,
         }
         .pass(now)
     }
@@ -853,6 +1016,7 @@ mod tests {
             get: &get,
             parse: &parse,
             running: &|| true,
+            metered: &|| false,
         };
         let cycle = |n: u32| {
             let left = Cell::new(n);
@@ -899,6 +1063,7 @@ mod tests {
             get: &get,
             parse: &parse,
             running: &|| true,
+            metered: &|| false,
         };
         run(&u, || false, |_| false, |_| ());
         assert!(site.take().is_empty());
@@ -925,6 +1090,7 @@ mod tests {
             get: &get,
             parse: &parse,
             running: &|| true,
+            metered: &|| false,
         };
         assert_eq!((u.pass(NOW), site.take().len()), (Err(Fail::Stopped), 1));
 
@@ -939,6 +1105,7 @@ mod tests {
             get: &get,
             parse: &parse,
             running: &|| on.load(Ordering::Relaxed),
+            metered: &|| false,
         };
         assert_eq!((u.pass(NOW), site.take().len()), (Err(Fail::Stopped), 1));
         let _ = fs::remove_dir_all(d);
@@ -1041,11 +1208,11 @@ mod tests {
                 "{what}"
             );
         }
-        // Источник исправился — новый набор заменяет прежний, старый файл удалён.
+        // Источник исправился — новый файл добавлен к прежним изменениям, старый набор удалён.
         site.put(Source::Modified, &fresh);
         assert_eq!(pass(&d, &site, later), Ok(true));
         assert!(cves(&d, later).contains(&"CVE-2003-0003".to_owned()));
-        assert!(!cves(&d, later).contains(&"CVE-2003-0002".to_owned()));
+        assert!(cves(&d, later).contains(&"CVE-2003-0002".to_owned()));
         let after = files(&d);
         assert_eq!(after.len(), before.len(), "{after:?}");
         let _ = fs::remove_dir_all(d);
@@ -1079,6 +1246,7 @@ mod tests {
                 get: &get,
                 parse: count,
                 running: &|| true,
+                metered: &|| false,
             }
             .pass(NOW + DAY)
         };
@@ -1091,36 +1259,192 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
-    /// 7 дней годового файла идут от последнего ответа `.meta` с прежним SHA-256. Сбой `.meta` и новый SHA-256 с
-    /// неудачной загрузкой срок не продлевают; следующий успешный ответ — продлевает.
+    /// Запросы годовых файлов и их `.meta`.
+    fn yearly(asked: &[String]) -> Vec<&String> {
+        asked.iter().filter(|a| a.contains("2.0-2")).collect()
+    }
+
+    /// Изменённая и отклонённая CVE из `modified` заменяют запись годового файла и остаются заменёнными, когда из
+    /// следующих `modified` они вышли. Годовые файлы при ежедневной работе не запрашиваются ни разу.
     #[test]
-    fn failed_meta_does_not_extend_yearly_files() {
-        let has = |d: &Path, now| cves(d, now).contains(&"CVE-2002-0001".to_owned());
-        let meta = Source::Year(2002).meta_path().unwrap();
-        let other = format!("gzSize:9\nsha256:{}\n", "ab".repeat(32)).into_bytes();
-        for (n, bad) in [(503, vec![]), (200, b"<html>".to_vec()), (200, other)]
-            .into_iter()
-            .enumerate()
-        {
-            let (d, site) = (tmp(&format!("meta{n}")), Site::full(NOW));
+    fn modified_changes_accumulate_without_yearly_files() {
+        let (d, site) = (tmp("delta"), Site::full(NOW));
+        agree(&d);
+        let year = nvd_list(
+            NOW - 30 * DAY,
+            &[
+                ("CVE-2003-0001", Some("2.0")),
+                ("CVE-2003-0004", Some("2.0")),
+                ("CVE-2003-0005", Some("0.5")),
+                ("CVE-2003-0006", Some("2.0")),
+            ],
+        );
+        site.put(Source::Year(2003), &year);
+        pass(&d, &site, NOW).unwrap();
+        let has = |cve: &str, now| cves(&d, now).contains(&cve.to_owned());
+        assert!(has("CVE-2003-0001", NOW) && has("CVE-2003-0004", NOW));
+        assert!(!has("CVE-2003-0005", NOW));
+        site.take();
+        for day in 1..=40 {
+            let now = NOW + day * DAY;
+            // День 1: одна исправлена, одна отклонена, одна стала касаться программы. День 20: первая снова уязвима.
+            let items: &[_] = match day {
+                1 => &[
+                    ("CVE-2003-0001", Some("0.9")),
+                    ("CVE-2003-0004", None),
+                    ("CVE-2003-0005", Some("3.0")),
+                ],
+                20 => &[("CVE-2003-0001", Some("4.0"))],
+                _ => &[("CVE-2003-0100", Some("0.1"))],
+            };
+            site.put(Source::Modified, &nvd_list(now - 3600, items));
+            assert_eq!(pass(&d, &site, now), Ok(true), "день {day}");
+            assert_eq!(has("CVE-2003-0001", now), day >= 20, "день {day}");
+            assert!(!has("CVE-2003-0004", now), "день {day}");
+            for cve in [
+                "CVE-2002-0001",
+                "CVE-2003-0002",
+                "CVE-2003-0005",
+                "CVE-2003-0006",
+            ] {
+                assert!(has(cve, now), "{cve}, день {day}");
+            }
+            assert_eq!(files(&d).len(), 6, "старые наборы удалены");
+        }
+        let asked = site.take();
+        assert!(yearly(&asked).is_empty(), "{asked:?}");
+        // KEV, `.meta` и сам `modified` — по разу в день.
+        assert_eq!(asked.len(), 3 * 40);
+        // Срок всего набора — 7 дней от последнего `modified` (он собран за час до загрузки).
+        let end = NOW + 47 * DAY - 3600;
+        assert!(has("CVE-2003-0006", end) && !has("CVE-2003-0006", end + 1));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Перерыв больше 7 дней: набор не свежий, пока все годовые файлы не проверены заново; сбой одного из них оставляет
+    /// прежний набор целиком. После проверки накопленные изменения начинаются заново.
+    #[test]
+    fn long_gap_needs_all_yearly_files_again() {
+        let (d, site) = (tmp("gap"), Site::full(NOW));
+        agree(&d);
+        pass(&d, &site, NOW).unwrap();
+        let day1 = NOW + DAY;
+        let fixed = nvd(day1 - 3600, "CVE-2002-0001", "0.9");
+        site.put(Source::Modified, &fixed);
+        pass(&d, &site, day1).unwrap();
+        let (kept, before) = (index(&d), files(&d));
+        let now = day1 + 9 * DAY;
+        // За перерыв CVE-2002-0001 снова стала опасной, а из `modified` уже вышла.
+        let year = nvd(now - 3 * DAY, "CVE-2002-0001", "5.0");
+        site.put(Source::Year(2002), &year);
+        site.put(Source::Modified, &nvd(now - 3600, "CVE-2003-0100", "0.1"));
+        let state = |now| {
+            let programs = editor("1.0");
+            let (kev, nvd) = load(&d, &programs).unwrap();
+            let c = vulns::check(&programs, kev.as_ref(), &nvd, now).unwrap();
+            c.sources()[1].state()
+        };
+        site.take();
+        let data = Source::Year(2003).meta_path().unwrap();
+        let ok = site.files.lock().unwrap().insert(data, (503, vec![]));
+        assert_eq!(pass(&d, &site, now), Err(Fail::Status));
+        assert_eq!(state(now), ThreatSourceState::Expired);
+        let after = index(&d);
+        for n in ["2002", "2003", "modified"] {
+            assert_eq!(after.files[n], kept.files[n], "{n}");
+        }
+        let left = files(&d);
+        let nvd_sets = before.iter().filter(|n| !n.starts_with("kev-"));
+        assert!(nvd_sets.clone().all(|n| left.contains(n)), "{left:?}");
+        assert!(!site.take().iter().any(|a| a.contains("modified")));
+
+        let meta = Source::Year(2003).meta_path().unwrap();
+        site.files.lock().unwrap().insert(meta, ok.unwrap());
+        assert_eq!(pass(&d, &site, now), Ok(true));
+        assert_eq!(state(now), ThreatSourceState::Fresh);
+        assert!(cves(&d, now).contains(&"CVE-2002-0001".to_owned()));
+        // Скачан только изменившийся год, и он уже был на диске после сбоя.
+        let asked = site.take();
+        assert!(!yearly(&asked).iter().any(|a| a.ends_with(".gz")));
+        assert_eq!(yearly(&asked).len(), 2, "{asked:?}");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Повреждённый на диске набор замечает ближайшее суточное обновление: годовые файлы сверяются заново, скачивается
+    /// только повреждённый. Повреждены накопленные изменения — основа тоже проверяется заново.
+    #[test]
+    fn damaged_set_is_replaced_on_the_next_update() {
+        for (bad, gz) in [("2002-", 1), ("modified-", 0)] {
+            let (d, site) = (tmp(&format!("heal-{bad}")), Site::full(NOW));
             agree(&d);
             pass(&d, &site, NOW).unwrap();
-            let good = site.files.lock().unwrap().insert(meta.clone(), bad);
-            for day in 5..=7 {
-                assert!(pass(&d, &site, NOW + day * DAY).is_err(), "{n}: день {day}");
-                assert_eq!(index(&d).files["2002"].confirmed, NOW, "{n}");
-            }
-            assert!(has(&d, NOW + 7 * DAY), "{n}: срок ещё идёт");
-            assert!(!has(&d, NOW + 7 * DAY + 1), "{n}: срок вышел");
-            site.files
-                .lock()
-                .unwrap()
-                .insert(meta.clone(), good.unwrap());
-            let day8 = NOW + 8 * DAY;
-            assert_eq!(pass(&d, &site, day8), Ok(true));
-            assert!(has(&d, day8 + 7 * DAY) && !has(&d, day8 + 7 * DAY + 1));
+            let all = cves(&d, NOW);
+            let name = files(&d).into_iter().find(|n| n.starts_with(bad));
+            fs::write(d.join(name.unwrap()), "{}").unwrap();
+            site.take();
+            assert_eq!(pass(&d, &site, NOW + DAY), Ok(true), "{bad}");
+            assert_eq!(cves(&d, NOW + DAY), all, "{bad}");
+            let asked = site.take();
+            let asked = yearly(&asked);
+            assert_eq!(asked.len(), 2 + gz, "{asked:?}");
+            assert_eq!(asked.iter().filter(|a| a.ends_with(".gz")).count(), gz);
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    /// Лимитное подключение: годовые файлы и их `.meta` не запрашиваются, KEV и `modified` — обновляются.
+    #[test]
+    fn metered_connection_never_asks_for_yearly_files() {
+        let (d, site) = (tmp("metered"), Site::full(NOW));
+        agree(&d);
+        let on = &|| true;
+        for _ in 0..2 {
+            assert_eq!(pass_on(&d, &site, NOW, on), Err(Fail::Metered));
+        }
+        let asked = site.take();
+        assert_eq!(asked.len(), 1, "только KEV: {asked:?}");
+        assert_eq!(cves(&d, NOW), ["CVE-2003-0009"]);
+        // Подключение стало лимитным посреди загрузки: следующий годовой файл не запрашивается.
+        let left = std::sync::atomic::AtomicU32::new(2);
+        let later = &|| left.fetch_sub(1, Ordering::Relaxed) == 0;
+        assert_eq!(pass_on(&d, &site, NOW, later), Err(Fail::Metered));
+        let asked = site.take();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked.iter().all(|a| a.contains("2002")));
+        // Безлимитное — набор догружен; дальше суточные обновления идут и на лимитном.
+        pass(&d, &site, NOW).unwrap();
+        site.take();
+        let now = NOW + DAY;
+        site.put(Source::Modified, &nvd(now - 60, "CVE-2003-0003", "9.0"));
+        assert_eq!(pass_on(&d, &site, now, on), Ok(true));
+        assert_eq!(cves(&d, now).len(), 5);
+        assert!(yearly(&site.take()).is_empty());
+        // Нужна новая основа — снова ждём.
+        let gap = now + 8 * DAY;
+        assert_eq!(pass_on(&d, &site, gap, on), Err(Fail::Metered));
+        assert!(yearly(&site.take()).is_empty());
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Настоящий запрос к Windows: ответ есть, какой — зависит от сети.
+    #[cfg(windows)]
+    #[test]
+    fn connection_cost_is_readable() {
+        assert_eq!(metered().err(), None);
+    }
+
+    /// Часы отстают: новый `modified` не начинается там, где кончился прежний, — к накопленным он не добавляется.
+    #[test]
+    fn modified_with_uncovered_days_is_not_added() {
+        let (d, site) = (tmp("uncovered"), Site::full(NOW));
+        agree(&d);
+        pass(&d, &site, NOW).unwrap();
+        let kept = index(&d).files["modified"].clone();
+        let (now, real) = (NOW + 6 * DAY + DAY / 2, NOW + 7 * DAY + DAY / 4);
+        site.put(Source::Modified, &nvd(real, "CVE-2003-0003", "9.0"));
+        assert_eq!(pass(&d, &site, now), Err(Fail::Data));
+        assert_eq!(index(&d).files["modified"], kept);
+        let _ = fs::remove_dir_all(d);
     }
 
     /// Дата «из будущего» в действующем списке (испорчен или записан при неверных часах) не мешает настоящему файлу.
@@ -1180,8 +1504,8 @@ mod tests {
             (pass(&d, &site, NOW + DAY), site.take().len()),
             (Ok(true), 2)
         );
-        // Пять суток: `.meta` всех файлов; ни один годовой заново не качается.
-        pass(&d, &site, NOW + 5 * DAY).unwrap();
+        // `modified` не менялся больше недели: `.meta` всех файлов; ни один годовой заново не качается.
+        pass(&d, &site, NOW + 8 * DAY).unwrap();
         let asked = site.take();
         assert_eq!(
             asked.iter().filter(|a| a.ends_with(".meta")).count(),
@@ -1202,16 +1526,14 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
-    /// Данные старше 7 дней не используются: KEV и `modified` — по своей дате, годовой файл — от подтверждения.
+    /// Данные старше 7 дней не используются: KEV и `modified` — по своей дате, годовые файлы — по дате `modified`.
     #[test]
     fn data_older_than_seven_days_is_not_used() {
         let (d, site) = (tmp("ttl"), Site::full(NOW));
         agree(&d);
         pass(&d, &site, NOW).unwrap();
         assert_eq!(cves(&d, NOW + 7 * DAY - 3600).len(), 4);
-        // KEV и modified отдали час назад — их срок вышел раньше, чем у подтверждённых годовых.
-        assert_eq!(cves(&d, NOW + 7 * DAY), ["CVE-2002-0001", "CVE-2003-0001"]);
-        let late = NOW + 7 * DAY + 1;
+        let late = NOW + 7 * DAY - 3600 + 1;
         assert!(cves(&d, late).is_empty());
         let programs = editor("1.0");
         let (kev, nvd) = load(&d, &programs).unwrap();

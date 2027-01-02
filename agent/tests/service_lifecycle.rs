@@ -662,6 +662,8 @@ fn scan_checks() {
     // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
     // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
     wait_log("threat data: parser sandbox ok");
+    // T-0172: под этим же токеном служба узнаёт, лимитное ли подключение (какое именно — не важно).
+    wait_log("threat data: connection cost readable");
     let log = wait_log("threat data: no consent, nothing is downloaded");
     assert!(!log.contains("threat data: update"), "{log}");
     // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но

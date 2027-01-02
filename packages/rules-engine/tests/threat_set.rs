@@ -1,5 +1,5 @@
 //! Набор записей между процессом разбора и службой (T-0155): строгая проверка и отбор по программам.
-use guardian_rules_engine::threat_set::{finish, load, read, write, End, Kind, Wanted};
+use guardian_rules_engine::threat_set::{finish, load, merge, read, write, End, Kind, Wanted};
 use guardian_rules_engine::vulns::{check, utc_secs, Feed};
 use guardian_shared_types::{InstalledProgram, ProgramSource, ThreatSourceState};
 
@@ -195,4 +195,43 @@ fn newer_content_wins_over_later_confirmation() {
     let year = load(&year[..], &w, Some("2027-01-01T10:00:00Z"), false).unwrap();
     let modified = load(&modified[..], &w, None, true).unwrap();
     assert!(cves(&p, &[year, modified], NOW).is_empty());
+}
+
+/// Накопление: новая запись заменяет прежнюю, остальные прежние остаются; дата и SHA-256 — нового файла. Повреждённый
+/// вход — ошибка, а не неполный набор.
+#[test]
+fn merge_prefers_new_records_and_keeps_the_rest() {
+    let old = set(
+        Kind::Nvd,
+        &nvd(
+            "2026-12-30T00:00:00",
+            &[
+                ("CVE-2026-0001", "editor", Some("9.0")),
+                ("CVE-2026-0002", "editor", Some("9.0")),
+            ],
+        ),
+    );
+    let new = set(
+        Kind::Nvd,
+        &nvd(
+            "2026-12-31T00:00:00",
+            &[
+                ("CVE-2026-0001", "editor", Some("1.0")),
+                ("CVE-2026-0003", "editor", Some("9.0")),
+            ],
+        ),
+    );
+    let mut out = Vec::new();
+    merge(&new[..], &old[..], &mut out).unwrap();
+    let end = read(&out[..]).unwrap();
+    assert_eq!(
+        (end.records, end.timestamp.as_str(), end.sha256.as_str()),
+        (3, "2026-12-31T00:00:00", SHA)
+    );
+    let p = [prog("Editor", "2.0")];
+    let feed = load(&out[..], &Wanted::new(&p), None, true).unwrap();
+    assert_eq!(cves(&p, &[feed], NOW), ["CVE-2026-0002", "CVE-2026-0003"]);
+    for (n, o) in [(&new[..new.len() - 2], &old[..]), (&new, &old[..9])] {
+        assert!(merge(n, o, &mut Vec::new()).is_err());
+    }
 }
