@@ -1,6 +1,11 @@
 //! Фикстуры состояния Defender → `defender::to_events` → встроенные правила → ожидаемые находки.
-use guardian_agent::defender::{classify, events_from_check, DefenderStatus, RawDefender};
+use guardian_agent::defender::{
+    classify, events_from_check, summary_from_check, DefenderStatus, Mode, RawDefender,
+};
+use guardian_agent::security_center::{Host, ThirdParty};
+use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
+use guardian_shared_types::{Component, RealtimeState, ReportStatus, Severity};
 
 const NOW: &str = "2026-12-20T10:00:00Z";
 
@@ -64,4 +69,104 @@ fn read_failure_is_a_finding_not_silence() {
     let f = Engine::builtin().evaluate_events(&ev);
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].rule_id, "CHK-001");
+}
+
+/// T-0205: инвариант для уведомлений по всем сочетаниям полей. При неполной проверке находка high — только из прямо
+/// прочитанного «выключено», отчёт не «в порядке» и помечен непроверенным; сводка «включено» — только из прочитанного.
+#[test]
+fn incomplete_check_gives_high_only_from_read_values() {
+    let (engine, weights) = (Engine::builtin(), Weights::builtin());
+    let known = [None, Some(false), Some(true)];
+    let mut raws = Vec::new();
+    for service_enabled in known {
+        for antivirus_enabled in known {
+            for realtime_enabled in known {
+                for tamper_protected in known {
+                    for mode in [None, Some("Normal"), Some("Passive")] {
+                        raws.push(RawDefender {
+                            service_enabled,
+                            antivirus_enabled,
+                            realtime_enabled,
+                            running_mode: mode.map(Into::into),
+                            signature_age_days: Some(0),
+                            tamper_protected,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let (mut incomplete, mut high_seen, mut on_seen) = (0, 0, 0);
+    for raw in raws {
+        for av in [
+            ThirdParty::Unknown,
+            ThirdParty::None,
+            ThirdParty::Unconfirmed,
+            ThirdParty::Partial,
+            ThirdParty::Confirmed,
+        ] {
+            for host in [Host::Client, Host::Server] {
+                let status = classify(Some(raw.clone()));
+                let summary = summary_from_check::<()>(&Ok(status), av).unwrap();
+                let on = summary.realtime() == RealtimeState::On;
+                let mut n = 0u32;
+                let events = status
+                    .to_events_with(av, host, NOW, || {
+                        n += 1;
+                        format!("00000000-0000-4000-8000-{n:012}")
+                    })
+                    .unwrap();
+                let r = build_report(
+                    &engine,
+                    &weights,
+                    ReportInput {
+                        report_id: "22222222-2222-4222-8222-222222222222".into(),
+                        generated_at: NOW.into(),
+                        events,
+                        checked: vec![
+                            Component::Defender,
+                            Component::Firewall,
+                            Component::WindowsUpdate,
+                            Component::Autostart,
+                        ],
+                        incomplete: vec![],
+                        defender_summary: Some(summary),
+                    },
+                )
+                .unwrap();
+                let high = r
+                    .findings()
+                    .iter()
+                    .any(|f| matches!(f.severity(), Severity::High | Severity::Critical));
+                if on {
+                    on_seen += 1;
+                    assert_eq!(status.mode, Mode::Active, "{raw:?}");
+                    assert_eq!(raw.realtime_enabled, Some(true), "{raw:?}");
+                    assert!(!high, "{raw:?}");
+                }
+                if r.checked_components().contains(&Component::Defender) {
+                    continue;
+                }
+                incomplete += 1;
+                assert_ne!(r.status(), ReportStatus::Ok, "{raw:?}");
+                assert!(
+                    r.findings().iter().any(|f| f.rule_id() == "CHK-001"),
+                    "{raw:?}"
+                );
+                if high {
+                    high_seen += 1;
+                    assert!(
+                        [
+                            raw.service_enabled,
+                            raw.antivirus_enabled,
+                            raw.realtime_enabled
+                        ]
+                        .contains(&Some(false)),
+                        "{raw:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(incomplete > 0 && high_seen > 0 && on_seen > 0);
 }

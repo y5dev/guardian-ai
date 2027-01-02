@@ -2,7 +2,7 @@
 use guardian_agent::windows_update::{events_from_check, RawUpdate, Val};
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
-use guardian_shared_types::Component;
+use guardian_shared_types::{Component, Severity};
 
 const NOW: &str = "2026-12-20T10:00:00Z";
 /// 2026-12-20 в днях с 1970-01-01.
@@ -215,4 +215,54 @@ fn both_ways_of_blocking_updates_lower_the_score_by_20() {
         .score()
     };
     assert_eq!(score(false, false) - score(true, true), 20);
+}
+
+/// T-0205: инвариант для уведомлений: непрочитанное поле не даёт находку high — только прямо прочитанное «выключено».
+#[test]
+fn incomplete_check_gives_high_only_from_read_values() {
+    let unread: [fn(&mut RawUpdate); 16] = [
+        |r| r.build = None,
+        |r| r.policy_unknown = true,
+        |r| r.service_start = None,
+        |r| r.use_wu_server = Val::Unknown,
+        |r| r.disable_wu_access = Val::Unknown,
+        |r| r.do_not_connect_internet = Val::Unknown,
+        |r| r.uso_start = Val::Unknown,
+        |r| r.waas_medic_start = Val::Unknown,
+        |r| r.bits_start = Val::Unknown,
+        |r| r.crypt_start = Val::Unknown,
+        |r| r.installer_start = Val::Unknown,
+        |r| r.pause_end_day = Val::Unknown,
+        |r| r.hosts_blocks_updates = Val::Unknown,
+        |r| r.firewall_blocks_updates = Val::Unknown,
+        |r| r.esu_year = Val::Unknown,
+        |r| r.last_install_day = None,
+    ];
+    let engine = Engine::builtin();
+    let high = |r: &RawUpdate| {
+        let mut n = 0u32;
+        let events = r
+            .to_events(NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap();
+        engine
+            .evaluate_events(&events)
+            .into_iter()
+            .filter(|f| matches!(f.severity, Severity::High | Severity::Critical))
+            .map(|f| f.rule_id)
+            .collect::<Vec<_>>()
+    };
+    let mut all = healthy();
+    for (i, f) in unread.iter().enumerate() {
+        let mut one = healthy();
+        f(&mut one);
+        assert!(high(&one).is_empty(), "поле {i}");
+        f(&mut all);
+        assert!(high(&all).is_empty(), "поля 0..={i}");
+    }
+    // Прочитанное «выключено» находку даёт, что бы рядом ни не прочиталось.
+    all.bits_start = Val::Set(4);
+    assert_eq!(high(&all), ["WU-007"]);
 }
