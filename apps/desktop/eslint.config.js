@@ -15,7 +15,15 @@ export default tseslint.config(
     rules: {
       "react/no-danger": "error",
       "react/no-danger-with-children": "error",
-      "no-restricted-properties": ["error", { property: "innerHTML" }, { property: "outerHTML" }],
+      "no-restricted-properties": [
+        "error",
+        { property: "innerHTML" },
+        { property: "outerHTML" },
+        { property: "insertAdjacentHTML" },
+        { property: "createContextualFragment" },
+        { object: "document", property: "write" },
+        { object: "document", property: "writeln" },
+      ],
       "no-eval": "error",
       "no-new-func": "error",
     },

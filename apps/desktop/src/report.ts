@@ -10,6 +10,7 @@ import type {
   SubjectLabel,
 } from "../../../packages/shared-types/src/generated";
 import { eventOf, isMarked, normalKey } from "./normal";
+import type { ServiceView } from "./service";
 import ru from "../../../packages/rules-engine/explanations/ru.json";
 import rules from "../../../packages/rules-engine/rules/v0.json";
 
@@ -341,6 +342,61 @@ const NEXT_CLEAN =
  */
 const unsupportedOs = (r: ScanReport): boolean =>
   r.events.some((e) => e.component === "windows_update" && e.subject?.name === "os_unsupported") || r.findings.some((f) => f.rule_id === "WU-004");
+
+export type Tile = {
+  id: "realtime" | "bases" | "service";
+  label: string;
+  value: string;
+  tone: "ok" | "warn" | "unknown";
+};
+
+const REALTIME_LABEL = "Защита в реальном времени";
+
+/** `not_applicable` служба ставит и при частично подтверждённом антивирусе: «в порядке» — только с DEF-006 без DEF-007. */
+function realtimeTile(state: string, has: (rule: string) => boolean): Tile {
+  const t = (value: string, tone: Tile["tone"]): Tile => ({ id: "realtime", label: REALTIME_LABEL, value, tone });
+  if (state === "on") return t("вкл", "ok");
+  if (state === "off") return t("выкл", "warn");
+  if (state !== "not_applicable") return t("неизвестно", "unknown");
+  if (has("DEF-007")) return t("другой антивирус, подтверждён частично", "unknown");
+  return has("DEF-006") ? t("работает другой антивирус", "ok") : t("другой антивирус, не подтверждён", "unknown");
+}
+
+/**
+ * Плашки блока итога (T-0138). Без сводки (старый отчёт) плашек Defender нет; прежний отчёт (`stale`) и урезанный (для
+ * баз: DEF-003 мог выпасть) зелёным не показываем. `note` — находка DEF-007 рядом: в топ проблем она может не попасть.
+ */
+export function buildTiles(r: ScanReport | null, stale: boolean, service: ServiceView): { tiles: Tile[]; note?: string } {
+  const tiles: Tile[] = [];
+  let note: string | undefined;
+  const d = r?.defender_summary;
+  if (r && d) {
+    const has = (rule: string) => r.findings.some((f) => f.rule_id === rule);
+    tiles.push(realtimeTile(d.realtime, has));
+    const age = d.signature_age_days;
+    // Возраста нет при стороннем антивирусе — плашку баз не показываем.
+    if (age !== undefined || d.realtime !== "not_applicable") {
+      const old = has("DEF-003");
+      const days = age === 0 ? "обновлены меньше суток назад" : `обновлены ${age} дн. назад`;
+      tiles.push({
+        id: "bases",
+        label: "Базы Defender",
+        value: age === undefined ? (old ? "устарели" : "неизвестно") : old ? `${days} — устарели` : days,
+        tone: old ? "warn" : age === undefined || r.truncated === true ? "unknown" : "ok",
+      });
+    }
+    if (d.realtime === "not_applicable" && has("DEF-007")) note = `DEF-007: ${TEXTS["DEF-007"]?.what ?? FALLBACK.what}`;
+  }
+  const running = service.text === "работает" && !service.alarm;
+  const checking = service.text === "проверка…";
+  tiles.push({
+    id: "service",
+    label: "Служба Guardian",
+    value: running ? "работает" : checking ? "проверка…" : "недоступна",
+    tone: running ? "ok" : checking ? "unknown" : "warn",
+  });
+  return { tiles: stale ? tiles.map((t) => (t.tone === "ok" && t.id !== "service" ? { ...t, tone: "unknown" } : t)) : tiles, note };
+}
 
 /**
  * `stale` — это прежний отчёт (новая проверка отменена, упала или идёт): «срочных действий нет» по нему не говорим.

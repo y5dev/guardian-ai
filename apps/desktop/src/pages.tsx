@@ -20,6 +20,7 @@ import {
 } from "./service";
 import {
   ACTION_NAME,
+  buildTiles,
   buildView,
   CLEAR_RESULT,
   compName,
@@ -38,6 +39,7 @@ import {
   type FixId,
   type Incident,
   type Problem,
+  type Tile,
   type Verdict,
 } from "./report";
 
@@ -79,7 +81,7 @@ const PLAQUE_ICON: Record<PlaqueKind, [IconName, "info" | "warn" | "danger"]> = 
  * остальных (`alarm`), но role="alert" у неё нет: тревогу объявляет строка состояния окна (App) на любом экране,
  * второй alert дал бы двойное объявление.
  */
-function Plaque({
+export function Plaque({
   kind,
   role,
   action,
@@ -103,7 +105,7 @@ function Plaque({
 }
 
 /** Скелет карточки на время загрузки: приглушённые полосы. Диктору не виден — загрузку называет плашка рядом. */
-function Skeleton({ lines = 3 }: { lines?: number }) {
+export function Skeleton({ lines = 3 }: { lines?: number }) {
   return (
     <div className="skeleton" aria-hidden="true">
       {Array.from({ length: lines }, (_, i) => (
@@ -562,6 +564,32 @@ const CHECK_ICON: Record<Verdict | "unknown", [IconName, "ok" | "info" | "warn" 
   unknown: ["info", "info"],
 };
 
+// Значок плашки по смыслу; «не знаем» — всегда info, а не щит с галочкой.
+const TILE_ICON: Record<Tile["id"], Record<Tile["tone"], IconName>> = {
+  realtime: { ok: "shield-check", warn: "warning", unknown: "info" },
+  bases: { ok: "refresh", warn: "warning", unknown: "info" },
+  service: { ok: "check-circle", warn: "warning", unknown: "info" },
+};
+
+/** Плашки блока итога (T-0138), как в макете: значок, подпись, значение. */
+function Tiles({ tiles, note }: ReturnType<typeof buildTiles>) {
+  return (
+    <div className="tiles">
+      <ul aria-label="Состояние защиты">
+        {tiles.map((t) => (
+          <li key={t.id} data-tile={t.id} className={`tone-${t.tone}`}>
+            <Icon name={TILE_ICON[t.id][t.tone]} />
+            <span>
+              <span className="tile-label">{t.label}</span> <strong>{t.value}</strong>
+            </span>
+          </li>
+        ))}
+      </ul>
+      {note && <p className="muted">{note}</p>}
+    </div>
+  );
+}
+
 /** Время строки события: машинное — в атрибуте (только по форме), человеку — `formatReportTime`. */
 function When({ at }: { at: string }) {
   return <time dateTime={safeText(at, 40)}>{formatReportTime(at)}</time>;
@@ -698,7 +726,10 @@ export function Dashboard({
         <section className="hero" aria-labelledby="hero-h">
           <div>
             {/* Тревогу объявляет строка состояния (App): здесь только текст, без второго role="alert". */}
-            <p className={service.alarm ? "alarm" : undefined}>Служба: {service.text}</p>
+            {/* «работает» уже говорит плашка; прочее — с пояснением строкой. */}
+            {(service.alarm || service.text !== "работает") && (
+              <p className={service.alarm ? "alarm" : undefined}>Служба: {service.text}</p>
+            )}
             {v?.infected && (
               <p role="alert" className="alarm">
                 Найдены признаки заражения. Запустите полную проверку Microsoft Defender.
@@ -742,6 +773,7 @@ export function Dashboard({
                 оставлены).
               </p>
             )}
+            <Tiles {...buildTiles(load.kind === "report" ? load.report : null, stale, service)} />
             <p>
               <button
                 type="button"

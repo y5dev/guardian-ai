@@ -97,6 +97,14 @@ li { margin-bottom: var(--space-1); }
 .hero > div { flex: 1; min-width: 0; }
 .hero .verdict { font-size: var(--font-screen); line-height: 1.25; margin-bottom: var(--space-2); }
 .muted { color: var(--text-muted); }
+/* Плашки блока итога (T-0138): «таблетки» макета; цвет значка и значения — класс tone-*, подпись обычным текстом. */
+.tiles { margin: var(--space-3) 0; }
+.tiles ul { display: flex; flex-wrap: wrap; gap: var(--space-2); list-style: none; margin: 0; padding: 0; }
+.tiles li { display: flex; align-items: center; gap: var(--space-3); min-width: 0; margin: 0; padding: var(--space-2) var(--space-4); background: var(--surface-raised); border: 1px solid var(--border); border-radius: var(--radius-m); }
+.tiles svg { flex: none; }
+.tiles li strong { display: block; }
+.tile-label { display: block; color: var(--text); font-size: var(--font-small); }
+.tiles p { margin: var(--space-2) 0 0; font-size: var(--font-small); }
 .shield { flex: none; width: 160px; }
 .tone-attention { color: var(--warn); }
 .tone-risk { color: var(--danger); }
