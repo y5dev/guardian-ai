@@ -801,7 +801,10 @@ mod win {
                 Component::Autostart,
                 STAGE_TIMEOUT,
                 &now,
-                move || autostart::report_part(&base, &autostart::collect(), secs, &id, new_id),
+                move || {
+                    let cur = autostart::collect(id.system_drive);
+                    autostart::report_part(&base, &cur, secs, &id, new_id)
+                },
             )?);
 
             // Перечень нужен и после этапа — для событий о новом ПО. Этап не уложился в предел — событий нет.

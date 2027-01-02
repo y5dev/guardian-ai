@@ -23,6 +23,7 @@ pub mod history;
 pub mod identity;
 pub mod journal;
 pub mod log;
+mod long_path;
 pub mod monitor;
 pub mod network;
 pub mod network_watch;

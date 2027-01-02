@@ -140,6 +140,16 @@ fn clip(s: &str) -> String {
 /// получает метку `<invalid>`. Ключ сравнения — имя + SHA-256 всей команды (с аргументами) или блока действий
 /// задачи: смена аргументов или второго действия видна, а путь, который нельзя обезличить, не схлопывает записи.
 pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
+    normalize_with(raw, failed, str::to_owned)
+}
+
+/// [`normalize`] с раскрытием коротких имён 8.3 (`long_path::expand`): до обрезки и обезличивания. Ключ сравнения от него не
+/// зависит — он по исходной команде, поэтому база мониторинга не меняется.
+fn normalize_with(
+    raw: Vec<RawEntry>,
+    failed: Vec<Source>,
+    expand: impl Fn(&str) -> String,
+) -> Snapshot {
     let mut entries: Vec<Entry> = Vec::new();
     for r in raw {
         let name = clip(&r.name);
@@ -157,8 +167,12 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
         } else {
             BAD_NAME.to_owned()
         };
-        let path = r.command.as_deref().and_then(exe_of).map(clip);
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
+            let path = r
+                .command
+                .as_deref()
+                .and_then(exe_of)
+                .map(|p| clip(&expand(p.trim())));
             entries.push(Entry {
                 source: r.source,
                 key,
@@ -601,8 +615,8 @@ mod win {
     }
 
     /// Снимок автозагрузки машины. Недоступный источник попадает в `failed`, остальные читаются дальше.
-    /// Пользовательские источники не читаются ([`USER_SOURCES_COLLECTED`]).
-    pub fn collect() -> Snapshot {
+    /// Пользовательские источники не читаются ([`USER_SOURCES_COLLECTED`]). `system_drive` — из [`Identity`].
+    pub fn collect(system_drive: char) -> Snapshot {
         let lim = Limits::default();
         let (mut raw, mut failed) = (Vec::new(), Vec::new());
         let mut note = |ok: Result<(), ()>, s: Source| {
@@ -633,7 +647,7 @@ mod win {
             tasks.map_or(Err(()), |t| read_tasks_dir(&t, &lim, r)),
             Source::Tasks,
         );
-        normalize(raw, failed)
+        normalize_with(raw, failed, |p| crate::long_path::expand(p, system_drive))
     }
 }
 
@@ -783,6 +797,90 @@ mod tests {
         let json = format!("{ev:?}");
         assert!(!json.to_lowercase().contains("ivan"), "{json}");
         assert!(json.contains("%USERPROFILE%"));
+    }
+
+    /// Короткая и длинная запись одного файла — один инцидент с той же оценкой, что у одной записи (T-0200).
+    #[test]
+    fn short_and_long_spelling_form_one_incident() {
+        use guardian_rules_engine::report::{build_report, ReportInput, Weights};
+        use guardian_rules_engine::risk::{assess, RiskConfig};
+
+        const SHORT: &str = r"C:\Tools\LONGNA~1\e.exe";
+        const LONG: &str = r"C:\Tools\LongName\e.exe";
+        let incidents = |expand: &dyn Fn(&str) -> String, commands: &[&str]| {
+            let raws = commands
+                .iter()
+                .enumerate()
+                .map(|(i, c)| raw(Source::RunHklm, &format!("e{i}"), Some(c)))
+                .collect();
+            let mut events = run(Some(&snap(vec![])), &normalize_with(raws, vec![], expand));
+            // Соединение той же программы (путь процесса — длинный) даёт инциденту баллы.
+            events.push(
+                anonymize::event(
+                    "00000000-0000-4000-8000-0000000000ff".into(),
+                    "2026-12-20T10:00:00Z".into(),
+                    EventKind::UnusualConnection,
+                    Component::Network,
+                    Severity::Medium,
+                    Some(RawSubject {
+                        name: "unsigned_unusual_outbound".into(),
+                        publisher: None,
+                        path: Some(LONG.into()),
+                    }),
+                    &ident(),
+                )
+                .unwrap(),
+            );
+            let w = Weights::builtin();
+            let report = build_report(
+                &guardian_rules_engine::Engine::builtin(),
+                &w,
+                ReportInput {
+                    report_id: "22222222-2222-4222-8222-222222222222".into(),
+                    generated_at: "2026-12-20T10:05:00Z".into(),
+                    events,
+                    checked: vec![],
+                    incomplete: vec![],
+                    defender_summary: None,
+                },
+            )
+            .unwrap();
+            let mut found = assess(&report, &[], &w, &RiskConfig::builtin()).incidents;
+            found.retain(|i| i.object.is_some());
+            found
+        };
+        let expand = |p: &str| {
+            let long = |_: &str| Some(LONG.to_owned());
+            crate::long_path::expand_with(p, 'C', |_| true, long)
+        };
+        let one = incidents(&expand, &[LONG]);
+        assert_eq!(one.len(), 1);
+        assert!(one[0].risk > 0);
+        assert_eq!(one[0].rule_ids.len(), 2, "автозапуск и соединение");
+        for commands in [&[SHORT][..], &[SHORT, LONG], &[LONG, SHORT]] {
+            assert_eq!(incidents(&expand, commands), one, "{commands:?}");
+        }
+        // Без раскрытия это два объекта — то, что исправляет T-0200.
+        assert_eq!(incidents(&str::to_owned, &[SHORT, LONG]).len(), 2);
+    }
+
+    /// Раскрытие идёт до обезличивания: имя пользователя и организация из длинного пути не уходят.
+    #[test]
+    fn expanded_path_is_anonymized_like_a_plain_one() {
+        let long = r"C:\Users\Ivan\OneDrive - Contoso\app.exe";
+        let path = |cmd: &str| {
+            let raws = vec![raw(Source::RunHklm, "A", Some(cmd))];
+            let cur = normalize_with(raws, vec![], |p| {
+                crate::long_path::expand_with(p, 'C', |_| true, |_| Some(long.into()))
+            });
+            let ev = run(Some(&snap(vec![])), &cur);
+            ev[0].subject().unwrap().path().unwrap().to_owned()
+        };
+        assert_eq!(
+            path(r#""C:\Users\IVAN~1\ONEDRI~1\app.exe" /x"#),
+            r"%USERPROFILE%\OneDrive - <ORG>\app.exe"
+        );
+        assert_eq!(path(r"C:\Users\IVAN~1\ONEDRI~1\app.exe"), path(long));
     }
 
     #[test]
@@ -1033,7 +1131,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_smoke_read_only() {
-        let s = super::collect();
+        let s = super::collect('C');
         assert!(s.failed().len() < 6, "хотя бы один источник читается");
         let ev = run(Some(&snap(vec![])), &s);
         for e in &ev {
