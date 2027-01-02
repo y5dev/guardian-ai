@@ -17,7 +17,7 @@
 | `guardian-agent.exe service` — служба `GuardianAI` | `NT AUTHORITY\LocalService`, токен write-restricted, единственное право — `SeChangeNotifyPrivilege` | Читает состояние Windows, строит отчёт, обслуживает IPC. Систему не меняет | [main.rs](../agent/src/main.rs), [service.rs](../agent/src/service.rs) |
 | `guardian-agent.exe update` — короткий запуск | Администратор, через окно UAC; манифест exe — `asInvoker` | Проверяет выпуск из каталога `updates` и запускает `msiexec`. Сейчас отвергает любой выпуск | [update.rs](../agent/src/update.rs), [update_manifest.rs](../agent/src/update_manifest.rs) |
 | `guardian-fix.exe` — помощник | Администратор, через окно UAC; манифест `requireAdministrator` | Одно действие за запуск: включить брандмауэр или удалить историю | [guardian-fix.rs](../agent/src/bin/guardian-fix.rs), [actions.rs](../agent/src/actions.rs) |
-| `guardian-desktop.exe` — приложение (Tauri, WebView2) | Вошедший пользователь; повышения не просит (манифест `asInvoker`), отказ при запуске с повышенными правами — #402 | Показывает отчёт, шлёт уведомления, запускает помощника | [lib.rs](../apps/desktop/src-tauri/src/lib.rs) |
+| `guardian-desktop.exe` — приложение (Tauri, WebView2) | Вошедший пользователь; повышения не просит (манифест `asInvoker`), с повышенными правами не работает — [elevation.rs](../packages/ipc/src/elevation.rs) | Показывает отчёт, шлёт уведомления, запускает помощника | [lib.rs](../apps/desktop/src-tauri/src/lib.rs) |
 | `guardian` — консольный прототип, в MSI не входит | Пользователь; с повышенным токеном отказывается работать | Разовая диагностика, JSON в профиль пользователя | [main.rs](../apps/cli/src/main.rs): `elevated_token_is_refused_with_own_code` |
 | MSI и скрипты службы | Установка — администратор; скрипты MSI запускает от SYSTEM | Раскладывают файлы, настраивают службу и права | [Package.wxs](../installer/Package.wxs), [install-service.ps1](../agent/scripts/install-service.ps1), [uninstall-service.ps1](../agent/scripts/uninstall-service.ps1) |
 | Облако (Cloudflare Worker, D1) | Среда Workers; не развёрнуто, служба к нему не обращается | Учётные данные устройств, статус доступа, проверка событий, ИИ-отчёт | [app.ts](../services/cloud/src/core/app.ts), [index.ts](../services/cloud/src/platform/index.ts) |
@@ -239,7 +239,8 @@ MSI — ещё .NET SDK 8 или новее. Подробно — «Среда �
 | Отправка событий и ИИ-отчёт | Служба событий не отправляет и ответа модели не получает; поставщик модели не выбран | [index.ts](../services/cloud/src/platform/index.ts) |
 | Статус доступа | Проверка и хранение есть, запроса к облаку нет (#351), ключей нет | [access.rs](../agent/src/access.rs) |
 | Данные пользователя из HKCU | Программы и автозагрузку пользователя не читает никто, в отчёте — «не проверено» (#120) | [autostart.rs](../agent/src/autostart.rs), [programs.rs](../agent/src/programs.rs) |
-| Меры УГ-13 (доступ к хранилищу) и УГ-21 (права десктопа) | Реализованы частично (#401, #402) | [THREAT_MODEL](THREAT_MODEL.md) |
+| Меры УГ-13 (доступ к хранилищу) | Реализованы частично (#401) | [THREAT_MODEL](THREAT_MODEL.md) |
+| Меры УГ-21 (запуск обновления, права десктопа) | Реализовано (частично: обновление не проверено на ВМ). С повышенными правами окно не работает (PR #405); отказ на настоящем повышенном токене на ВМ тоже не проверен | [THREAT_MODEL](THREAT_MODEL.md), [TEST_LAB](TEST_LAB.md) S2 часть Д и S5 |
 | SmartScreen | Не проверяется | [data-inventory.json](data-inventory.json), DI-003 |
 | Откат исправления по просьбе пользователя | Нет | [actions.rs](../agent/src/actions.rs) |
 | Прогоны на ВМ | Установка MSI (#170), чтение под токеном службы (#95), `update` (S5), подписанная сборка (S12) — результатов нет | [TEST_LAB](TEST_LAB.md) |
