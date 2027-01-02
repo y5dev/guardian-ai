@@ -56,10 +56,12 @@ describe("неподдерживаемая Windows — режим диагнос
     for (const name of [
       "os_esu_2027",
       "os_esu_2028",
-      "os_esu_2028_01",
-      "os_esu_2029_01",
-      "os_esu_2029",
-      "os_esu_2030_01",
+      "os_esu_ltsc_2028",
+      "os_esu_ltsc_2029",
+      "os_esu_ltsb_2027",
+      "os_esu_ltsb_2028",
+      "os_esu_ltsb_2029",
+      "os_esu_ltsc_2030",
       "os_esu_unknown",
     ]) {
       const h = dash(old({ events: [event(1, "firewall", "Public"), event(2, "windows_update", name)] }));

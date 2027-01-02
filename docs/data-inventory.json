@@ -57,7 +57,7 @@
       "leaves_device": "on_consent",
       "anonymization": "Персональных данных нет.",
       "access": "Служба — чтение и запись; текущий пользователь — чтение через приложение.",
-      "schema": "SecurityEvent: component=windows_update, kind=update_missing (давно не ставились обновления; порог 60 дней) или protection_state_changed (метки updates_disabled, reboot_pending, os_unsupported, os_esu_2027, os_esu_2028, os_esu_2028_01, os_esu_2029_01, os_esu_2029, os_esu_2030_01, os_esu_unknown, updates_redirected, updates_access_disabled, update_service_disabled, updates_paused, updates_internet_blocked, updates_server_missing, updates_blocked_hosts, updates_blocked_firewall) или check_failed (состояние не удалось определить)",
+      "schema": "SecurityEvent: component=windows_update, kind=update_missing (давно не ставились обновления; порог 60 дней) или protection_state_changed (метки updates_disabled, reboot_pending, os_unsupported, os_esu_2027, os_esu_2028, os_esu_ltsc_2028, os_esu_ltsc_2029, os_esu_ltsb_2027, os_esu_ltsb_2028, os_esu_ltsb_2029, os_esu_ltsc_2030, os_esu_unknown, updates_redirected, updates_access_disabled, update_service_disabled, updates_paused, updates_internet_blocked, updates_server_missing, updates_blocked_hosts, updates_blocked_firewall) или check_failed (состояние не удалось определить)",
       "status": "implemented частично: состояние и срок поддержки через реестр; список отсутствующих обновлений planned",
       "status_public": "реализовано частично: состояние обновлений и срок поддержки Windows; список отсутствующих обновлений ещё не собирается"
     },

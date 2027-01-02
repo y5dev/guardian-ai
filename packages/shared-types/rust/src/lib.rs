@@ -54,13 +54,17 @@ pub const SUBJECT_OS_ESU_2027: &str = "os_esu_2027";
 /// То же, до 10 октября 2028 года.
 pub const SUBJECT_OS_ESU_2028: &str = "os_esu_2028";
 /// То же, до 11 января 2028 года (LTSC 2021).
-pub const SUBJECT_OS_ESU_2028_01: &str = "os_esu_2028_01";
+pub const SUBJECT_OS_ESU_LTSC_2028: &str = "os_esu_ltsc_2028";
 /// То же, до 9 января 2029 года (LTSC 2021).
-pub const SUBJECT_OS_ESU_2029_01: &str = "os_esu_2029_01";
+pub const SUBJECT_OS_ESU_LTSC_2029: &str = "os_esu_ltsc_2029";
 /// То же, до 9 октября 2029 года (LTSB 2016).
-pub const SUBJECT_OS_ESU_2029: &str = "os_esu_2029";
+pub const SUBJECT_OS_ESU_LTSB_2029: &str = "os_esu_ltsb_2029";
+/// То же, до 12 октября 2027 года (LTSB 2016, год 1).
+pub const SUBJECT_OS_ESU_LTSB_2027: &str = "os_esu_ltsb_2027";
+/// То же, до 10 октября 2028 года (LTSB 2016, год 2).
+pub const SUBJECT_OS_ESU_LTSB_2028: &str = "os_esu_ltsb_2028";
 /// То же, до 8 января 2030 года (LTSC 2021).
-pub const SUBJECT_OS_ESU_2030_01: &str = "os_esu_2030_01";
+pub const SUBJECT_OS_ESU_LTSC_2030: &str = "os_esu_ltsc_2030";
 /// Обычная поддержка закончилась, есть ли расширенные обновления (ESU) — определить не удалось.
 pub const SUBJECT_OS_ESU_UNKNOWN: &str = "os_esu_unknown";
 /// SmartScreen для приложений и файлов выключен групповой политикой.

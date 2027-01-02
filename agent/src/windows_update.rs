@@ -9,9 +9,10 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
     Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_ESU_2027,
-    SUBJECT_OS_ESU_2028, SUBJECT_OS_ESU_2028_01, SUBJECT_OS_ESU_2029, SUBJECT_OS_ESU_2029_01,
-    SUBJECT_OS_ESU_2030_01, SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
-    SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
+    SUBJECT_OS_ESU_2028, SUBJECT_OS_ESU_LTSB_2027, SUBJECT_OS_ESU_LTSB_2028,
+    SUBJECT_OS_ESU_LTSB_2029, SUBJECT_OS_ESU_LTSC_2028, SUBJECT_OS_ESU_LTSC_2029,
+    SUBJECT_OS_ESU_LTSC_2030, SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED,
+    SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
     SUBJECT_UPDATES_BLOCKED_HOSTS, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
     SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVER_MISSING,
     SUBJECT_UPDATE_SERVICE_DISABLED,
@@ -158,17 +159,17 @@ const ESU_LTSB_2016: Esu = Esu {
         EsuYear {
             end: ymd(2027, 10, 12),
             sku: 0x1b7dbf52_c417_4134_8d68_259906682e61,
-            label: Some(SUBJECT_OS_ESU_2027),
+            label: Some(SUBJECT_OS_ESU_LTSB_2027),
         },
         EsuYear {
             end: ymd(2028, 10, 10),
             sku: 0xdeb6f308_6dff_4148_9d6f_eb2bd2fee619,
-            label: Some(SUBJECT_OS_ESU_2028),
+            label: Some(SUBJECT_OS_ESU_LTSB_2028),
         },
         EsuYear {
             end: ymd(2029, 10, 9),
             sku: 0xf2571710_2c24_4677_8fb5_a07d41d3c1aa,
-            label: Some(SUBJECT_OS_ESU_2029),
+            label: Some(SUBJECT_OS_ESU_LTSB_2029),
         },
     ],
 };
@@ -185,17 +186,17 @@ const ESU_LTSC_2021: Esu = Esu {
         EsuYear {
             end: ymd(2028, 1, 11),
             sku: 0x61bb581b_6025_4115_9fa6_58dd2c494622,
-            label: Some(SUBJECT_OS_ESU_2028_01),
+            label: Some(SUBJECT_OS_ESU_LTSC_2028),
         },
         EsuYear {
             end: ymd(2029, 1, 9),
             sku: 0xaf5daa7f_d111_43a5_b374_9fe573bffbd8,
-            label: Some(SUBJECT_OS_ESU_2029_01),
+            label: Some(SUBJECT_OS_ESU_LTSC_2029),
         },
         EsuYear {
             end: ymd(2030, 1, 8),
             sku: 0xaacc1401_305e_4ba2_8110_5aae1894c880,
-            label: Some(SUBJECT_OS_ESU_2030_01),
+            label: Some(SUBJECT_OS_ESU_LTSC_2030),
         },
     ],
 };
@@ -2797,9 +2798,9 @@ mod tests {
             9688,
             ymd(2026, 10, 13),
             [
-                (ymd(2027, 10, 12), SUBJECT_OS_ESU_2027),
-                (ymd(2028, 10, 10), SUBJECT_OS_ESU_2028),
-                (ymd(2029, 10, 9), SUBJECT_OS_ESU_2029),
+                (ymd(2027, 10, 12), SUBJECT_OS_ESU_LTSB_2027),
+                (ymd(2028, 10, 10), SUBJECT_OS_ESU_LTSB_2028),
+                (ymd(2029, 10, 9), SUBJECT_OS_ESU_LTSB_2029),
             ],
         ),
         (
@@ -2807,9 +2808,9 @@ mod tests {
             7944,
             ymd(2027, 1, 12),
             [
-                (ymd(2028, 1, 11), SUBJECT_OS_ESU_2028_01),
-                (ymd(2029, 1, 9), SUBJECT_OS_ESU_2029_01),
-                (ymd(2030, 1, 8), SUBJECT_OS_ESU_2030_01),
+                (ymd(2028, 1, 11), SUBJECT_OS_ESU_LTSC_2028),
+                (ymd(2029, 1, 9), SUBJECT_OS_ESU_LTSC_2029),
+                (ymd(2030, 1, 8), SUBJECT_OS_ESU_LTSC_2030),
             ],
         ),
     ];
