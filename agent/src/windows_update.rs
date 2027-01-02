@@ -1146,6 +1146,8 @@ pub fn report_part_noting<E>(
 
 #[cfg(windows)]
 pub use win::collect;
+#[cfg(windows)]
+pub(crate) use win::{read_dword, read_short_string};
 
 #[cfg(windows)]
 mod win {
@@ -1329,11 +1331,29 @@ mod win {
         }
     }
 
-    fn read_dword(path: &str, name: &str) -> Val<u32> {
+    pub(crate) fn read_dword(path: &str, name: &str) -> Val<u32> {
         let mut b = [0u8; 4];
         match query(path, name, &mut b) {
             Ok(None) => Val::Unset,
             Ok(Some((REG_DWORD, 4))) => Val::Set(u32::from_le_bytes(b)),
+            _ => Val::Unknown,
+        }
+    }
+
+    /// Короткая строка `REG_SZ` (до 31 знака); длиннее или другого типа — неизвестно.
+    pub(crate) fn read_short_string(path: &str, name: &str) -> Val<String> {
+        let mut b = [0u8; 64];
+        match query(path, name, &mut b) {
+            Ok(None) => Val::Unset,
+            Ok(Some((REG_SZ, size))) => {
+                let w: Vec<u16> = b[..(size as usize).min(b.len())]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Val::Set(from_wide(&w))
+            }
             _ => Val::Unknown,
         }
     }

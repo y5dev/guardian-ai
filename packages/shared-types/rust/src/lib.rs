@@ -55,6 +55,12 @@ pub const SUBJECT_OS_ESU_2027: &str = "os_esu_2027";
 pub const SUBJECT_OS_ESU_2028: &str = "os_esu_2028";
 /// Обычная поддержка закончилась, есть ли расширенные обновления (ESU) — определить не удалось.
 pub const SUBJECT_OS_ESU_UNKNOWN: &str = "os_esu_unknown";
+/// SmartScreen для приложений и файлов выключен групповой политикой.
+pub const SUBJECT_SMARTSCREEN_OFF_POLICY: &str = "smartscreen_off_policy";
+/// SmartScreen для приложений и файлов выключен в параметрах всего компьютера.
+pub const SUBJECT_SMARTSCREEN_OFF_MACHINE: &str = "smartscreen_off_machine";
+/// SmartScreen в Microsoft Edge выключен политикой.
+pub const SUBJECT_SMARTSCREEN_EDGE_OFF_POLICY: &str = "smartscreen_edge_off_policy";
 /// Обновления перенаправлены на свой сервер (`UseWUServer = 1` и задан `WUServer`/`WUStatusServer`). Адрес не передаётся.
 pub const SUBJECT_UPDATES_REDIRECTED: &str = "updates_redirected";
 /// Политика `DisableWindowsUpdateAccess` закрывает доступ к функциям Windows Update.

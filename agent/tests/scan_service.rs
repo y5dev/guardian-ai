@@ -618,3 +618,63 @@ fn cloud_network_failure_does_not_affect_local_scan() {
     );
     drop(worker);
 }
+
+/// Сбой сборщика SmartScreen (ошибка, паника, зависание): `check_failed` только у него, остальные проверки идут.
+#[test]
+fn broken_smartscreen_stage_does_not_stop_the_scan() {
+    for kind in 0..3 {
+        let s = Scanner::with_interval(
+            Arc::new(LiveReport::new()),
+            Box::new(move |run| {
+                run_stages(run, 2, |st| {
+                    let mut parts = Parts::default();
+                    parts.other.push(st.part(
+                        Stage::Smartscreen,
+                        Component::Smartscreen,
+                        if kind == 2 {
+                            Duration::from_millis(50)
+                        } else {
+                            WAIT
+                        },
+                        NOW,
+                        move || {
+                            match kind {
+                                0 => Err(guardian_shared_types::Subject::new(
+                                    String::new(),
+                                    None,
+                                    None,
+                                )
+                                .unwrap_err()),
+                                1 => panic!("сборщик упал"),
+                                _ => {
+                                    std::thread::sleep(Duration::from_millis(500));
+                                    Ok(ReportPart::default())
+                                }
+                            }
+                        },
+                    )?);
+                    parts.other.push(st.part(
+                        Stage::Autostart,
+                        Component::Autostart,
+                        WAIT,
+                        NOW,
+                        || {
+                            Ok(ReportPart {
+                                checked: Some(Component::Autostart),
+                                ..ReportPart::default()
+                            })
+                        },
+                    )?);
+                    Ok(parts)
+                })
+            }),
+            Box::new(|_| {}),
+            Duration::ZERO,
+        );
+        let r = scan_once(&s);
+        assert!(!checked(&r, Component::Smartscreen), "{kind}");
+        assert!(r.findings().iter().any(|f| f.rule_id() == "CHK-005"));
+        assert!(checked(&r, Component::Autostart), "{kind}");
+        wait_stages_free(&s);
+    }
+}
