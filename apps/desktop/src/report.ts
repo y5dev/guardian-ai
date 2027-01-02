@@ -476,6 +476,9 @@ export function buildView(
     ...describeItem(r, head.f, head.i),
     related: rest.map(({ f, i }) => describeItem(r, f, i)),
   }));
+  // «Срочного нет»: под службой список программ всегда неполный, поэтому приписка нужна не только чистому итогу.
+  const calm = gaps ? NEXT_PARTIAL : r.truncated === true ? NEXT_TRUNCATED : NEXT_CLEAN;
+  const compared = r.vulnerabilities?.sources.some((s) => s.state === "fresh" || s.state === "partial") ?? false;
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
     : problems.length > 0
@@ -491,13 +494,9 @@ export function buildView(
                 : NEXT_VULNERABLE
               : otherAccount
                 ? NEXT_OTHER_ACCOUNT
-                : gaps
-                  ? NEXT_PARTIAL
-                  : r.truncated === true
-                    ? NEXT_TRUNCATED
-                    : r.vulnerabilities?.sources.some((s) => s.state === "fresh" || s.state === "partial")
-                      ? NEXT_CLEAN
-                      : `${NEXT_CLEAN} ${NOT_COMPARED}`,
+                : compared
+                  ? calm
+                  : `${calm} ${NOT_COMPARED}`,
         };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),

@@ -129,10 +129,14 @@ describe("экран «Отчёт»", () => {
   it("совет на главной говорит, что сравнения не было, только если его не было; итог и оценка те же", () => {
     const NOT = "не сравнивались";
     const view = (o: Parameters<typeof report>[0]) => buildView(report(o));
+    // Чистый итог и неполный (как под службой: список программ без профиля) — приписка в обоих.
+    const full = { checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const };
     const missing = [{}, { vulnerabilities: sources("unavailable", "unavailable") }, { vulnerabilities: sources("expired", "unavailable") }];
     const done = [{ vulnerabilities: sources("fresh", "fresh") }, { vulnerabilities: sources("partial", "unavailable") }];
-    for (const o of missing) expect(view(o).next.text).toContain(NOT);
-    for (const o of done) expect(view(o).next.text).not.toContain(NOT);
+    for (const base of [{}, { checked_components: [...full.checked_components] }]) {
+      for (const o of missing) expect(view({ ...base, ...o }).next.text).toContain(NOT);
+      for (const o of done) expect(view({ ...base, ...o }).next.text).not.toContain(NOT);
+    }
     const outcome = (o: Parameters<typeof report>[0]) => [view(o).score, view(o).verdict];
     for (const o of [...missing, ...done]) expect(outcome(o)).toEqual(outcome({}));
   });
