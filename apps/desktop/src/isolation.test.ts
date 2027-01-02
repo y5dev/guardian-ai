@@ -34,6 +34,7 @@ describe("isolation pattern: хук пропускает только переч
     const prefs = {
       defender: true,
       firewall: false,
+      smartscreen: true,
       windows_update: true,
       autostart: true,
       programs: false,
