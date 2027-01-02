@@ -108,7 +108,7 @@
         "F007"
       ],
       "status": "passing",
-      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass. T-0189: локально на Windows cargo test -p guardian-rules-engine — pass; на 17 безобидных конфигурациях отчёта нет «risk» и находок high/critical, «attention» — 13. 2027-01-02, T-0194 (issue #404): разные записи одного пути — один инцидент (тесты spellings_of_one_path_form_one_incident, normalization_keeps_different_files_apart, path_above_drive_root_stays_on_its_drive), Windows, cargo test -p guardian-rules-engine — все pass.",
+      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass. T-0189: локально на Windows cargo test -p guardian-rules-engine — pass; на 17 безобидных конфигурациях отчёта нет «risk» и находок high/critical, «attention» — 13. 2027-01-02, T-0194 (issue #404): разные записи одного пути — один инцидент (тесты spellings_of_one_path_form_one_incident, normalization_keeps_different_files_apart, path_above_drive_root_stays_on_its_drive), Windows, cargo test -p guardian-rules-engine — все pass. 2027-01-02, T-0200 (issue #413): короткая (8.3) и длинная запись одного файла дают один инцидент (agent: short_and_long_spelling_form_one_incident, long_path::tests), Windows, cargo test --workspace — все pass.",
       "notes": "Набор синтетический, на реальных устройствах доля ложных срабатываний не измерялась."
     },
     {
