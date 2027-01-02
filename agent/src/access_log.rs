@@ -4,6 +4,8 @@
 //! Как читать: отказ на `connect` или `schema` — права пространства имён WMI; `schema` прошла, а `query` нет — отказ
 //! провайдера; не прошёл и контрольный `cimv2` — дело в безопасности COM процесса.
 
+// data-inventory: DI-015 (docs/DATA_INVENTORY.md)
+
 use crate::com::ComSecurity;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
