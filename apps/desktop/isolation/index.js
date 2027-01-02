@@ -11,6 +11,7 @@
   const PREFS = Object.freeze({
     defender: flag,
     firewall: flag,
+    smartscreen: flag,
     windows_update: flag,
     autostart: flag,
     programs: flag,
