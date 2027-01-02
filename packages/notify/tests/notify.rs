@@ -461,6 +461,8 @@ fn texts_have_no_links_and_ask_to_download_or_run_nothing() {
             let (title, body) = guardian_notify::text(c, warning).expect(c);
             asks_nothing(title, body);
         }
+        // Названия из сгруппированного уведомления («Несколько изменений: …»).
+        asks_nothing("", guardian_notify::short(c));
     }
 }
 

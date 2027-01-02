@@ -389,7 +389,8 @@ fn title(warning: bool) -> &'static str {
     }
 }
 
-fn short(category: &str) -> &'static str {
+/// Название категории в сгруппированном уведомлении; открыто ради теста УГ-17.
+pub fn short(category: &str) -> &'static str {
     match category {
         "defender" => "защита Defender",
         "firewall" => "брандмауэр",

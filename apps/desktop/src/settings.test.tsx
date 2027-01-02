@@ -15,7 +15,7 @@ afterEach(() => clearMocks());
 
 const PHRASE =
   "Guardian не просит скачать или запустить файл по ссылке, с сайта или из уведомления: такое сообщение поддельное. " +
-  "Исправления запускаются только из окна Guardian.";
+  "Исправления и обновления запускаются только из окна Guardian.";
 
 async function open() {
   const host = document.body.appendChild(document.createElement("div"));
