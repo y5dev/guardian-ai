@@ -67,6 +67,42 @@ describe("отчёт", () => {
     expect(h).toContain("только по проверенному");
   });
 
+  it("SmartScreen без личных настроек — «проверено не полностью» с пояснением, а не «включён» (T-0197)", () => {
+    const r = report({
+      status: "attention",
+      score: 97,
+      incomplete_components: ["smartscreen"],
+      incomplete_reasons: [{ component: "smartscreen", reason: "user_profile_unread" }],
+      findings: [{ rule_id: "CHK-101", severity: "low", points: 3, component: "smartscreen" }],
+    });
+    const v = buildView(r);
+    const c = v.components.find((x) => x.id === "smartscreen")!;
+    expect(c.text).toBe("проверено не полностью");
+    expect(c.note).toContain("личные настройки SmartScreen");
+    expect(v.problems[0].title).toBe("Проверено не полностью: SmartScreen");
+    expect(v.problems[0].todo).toContain("личные настройки SmartScreen пока не проверяются");
+    expect(v.problems[0].todo).not.toContain("Автозагрузка");
+    const h = html({ kind: "report", report: r });
+    expect(h).toContain("SmartScreen");
+    expect(h).not.toMatch(/SmartScreen[^.]{0,40}включён/);
+    // Нет отметок вовсе (сбой чтения) — «не проверено».
+    expect(buildView(report()).components.find((x) => x.id === "smartscreen")!.text).toBe("не проверено");
+  });
+
+  it("SmartScreen выключен: находка с советом, без кнопки исправления (T-0197)", () => {
+    for (const [rule_id, subject_label] of [
+      ["SS-001", "smartscreen_off_policy"],
+      ["SS-002", "smartscreen_off_machine"],
+      ["SS-003", "smartscreen_edge_off_policy"],
+    ] as const) {
+      const p = buildView(report({ findings: [{ rule_id, severity: "high", points: 25, component: "smartscreen", subject_label }] })).problems[0];
+      expect(p.title).toContain("SmartScreen");
+      expect(p.label).toContain("выключен");
+      expect(p.todo).not.toMatch(/http|скача/i);
+      expect(p.fix).toBeUndefined();
+    }
+  });
+
   it("программы и процессы в incomplete — «список получен не полностью», как в CLI", () => {
     const v = buildView(report({ checked_components: ["defender"], incomplete_components: ["program", "process", "firewall"] }));
     const t = Object.fromEntries(v.components.map((c) => [c.id, c.text]));

@@ -261,6 +261,7 @@ fn unmarkable_keys_do_not_mute() {
         ("AUT-002", "critical", "autostart"),
         ("CHK-003", "medium", "autostart"),
         ("FW-002", "medium", "autostart"),
+        ("SS-003", "medium", "smartscreen"),
         ("AUT-002", "info", "nonsense"),
     ] {
         let mut r = added(&["a"]);
@@ -954,4 +955,63 @@ fn incomplete_check_warning_is_not_muted_by_a_mark() {
             [NONE, NONE, vec!["windows_update"], NONE, NONE]
         );
     }
+}
+
+/// Отчёт службы о SmartScreen: настройки компьютера прочитаны, личные — нет, поэтому «проверен» он не бывает.
+fn smartscreen(findings: &[(&str, &str)]) -> Value {
+    let mut r = report(findings, &[], &ALL);
+    r["incomplete_components"] = json!(["smartscreen"]);
+    r["incomplete_reasons"] =
+        json!([{ "component": "smartscreen", "reason": "user_profile_unread" }]);
+    r
+}
+
+#[test]
+fn smartscreen_off_warns_once_and_again_after_recovery() {
+    let w = vec!["smartscreen"];
+    for rule in ["SS-001", "SS-002"] {
+        let off = smartscreen(&[(rule, "high")]);
+        let on = smartscreen(&[]);
+        assert_eq!(
+            run(&[on.clone(), off.clone(), off.clone(), on, off]),
+            [NONE, w.clone(), NONE, NONE, w.clone()],
+            "{rule}"
+        );
+    }
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    s.observe(&smartscreen(&[]));
+    s.observe(&smartscreen(&[("SS-003", "medium")]));
+    assert_eq!(deliver(&mut s, T0, NIGHT), NONE);
+    assert!(!s.due(T0, NOON).unwrap().warning);
+    s.observe(&smartscreen(&[("SS-001", "high")]));
+    assert!(s.due(T0, NIGHT).unwrap().warning);
+}
+
+#[test]
+fn failed_smartscreen_check_keeps_the_state() {
+    // Сбой чтения: причины `user_profile_unread` нет — это «неизвестно», а не «снова включён».
+    let failed = report(&[("CHK-005", "medium")], &[], &ALL);
+    let off = smartscreen(&[("SS-001", "high")]);
+    assert_eq!(
+        run(&[smartscreen(&[]), off.clone(), failed, off.clone()]),
+        [NONE, vec!["smartscreen"], NONE, NONE]
+    );
+    // Политика выключена, а настройка Edge не прочиталась: предупреждение приходит, рекомендация ждёт полного чтения.
+    let partly = |rule, sev| report(&[(rule, sev), ("CHK-005", "medium")], &[], &ALL);
+    for (rule, sev, want) in [
+        ("SS-001", "high", vec!["smartscreen"]),
+        ("SS-003", "medium", NONE),
+    ] {
+        assert_eq!(
+            run(&[smartscreen(&[]), partly(rule, sev)]),
+            [NONE, want],
+            "{rule}"
+        );
+    }
+    let prefs = Prefs {
+        smartscreen: false,
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(prefs, &[smartscreen(&[]), off]), [NONE, NONE]);
 }

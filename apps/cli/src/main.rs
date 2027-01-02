@@ -41,9 +41,10 @@ const MAX_HINT: usize = 400;
 const MAX_FEED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
-const SHOWN: [(Component, &str); 7] = [
+const SHOWN: [(Component, &str); 8] = [
     (Component::Defender, "Защитник Windows (Defender)"),
     (Component::Firewall, "Брандмауэр"),
+    (Component::Smartscreen, "SmartScreen"),
     (Component::WindowsUpdate, "Обновления Windows"),
     (Component::Autostart, "Автозагрузка"),
     (Component::Program, "Установленные программы"),
@@ -445,7 +446,8 @@ fn with_vulnerabilities(
 #[cfg(windows)]
 fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
     use guardian_agent::{
-        autostart, defender, firewall, network, process, programs, security_center, windows_update,
+        autostart, defender, firewall, network, process, programs, security_center, smartscreen,
+        windows_update,
     };
     use security_center::Kind;
     let com =
@@ -475,6 +477,10 @@ fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
         f.to_events_with(wsc.third_party(Kind::Firewall), now, uuid_v4)
             .map_err(err)?,
     );
+
+    smartscreen::report_part(&smartscreen::collect(), now, uuid_v4)
+        .map_err(err)?
+        .merge_into(&mut events, &mut checked, &mut incomplete);
 
     windows_update::report_part(windows_update::collect(), now, uuid_v4)
         .map_err(err)?

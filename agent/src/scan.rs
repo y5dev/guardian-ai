@@ -73,6 +73,7 @@ pub enum Stage {
     SecurityCenter,
     Defender,
     Firewall,
+    Smartscreen,
     WindowsUpdate,
     Autostart,
     Programs,
@@ -699,7 +700,7 @@ mod win {
     use crate::com::ComSecurity;
     use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
-    use crate::{autostart, defender, firewall, windows_update};
+    use crate::{autostart, defender, firewall, smartscreen, windows_update};
     use guardian_shared_types::IncompleteReason;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
@@ -715,7 +716,7 @@ mod win {
 
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 8;
+    const STAGES: usize = 9;
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
@@ -785,6 +786,15 @@ mod win {
                 move || firewall_part(&firewall::collect(com), fw, &t, new_id),
             )?;
             parts.firewall = Some((live.stamp(), f));
+
+            let t = now.clone();
+            parts.other.push(st.part(
+                Stage::Smartscreen,
+                Component::Smartscreen,
+                STAGE_TIMEOUT,
+                &now,
+                move || smartscreen::report_part(&smartscreen::collect(), &t, new_id),
+            )?);
 
             let t = now.clone();
             parts.other.push(st.part(

@@ -19,9 +19,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const CATEGORIES: [&str; 7] = [
+pub const CATEGORIES: [&str; 8] = [
     "defender",
     "firewall",
+    "smartscreen",
     "windows_update",
     "autostart",
     "programs",
@@ -38,9 +39,10 @@ const MAX_MARKS: usize = 200;
 const DAY: u64 = 86_400;
 
 /// Находки, означающие «выключено».
-const OFF_RULES: [(&str, &[&str]); 3] = [
+const OFF_RULES: [(&str, &[&str]); 4] = [
     ("defender", &["DEF-001"]),
     ("firewall", &["FW-001", "FW-002"]),
+    ("smartscreen", &["SS-001", "SS-002", "SS-003"]),
     ("windows_update", &["WU-001", "WU-007", "WU-010", "WU-011"]),
 ];
 
@@ -50,6 +52,7 @@ const OFF_RULES: [(&str, &[&str]); 3] = [
 pub struct Prefs {
     pub defender: bool,
     pub firewall: bool,
+    pub smartscreen: bool,
     pub windows_update: bool,
     pub autostart: bool,
     pub programs: bool,
@@ -67,6 +70,7 @@ impl Default for Prefs {
         Self {
             defender: true,
             firewall: true,
+            smartscreen: true,
             windows_update: true,
             autostart: true,
             programs: true,
@@ -84,6 +88,7 @@ impl Prefs {
         match category {
             "defender" | "third_party_av" => self.defender,
             "firewall" => self.firewall,
+            "smartscreen" => self.smartscreen,
             "windows_update" => self.windows_update,
             "autostart" => self.autostart,
             "programs" => self.programs,
@@ -170,6 +175,7 @@ fn markable(key: &str) -> bool {
     .contains(&component.as_str())
         && !rule.starts_with("CHK-")
         && !rule.starts_with("FW-")
+        && !rule.starts_with("SS-")
         && ["info", "low", "medium"].contains(&severity.as_str())
 }
 
@@ -237,9 +243,17 @@ impl State {
                 rules.contains(&str_of(f, "rule_id"))
                     && matches!(str_of(f, "severity"), "high" | "critical")
             });
-            // T-0195: неполная проверка обновлений доказывает только худшее — найденное high; остальное — «неизвестно».
+            // T-0195: неполная проверка обновлений (и SmartScreen) доказывает только худшее — найденное high; остальное —
+            // «неизвестно».
+            // SmartScreen «проверен» не бывает (личные настройки не читаются): хватает того, что HKLM прочитан целиком.
+            let machine_read = category == "smartscreen"
+                && list(report, "incomplete_reasons").iter().any(|g| {
+                    str_of(g, "component") == category
+                        && str_of(g, "reason") == "user_profile_unread"
+                });
             if !checked.iter().any(|c| c.as_str() == Some(category))
-                && !(category == "windows_update" && warning)
+                && !machine_read
+                && !(matches!(category, "windows_update" | "smartscreen") && warning)
             {
                 continue;
             }
@@ -430,6 +444,7 @@ pub fn short(category: &str) -> &'static str {
     match category {
         "defender" => "защита Defender",
         "firewall" => "брандмауэр",
+        "smartscreen" => "SmartScreen",
         "windows_update" => "обновления Windows",
         "autostart" => "новые записи в автозагрузке",
         "programs" => "новые программы",
@@ -452,6 +467,7 @@ pub fn text(category: &str, warning: bool) -> Option<(&'static str, &'static str
     let body = match category {
         "defender" => body!("Похоже, защита Defender выключена."),
         "firewall" => body!("Похоже, брандмауэр выключен или ослаблен."),
+        "smartscreen" => body!("Похоже, SmartScreen выключен."),
         "windows_update" => body!("Похоже, автоматические обновления Windows выключены или не работают."),
         "autostart" => body!("В автозагрузке появилась новая запись."),
         "programs" => body!("В списке установленных программ появилось новое."),

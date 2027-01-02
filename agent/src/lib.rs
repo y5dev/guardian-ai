@@ -39,6 +39,7 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod smartscreen;
 #[cfg(windows)]
 mod trust_ffi;
 #[cfg(windows)]

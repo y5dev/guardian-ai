@@ -623,6 +623,12 @@ pub enum SubjectLabel {
     ThirdPartyAvUnverified,
     #[serde(rename = "third_party_firewall_unverified")]
     ThirdPartyFirewallUnverified,
+    #[serde(rename = "smartscreen_off_policy")]
+    SmartscreenOffPolicy,
+    #[serde(rename = "smartscreen_off_machine")]
+    SmartscreenOffMachine,
+    #[serde(rename = "smartscreen_edge_off_policy")]
+    SmartscreenEdgeOffPolicy,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.

@@ -472,10 +472,12 @@ installer/README). Тесты: `agent/src/actions.rs`
 проверки, время отчёта на экране — PR #174 (`apps/desktop/src/scan.test.tsx`: `упавшая проверка: текст без «всё в порядке», прежний отчёт с датой`);
 устойчивость канала к мусору — PR #109 (`packages/ipc/src/pipe.rs`: `garbage_oversize_and_silence_do_not_stop_server`); сбой
 одного сборщика не роняет службу и не даёт «чисто» — PR #169, #186 (`agent/tests/scan_service.rs`: `collector_errors_never_give_checked`);
+SmartScreen — только настройки для всего компьютера, без личных он не «включён», а «проверен не полностью»
+(`agent/src/smartscreen.rs`: `without_user_settings_it_is_never_checked`);
 перезапуск после сбоя (`agent/tests/service_lifecycle.rs`: `install_start_stop_uninstall`); частота уведомлений — PR #302
 (`packages/notify/tests/notify.rs`: `rate_limit_per_category`); совет при сбое проверки — PR #294. План: меры для выключенных
 уведомлений (подтверждение, запись в журнале службы, предупреждение о критичном состоянии), предел возраста отчёта,
-проверка SmartScreen.
+личные настройки SmartScreen (#120).
 
 ### УГ-12. Повышение привилегий через действия и настройки службы
 
