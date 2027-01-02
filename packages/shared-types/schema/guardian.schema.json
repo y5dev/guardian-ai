@@ -19,6 +19,11 @@
       "type": "string",
       "enum": ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "process", "network"]
     },
+    "DataScope": {
+      "description": "Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types.",
+      "type": "string",
+      "enum": ["machine", "user"]
+    },
     "Severity": {
       "type": "string",
       "enum": ["info", "low", "medium", "high", "critical"]
@@ -98,7 +103,8 @@
         "component": { "$ref": "#/$defs/Component" },
         "severity": { "$ref": "#/$defs/Severity" },
         "subject": { "$ref": "#/$defs/Subject" },
-        "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" }
+        "anonymized": { "description": "true — обезличивание применено; в облако уходят только такие события.", "type": "boolean" },
+        "scope": { "description": "Отметка службы, чьи это данные; ставит только сборщик службы. Нет поля — решает вид события (см. DataScope), а где он не решает — данные пользователя. Учётной записи здесь нет: SID служба хранит отдельно от отчёта и никому не передаёт.", "$ref": "#/$defs/DataScope" }
       }
     },
     "EventBatch": {
@@ -114,7 +120,7 @@
     "SubjectLabel": {
       "description": "Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. updates_servers_blocked служба больше не ставит (T-0195), значение — для чтения прежних отчётов.",
       "type": "string",
-      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "updates_internet_blocked", "updates_server_missing", "updates_servers_blocked", "updates_blocked_hosts", "updates_blocked_firewall", "third_party_av_active", "third_party_firewall_active", "fw_profile_inactive", "fw_public_inactive", "listens_all_interfaces", "unsigned_unusual_outbound", "third_party_av_unverified", "third_party_firewall_unverified"]
+      "enum": ["defender_passive", "defender_absent", "defender_tamper_off", "updates_disabled", "reboot_pending", "os_unsupported", "os_esu_2027", "os_esu_2028", "os_esu_unknown", "updates_redirected", "updates_access_disabled", "update_service_disabled", "updates_paused", "updates_internet_blocked", "updates_server_missing", "updates_servers_blocked", "updates_blocked_hosts", "updates_blocked_firewall", "third_party_av_active", "third_party_firewall_active", "fw_profile_inactive", "fw_public_inactive", "listens_all_interfaces", "unsigned_unusual_outbound", "third_party_av_unverified", "third_party_firewall_unverified"]
     },
     "InfectionAssessment": {
       "description": "Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.",
@@ -223,7 +229,8 @@
         "infection_assessment": { "$ref": "#/$defs/InfectionAssessment" },
         "vulnerabilities": { "description": "Есть только если пользователь передал данные открытых источников; отсутствие поля — проверка не выполнялась.", "$ref": "#/$defs/VulnerabilityCheck" },
         "truncated": { "description": "true — отчёт урезан: событий или находок оказалось больше предела схемы (maxItems), или отчёт не поместился в сообщение IPC. Остаются находки (самые серьёзные, если их больше предела) и события, на которые они ссылаются, затем события высокой серьёзности; checked_components и incomplete_components — полные. score и status посчитаны по всем находкам до урезания. Отсутствие поля — отчёт не урезан.", "type": "boolean" },
-        "defender_summary": { "description": "Сводка Defender (T-0137). Необязательна: отчёты без неё (до T-0137) читаются как есть, без миграции — поле не обязательное и перечня в уже существующих полях не меняет. Нет поля — сводки нет (UI её не показывает), а не «выключено».", "$ref": "#/$defs/DefenderSummary" }
+        "defender_summary": { "description": "Сводка Defender (T-0137). Необязательна: отчёты без неё (до T-0137) читаются как есть, без миграции — поле не обязательное и перечня в уже существующих полях не меняет. Нет поля — сводки нет (UI её не показывает), а не «выключено».", "$ref": "#/$defs/DefenderSummary" },
+        "other_account_data": { "description": "true — часть данных отчёта относится к другой учётной записи этого компьютера (или её не удалось определить) и не показана; что именно и сколько, не сообщается. score, status и infection_assessment посчитаны только по показанному, status не лучше attention. Ставит служба при ответе. Нет поля — ничего не скрыто.", "type": "boolean" }
       }
     },
     "ModelAdvice": {
@@ -319,7 +326,8 @@
       "properties": {
         "items": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/HistoryItem" } },
         "unread": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/Timestamp" } },
-        "truncated": { "type": "boolean" }
+        "truncated": { "type": "boolean" },
+        "other_account_data": { "description": "true — часть находок относится к другой учётной записи и не показана (см. ScanReport.other_account_data). Нет поля — ничего не скрыто.", "type": "boolean" }
       }
     },
     "ActionTarget": {
