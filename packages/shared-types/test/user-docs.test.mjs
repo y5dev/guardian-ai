@@ -42,6 +42,68 @@ test('команда не берёт пути из переменных сред
   assert.match(command, /GetFolderPath\('CommonApplicationData'\)/);
 });
 
+// Список разрешённого: всего, чего в команде нет сейчас, в ней быть не должно (в том числе записи на диск).
+// Команду разбирает PowerShell (AST), а не регулярное выражение; разбор ничего не выполняет.
+const inspect = `
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$commands = 'Get-CimInstance', 'Format-List', 'Get-Item', 'Get-Service', 'Get-WinEvent', 'Get-Content', 'Join-Path', 'Out-String', 'Hide-Private'
+$methods = '[regex]::Escape', '[Environment]::GetFolderPath'
+$json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))
+$result = foreach ($code in (ConvertFrom-Json $json)) {
+  $parseErrors = $null
+  $ast = [Management.Automation.Language.Parser]::ParseInput($code, [ref]$null, [ref]$parseErrors)
+  $bad = @(
+    $parseErrors | ForEach-Object { "разбор: $($_.Message)" }
+    foreach ($node in $ast.FindAll({ $true }, $true)) {
+      $ok = switch ($node.GetType().Name) {
+        # & разрешён только перед блоком кода на месте (его содержимое проверяется здесь же).
+        'CommandAst' {
+          if ($node.InvocationOperator -eq 'Unknown') { $commands -contains $node.GetCommandName() }
+          else { $node.InvocationOperator -eq 'Ampersand' -and $node.CommandElements[0] -is [Management.Automation.Language.ScriptBlockExpressionAst] }
+        }
+        'InvokeMemberExpressionAst' { $methods -contains "$($node.Expression)::$($node.Member)" }
+        'TypeExpressionAst' { 'regex', 'Environment' -contains $node.TypeName.FullName }
+        'FileRedirectionAst' { $false }
+        'MergingRedirectionAst' { $node.Extent.Text -eq '*>&1' }
+        # Приведение типа и присваивание не переменной тоже пишут на диск: [IO.StreamWriter]'f', $x.Attributes = …
+        'ConvertExpressionAst' { $false }
+        'TypeConstraintAst' { $false }
+        'UsingStatementAst' { $false }
+        'AssignmentStatementAst' { $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and $node.Left.VariablePath.IsUnqualified }
+        # \${C:\\путь} — это файл.
+        'VariableExpressionAst' { -not $node.VariablePath.IsDriveQualified -or $node.VariablePath.DriveName -eq 'env' }
+        default { $true }
+      }
+      if (-not $ok) { "$($node.GetType().Name): $($node.Extent.Text)" }
+    }
+  )
+  , $bad
+}
+ConvertTo-Json -InputObject @($result) -Depth 3 -Compress`;
+
+const notAllowed = (codes) =>
+  JSON.parse(
+    execFileSync(
+      process.platform === 'win32' ? 'powershell.exe' : 'pwsh',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(inspect, 'utf16le').toString('base64')],
+      { encoding: 'utf8', input: Buffer.from(JSON.stringify(codes)).toString('base64'), stdio: ['pipe', 'pipe', 'ignore'] },
+    ),
+  );
+
+test('в команде только разрешённые команды и методы, на диск она не пишет', () => {
+  const extra = [
+    '> out.txt', "'x' >> out.txt", 'Get-Service 2> err.txt', 'Get-Service *> all.txt', 'Get-Service > $null',
+    "[IO.File]::WriteAllText('f', 'x')", '$text | Export-Csv f.csv', 'Copy-Item a b', 'Move-Item a b', 'Get-Process',
+    'ii $file', 'saps calc', '$x | iex', 'IEX($x)', "[Environment]::GetEnvironmentVariable('TEMP')",
+    "& 'C:\\\\x'", '& $x', '. .\\\\x.ps1', 'notepad', 'Start-Process calc', 'Invoke-Expression $x', 'cmd.exe /c x',
+    'Set-Content f x', 'Add-Content f x', '$text | Out-File f', '$text | Tee-Object f', 'New-Item f',
+    "$x = [IO.StreamWriter]'f'", "'f' -as [IO.StreamWriter]", "${C:\\\\f} = 'x'", "(Get-Item f).Attributes = 'Hidden'", "(Get-Item f).Delete()",
+  ];
+  const [current, ...got] = notAllowed([command, ...extra.map((s) => `${command}\n${s}`)]);
+  assert.deepEqual(current, []);
+  extra.forEach((s, i) => assert.ok(got[i].length > 0, `не поймано: ${s}`));
+});
+
 // SUPPORT.md выполняется в CI (Hide-Private ниже), поэтому его правки ревьюят как код.
 // Функцию берём из самого документа и запускаем в Windows PowerShell 5.1 — он есть у каждого пользователя.
 test('диагностический пакет скрывает личные сведения', { skip: process.platform !== 'win32' }, () => {
