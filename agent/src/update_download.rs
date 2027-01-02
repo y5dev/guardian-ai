@@ -33,8 +33,12 @@ pub const HOST: &str = "https://github.com";
 /// Выпуск с постоянным тегом, отдельный от выпусков с установщиком для людей: счётчики скачиваний не смешиваются.
 /// Не `releases/latest/download/`: там два перенаправления. Имя файла только дописывается.
 pub const PATH: &str = "/y5dev/guardian-ai/releases/download/app-updates/";
-/// Узлы, с которых GitHub отдаёт файлы выпусков (сейчас `release-assets.githubusercontent.com`).
-const FILES_DOMAIN: &str = ".githubusercontent.com";
+/// Узлы, с которых GitHub отдаёт файлы выпусков: нынешний и запасной (прежний). Имя сверяется целиком: на других узлах
+/// `githubusercontent.com` лежит то, что публикуют сами пользователи GitHub.
+const FILE_HOSTS: [&str; 2] = [
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
 
 /// Согласие на проверку обновлений. Имена [`CONSENT`] и [`STATE`] есть в шаблоне файлов `updates` у install-service.ps1 и uninstall-service.ps1.
 pub use crate::threat_data::CONSENT;
@@ -70,20 +74,19 @@ pub fn web(name: &str, limit: u64, sink: Chunk) -> Result<u16, NetError> {
     )
 }
 
-/// Куда можно перейти по `Location`: `https://`, узел внутри `githubusercontent.com`, без порта и данных входа, с путём.
+/// Куда можно перейти по `Location`: `https://`, узел из [`FILE_HOSTS`], без порта и данных входа, с путём.
 /// Остальное — отказ. В пути бывает подпись GitHub, поэтому адрес не пишется ни в журнал, ни в ошибку.
 pub fn redirect_target(location: &str) -> Option<(Endpoint, String)> {
     let rest = location.strip_prefix("https://")?;
     let (host, path) = rest.split_at(rest.find('/')?);
-    if host.contains(':') || !host.ends_with(FILES_DOMAIN) {
-        return None;
-    }
     let path_ok = path
         .bytes()
         .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'));
-    // Остальное об имени узла (в том числе `@`, `?`, пустые части) проверяет `Endpoint`.
-    let ep = Endpoint::parse(&format!("https://{host}"))?;
-    path_ok.then(|| (ep, path.to_owned()))
+    let ep = Endpoint {
+        host: host.to_owned(),
+        port: 443,
+    };
+    (path_ok && FILE_HOSTS.contains(&host)).then(|| (ep, path.to_owned()))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -958,9 +961,18 @@ mod tests {
             ("release-assets.githubusercontent.com", 443)
         );
         assert_eq!(path, "/a/1-2?sp=r&sig=a%2Fb%3D&x=c:d@e");
+        assert!(redirect_target("https://objects.githubusercontent.com/a").is_some());
         for bad in [
             "",
             "/a",
+            "https://raw.githubusercontent.com/a",
+            "https://gist.githubusercontent.com/a",
+            "https://user-images.githubusercontent.com/a",
+            "https://private-user-images.githubusercontent.com/a",
+            "https://camo.githubusercontent.com/a",
+            "https://x.release-assets.githubusercontent.com/a",
+            "https://xrelease-assets.githubusercontent.com/a",
+            "https://Release-assets.githubusercontent.com/a",
             "//release-assets.githubusercontent.com/a",
             "http://release-assets.githubusercontent.com/a",
             "HTTPS://release-assets.githubusercontent.com/a",
@@ -983,10 +995,10 @@ mod tests {
             "https://example.com/.githubusercontent.com/a",
             "https://example.com\\.githubusercontent.com/a",
             "https://example.com#.githubusercontent.com/a",
-            "https://a.githubusercontent.com/a b",
-            "https://a.githubusercontent.com/a\r\nX: y",
-            "https://a.githubusercontent.com/a\\b",
-            "https://a.githubusercontent.com/a#b",
+            "https://release-assets.githubusercontent.com/a b",
+            "https://release-assets.githubusercontent.com/a\r\nX: y",
+            "https://release-assets.githubusercontent.com/a\\b",
+            "https://release-assets.githubusercontent.com/a#b",
             "https://a.githubusercontent.com/ф",
         ] {
             assert!(redirect_target(bad).is_none(), "{bad:?}");
