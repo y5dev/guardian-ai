@@ -587,6 +587,18 @@ pub enum SubjectLabel {
     OsEsu2027,
     #[serde(rename = "os_esu_2028")]
     OsEsu2028,
+    #[serde(rename = "os_esu_ltsc_2028")]
+    OsEsuLtsc2028,
+    #[serde(rename = "os_esu_ltsc_2029")]
+    OsEsuLtsc2029,
+    #[serde(rename = "os_esu_ltsb_2027")]
+    OsEsuLtsb2027,
+    #[serde(rename = "os_esu_ltsb_2028")]
+    OsEsuLtsb2028,
+    #[serde(rename = "os_esu_ltsb_2029")]
+    OsEsuLtsb2029,
+    #[serde(rename = "os_esu_ltsc_2030")]
+    OsEsuLtsc2030,
     #[serde(rename = "os_esu_unknown")]
     OsEsuUnknown,
     #[serde(rename = "updates_redirected")]

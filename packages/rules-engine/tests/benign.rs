@@ -9,6 +9,14 @@ use serde_json::{json, Value};
 /// Сколько безобидных сценариев сейчас получают «attention». Изменение — осознанное, вместе с документом.
 const ATTENTION_NOW: usize = 17;
 
+/// Контрольные сценарии поимённо. Новый — осознанное изменение: пометкой `control` иначе можно спрятать безобидный
+/// сценарий, на котором правила дают ложную тревогу.
+const CONTROL: [&str; 3] = [
+    "windows10_esu_licensed_without_updates",
+    "smartscreen_off_for_computer",
+    "smartscreen_off_by_policy",
+];
+
 fn scenarios() -> Vec<Value> {
     serde_json::from_str(include_str!("benign/scenarios.json")).unwrap()
 }
@@ -64,6 +72,20 @@ fn is_control(s: &Value) -> bool {
     s["control"] == true
 }
 
+/// Помечены ровно сценарии из [`CONTROL`]: ни лишних, ни пропавших.
+fn check_control_names(all: &[Value]) -> Result<(), String> {
+    let marked: Vec<&str> = all
+        .iter()
+        .filter(|s| is_control(s))
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    if marked == CONTROL {
+        Ok(())
+    } else {
+        Err(format!("control: {marked:?}, в перечне: {CONTROL:?}"))
+    }
+}
+
 /// Порог: на безобидном нет статуса «risk» и находок high/critical.
 fn breaks_threshold(r: &ScanReport) -> bool {
     let v = serde_json::to_value(r).unwrap();
@@ -96,8 +118,27 @@ fn benign_scenarios_give_recorded_status_score_and_rules() {
 }
 
 #[test]
+fn control_mark_is_allowed_only_for_listed_scenarios() {
+    let mut all = scenarios();
+    check_control_names(&all).unwrap();
+    // Безобидный сценарий с ложной тревогой спрятали пометкой.
+    let mut hidden = all.iter().find(|s| !is_control(s)).unwrap().clone();
+    hidden["control"] = json!(true);
+    hidden["events"] = json!([
+        { "kind": "protection_state_changed", "component": "defender", "severity": "high" }
+    ]);
+    assert!(breaks_threshold(&report(&hidden)));
+    all.push(hidden);
+    assert!(check_control_names(&all).is_err());
+    // Пометку сняли или сценарий удалили.
+    all.retain(|s| !is_control(s));
+    assert!(check_control_names(&all).is_err());
+}
+
+#[test]
 fn benign_scenarios_stay_below_threshold() {
     let all = scenarios();
+    check_control_names(&all).unwrap();
     let (control, all): (Vec<_>, Vec<_>) = all.into_iter().partition(is_control);
     assert!(all.len() >= 12);
     // Контрольные обязаны нарушать порог: пометкой нельзя спрятать безобидный сценарий.

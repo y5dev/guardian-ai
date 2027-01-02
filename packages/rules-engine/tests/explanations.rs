@@ -149,6 +149,12 @@ fn esu_texts_are_neutral_and_name_the_end_date() {
         ("WU-012", Some("12 октября 2027 года")),
         ("WU-013", Some("10 октября 2028 года")),
         ("WU-014", None),
+        ("WU-015", Some("11 января 2028 года")),
+        ("WU-016", Some("9 января 2029 года")),
+        ("WU-017", Some("9 октября 2029 года")),
+        ("WU-018", Some("8 января 2030 года")),
+        ("WU-019", Some("12 октября 2027 года")),
+        ("WU-020", Some("10 октября 2028 года")),
     ] {
         let rule = rules
             .as_array()
@@ -165,6 +171,10 @@ fn esu_texts_are_neutral_and_name_the_end_date() {
             assert!(todo.contains(&want) && reason.contains(&want), "{id}");
         }
         let all = format!("{} {rule}", ru[id]).to_lowercase();
+        // Год LTSB/LTSC не последний: торопить с переходом «к этому дню» нельзя.
+        if ["WU-015", "WU-016", "WU-019", "WU-020"].contains(&id) {
+            assert!(!all.contains("к этому дню"), "{id}");
+        }
         for bad in [
             "подключите",
             "подключить",
