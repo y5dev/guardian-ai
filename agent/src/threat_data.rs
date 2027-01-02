@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -148,7 +148,7 @@ struct Index {
 /// `%ProgramData%\GuardianAI\threats` по известной папке Windows, как у помощника и `cloud_auth`, а не по переменной
 /// окружения. Создаёт установщик с тем же ACL, что у отчётов. `None` — папку узнать не удалось: согласия и загрузки нет.
 #[cfg(windows)]
-pub fn default_dir() -> Option<PathBuf> {
+pub fn default_dir() -> Option<std::path::PathBuf> {
     Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("threats"))
 }
 
@@ -659,6 +659,7 @@ mod tests {
     use guardian_shared_types::{ProgramSource, ThreatSourceState};
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// 2003-06-10: годовых файлов два — 2002 и 2003.
