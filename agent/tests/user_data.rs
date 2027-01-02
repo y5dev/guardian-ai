@@ -14,6 +14,7 @@ use guardian_agent::report_state::{LiveReport, Parts};
 use guardian_agent::report_store::{read_report, ReportStore};
 use guardian_agent::scan::{Outcome, Scanner};
 use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, NoJournal, ReportBackend, Session};
+use guardian_rules_engine::vulns;
 use guardian_shared_types::{
     parse_ipc_response, Component, DataScope, EventKind, InfectionAssessment, IpcError,
     IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity,
@@ -298,6 +299,30 @@ fn user_data_goes_only_to_its_account_in_every_command() {
         }
     }
     assert!(s.log.lock().unwrap().is_empty());
+}
+
+/// Сопоставление программ с уязвимостями (T-0155) — данные пользователя: и из памяти, и из файла — только владельцу.
+#[test]
+fn vulnerability_matches_go_only_to_their_account() {
+    let s = Service::new();
+    let mut p = parts(events()[..3].to_vec(), Some(A));
+    let check = vulns::check(&[], None, &[], 0).unwrap();
+    p.vulnerabilities = Some(check.clone());
+    s.scan(p);
+    for c in ["latest_report", "export_history"] {
+        let found = |sid| {
+            let r = s.ask(sid, c, "");
+            let v = match r.export_reports() {
+                Some(list) => list[0].vulnerabilities().cloned(),
+                None => r.report().unwrap().vulnerabilities().cloned(),
+            };
+            (v, says_hidden(&r))
+        };
+        assert_eq!(found(A), (Some(check.clone()), false), "{c}");
+        for other in [B, ""] {
+            assert_eq!(found(other), (None, true), "{c}");
+        }
+    }
 }
 
 /// Итог чужой учётной записи посчитан по показанному: число баллов и признак заражения скрытого не выдают.
