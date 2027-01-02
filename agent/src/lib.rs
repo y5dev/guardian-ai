@@ -23,6 +23,7 @@ pub mod history;
 pub mod identity;
 pub mod journal;
 pub mod log;
+mod long_path;
 pub mod monitor;
 pub mod network;
 pub mod network_watch;
@@ -39,6 +40,10 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod threat_data;
+pub mod threat_parse;
+#[cfg(windows)]
+pub mod threat_sandbox;
 #[cfg(windows)]
 mod trust_ffi;
 #[cfg(windows)]

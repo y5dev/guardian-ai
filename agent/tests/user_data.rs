@@ -14,10 +14,11 @@ use guardian_agent::report_state::{LiveReport, Parts};
 use guardian_agent::report_store::{read_report, ReportStore};
 use guardian_agent::scan::{Outcome, Scanner};
 use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, NoJournal, ReportBackend, Session};
+use guardian_rules_engine::vulns;
 use guardian_shared_types::{
-    parse_ipc_response, Component, DataScope, EventKind, InfectionAssessment, IpcError,
-    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity,
-    SUBJECT_LISTENS_ALL_INTERFACES,
+    parse_ipc_response, Component, Confidence, DataScope, EventKind, InfectionAssessment, IpcError,
+    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity, ThreatSourceId,
+    VulnerabilityCheck, VulnerabilityMatch, SUBJECT_LISTENS_ALL_INTERFACES,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -298,6 +299,39 @@ fn user_data_goes_only_to_its_account_in_every_command() {
         }
     }
     assert!(s.log.lock().unwrap().is_empty());
+}
+
+/// Сопоставление программ с уязвимостями (T-0155) — данные пользователя: и из памяти, и из файла — только владельцу.
+/// В `history` поля с совпадениями нет (только находки и события): имени программы там не должно быть ни у кого.
+#[test]
+fn vulnerability_matches_go_only_to_their_account() {
+    const PROGRAM: &str = "UserVulnerableProgram";
+    let s = Service::new();
+    let mut p = parts(events()[..3].to_vec(), Some(A));
+    let found = VulnerabilityMatch::new(
+        "CVE-2026-0001".into(),
+        PROGRAM.into(),
+        Some("1.0".into()),
+        ThreatSourceId::Nvd,
+        "2026-12-20T00:00:00Z".into(),
+        Confidence::High,
+        false,
+    )
+    .unwrap();
+    let sources = vulns::check(&[], None, &[], 0).unwrap().sources().to_vec();
+    p.vulnerabilities = Some(VulnerabilityCheck::new(sources, vec![found], 0).unwrap());
+    s.scan(p);
+    for c in COMMANDS {
+        let own = s.ask(A, c, "");
+        let seen: &[&str] = if c == "history" { &[] } else { &[PROGRAM] };
+        assert_sees(&own, seen, &[], c);
+        assert!(!says_hidden(&own), "{c}");
+        for other in [B, ""] {
+            let r = s.ask(other, c, "");
+            assert_sees(&r, &[], &[PROGRAM], c);
+            assert!(says_hidden(&r), "{c}: о скрытом не сказано");
+        }
+    }
 }
 
 /// Итог чужой учётной записи посчитан по показанному: число баллов и признак заражения скрытого не выдают.

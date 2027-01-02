@@ -1100,6 +1100,11 @@ pub fn history() -> ServiceReply<History> {
     service_request(IpcCommand::History, None, crate::history)
 }
 
+/// Согласие на загрузку данных об уязвимостях (`threat_data`): дано ли оно, по словам службы.
+pub fn threat_data() -> ServiceReply<bool> {
+    service_request(IpcCommand::ThreatData, None, crate::threat_data)
+}
+
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
 fn in_console_session() -> bool {
     let mut s = u32::MAX;

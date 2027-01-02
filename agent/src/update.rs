@@ -77,11 +77,13 @@ use windows_sys::Win32::Security::WinTrust::{
     WTD_UI_NONE, WTPF_OFFLINEOKNBU_COM, WTPF_OFFLINEOKNBU_IND, WTPF_OFFLINEOK_COM,
     WTPF_OFFLINEOK_IND,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC,
 };
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     MsiCloseHandle, MsiDatabaseOpenViewW, MsiOpenDatabaseW, MsiRecordGetStringW, MsiViewExecute,
@@ -92,9 +94,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RRF_SUBKEY_WOW6464KEY,
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetKeySecurity, RegSetValueExW, HKEY,
+    HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetSystemWindowsDirectoryW,
@@ -153,6 +155,8 @@ const URL_TIMEOUT_MS: u32 = 15_000;
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Доступ к `staging` и его подкаталогам: только SYSTEM и администраторы, без наследования сверху.
 const PRIVATE_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// Ключ записи — SYSTEM и администраторы: пишет и читает его только `update`.
+const RECORD_SDDL: &str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
 pub const RECORD_KEY: &str = r"SOFTWARE\GuardianAI\Update";
 const RECORD_VALUE: &str = "Accepted";
 const LOCK_NAME: &str = "update.lock";
@@ -877,27 +881,84 @@ fn read_record(root: HKEY, subkey: &str) -> Result<Option<Record>, Refusal> {
         .map_err(|_| Refusal::Record)
 }
 
-fn write_record(root: HKEY, subkey: &str, record: &Record) -> Result<(), Refusal> {
-    let (k, v) = (wide(subkey), wide(RECORD_VALUE));
-    let data = wide(serde_json::to_string(record).map_err(|_| Refusal::Record)?);
-    let mut key: HKEY = null_mut();
-    // SAFETY: строки живы; ключ закрывается ниже.
-    let r = unsafe {
-        RegCreateKeyExW(
-            root,
-            k.as_ptr(),
-            0,
-            null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE | KEY_WOW64_64KEY,
-            null(),
-            &mut key,
+/// Открывает ключ на запись, при необходимости создаёт; доступ к нему и к родителю — `sddl`, в том числе у ключа,
+/// созданного раньше с унаследованными правами. По умолчанию ключи в `HKLM\SOFTWARE` читают все, в том
+/// числе процесс разбора чужих файлов в AppContainer (T-0155).
+fn open_record_key(root: HKEY, subkey: &str, sddl: &str) -> Result<HKEY, Refusal> {
+    let sddl = wide(sddl);
+    let mut sd = null_mut();
+    // SAFETY: строка с нулём; дескриптор безопасности освобождается LocalFree ниже.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
             null_mut(),
         )
-    };
-    if r != 0 {
+    } == 0
+    {
         return Err(Refusal::Record);
     }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let create = |subkey: &str| {
+        let (k, mut key) = (wide(subkey), null_mut());
+        // SAFETY: строка и атрибуты живы на время вызова; ключ закрывает вызывающий.
+        let r = unsafe {
+            RegCreateKeyExW(
+                root,
+                k.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | WRITE_DAC | KEY_WOW64_64KEY,
+                &sa,
+                &mut key,
+                null_mut(),
+            )
+        };
+        if r != 0 {
+            return Err(Refusal::Record);
+        }
+        // `sa` действует только на новый ключ. SAFETY: ключ открыт, дескриптор безопасности жив.
+        let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        if unsafe { RegSetKeySecurity(key, info, sd) } != 0 {
+            // SAFETY: ключ открыт выше.
+            unsafe { RegCloseKey(key) };
+            return Err(Refusal::Record);
+        }
+        Ok(key)
+    };
+    // Родитель (`SOFTWARE\GuardianAI`) — отдельно: промежуточному ключу Windows даёт права по умолчанию.
+    let parent = subkey
+        .rsplit_once('\\')
+        .map_or(Ok(None), |(p, _)| create(p).map(Some));
+    let key = parent.and_then(|p| {
+        // SAFETY: ключ открыт выше.
+        p.map(|p| unsafe { RegCloseKey(p) });
+        create(subkey)
+    });
+    // SAFETY: выделено ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd) };
+    key
+}
+
+/// Ключ записи с закрытым доступом, без значения: для теста службы в CI (`tests/service_lifecycle.rs`).
+#[doc(hidden)]
+pub fn create_record_key() -> bool {
+    open_record_key(HKEY_LOCAL_MACHINE, RECORD_KEY, RECORD_SDDL)
+        // SAFETY: ключ открыт сейчас.
+        .map(|k| unsafe { RegCloseKey(k) })
+        .is_ok()
+}
+
+fn write_record(root: HKEY, subkey: &str, sddl: &str, record: &Record) -> Result<(), Refusal> {
+    let v = wide(RECORD_VALUE);
+    let data = wide(serde_json::to_string(record).map_err(|_| Refusal::Record)?);
+    let key = open_record_key(root, subkey, sddl)?;
     // SAFETY: ключ открыт; данные — UTF-16 с нулём, размер в байтах.
     let r = unsafe {
         RegSetValueExW(
@@ -1105,7 +1166,7 @@ fn install(p: &Places, stage: &Stage, log: &mut Log) -> Result<(), Refusal> {
     if !upgrade.eq_ignore_ascii_case(UPGRADE_CODE) || version != release.version.to_string() {
         return Err(Refusal::Msi);
     }
-    write_record(HKEY_LOCAL_MACHINE, RECORD_KEY, &release.record)?;
+    write_record(HKEY_LOCAL_MACHINE, RECORD_KEY, RECORD_SDDL, &release.record)?;
     log.line(&format!("версия {} принята", release.version));
     launch_msiexec(
         &Launch {
@@ -1330,11 +1391,66 @@ mod tests {
             issued: 1_801_440_000,
             sha256: "cd".repeat(32),
         };
-        write_record(HKEY_CURRENT_USER, &sub, &rec).unwrap();
+        // Тест идёт без прав администратора: вместо них — владелец ключа.
+        let sddl = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;OW)";
+        write_record(HKEY_CURRENT_USER, &sub, sddl, &rec).unwrap();
         assert_eq!(read_record(HKEY_CURRENT_USER, &sub), Ok(Some(rec)));
-        let k = wide(r"Software\GuardianAI-test");
+        for k in [sub.as_str(), r"Software\GuardianAI-test"] {
+            assert_closed(k);
+        }
+        delete_key(r"Software\GuardianAI-test");
+    }
+
+    fn delete_key(k: &str) {
+        let k = wide(k);
         // SAFETY: тест; строка с нулём.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
+    }
+
+    fn key_sddl(k: &str) -> String {
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{k}', 'ReadSubTree', 'ReadPermissions').GetAccessControl('Access').Sddl"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Права — заданные, а не унаследованные.
+    fn assert_closed(k: &str) {
+        let got = key_sddl(k);
+        assert!(got.starts_with("D:P") && !got.contains("ID;"), "{k}: {got}");
+        assert!(!got.contains(";AC)") && !got.contains(";BU)"), "{k}: {got}");
+    }
+
+    /// Ключ прошлой версии с унаследованными правами: при записи закрываются и он, и родитель, данные целы.
+    #[test]
+    fn existing_record_key_gets_closed_access() {
+        let parent = format!(r"Software\GuardianAI-old-{}", std::process::id());
+        let sub = format!(r"{parent}\Update");
+        let made = std::process::Command::new("reg.exe")
+            .args(["add", &format!(r"HKCU\{sub}"), "/v", "it", "/d", "1", "/f"])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        for k in [&sub, &parent] {
+            assert!(key_sddl(k).contains("ID;"), "{k}: права унаследованы");
+        }
+        let rec = Record {
+            key: "ab".repeat(32),
+            sequence: 2027020101,
+            issued: 1_801_440_000,
+            sha256: "cd".repeat(32),
+        };
+        let sddl = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;OW)";
+        for _ in 0..2 {
+            write_record(HKEY_CURRENT_USER, &sub, sddl, &rec).unwrap();
+            assert_eq!(read_record(HKEY_CURRENT_USER, &sub), Ok(Some(rec.clone())));
+            for k in [&sub, &parent] {
+                assert_closed(k);
+            }
+        }
+        delete_key(&parent);
     }
 
     /// MSI без подписи: свойства читаются, подпись — отказ.
