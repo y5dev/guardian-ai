@@ -416,7 +416,9 @@ impl Updater<'_> {
             threat_set::merge(new, was, &mut out).map_err(|_| Fail::Data)?;
             let out = out.into_inner().map_err(|_| Fail::Disk)?;
             out.sync_all().map_err(disk)?;
-            entry.sha256 = chain(&old.sha256, &entry.sha256);
+            // Результат — по тем же правилам, что и файл источника, в том числе предел числа записей.
+            let merged = self.entry(&self.dir.join(ready), now)?;
+            entry.sha256 = chain(&old.sha256, &merged.sha256);
         }
         let to = self.dir.join(set_name(&s.name(), &entry.sha256));
         fs::rename(self.dir.join(ready), to).map_err(disk)?;
@@ -584,10 +586,46 @@ impl Updater<'_> {
 #[cfg(windows)]
 pub const NO_COST_MANAGER: i32 = 0x8000_4002_u32 as i32;
 
+/// Сколько ждать ответа Windows о типе подключения.
+#[cfg(windows)]
+const COST_TIME: Duration = Duration::from_secs(10);
+
+/// Вопрос «лимитное ли подключение» в отдельном потоке: зависший вызов COM не держит загрузку. Ответа нет за `limit` —
+/// считаем лимитным: годовые файлы подождут. Зависший поток не убить, поэтому, пока он жив (`busy`), новый не
+/// запускается и ответ тот же.
+#[cfg(any(windows, test))]
+fn ask(
+    busy: &'static std::sync::atomic::AtomicBool,
+    limit: Duration,
+    f: impl FnOnce() -> Result<bool, i32> + Send + 'static,
+) -> Result<bool, i32> {
+    use std::sync::{atomic::Ordering::SeqCst, mpsc};
+    if busy.swap(true, SeqCst) {
+        return Ok(true);
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let thread = std::thread::Builder::new().spawn(move || {
+        let answer = f();
+        // До ответа: следующий вопрос не должен застать этот поток «зависшим».
+        busy.store(false, SeqCst);
+        let _ = tx.send(answer);
+    });
+    if thread.is_err() {
+        busy.store(false, SeqCst);
+    }
+    rx.recv_timeout(limit).unwrap_or(Ok(true))
+}
+
+#[cfg(windows)]
+fn metered() -> Result<bool, i32> {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    ask(&BUSY, COST_TIME, connection_cost)
+}
+
 /// Лимитное ли подключение к интернету сейчас (`INetworkCostManager`, только чтение). Windows ещё определяет это
 /// (`E_PENDING`) — считаем лимитным: годовые файлы подождут следующей попытки. Другая ошибка — код HRESULT.
 #[cfg(windows)]
-fn metered() -> Result<bool, i32> {
+fn connection_cost() -> Result<bool, i32> {
     use windows::Win32::Networking::NetworkListManager::{
         INetworkCostManager, NetworkListManager, NLM_CONNECTION_COST_FIXED,
         NLM_CONNECTION_COST_OVERDATALIMIT, NLM_CONNECTION_COST_ROAMING,
@@ -1433,6 +1471,31 @@ mod tests {
         assert_eq!(pass_on(&d, &site, gap, on), Err(Fail::Metered));
         assert!(yearly(&site.take()).is_empty());
         let _ = fs::remove_dir_all(d);
+    }
+
+    /// Windows не отвечает: ждём не дольше предела и считаем подключение лимитным, второй поток не запускаем. Зависший
+    /// вызов закончился — ответы снова настоящие.
+    #[test]
+    fn hung_cost_query_is_bounded_and_means_metered() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let short = Duration::from_millis(50);
+        let hung = ask(&BUSY, short, move || {
+            let _ = hang.recv();
+            Ok(false)
+        });
+        assert_eq!(hung, Ok(true));
+        let second = ask(&BUSY, short, || panic!("второй поток не нужен"));
+        assert_eq!(second, Ok(true));
+        drop(release);
+        let end = Instant::now() + Duration::from_secs(30);
+        while BUSY.load(Ordering::SeqCst) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let long = Duration::from_secs(30);
+        assert_eq!(ask(&BUSY, long, || Ok(false)), Ok(false));
+        assert_eq!(ask(&BUSY, long, || Err(-5)), Err(-5));
     }
 
     /// Настоящий запрос к Windows: ответ есть, какой — зависит от сети. В серверной Windows (раннер CI) интерфейса нет,

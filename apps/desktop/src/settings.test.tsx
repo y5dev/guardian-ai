@@ -85,8 +85,9 @@ it("загрузка данных об уязвимостях: что уходи
   expect(host.textContent).toContain("Список ваших программ не отправляется");
   expect(host.textContent).toContain("прокси-сервер требует вход, загрузка работать не будет");
   expect(host.textContent).toContain("в первый раз около 270 МБ, затем около 5 МБ в день.");
-  expect(host.textContent).toContain("На лимитном подключении Windows большие файлы не загружаются.");
+  expect(host.textContent).toContain("Если Windows сообщает, что подключение лимитное, большие файлы не загружаются.");
   expect(host.textContent).toContain("Загрузка выключена: запросов нет.");
+  expect(host.textContent).toContain("На диске — примерно 180 МБ, со временем больше");
   const user = userEvent.setup();
   const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent!.includes(text))!;
   await act(() => user.click(button("Разрешить")));
