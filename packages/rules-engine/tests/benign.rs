@@ -100,6 +100,7 @@ fn benign_scenarios_stay_below_threshold() {
         assert!(!breaks_threshold(&r), "{}", s["name"]);
         attention += usize::from(serde_json::to_value(r.status()).unwrap() == "attention");
     }
+    // Видно только с `--nocapture`; в логе CI числа нет, его держит `ATTENTION_NOW`.
     eprintln!(
         "«attention» на {} безобидных сценариях (синтетика, реальную долю не показывает): {attention}",
         all.len()
