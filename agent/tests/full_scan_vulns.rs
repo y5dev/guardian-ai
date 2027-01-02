@@ -4,6 +4,7 @@
 
 use guardian_agent::anonymize::Identity;
 use guardian_agent::baseline::Baseline;
+use guardian_agent::owner::Owner;
 use guardian_agent::report_state::LiveReport;
 use guardian_agent::scan::{full_scan, new_id, Outcome, Run};
 use guardian_agent::{clock, programs, threat_data};
@@ -73,14 +74,16 @@ fn seeded_set_matches_an_installed_program_in_full_scan() {
 
     let com = guardian_agent::com::init().expect("COM");
     let (live, base) = (LiveReport::new(), Arc::new(Baseline::in_memory()));
-    let Outcome::Done(parts) = full_scan(com, &live, &base, Some(&dir.0), &Run::default()) else {
+    let Outcome::Done(mut parts) = full_scan(com, &live, &base, Some(&dir.0), &Run::default())
+    else {
         panic!("проверка не завершилась")
     };
+    // Сеанса консоли на раннере может не быть, а совпадения видит только владелец отчёта — задаём его.
+    let sid = "S-1-5-21-111-222-333-1001";
+    parts.owner = Owner::new(Some(sid.into()), vec![]);
     let report = live.complete(parts, &clock::now(), new_id).unwrap();
-    let found = report
-        .whole()
-        .vulnerabilities()
-        .expect("согласие дано — поле есть");
+    let report = report.for_viewer(sid);
+    let found = report.vulnerabilities().expect("согласие дано — поле есть");
     assert!(
         !found.items().is_empty(),
         "набор не совпал ни с одной из {} программ",
