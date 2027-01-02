@@ -736,6 +736,30 @@ fn scan_checks() {
         log(&format!("журнал службы: {line}"));
     }
 
+    // Состояние Defender на раннере: что сказала служба и что видит администратор (от него зависит, собираются ли угрозы).
+    let defender: Vec<String> = report
+        .events()
+        .iter()
+        .filter(|e| e.component() == Component::Defender && e.kind() != EventKind::ThreatDetected)
+        .map(|e| format!("{:?}/{}", e.kind(), e.subject().map_or("-", |s| s.name())))
+        .collect();
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg(
+            "$n='root/Microsoft/Windows/Defender'; \"WinDefend=$((Get-Service WinDefend -ErrorAction SilentlyContinue).Status)\"; \
+             foreach ($c in 'MSFT_MpComputerStatus','MSFT_MpThreat') { \
+             try { $r=@(Get-CimInstance -Namespace $n $c -ErrorAction Stop); \"$c=$($r.Count) $($r[0].AMRunningMode)\" } \
+             catch { \"$c=$($_.Exception.HResult) $($_.FullyQualifiedErrorId)\" } }",
+        )
+        .output()
+        .expect("powershell");
+    log(&format!(
+        "Defender: служба {defender:?}; администратор {:?}",
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>()
+    ));
+
     // T-0199: угрозы Defender читаются под тем же токеном; пустой список сверяется с тем, что видит администратор.
     let text = wait_log("defender: threats read");
     assert!(!text.contains("defender: threats not read"), "{text}");
