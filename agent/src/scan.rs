@@ -41,14 +41,18 @@ use crate::process::{self, ProcessInfo};
 use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
+use crate::threat_data;
 use guardian_ipc::{ReportAnswer, ReportBackend};
+use guardian_rules_engine::vulns;
 use guardian_shared_types::{
-    Component, Error, History, IncompleteGap, IncompleteReason, ReportState, ScanReport,
+    Component, Error, History, IncompleteGap, IncompleteReason, InstalledProgram, ReportState,
+    ScanReport, VulnerabilityCheck,
 };
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -79,6 +83,7 @@ pub enum Stage {
     Programs,
     Processes,
     Network,
+    Vulnerabilities,
 }
 
 /// Ключи мест перепроверки при смене сети — отдельный набор, не пересекающийся с [`Stage`].
@@ -245,6 +250,8 @@ impl Control {
     }
 }
 
+// Одно значение на проверку и сразу разбирается: упаковка в Box ничего не сбережёт.
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Done(Parts),
     Canceled,
@@ -517,6 +524,24 @@ pub fn new_id() -> String {
     guardian_ipc::new_uuid().unwrap_or_default()
 }
 
+/// Сопоставление программ с загруженными данными (T-0155). `None` — согласия на загрузку нет, в отчёте поля не будет.
+/// Перечня программ нет (или этап сбился) — источники «недоступны», а не «уязвимостей нет».
+pub fn vulnerabilities(
+    dir: &Path,
+    programs: Option<&[InstalledProgram]>,
+    now: u64,
+) -> Result<Option<VulnerabilityCheck>, Error> {
+    if !threat_data::consented(dir) {
+        return Ok(None);
+    }
+    let Some(programs) = programs else {
+        return vulns::check(&[], None, &[], now).map(Some);
+    };
+    threat_data::load(dir, programs)
+        .map(|(kev, nvd)| vulns::check(programs, kev.as_ref(), &nvd, now))
+        .transpose()
+}
+
 type Job = dyn Fn(&Run) -> Outcome + Send + Sync;
 type OnReport = dyn Fn(&OwnedReport) + Send + Sync;
 
@@ -529,6 +554,8 @@ struct Shared {
     baseline: OnceLock<Arc<Baseline>>,
     /// История по сохранённым отчётам (команда `history`).
     history: OnceLock<history::Reader>,
+    /// Каталог данных об уязвимостях: по нему отвечает команда `threat_data`.
+    threats: OnceLock<PathBuf>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -556,6 +583,7 @@ impl Scanner {
             on_report,
             baseline: OnceLock::new(),
             history: OnceLock::new(),
+            threats: OnceLock::new(),
         }))
     }
 
@@ -567,6 +595,11 @@ impl Scanner {
     /// Повторный вызов ничего не меняет.
     pub fn watch_history(&self, reader: history::Reader) {
         let _ = self.0.history.set(reader);
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_threats(&self, dir: PathBuf) {
+        let _ = self.0.threats.set(dir);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -625,6 +658,11 @@ impl ReportBackend for Scanner {
             Some(h) => h.history(client_sid),
             None => History::new(Vec::new(), Vec::new(), false, None).expect("пустая история"),
         }
+    }
+
+    fn threat_data(&self) -> bool {
+        let dir = self.0.threats.get();
+        dir.is_some_and(|d| threat_data::consented(d))
     }
 
     fn latest_report(&self, client_sid: &str) -> ReportAnswer {
@@ -860,8 +898,9 @@ mod win {
                 &now,
                 ident.clone(),
             )?;
-            if let (Some(inv), Some(part)) = (lock(&seen).take(), inventory.first_mut()) {
-                let (events, over) = programs::changes(baseline, &inv, secs, &ident, new_id)?;
+            let listed = lock(&seen).take();
+            if let (Some(inv), Some(part)) = (&listed, inventory.first_mut()) {
+                let (events, over) = programs::changes(baseline, inv, secs, &ident, new_id)?;
                 part.events.extend(events);
                 if over {
                     part.incomplete
@@ -870,6 +909,18 @@ mod win {
             }
             parts.other.extend(inventory);
             parts.other.push(baseline.reset_part());
+
+            let clean = listed.map(|i| programs::redacted(&i.programs, &ident));
+            if let Some(dir) = threat_data::default_dir() {
+                let threats = dir.clone();
+                let found = st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, move || {
+                    vulnerabilities(&threats, clean.as_deref(), secs)
+                })?;
+                parts.vulnerabilities = match found {
+                    Some(v) => v,
+                    None => vulnerabilities(&dir, None, secs)?,
+                };
+            }
             let foreign = parts.other.iter().flat_map(|p| p.foreign.clone()).collect();
             parts.owner = Owner::new(Owner::of_session(before, console()), foreign);
             Ok(parts)
@@ -1305,6 +1356,7 @@ mod tests {
             firewall: Some((10, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
             defender: None,
+            vulnerabilities: None,
             owner: Default::default(),
         };
         assert!(checked(live.complete(healthy, NOW, id).unwrap().whole()));
@@ -1344,6 +1396,7 @@ mod tests {
             firewall: Some((at, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
             defender: None,
+            vulnerabilities: None,
             owner: Default::default(),
         };
         assert!(checked(

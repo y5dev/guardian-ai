@@ -3,7 +3,7 @@
 //! исправляет: подсказки — только текстом. JSON-отчёт сохраняется в каталог пользователя, не в каталог службы.
 // data-inventory: DI-011, DI-024 (docs/DATA_INVENTORY.md)
 
-use guardian_agent::anonymize::{redact, Identity};
+use guardian_agent::anonymize::Identity;
 use guardian_agent::clock::{now, now_secs};
 use guardian_agent::report_store::ReportStore;
 use guardian_ipc::elevation::{self, Rights};
@@ -425,19 +425,7 @@ fn with_vulnerabilities(
 ) -> Result<ScanReport, String> {
     let (kev, nvd) = load_feeds(dir).map_err(|_| "каталог --threat-data не читается".to_owned())?;
     let ident = identity();
-    let clean: Vec<_> = programs
-        .iter()
-        .filter_map(|p| {
-            InstalledProgram::new(
-                redact(p.name(), &ident),
-                p.publisher().map(|s| redact(s, &ident)),
-                p.source(),
-                p.hidden(),
-                p.version().map(|s| redact(s, &ident)),
-            )
-            .ok()
-        })
-        .collect();
+    let clean = guardian_agent::programs::redacted(programs, &ident);
     vulns::check(&clean, kev.as_ref(), &nvd, now)
         .and_then(|c| vulns::attach(&report, c))
         .map_err(|_| "отчёт не прошёл проверку схемы".to_owned())

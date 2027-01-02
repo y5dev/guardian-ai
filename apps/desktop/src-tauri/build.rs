@@ -13,6 +13,9 @@ fn main() {
             "clear_history",
             "export_data",
             "forget_device",
+            "threat_data",
+            "threat_data_on",
+            "threat_data_off",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }

@@ -48,7 +48,8 @@ it("переключатель — нативный чекбокс: управл
 
 it("тихие часы и частота сохраняются и уходят ядру; виден счётчик уведомлений", async () => {
   const sent: Record<string, unknown>[] = [];
-  mockIPC((_cmd, args) => {
+  mockIPC((cmd, args) => {
+    if (cmd !== "notify_prefs") return null;
     sent.push((args as { prefs: Record<string, unknown> }).prefs);
     return 7;
   });
@@ -68,6 +69,36 @@ it("тихие часы и частота сохраняются и уходят
   expect(loadSettings()).toMatchObject(chosen);
   expect(sent.at(-1)).toMatchObject(chosen);
   close();
+});
+
+it("загрузка данных об уязвимостях: что уходит в сеть, включение и отзыв; без ответа службы — «неизвестно»", async () => {
+  let on = false;
+  const sent: string[] = [];
+  mockIPC((cmd) => {
+    if (cmd === "notify_prefs") return 0;
+    sent.push(cmd);
+    if (cmd === "threat_data") return { state: on ? "on" : "off" };
+    on = cmd === "threat_data_on";
+    return { state: "done" };
+  });
+  const { host, close } = await open();
+  expect(host.textContent).toContain("Список ваших программ не отправляется");
+  expect(host.textContent).toContain("прокси-сервер требует вход, загрузка работать не будет");
+  expect(host.textContent).toContain("Загрузка выключена: запросов нет.");
+  const user = userEvent.setup();
+  const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent!.includes(text))!;
+  await act(() => user.click(button("Разрешить")));
+  expect(host.textContent).toContain("Загрузка разрешена.");
+  await act(() => user.click(button("Запретить")));
+  expect(host.textContent).toContain("Загрузка выключена: запросов нет.");
+  expect(sent).toEqual(["threat_data", "threat_data_on", "threat_data", "threat_data_off", "threat_data"]);
+  close();
+
+  mockIPC(() => ({ state: "unavailable" }));
+  const second = await open();
+  expect(second.host.textContent).toContain("разрешена ли загрузка, неизвестно");
+  expect(second.host.textContent).not.toContain("Загрузка выключена");
+  second.close();
 });
 
 it("рядом с уведомлениями сказано, что сообщение с просьбой скачать — поддельное (УГ-17)", async () => {
