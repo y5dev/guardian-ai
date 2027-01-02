@@ -1,12 +1,14 @@
 //! История находок (T-0039): строится из сохранённых отчётов ([`ReportStore`]) по запросу `history`. Ничего нового не
 //! собирает и на диск не пишет; одна повторяющаяся находка — один пункт. Отчёты разбирает только хранилище
-//! ([`read_report`]).
+//! ([`read_report`]). История — своя для каждой учётной записи (УГ-13): каждый отчёт сначала проходит
+//! `OwnedReport::for_viewer`, и кэш построенной истории принадлежит той, для которой построен.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
 use crate::clock;
 use crate::report_store::{read_report, ReportStore, RETENTION_DAYS};
 use guardian_shared_types::{
-    Component, EventKind, History, HistoryItem, ReportFinding, ScanReport, SecurityEvent, Severity,
+    data_scope, Component, DataScope, EventKind, History, HistoryItem, ReportFinding, ScanReport,
+    SecurityEvent, Severity,
 };
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -26,6 +28,8 @@ struct Key(String, String, u8, String, String, String);
 
 struct Entry {
     component: Option<Component>,
+    /// Находка по событию пользователя.
+    user: bool,
     finding: ReportFinding,
     event: Option<SecurityEvent>,
     first_seen: String,
@@ -43,10 +47,10 @@ fn rank(s: Severity) -> u8 {
     }
 }
 
-/// Отчёты — от старых к новым.
-fn collect(reports: impl IntoIterator<Item = ScanReport>) -> Vec<Entry> {
+/// Отчёты — от старых к новым, уже такие, какими их видит учётная запись; `own` — собран ли отчёт в её сеансе.
+fn collect(reports: impl IntoIterator<Item = (ScanReport, bool)>) -> Vec<Entry> {
     let mut all: HashMap<Key, Entry> = HashMap::new();
-    for r in reports {
+    for (r, own) in reports {
         let events: HashMap<&str, &SecurityEvent> =
             r.events().iter().map(|e| (e.event_id(), e)).collect();
         let mut present = HashSet::new();
@@ -78,6 +82,7 @@ fn collect(reports: impl IntoIterator<Item = ScanReport>) -> Vec<Entry> {
             let at = r.generated_at().to_owned();
             let e = all.entry(key.clone()).or_insert_with(|| Entry {
                 component,
+                user: event.is_some_and(|e| data_scope(e) == DataScope::User),
                 finding: f.clone(),
                 event: None,
                 first_seen: at.clone(),
@@ -89,13 +94,15 @@ fn collect(reports: impl IntoIterator<Item = ScanReport>) -> Vec<Entry> {
             e.last_seen = at;
             present.insert(key);
         }
-        // Пропажу доказывает только полный отчёт: компонент проверен и ничего не урезано.
+        // Пропажу доказывает только полный отчёт: компонент проверен и ничего не урезано. Находку пользователя отчёт
+        // чужого сеанса не подтверждает и не опровергает.
         if r.truncated() == Some(true) {
             continue;
         }
         for (key, e) in &mut all {
             let still_gone = e.gone_at.as_ref().is_some_and(|g| *g >= e.last_seen);
-            if !present.contains(key)
+            if (own || !e.user)
+                && !present.contains(key)
                 && !still_gone
                 && e.component
                     .is_some_and(|c| r.checked_components().contains(&c))
@@ -112,11 +119,11 @@ fn at(t: SystemTime) -> String {
 }
 
 /// История ровно по этим файлам: тот же список — ключ кэша, поэтому в кэше нет отчёта, которого ключ не знает.
-fn build(mut files: Files, now: SystemTime) -> History {
+fn build(mut files: Files, viewer: &str, now: SystemTime) -> History {
     let limit = Duration::from_secs(RETENTION_DAYS * 86_400);
     files.retain(|(_, m, _)| m.checked_add(limit).is_none_or(|t| t >= now));
     files.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-    let mut unread = Vec::new();
+    let (mut unread, mut hidden) = (Vec::new(), false);
     // ponytail: все отчёты разбираются заново при каждом новом файле (≤ 2160 за срок); станет медленно — кэшировать
     // разбор по файлам.
     let entries = collect(files.iter().filter_map(|(path, modified, _)| {
@@ -124,12 +131,14 @@ fn build(mut files: Files, now: SystemTime) -> History {
         if r.is_none() {
             unread.push(at(*modified));
         }
-        r
+        let (r, own) = r.map(|r| (r.for_viewer(viewer), r.owner().is(viewer)))?;
+        hidden |= r.other_account_data() == Some(true);
+        Some((r, own))
     }));
-    finish(entries, unread)
+    finish(entries, unread, hidden)
 }
 
-fn finish(mut entries: Vec<Entry>, mut unread: Vec<String>) -> History {
+fn finish(mut entries: Vec<Entry>, mut unread: Vec<String>, hidden: bool) -> History {
     entries.sort_by(|a, b| {
         (
             &b.last_seen,
@@ -152,7 +161,8 @@ fn finish(mut entries: Vec<Entry>, mut unread: Vec<String>) -> History {
             HistoryItem::new(e.finding, e.event, e.first_seen, e.last_seen, e.gone_at).ok()
         })
         .collect();
-    History::new(items, unread, truncated).expect("списки обрезаны по пределам схемы")
+    History::new(items, unread, truncated, hidden.then_some(true))
+        .expect("списки обрезаны по пределам схемы")
 }
 
 /// Набор файлов отчётов (путь, время, размер).
@@ -164,7 +174,8 @@ const WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct State {
-    cache: Option<(Files, History)>,
+    /// Для кого построена, по каким файлам и сама история.
+    cache: Option<(String, Files, History)>,
     building: bool,
 }
 
@@ -192,30 +203,35 @@ impl Reader {
         }))
     }
 
-    pub fn history(&self) -> History {
-        self.history_within(WAIT)
+    /// История, какой её видит учётная запись `viewer` (SID клиента из токена подключения).
+    pub fn history(&self, viewer: &str) -> History {
+        self.history_within(viewer, WAIT)
     }
 
     /// Не успели за `wait` — прежняя история (или пустая) с `truncated`: это не «больше ничего нет».
-    fn history_within(&self, wait: Duration) -> History {
+    fn history_within(&self, viewer: &str, wait: Duration) -> History {
         let sh = &self.0;
         // Срок хранения применяется и здесь: даже если проверки давно не сохраняли отчёт.
         let _ = sh.store.prune(SystemTime::now());
         let mut files = sh.store.reports().unwrap_or_default();
         files.sort();
         let mut st = sh.lock();
-        let fresh = |st: &State| st.cache.as_ref().is_some_and(|(seen, _)| *seen == files);
+        let fresh = |st: &State| {
+            let c = st.cache.as_ref();
+            c.is_some_and(|(who, seen, _)| who == viewer && *seen == files)
+        };
         if !fresh(&st) && !st.building {
             st.building = true;
-            let (me, seen) = (sh.clone(), files.clone());
+            let (me, seen, who) = (sh.clone(), files.clone(), viewer.to_owned());
             let spawned = thread::Builder::new()
                 .name("guardian-history".into())
                 .spawn(move || {
                     let parse = seen.clone();
-                    let h = catch_unwind(AssertUnwindSafe(|| build(parse, SystemTime::now())));
+                    let h =
+                        catch_unwind(AssertUnwindSafe(|| build(parse, &who, SystemTime::now())));
                     let mut st = me.lock();
                     if let Ok(h) = h {
-                        st.cache = Some((seen, h));
+                        st.cache = Some((who, seen, h));
                     }
                     st.building = false;
                     me.built.notify_all();
@@ -230,26 +246,38 @@ impl Reader {
                 .0;
         }
         let stale = !fresh(&st);
-        // Прежнее годится, только пока все его файлы на месте: удалённое (по запросу или по сроку) не показываем.
+        // Прежнее годится, только если построено для той же учётной записи, и пока все его файлы на месте: удалённое (по запросу или по сроку) не показываем.
         let kept = |seen: &Files| {
             seen.iter()
                 .all(|s| files.binary_search_by(|f| f.0.cmp(&s.0)).is_ok())
         };
-        let (items, unread, truncated) = match &st.cache {
-            Some((seen, h)) if kept(seen) => {
-                (h.items().to_vec(), h.unread().to_vec(), h.truncated())
-            }
+        let (items, unread, truncated, hidden) = match &st.cache {
+            Some((who, seen, h)) if who == viewer && kept(seen) => (
+                h.items().to_vec(),
+                h.unread().to_vec(),
+                h.truncated(),
+                h.other_account_data(),
+            ),
             _ => Default::default(),
         };
-        History::new(items, unread, truncated || stale).expect("части проверенной истории")
+        History::new(items, unread, truncated || stale, hidden).expect("части проверенной истории")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::{OwnedReport, Owner};
     use guardian_shared_types::{InfectionAssessment, ReportStatus, SchemaVersion};
     use std::fs;
+
+    /// Находки без события — данные пользователя: их видит только владелец отчёта.
+    const ME: &str = "S-1-5-21-1-2-3-1001";
+
+    fn save(store: &ReportStore, r: ScanReport) {
+        let owner = Owner::new(Some(ME.into()), vec![]);
+        store.save_owned(&OwnedReport::new(r, owner)).unwrap();
+    }
 
     fn report(n: u32, at: &str, rules: &[&str], checked: &[Component]) -> ScanReport {
         let findings = rules
@@ -276,6 +304,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap()
     }
@@ -285,7 +314,11 @@ mod tests {
         let day = |d: u32| format!("2026-12-{d:02}T10:00:00Z");
         let fw = [Component::Firewall];
         let seen = |reports: Vec<ScanReport>| {
-            let h = finish(collect(reports), vec![]);
+            let h = finish(
+                collect(reports.into_iter().map(|r| (r, true))),
+                vec![],
+                false,
+            );
             let i = &h.items()[0];
             assert_eq!(h.items().len(), 1);
             (
@@ -317,9 +350,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let d = crate::journal::tests::exact(d);
         let store = ReportStore::new(&d);
-        store
-            .save(&report(1, "2026-12-01T10:00:00Z", &["FW-001"], &[]))
-            .unwrap();
+        save(&store, report(1, "2026-12-01T10:00:00Z", &["FW-001"], &[]));
         fs::write(
             d.join("report-00000002-2222-4222-8222-222222222222.json"),
             "{",
@@ -335,18 +366,16 @@ mod tests {
             .set_modified(SystemTime::now() - day * (RETENTION_DAYS as u32 + 1))
             .unwrap();
         let reader = Reader::new(&d);
-        let h = reader.history();
+        let h = reader.history(ME);
         assert_eq!((h.items().len(), h.unread().len()), (1, 1));
         assert!(!old.exists());
         store.clear().unwrap();
         // Даже без пересборки удалённое не отдаётся из кэша.
-        assert_eq!(reader.history_within(Duration::ZERO).items().len(), 0);
-        assert_eq!(reader.history().items().len(), 0);
+        assert_eq!(reader.history_within(ME, Duration::ZERO).items().len(), 0);
+        assert_eq!(reader.history(ME).items().len(), 0);
         // Пересборка не успела — прежнее (здесь пустое) помечено неполным.
-        store
-            .save(&report(4, "2026-12-02T10:00:00Z", &["FW-001"], &[]))
-            .unwrap();
-        let early = reader.history_within(Duration::ZERO);
+        save(&store, report(4, "2026-12-02T10:00:00Z", &["FW-001"], &[]));
+        let early = reader.history_within(ME, Duration::ZERO);
         assert!(early.truncated() || early.items().len() == 1);
         fs::remove_dir_all(d).unwrap();
     }
@@ -359,14 +388,10 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         let store = ReportStore::new(&d);
-        store
-            .save(&report(1, "2026-12-01T10:00:00Z", &["FW-001"], &[]))
-            .unwrap();
+        save(&store, report(1, "2026-12-01T10:00:00Z", &["FW-001"], &[]));
         let snapshot = store.reports().unwrap();
-        store
-            .save(&report(2, "2026-12-02T10:00:00Z", &["WU-001"], &[]))
-            .unwrap();
-        let h = build(snapshot, SystemTime::now());
+        save(&store, report(2, "2026-12-02T10:00:00Z", &["WU-001"], &[]));
+        let h = build(snapshot, ME, SystemTime::now());
         let rules: Vec<_> = h.items().iter().map(|i| i.finding().rule_id()).collect();
         assert_eq!(rules, ["FW-001"]);
         fs::remove_dir_all(d).unwrap();

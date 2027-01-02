@@ -458,6 +458,7 @@ pub fn report_part<E>(
     match result {
         Err(_) => part::failed(Component::Network, now, new_id()),
         Ok(a) => Ok(ReportPart {
+            foreign: vec![],
             events: a.to_events(now, id, new_id)?,
             checked: Some(Component::Network),
             incomplete: (processes_incomplete || a.unverified)

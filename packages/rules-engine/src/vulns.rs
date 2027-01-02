@@ -538,5 +538,6 @@ pub fn attach(r: &ScanReport, check: VulnerabilityCheck) -> Result<ScanReport, E
         Some(check),
         r.truncated(),
         r.defender_summary().cloned(),
+        r.other_account_data(),
     )
 }

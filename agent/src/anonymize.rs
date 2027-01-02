@@ -223,6 +223,25 @@ pub fn event(
         severity,
         subject,
         true,
+        None,
+    )
+}
+
+/// То же событие с отметкой сборщика, чьи это данные (УГ-13).
+pub fn scoped(
+    e: &SecurityEvent,
+    scope: guardian_shared_types::DataScope,
+) -> Result<SecurityEvent, Error> {
+    SecurityEvent::new(
+        e.schema_version(),
+        e.event_id().to_owned(),
+        e.occurred_at().to_owned(),
+        e.kind(),
+        e.component(),
+        e.severity(),
+        e.subject().cloned(),
+        e.anonymized(),
+        Some(scope),
     )
 }
 

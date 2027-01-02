@@ -79,6 +79,9 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   updates_disabled: "обновления выключены",
   reboot_pending: "нужна перезагрузка",
   os_unsupported: "версия Windows не поддерживается",
+  os_esu_2027: "расширенные обновления (ESU) до 12 октября 2027 года",
+  os_esu_2028: "расширенные обновления (ESU) до 10 октября 2028 года",
+  os_esu_unknown: "есть ли расширенные обновления (ESU), проверить не удалось",
   updates_redirected: "обновления идут не от Microsoft",
   updates_access_disabled: "доступ к Windows Update закрыт политикой",
   update_service_disabled: "служба обновлений отключена",
@@ -318,6 +321,8 @@ export type DashboardView = {
   generatedAt: string;
   /** Служба урезала отчёт по размеру: показано не всё. */
   truncated: boolean;
+  /** Часть данных относится к другой учётной записи и не показана (УГ-13). */
+  otherAccount: boolean;
   /** Следующий шаг: совет (текст «что сделать» из ru.json); программа сама ничего не меняет. */
   next: { text: string; from?: string };
 };
@@ -332,6 +337,10 @@ const NEXT_PARTIAL =
   "Часть данных службе недоступна (например, программы и автозагрузка вашей учётной записи, пути программ других пользователей), и повторная проверка этого не изменит. Посмотрите состояние сами: откройте «Безопасность Windows» (защита от вирусов, брандмауэр, обновления) и автозагрузку в «Диспетчере задач».";
 const NEXT_TRUNCATED =
   "Показано не всё: отчёт урезан по размеру, часть событий или находок не видна. Откройте «Безопасность Windows» и посмотрите состояние там.";
+/** Служба скрыла данные другой учётной записи: что именно и сколько, она не сообщает. */
+export const OTHER_ACCOUNT =
+  "Проверено не всё: часть данных относится к другой учётной записи этого компьютера и не показана. Итог посчитан только по показанному.";
+const NEXT_OTHER_ACCOUNT = `${OTHER_ACCOUNT} Запустите проверку ещё раз из своей учётной записи.`;
 const NEXT_STALE =
   "Это прежний отчёт: новой полной проверки нет, и по нему нельзя сказать, что всё в порядке. Запустите проверку ещё раз.";
 const NEXT_WAIT = "Это прежний отчёт, а новая проверка ещё идёт. Дождитесь конца проверки: по прежнему отчёту нельзя сказать, что всё в порядке.";
@@ -417,7 +426,8 @@ export function buildView(
     const note = id === "network" && state !== "checked" ? NETWORK_NOTE : undefined;
     return { id, name, state, text: STATE_TEXT[state], note };
   });
-  const partial = components.some((c) => c.state !== "checked");
+  const otherAccount = r.other_account_data === true;
+  const partial = otherAccount || components.some((c) => c.state !== "checked");
   const gaps = components.some((c) => ["not_checked", "incomplete", "list_incomplete"].includes(c.state));
   // При признаках заражения итог не лучше «требует внимания», какой бы ни была оценка.
   const st: ReportStatus = r.status;
@@ -446,11 +456,13 @@ export function buildView(
             ? running
               ? NEXT_WAIT
               : NEXT_STALE
-            : gaps
-              ? NEXT_PARTIAL
-              : r.truncated === true
-                ? NEXT_TRUNCATED
-                : NEXT_CLEAN,
+            : otherAccount
+              ? NEXT_OTHER_ACCOUNT
+              : gaps
+                ? NEXT_PARTIAL
+                : r.truncated === true
+                  ? NEXT_TRUNCATED
+                  : NEXT_CLEAN,
         };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
@@ -468,6 +480,7 @@ export function buildView(
     hidden: all.length - shown.length,
     generatedAt: formatReportTime(r.generated_at),
     truncated: r.truncated === true,
+    otherAccount,
     next,
   };
 }
