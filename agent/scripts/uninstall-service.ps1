@@ -1,6 +1,6 @@
 ﻿#Requires -RunAsAdministrator
 # Останавливает и удаляет службу GuardianAI, её каталог в Program Files, источник событий GuardianAI (журнал Application)
-# и записи автозапуска GuardianAI. Данные (журналы, отчёты, входящие обновления и учётные данные облака в
+# и записи автозапуска GuardianAI. Данные (журналы, отчёты, входящие обновления, данные об уязвимостях и учётные данные облака в
 # %ProgramData%\GuardianAI) остаются; -PurgeLogs — полное удаление: и их, и каталог staging подкоманды `update`, и её запись
 # HKLM\SOFTWARE\GuardianAI\Update (при обновлении MSI флага нет: запись о принятых манифестах и staging остаются).
 # Файлы в профилях пользователей (%LOCALAPPDATA%\GuardianAI\cli) не трогаем: см. installer/README.md.
@@ -206,13 +206,14 @@ public static class GuardianPurge {
     } finally { $env:TMP = $saved[0]; $env:TEMP = $saved[1] }
 }
 # Только записи с нашими именами: посторонние файлы остаются, а с ними и каталог. Имена — как в install-service.ps1
-# ($ours, $UpdatesFiles, Remove-CloudDevice), меняйте вместе. Учётные данные облака (T-0030, ADR 0004) и статус доступа
+# ($ours, $UpdatesFiles, $ThreatsFiles, Remove-CloudDevice), меняйте вместе. Учётные данные облака (T-0030, ADR 0004) и статус доступа
 # (T-0160, ADR 0005) удаляются вместе с приложением; при обновлении (без -PurgeLogs) скрипт данные не трогает.
 function Clear-DataDir([string]$d) {
     $names = [ordered]@{
         logs    = '(agent|actions)\.log(\.old)?'
         reports = '(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?'
         updates = '(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?'
+        threats = 'consent|index\.(json|tmp)|(download|parsed)\.tmp|(kev|modified|[0-9]{4})-[0-9a-f]{64}\.jsonl'
     }
     [GuardianPurge]::Start()
     $pin = [GuardianPurge]::Pin($d)
