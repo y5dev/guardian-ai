@@ -4,15 +4,15 @@ import { Icon } from "./icons";
 import { exportData, forgetDevice, threatData, type ExportReply, type ForgetReply } from "./service";
 
 // Экран «Приватность» (T-0044). Перечень данных строится по каталогу docs/data-inventory.json (тот же, что проверяет
-// CI), а не по отдельному списку. Облачная часть не подключена (решение владельца): ничего не отправляется,
-// переключатель аналитики выключен и недоступен. Экспорт и удаление — только после подтверждения на экране.
+// CI), а не по отдельному списку. Облачная часть не подключена (решение владельца): ничего не отправляется.
+// Статистика использования не собирается (ADR 0006), переключателя для неё нет. Экспорт и удаление — только после подтверждения на экране.
 
 type Leaves = "on_consent" | "credential_to_cloud" | "revocation_on_consent" | "download_on_consent" | "never";
 const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
   {
     leaves: "on_consent",
     title: "Может уйти только с вашего согласия",
-    note: "Отдельные обезличенные события об этом — только если облачная аналитика будет включена. Сейчас она выключена.",
+    note: "Только обезличенно и только с вашего согласия, например для ИИ-объяснения находок. Сейчас ничего не отправляется.",
   },
   {
     leaves: "credential_to_cloud",
@@ -160,17 +160,14 @@ export function Privacy({
             </strong>
           </li>
           <li>
-            <label htmlFor="cloud-analytics">
-              <Icon name="lock" size={20} /> Облачная аналитика
-            </label>
             <span>
-              <input id="cloud-analytics" type="checkbox" role="switch" checked={false} disabled readOnly aria-describedby="cloud-note" />{" "}
-              выключена
+              <Icon name="lock" size={20} /> Статистика использования
             </span>
+            <span>не собирается</span>
           </li>
         </ul>
-        <p id="cloud-note" role="note">
-          Облачная часть не подключена, данные не покидают устройство. Проверка, оценка и рекомендации работают на этом
+        <p role="note">
+          Guardian не собирает статистику использования. Облачная часть не подключена, данные не покидают устройство. Проверка, оценка и рекомендации работают на этом
           компьютере без облака.
         </p>
       </section>
