@@ -479,7 +479,8 @@ fn sid_stays_in_the_service_file() {
     assert_eq!(text.matches(A).count(), 1);
     let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(stored["owner_sid"], A);
-    assert!(!format!("{latest:?}").contains(A));
+    // В отладочном выводе — ни SID, ни данных отчёта.
+    assert_eq!(format!("{latest:?}"), "OwnedReport(Owner(известен))");
     // Владелец видит отчёт целиком — и SID в нём нет.
     let latest = latest.for_viewer(A);
     assert_eq!(latest.events().len(), 7);

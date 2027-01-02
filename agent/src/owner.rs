@@ -75,10 +75,17 @@ impl fmt::Debug for Owner {
 
 /// Отчёт службы вместе с владельцем данных пользователя. Чтение полей отчёта — для самой службы; наружу —
 /// [`OwnedReport::for_viewer`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OwnedReport {
     owner: Owner,
     report: ScanReport,
+}
+
+/// Данных отчёта в выводе нет: только известен ли владелец.
+impl fmt::Debug for OwnedReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("OwnedReport").field(&self.owner).finish()
+    }
 }
 
 impl OwnedReport {
