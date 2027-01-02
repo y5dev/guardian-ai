@@ -138,15 +138,19 @@ impl DefenderStatus {
                 Some(SUBJECT_DEFENDER_PASSIVE),
             )),
             Mode::Active => {
+                let off =
+                    self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false);
                 // Ни антивирус, ни защита в реальном времени не определены, неизвестна защита от подделки или режим
                 // только предположен — это не «здоров», а «не проверено» (одно событие на модуль).
-                if self.mode_assumed
+                // Предположенный режим не делает неполной проверку с выключенной защитой: уведомление о ней не должно
+                // пропасть.
+                if (self.mode_assumed && !off)
                     || (self.antivirus_enabled.is_none() && self.realtime_enabled.is_none())
                     || self.tamper_protected.is_none()
                 {
                     found.push((EventKind::CheckFailed, Severity::Info, None));
                 }
-                if self.antivirus_enabled == Some(false) || self.realtime_enabled == Some(false) {
+                if off {
                     found.push((EventKind::ProtectionStateChanged, Severity::High, None));
                 }
                 // Без защиты от подделки вредонос с правами администратора может тихо выключить Defender.

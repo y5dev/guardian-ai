@@ -63,11 +63,11 @@ fn assumed_active_mode_is_not_a_full_check() {
         r.running_mode = mode;
         assert_eq!(ids(Some(r)), ["CHK-001"]);
     }
-    // Выключенная защита при этом остаётся находкой.
+    // Выключенная защита — только DEF-001: проверка остаётся полной, иначе уведомления о ней не было бы
+    // (packages/notify не читает «выключено» из неполной проверки Defender).
     let mut r = raw(false, "Normal", 0);
     r.running_mode = None;
-    let found = ids(Some(r));
-    assert!(found.contains(&"DEF-001".to_string()) && found.contains(&"CHK-001".to_string()));
+    assert_eq!(ids(Some(r)), ["DEF-001"]);
 }
 
 #[test]
