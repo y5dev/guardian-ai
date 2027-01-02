@@ -140,12 +140,12 @@ try {
     # Файлы лицензий (T-0212) есть в пакете и лежат в каталоге программы.
     $missing = foreach ($id in 'License', 'Notice', 'ThirdParty') {
         $view = $db.OpenView("SELECT File.File FROM File, Component WHERE File.Component_=Component.Component AND File.File='$id' AND Component.Directory_='installfolder'")
-        $view.Execute()
+        $null = $view.Execute()
         if (-not $view.Fetch()) { $id }
-        $view.Close()
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+        $null = $view.Close()
+        $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($view)
     }
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($db)
     if ($missing) { Remove-Item -LiteralPath $msi; throw "В MSI нет файлов лицензий: $($missing -join ', ')" }
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
     # Проверка MSI (все ICE) той же закреплённой версией WiX; -wx: предупреждение тоже останавливает сборку.
