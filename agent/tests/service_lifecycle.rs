@@ -662,14 +662,14 @@ fn scan_checks() {
     // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
     // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
     wait_log("threat data: parser sandbox ok");
-    let log = wait_log("threat data: no consent, nothing is downloaded");
-    assert!(!log.contains("threat data: update"), "{log}");
+    let journal = wait_log("threat data: no consent, nothing is downloaded");
+    assert!(!journal.contains("threat data: update"), "{journal}");
     // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
     // закрыты.
     for probe in guardian_agent::threat_sandbox::PROBES {
         assert!(
-            log.contains(&format!("{probe} (code 5)")),
-            "{probe}:\n{log}"
+            journal.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{journal}"
         );
     }
     assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
