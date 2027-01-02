@@ -14,6 +14,7 @@
 //! за это время повторяет то же событие с тем же id и временем, поэтому десктоп не уведомляет о нём повторно.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
+use crate::log;
 use crate::part::ReportPart;
 use crate::report_store;
 use guardian_shared_types::{Component, IncompleteReason, SecurityEvent};
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -106,9 +107,10 @@ impl Baseline {
 
     /// Файла нет и прежних отчётов нет — первый запуск. Иначе пропавший, повреждённый или нечитаемый файл — сброс:
     /// строка в журнал, новая база и отметка для отчёта: что изменилось до этого, неизвестно, но следить дальше нужно.
+    /// Ссылка и файл с несколькими жёсткими ссылками — нечитаемый файл ([`read`]).
     pub fn load_logged(path: impl Into<PathBuf>, log: fn(&'static str)) -> Self {
         let path = path.into();
-        let (mut state, lost, stored) = match fs::read(&path) {
+        let (mut state, lost, stored) = match read(&path) {
             Ok(b) => match serde_json::from_slice::<State>(&b) {
                 Ok(s) => (s, None, true),
                 Err(_) => (
@@ -245,6 +247,16 @@ impl Baseline {
         }
         out
     }
+}
+
+/// Та же проверка файла, что у журналов (`log::open_checked`): не ссылка, ровно одна жёсткая ссылка.
+/// `NotFound` — только если нет самой записи: ссылка в никуда — нечитаемый файл, а не первый запуск.
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    fs::symlink_metadata(path)?;
+    let mut f = log::open_checked(path, false).ok_or(io::ErrorKind::InvalidData)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Атомарно, как отчёты: временный файл (`create_new` — по ссылке не пишет) и переименование.

@@ -1,5 +1,5 @@
 // Единственный слой привязок платформы: D1, ограничение частоты, переменные и секрет, console как приёмник журнала.
-import { createApp } from "../core/app.js";
+import { createApp, purge } from "../core/app.js";
 import { parseVersion } from "../core/auth.js";
 import { GRANT_KEYS, RFC8032_TEST_SEEDS } from "../core/access.js";
 import type { LogLine } from "../core/types.js";
@@ -42,5 +42,8 @@ export default {
       // model не задан: провайдер модели не выбран владельцем (T-0032), /v1/report отвечает 503.
       now: () => Math.floor(Date.now() / 1000),
     }).fetch(request);
+  },
+  scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(purge(d1Store(env.DB), Math.floor(Date.now() / 1000)));
   },
 } satisfies ExportedHandler<Env>;
