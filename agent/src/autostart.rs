@@ -432,11 +432,11 @@ pub fn task_actions(xml: &str) -> Option<String> {
 /// Чья задача (УГ-13) — по учётной записи, от которой она выполняется (`<Principals>`), а не по сеансу проверки.
 #[derive(Debug, PartialEq)]
 enum TaskOwner {
-    /// Системная учётная запись или группа.
+    /// Системная учётная запись или группа (если пользователь не назван и в триггерах).
     Machine,
     /// SID пользователя.
     User(String),
-    /// Не разобрано или задано именем.
+    /// Не разобрано, задано именем или задача группы для названного пользователя.
     Unknown,
 }
 
@@ -458,7 +458,7 @@ fn task_owner(xml: &str) -> TaskOwner {
     match users.as_slice() {
         [Some(id)] if SYSTEM.contains(id) => TaskOwner::Machine,
         [Some(id)] if is_user_sid(id) => TaskOwner::User((*id).to_owned()),
-        [] if principals.contains("<GroupId>") => TaskOwner::Machine,
+        [] if principals.contains("<GroupId>") && !s.contains("<UserId") => TaskOwner::Machine,
         _ => TaskOwner::Unknown,
     }
 }
@@ -732,7 +732,7 @@ mod tests {
             (task(&uid("SYSTEM"), ""), true),
             (task(&uid("S-1-5-18"), &uid("PC\\user")), true),
             (task(group, ""), true),
-            (task(group, &uid("PC\\user")), true),
+            (task(group, &uid("PC\\user")), false),
             (task(&uid(ME), ""), false),
             (task(&uid(ME), &uid("PC\\user")), false),
             (task(&uid("PC\\user"), ""), false),
