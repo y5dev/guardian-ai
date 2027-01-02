@@ -108,7 +108,7 @@
         "F007"
       ],
       "status": "passing",
-      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass. T-0189: локально на Windows cargo test -p guardian-rules-engine — pass; на 17 безобидных конфигурациях отчёта нет «risk» и находок high/critical, «attention» — 13. 2027-01-02, T-0194 (issue #404): разные записи одного пути — один инцидент (тесты spellings_of_one_path_form_one_incident, normalization_keeps_different_files_apart, path_above_drive_root_stays_on_its_drive), Windows, cargo test -p guardian-rules-engine — все pass.",
+      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass. T-0189: локально на Windows cargo test -p guardian-rules-engine — pass; на 17 безобидных конфигурациях отчёта нет «risk» и находок high/critical, «attention» — 13. 2027-01-02, T-0194 (issue #404): разные записи одного пути — один инцидент (тесты spellings_of_one_path_form_one_incident, normalization_keeps_different_files_apart, path_above_drive_root_stays_on_its_drive), Windows, cargo test -p guardian-rules-engine — все pass. 2027-01-02, T-0200 (issue #413): короткая (8.3) и длинная запись одного файла дают один инцидент (agent: short_and_long_spelling_form_one_incident, long_path::tests), Windows, cargo test --workspace — все pass.",
       "notes": "Набор синтетический, на реальных устройствах доля ложных срабатываний не измерялась."
     },
     {
@@ -234,7 +234,7 @@
       ],
       "depends_on": ["F013"],
       "status": "passing",
-      "evidence": "2027-01-02, Windows 10 22H2, локально: команды init.sh с GUARDIAN_DESKTOP_RUST=1 — зелёные; pwsh installer/build.ps1 — MSI собран. Настоящие файлы KEV и NVD (один проход Updater вне службы): 54 запроса, 265,5 МБ, 84,9 с, память стороны службы до 11,1 МБ, процесса разбора до 8,1 МБ. Под службой проверяет CI: agent/tests/service_lifecycle.rs (контейнер под токеном службы, права каталога threats) — без загрузки с настоящих сайтов.",
+      "evidence": "2027-01-02, Windows 10 22H2, локально: команды init.sh с GUARDIAN_DESKTOP_RUST=1 — зелёные; pwsh installer/build.ps1 — MSI собран. Настоящие файлы KEV и NVD (один проход Updater вне службы): 54 запроса, 265,5 МБ, 84,9 с, память стороны службы до 11,1 МБ, процесса разбора до 8,1 МБ. Под службой проверяет CI: agent/tests/service_lifecycle.rs (контейнер под токеном службы, права каталога threats) — без загрузки с настоящих сайтов. T-0156 (#320, локально на Windows): раздел «Уязвимые программы» различает «нет данных», «данные устарели» и «совпадений нет», показывает дату данных, low — «не подтверждено» (apps/desktop/src/reportpage.test.tsx); этап проверки заполняет отчёт из загруженных данных, а его сбой не мешает остальным (agent: ordinary_scan_stage_fills_report_from_loaded_data, failed_matching_spoils_only_its_own_section); cargo test --workspace — 719 pass.",
       "notes": "Тесты к настоящим сайтам не обращаются; загрузка настоящих файлов проверена вручную (замер в docs/THREAT_SOURCES.md). Лимитные подключения не учитываются."
     }
   ]
