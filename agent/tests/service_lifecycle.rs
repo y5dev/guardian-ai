@@ -662,14 +662,14 @@ fn scan_checks() {
     // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
     // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
     wait_log("threat data: parser sandbox ok");
-    let log = wait_log("threat data: no consent, nothing is downloaded");
-    assert!(!log.contains("threat data: update"), "{log}");
+    let journal = wait_log("threat data: no consent, nothing is downloaded");
+    assert!(!journal.contains("threat data: update"), "{journal}");
     // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
     // закрыты.
     for probe in guardian_agent::threat_sandbox::PROBES {
         assert!(
-            log.contains(&format!("{probe} (code 5)")),
-            "{probe}:\n{log}"
+            journal.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{journal}"
         );
     }
     assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
@@ -728,6 +728,37 @@ fn scan_checks() {
         "согласия на загрузку нет"
     );
     perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
+
+    // T-0224: на каком шаге службе отказано. Файл для сравнения: Users читают, записи для Everyone нет.
+    let text = agent_log();
+    for line in text.lines().filter(|l| {
+        ["access:", "windows_update:", "autostart:"]
+            .iter()
+            .any(|p| l.contains(p))
+    }) {
+        log(&format!("журнал службы: {line}"));
+    }
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg(r"(Get-Acl C:\Windows\System32\kernel32.dll).Sddl")
+        .output()
+        .expect("powershell");
+    let sddl = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        sddl.contains(";;;BU)") && !sddl.contains(";;;WD)"),
+        "файл сравнения: {sddl}"
+    );
+    log(&format!(
+        "проверено: {:?}; не удалось: {:?}",
+        report.checked_components(),
+        report
+            .events()
+            .iter()
+            .filter(|e| e.kind() == EventKind::CheckFailed)
+            .map(|e| e.component())
+            .collect::<Vec<_>>()
+    ));
+
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(
@@ -763,6 +794,17 @@ fn scan_checks() {
     use guardian_agent::windows_update::{edition_from_id, Edition};
     let edition = edition_id();
     if edition_from_id(Some(&edition)) == Edition::NoTerm {
+        // Единственная допустимая причина на Server — срок поддержки неизвестен, а не любой сбой чтения.
+        let unknown: std::collections::BTreeSet<_> = text
+            .lines()
+            .filter_map(|l| l.split_once("windows_update: unknown "))
+            .map(|(_, f)| f.trim())
+            .collect();
+        assert_eq!(
+            unknown.into_iter().collect::<Vec<_>>(),
+            ["OsSupport"],
+            "Windows Update на Server: причина check_failed"
+        );
         eprintln!(
             "scan_checks: EditionID={edition}: утверждение «у windows_update нет check_failed» ПРОПУЩЕНО (Server); события: {wu:?}"
         );
@@ -2226,6 +2268,9 @@ fn access_probe_child() {
         put(format!("WMI {what}: {}", wmi_read(ns, query)));
     }
     if let Some(Ok(com)) = com {
+        for (line, n) in guardian_agent::access_log::read(com) {
+            put(format!("{line} {n:#x}"));
+        }
         put(format!(
             "сборщик Defender: {}",
             match guardian_agent::defender::collect(com) {
@@ -2251,10 +2296,9 @@ fn access_probe_child() {
         "сборщик Windows Update: чтение {read:?}, неизвестные поля {unknown:?}, неполно {:?}",
         part.map(|p| p.incomplete)
     ));
-    put(format!(
-        "сборщик автозагрузки: не прочитаны {:?}",
-        guardian_agent::autostart::collect('C').failed()
-    ));
+    let mut failed = vec![];
+    guardian_agent::autostart::collect_noting('C', |s, code| failed.push((s, code)));
+    put(format!("сборщик автозагрузки: не прочитаны {failed:?}"));
     put(format!("каталог задач: {}", tasks_read()));
     put("конец".into());
 }

@@ -751,6 +751,31 @@ mod win {
         }
     }
 
+    /// Диагностика T-0224: один раз за работу службы, фиксированные строки и числа.
+    fn note_access(com: &ComSecurity) {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| {
+            let log = crate::log::Log::new(&crate::service::log_dir());
+            for (line, n) in crate::access_log::read(com) {
+                log.line_code(line, n);
+            }
+        });
+    }
+
+    /// Непрочитанный источник автозагрузки → журнал: фиксированная строка и код Win32.
+    fn note_autostart(s: autostart::Source, code: i32) {
+        use autostart::Source::*;
+        let line = match s {
+            RunHklm => "autostart: source failed RunHklm",
+            RunOnceHklm => "autostart: source failed RunOnceHklm",
+            RunHklm32 => "autostart: source failed RunHklm32",
+            RunOnceHklm32 => "autostart: source failed RunOnceHklm32",
+            StartupCommon => "autostart: source failed StartupCommon",
+            Tasks => "autostart: source failed Tasks",
+        };
+        crate::log::Log::new(&crate::service::log_dir()).line_code(line, code);
+    }
+
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
     const STAGES: usize = 9;
@@ -789,6 +814,7 @@ mod win {
             // и сводка «неизвестно», а не «выключено».
             let t = now.clone();
             let d = st.run(Stage::Defender, WMI_TIMEOUT, move || {
+                note_access(com);
                 let d = defender::collect(com);
                 let summary = defender::summary_from_check(&d, av)?;
                 let checked = d.is_ok().then_some(Component::Defender);
@@ -831,12 +857,13 @@ mod win {
                 STAGE_TIMEOUT,
                 &now,
                 move || {
-                    windows_update::report_part_noting(
-                        windows_update::collect(),
-                        &t,
-                        new_id,
-                        note_windows_update,
-                    )
+                    let wu = windows_update::collect();
+                    let rules = wu.as_ref().map(|r| r.firewall_blocks_updates);
+                    if matches!(rules, Ok(windows_update::Val::Unknown)) {
+                        crate::log::Log::new(&crate::service::log_dir())
+                            .line("windows_update: firewall rules not read");
+                    }
+                    windows_update::report_part_noting(wu, &t, new_id, note_windows_update)
                 },
             )?);
 
@@ -849,7 +876,7 @@ mod win {
                 move || {
                     autostart::report_part(
                         &base,
-                        &autostart::collect(id.system_drive),
+                        &autostart::collect_noting(id.system_drive, note_autostart),
                         secs,
                         who.as_deref(),
                         &id,
