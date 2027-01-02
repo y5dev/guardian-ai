@@ -133,6 +133,7 @@ fn build(mut files: Files, viewer: &str, now: SystemTime) -> History {
     files.retain(|(_, m, _)| m.checked_add(limit).is_none_or(|t| t >= now));
     files.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     let (mut unread, mut hidden, mut earliest) = (Vec::new(), false, None);
+    let (mut previous, mut clock_changed) = (String::new(), false);
     // ponytail: все отчёты разбираются заново при каждом новом файле (≤ 2160 за срок); станет медленно — кэшировать
     // разбор по файлам.
     let entries = collect(files.iter().filter_map(|(path, modified, _)| {
@@ -142,6 +143,9 @@ fn build(mut files: Files, viewer: &str, now: SystemTime) -> History {
         }
         let (r, own) = r.map(|r| (r.for_viewer(viewer), r.owner().is(viewer)))?;
         hidden |= r.other_account_data() == Some(true);
+        // Файлы — по времени записи: более раннее время проверки после более позднего значит, что часы переводили.
+        clock_changed |= r.generated_at() < previous.as_str();
+        r.generated_at().clone_into(&mut previous);
         // Только проверки в сеансе этой учётной записи: её данных в чужих нет (потом всё своё выглядело бы новым), а
         // время чужой проверки ей не сообщаем.
         if own && earliest.is_none() {
@@ -149,7 +153,7 @@ fn build(mut files: Files, viewer: &str, now: SystemTime) -> History {
         }
         Some((r, own))
     }));
-    finish(entries, unread, hidden, earliest)
+    finish(entries, unread, hidden, earliest, clock_changed)
 }
 
 fn finish(
@@ -157,6 +161,7 @@ fn finish(
     mut unread: Vec<String>,
     hidden: bool,
     earliest: Option<String>,
+    clock_changed: bool,
 ) -> History {
     entries.sort_by(|a, b| {
         (
@@ -180,8 +185,15 @@ fn finish(
             HistoryItem::new(e.finding, e.event, e.first_seen, e.last_seen, e.gone_at).ok()
         })
         .collect();
-    History::new(items, unread, truncated, hidden.then_some(true), earliest)
-        .expect("списки обрезаны по пределам схемы")
+    History::new(
+        items,
+        unread,
+        truncated,
+        hidden.then_some(true),
+        earliest,
+        clock_changed.then_some(true),
+    )
+    .expect("списки обрезаны по пределам схемы")
 }
 
 /// Набор файлов отчётов (путь, время, размер).
@@ -270,17 +282,18 @@ impl Reader {
             seen.iter()
                 .all(|s| files.binary_search_by(|f| f.0.cmp(&s.0)).is_ok())
         };
-        let (items, unread, truncated, hidden, earliest) = match &st.cache {
+        let (items, unread, truncated, hidden, earliest, clock) = match &st.cache {
             Some((who, seen, h)) if who == viewer && kept(seen) => (
                 h.items().to_vec(),
                 h.unread().to_vec(),
                 h.truncated(),
                 h.other_account_data(),
                 h.earliest_report_at().map(str::to_owned),
+                h.clock_changed(),
             ),
             _ => Default::default(),
         };
-        History::new(items, unread, truncated || stale, hidden, earliest)
+        History::new(items, unread, truncated || stale, hidden, earliest, clock)
             .expect("части проверенной истории")
     }
 }
@@ -354,6 +367,7 @@ mod tests {
                 vec![],
                 false,
                 None,
+                false,
             )
             .items()[0]
                 .gone_at()
@@ -377,6 +391,7 @@ mod tests {
                 vec![],
                 false,
                 None,
+                false,
             );
             let i = &h.items()[0];
             assert_eq!(h.items().len(), 1);
@@ -469,6 +484,10 @@ mod tests {
         assert_eq!(mine.items()[0].first_seen(), day(5));
         assert_eq!(of(OTHER).earliest_report_at(), Some(&*day(2)));
         assert_eq!(of("").earliest_report_at(), None);
+        assert_eq!(mine.clock_changed(), None);
+        // Часы перевели назад: следующий файл записан позже, а время проверки в нём раньше.
+        save(&store, report(6, &day(4), &[], &fw));
+        assert_eq!(of(ME).clock_changed(), Some(true));
         fs::remove_dir_all(d).unwrap();
     }
 

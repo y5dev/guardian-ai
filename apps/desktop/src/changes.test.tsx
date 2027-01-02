@@ -71,12 +71,25 @@ describe("«не замечено» — только когда это изве�
     ["есть непрочитанные отчёты", { unread: [ago(1)] }],
     ["скрыты данные другой учётной записи", { other_account_data: true }],
     ["нет точки сравнения", { earliest_report_at: undefined }],
+    ["служба видит, что часы переводили", { clock_changed: true }],
+    ["первая проверка из будущего", { earliest_report_at: ago(-1) }],
   ])("%s", (_, o) => {
     for (const items of [[], [item("FW-001", 1)]]) {
       const h = show(hist(items, o));
       expect(h).toContain(PARTIAL);
       expect(h).not.toContain(CALM);
     }
+  });
+
+  it("часы перевели назад: время из будущего не выдаётся за изменение, и об этом сказано", () => {
+    // Последняя: пропала «завтра», но есть в более поздней проверке с верным временем.
+    for (const i of [item("FW-001", -1, -1), item("FW-001", 30, -1), item("FW-001", 30, 0, -1)]) {
+      expect(got(hist([i]))).toEqual([]);
+      expect(show(hist([i]))).toContain(`${PARTIAL}: часы компьютера менялись`);
+      expect(show(hist([i]))).not.toContain(CALM);
+    }
+    // Расхождение в пределах запаса — не перевод часов.
+    expect(show(hist([item("FW-001", 30, -1 / 1440)]))).not.toContain(PARTIAL);
   });
 
   it("без точки сравнения новым ничего не объявляется, пропавшее видно", () => {

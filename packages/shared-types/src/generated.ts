@@ -204,6 +204,7 @@ export interface History {
   truncated: boolean;
   other_account_data?: boolean;
   earliest_report_at?: string;
+  clock_changed?: boolean;
 }
 
 /** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок, загрузка данных об уязвимостях или проверка обновлений программы), а не строка от вызывающего. */

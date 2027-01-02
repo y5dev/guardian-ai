@@ -1741,7 +1741,8 @@ mod tests {
                 guardian_shared_types::HistoryItem::new(f, None, at.clone(), at, None).unwrap()
             })
             .collect();
-        let h = guardian_shared_types::History::new(items, vec![], false, None, None).unwrap();
+        let h =
+            guardian_shared_types::History::new(items, vec![], false, None, None, None).unwrap();
         assert!(serde_json::to_vec(&h).unwrap().len() > MAX_MESSAGE * 2);
         let n = name();
         let srv = spawn_with(

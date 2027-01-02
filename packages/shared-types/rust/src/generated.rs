@@ -1874,6 +1874,8 @@ pub struct History {
     other_account_data: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     earliest_report_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock_changed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1886,6 +1888,8 @@ struct HistoryRaw {
     other_account_data: Option<bool>,
     #[serde(default)]
     earliest_report_at: Option<String>,
+    #[serde(default)]
+    clock_changed: Option<bool>,
 }
 
 impl TryFrom<HistoryRaw> for History {
@@ -1898,6 +1902,7 @@ impl TryFrom<HistoryRaw> for History {
             truncated: r.truncated,
             other_account_data: r.other_account_data,
             earliest_report_at: r.earliest_report_at,
+            clock_changed: r.clock_changed,
         };
         v.validate()?;
         Ok(v)
@@ -1906,8 +1911,8 @@ impl TryFrom<HistoryRaw> for History {
 
 impl History {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>, earliest_report_at: Option<String>) -> Result<Self, Error> {
-        let v = Self { items, unread, truncated, other_account_data, earliest_report_at };
+    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>, earliest_report_at: Option<String>, clock_changed: Option<bool>) -> Result<Self, Error> {
+        let v = Self { items, unread, truncated, other_account_data, earliest_report_at, clock_changed };
         v.validate()?;
         Ok(v)
     }
@@ -1947,6 +1952,10 @@ if !check_timestamp(v) { return Err(err("earliest_report_at", "не соотве
 
     pub fn earliest_report_at(&self) -> Option<&str> {
         self.earliest_report_at.as_deref()
+    }
+
+    pub fn clock_changed(&self) -> Option<bool> {
+        self.clock_changed
     }
 }
 

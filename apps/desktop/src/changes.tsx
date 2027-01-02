@@ -12,6 +12,8 @@ const DAYS = 7;
 const SHOWN = 5;
 /** Служба строит историю в фоне и, не успев, отдаёт её урезанной: один повторный запрос через это время. */
 const RETRY_MS = 5000;
+/** Время в истории позже текущего больше чем на столько — часы компьютера переводили. */
+const CLOCK_SLACK_MS = 5 * 60_000;
 
 type Change = { row: HistoryRow; at: string; what: string; gone: boolean };
 export type Changes = {
@@ -29,7 +31,8 @@ export type Changes = {
  */
 export function recentChanges(h: History, now = Date.now()): Changes {
   const start = now - DAYS * 86_400_000;
-  const recent = (t: string) => Date.parse(t) >= start;
+  const future = (t?: string) => t !== undefined && Date.parse(t) > now + CLOCK_SLACK_MS;
+  const recent = (t: string) => Date.parse(t) >= start && !future(t);
   const base = Date.parse(h.earliest_report_at ?? "");
   const list: Change[] = [];
   let returned = false;
@@ -46,14 +49,19 @@ export function recentChanges(h: History, now = Date.now()): Changes {
     }
   });
   list.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const clock =
+    h.clock_changed === true ||
+    future(h.earliest_report_at) ||
+    h.items.some((i) => future(i.first_seen) || future(i.last_seen) || future(i.gone_at));
   const gaps = [
+    clock && "часы компьютера менялись",
     h.truncated && "история показана не вся или ещё готовится",
     h.unread.length > 0 && "часть отчётов не прочитана",
     h.other_account_data === true && "часть находок относится к другой учётной записи",
     Number.isNaN(base) && "нет сохранённой проверки вашей учётной записи, с которой можно сравнить",
     returned && "находка пропадала раньше и вернулась, время возврата неизвестно",
   ].filter((x) => typeof x === "string");
-  return { list, gaps, from: base > start ? h.earliest_report_at : undefined };
+  return { list, gaps, from: base > start && !clock ? h.earliest_report_at : undefined };
 }
 
 const MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = {
