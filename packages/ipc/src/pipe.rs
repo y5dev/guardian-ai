@@ -1490,8 +1490,29 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_service_admits_nobody() {
+    fn unsigned_service_has_no_own_signer() {
         assert_eq!(own_signer(), None, "тестовый exe не подписан");
+    }
+
+    /// Клиент по нужному пути, служба (тестовый exe) не подписана: отказ именно по этой причине.
+    #[test]
+    fn unsigned_service_rejects_installed_desktop() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+        let exe = std::env::current_exe().unwrap();
+        let desktop = exe.with_file_name(DESKTOP_EXE);
+        std::fs::copy(&exe, &desktop).unwrap();
+        // Приостановлен: нужен только путь образа процесса, код копии не выполняется.
+        let mut child = std::process::Command::new(&desktop)
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let result = check_installed(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::fs::remove_file(&desktop);
+        assert_eq!(result, Err("ipc: client rejected: service unsigned"));
     }
 
     #[test]

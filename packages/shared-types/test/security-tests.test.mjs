@@ -95,30 +95,61 @@ function closing(code, open) {
   return code.length;
 }
 
-const ATTRS = String.raw`((?:#\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?`;
-const attrs = (s) => [...s.matchAll(/#!?\[([^\]]*)\]/g)].map((m) => m[1].replace(/\s+/g, ""));
+const ATTRS = String.raw`((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?`;
+/** Атрибуты из участка кода; текст берётся из исходника: в замаскированном коде строк (`target_env`) нет. */
+const attrs = (code, source, from = 0, length = code.length - from) =>
+  [...code.slice(from, from + length).matchAll(/#!?\[[^\]]*\]/g)].map((m) => {
+    const at = from + m.index;
+    return source.slice(source.indexOf("[", at) + 1, at + m[0].length - 1).replace(/\s+/g, "");
+  });
 /** Условия сборки из атрибутов, кроме `test`. */
 const conditions = (list) => list.filter((a) => /^cfg(_attr)?\(/.test(a) && a !== "cfg(test)");
-const WINDOWS = /^cfg\((?:windows|all\(windows,target_env=""\))\)$/;
+const WINDOWS = /^cfg\((?:windows|all\(windows,target_env="msvc"\))\)$/;
+/** Условия `#![cfg…]` файла. */
+const fileConditions = (code, source) =>
+  conditions([...code.matchAll(/#!\[[^\]]*\]/g)].flatMap((m) => attrs(code, source, m.index, m[0].length)));
 
-/** Где идёт тест Rust: "all", "windows" или null (нет, пропускается или собирается не на Windows). */
-function rustTest(file, source, name, readFile) {
-  const { code } = mask(source, true);
-  const outer = conditions([...code.matchAll(/#!\[[^\]]*\]/g)].flatMap((m) => attrs(m[0])));
-  // Файл-модуль может быть под условием там, где он подключён: `#[cfg(windows)] mod pipe;`.
-  const [, dir, stem] = file.match(/^(.*\/|)([^/]+)\.rs$/);
-  for (const parent of ["lib.rs", "main.rs"]) {
-    if (`${stem}.rs` === parent) continue;
-    const decl = mask(readFile(dir + parent) ?? "", true).code.match(new RegExp(`${ATTRS}mod ${esc(stem)};`));
-    if (decl) outer.push(...conditions(attrs(decl[1])));
+/**
+ * Условия на пути подключения файла к сборке: цепочка `mod x;` от `lib.rs` или `main.rs`, из `tests/` — только
+ * верхний уровень. null — файл не собирается. `mod x;` внутри блока `{…}` не считается: там другой путь к файлу.
+ */
+function linked(file, readFile) {
+  const [, src, rel] = file.match(/^((?:.*?\/)?src\/)(.+)\.rs$/) ?? [];
+  if (!src) return /(?:^|\/)tests\/[^/]+\.rs$/.test(file) ? [] : null;
+  if (rel === "lib" || rel === "main") return [];
+  const parts = rel.replace(/\/mod$/, "").split("/");
+  const name = parts.pop();
+  const dir = parts.join("/");
+  const out = [];
+  let found = false;
+  for (const parent of dir ? [`${src}${dir}.rs`, `${src}${dir}/mod.rs`] : [`${src}lib.rs`, `${src}main.rs`]) {
+    const source = readFile(parent) ?? "";
+    const { code } = mask(source, true);
+    for (const m of code.matchAll(new RegExp(`${ATTRS}\\bmod ${esc(name)};`, "g"))) {
+      const before = code.slice(0, m.index);
+      if (before.split("{").length !== before.split("}").length) continue;
+      const up = linked(parent, readFile);
+      if (up === null) continue;
+      found = true;
+      out.push(...up, ...fileConditions(code, source), ...conditions(attrs(code, source, m.index, m[1].length)));
+    }
   }
+  return found ? out : null;
+}
+
+/** Где идёт тест Rust: "all", "windows" или null (нет, пропускается или не собирается в CI). */
+function rustTest(file, source, name, readFile) {
+  const chain = linked(file, readFile);
+  if (chain === null) return null;
+  const { code } = mask(source, true);
+  const outer = [...chain, ...fileConditions(code, source)];
   const mods = [...code.matchAll(new RegExp(`${ATTRS}mod \\w+\\s*\\{`, "g"))].map((m) => ({
     from: m.index,
     to: closing(code, m.index + m[0].length - 1),
-    when: conditions(attrs(m[1])),
+    when: conditions(attrs(code, source, m.index, m[1].length)),
   }));
   const found = [...code.matchAll(new RegExp(`${ATTRS}fn ${esc(name)}\\(`, "g"))].map((m) => {
-    const own = attrs(m[1]);
+    const own = attrs(code, source, m.index, m[1].length);
     if (!own.includes("test") || own.some((a) => /^ignore\b/.test(a))) return null;
     const when = [...outer, ...conditions(own), ...mods.filter((x) => x.from < m.index && m.index < x.to).flatMap((x) => x.when)];
     return when.length === 0 ? "all" : when.every((c) => WINDOWS.test(c)) ? "windows" : null;
@@ -151,7 +182,11 @@ function jsTest(source, name) {
   return found.length > 0 && live.length === found.length ? "all" : null;
 }
 
-/** Где идёт названный тест: "all", "windows" или null — такого работающего теста нет. */
+/**
+ * Где идёт названный тест: "all", "windows" или null — такого работающего теста нет.
+ * ponytail: это поиск по тексту, а не разбор. Тесты из макросов (и отключающие их макросы), условную регистрацию в JS
+ * и TS (`if (x) it(…)`, `const t = x ? it : it.skip`) и `ctx.skip()` он надёжно не ловит — такие правки видит ревью.
+ */
 function runs(file, source, name, readFile) {
   if (!file.endsWith(".rs")) return jsTest(source, name);
   const where = rustTest(file, source, name, readFile);
@@ -222,24 +257,24 @@ test("у каждой угрозы модели есть строка, назв�
 test("проверка ловит пропавшую строку, тест, файл, сценарий и причину", () => {
   const model = "| УГ-01 | x |\n### УГ-01. X\n### УГ-02. Y\n";
   const files = {
-    "a.rs": "#[test]\nfn one() {}\n#[test]\n#[ignore]\nfn skipped() {}\n// #[test]\n// fn commented() {}\nfn helper() {}\n",
+    "tests/a.rs": "#[test]\nfn one() {}\n#[test]\n#[ignore]\nfn skipped() {}\n// #[test]\n// fn commented() {}\nfn helper() {}\n",
     "b.ts": 'it("два", () => {});\nit.skip("пропуск", () => {});\nit.each(Object.entries(X))("%s — три", () => {});\n// it("старый", () => {});\n',
     "docs/LAB.md": "### S1. Сценарий\n",
   };
   const readFile = (f) => files[f] ?? assert.fail(f);
   const row = (id, checks, status = "покрыто", gap = "—") => `| ${id} | что | ${checks} | ${status} | ${gap} |\n`;
-  const one = row("УГ-01", "`a.rs`: `one`<br>`b.ts`: `два`, `%s — три`<br>Вручную: [S1](LAB.md)");
+  const one = row("УГ-01", "`tests/a.rs`: `one`<br>`b.ts`: `два`, `%s — три`<br>Вручную: [S1](LAB.md)");
   const two = row("УГ-02", "—", "нет", "#46");
   assert.deepEqual(problems(model, one + two, readFile), []);
 
   for (const [what, table] of [
     ["УГ-02: нет строки", one],
     ["УГ-01: вторая строка", one + one + two],
-    ["УГ-03: нет в модели", one + two + row("УГ-03", "`a.rs`: `one`")],
-    ["УГ-01: в a.rs нет работающего теста", row("УГ-01", "`a.rs`: `other`") + two],
-    ["УГ-01: в a.rs нет работающего теста", row("УГ-01", "`a.rs`: `skipped`") + two],
-    ["УГ-01: в a.rs нет работающего теста", row("УГ-01", "`a.rs`: `commented`") + two],
-    ["УГ-01: в a.rs нет работающего теста", row("УГ-01", "`a.rs`: `helper`") + two],
+    ["УГ-03: нет в модели", one + two + row("УГ-03", "`tests/a.rs`: `one`")],
+    ["УГ-01: в tests/a.rs нет работающего теста", row("УГ-01", "`tests/a.rs`: `other`") + two],
+    ["УГ-01: в tests/a.rs нет работающего теста", row("УГ-01", "`tests/a.rs`: `skipped`") + two],
+    ["УГ-01: в tests/a.rs нет работающего теста", row("УГ-01", "`tests/a.rs`: `commented`") + two],
+    ["УГ-01: в tests/a.rs нет работающего теста", row("УГ-01", "`tests/a.rs`: `helper`") + two],
     ["УГ-01: в b.ts нет работающего теста", row("УГ-01", "`b.ts`: `пропуск`") + two],
     ["УГ-01: в b.ts нет работающего теста", row("УГ-01", "`b.ts`: `старый`") + two],
     ["УГ-01: нет файла", row("УГ-01", "`c.rs`: `one`") + two],
@@ -247,8 +282,8 @@ test("проверка ловит пропавшую строку, тест, ф�
     ["УГ-01: не по формату", row("УГ-01", "`a.rs`") + two],
     ["УГ-01: нет ни теста", row("УГ-01", "—") + two],
     ["УГ-02: нет причины", one + row("УГ-02", "—", "нет")],
-    ["УГ-02: нет причины", one + row("УГ-02", "`a.rs`: `one`", "частично")],
-    ["УГ-02: итог", one + row("УГ-02", "`a.rs`: `one`", "да")],
+    ["УГ-02: нет причины", one + row("УГ-02", "`tests/a.rs`: `one`", "частично")],
+    ["УГ-02: итог", one + row("УГ-02", "`tests/a.rs`: `one`", "да")],
   ]) {
     const got = problems(model, table, readFile);
     assert.ok(got.length === 1 && got[0].startsWith(what), `${what}: ${JSON.stringify(got)}`);
@@ -286,6 +321,26 @@ test("выключенный, условный, закомментированн
   assert.equal(rs(T, "x/src/a.rs", { "x/src/lib.rs": "#[cfg(windows)]\npub mod a;\n" }), "windows");
   assert.equal(rs(T, "x/src/a.rs", { "x/src/lib.rs": "#[cfg(unix)]\nmod a;\n" }), null);
   assert.equal(rs(T, "apps/desktop/src-tauri/tests/a.rs"), "windows");
+  for (const [want, file, others] of [
+    ["all", "x/src/lib.rs", {}],
+    ["all", "x/src/a.rs", { "x/src/main.rs": "mod a;\n" }],
+    ["all", "x/src/a/b.rs", { "x/src/lib.rs": "pub(crate) mod a;", "x/src/a.rs": "mod b;" }],
+    ["all", "x/src/a/mod.rs", { "x/src/lib.rs": "mod a;" }],
+    ["windows", "x/src/a/b.rs", { "x/src/lib.rs": "#[cfg(windows)]\nmod a;", "x/src/a/mod.rs": "mod b;" }],
+    ["windows", "x/src/a.rs", { "x/src/lib.rs": '#[cfg(all(windows, target_env = "msvc"))]\nmod a;' }],
+    [null, "x/src/a.rs", {}],
+    [null, "x/src/a.rs", { "x/src/lib.rs": "// mod a;\nmod ab;" }],
+    [null, "x/src/a.rs", { "x/src/lib.rs": "#[cfg(any())]\nmod other {\n    mod a;\n}" }],
+    [null, "x/src/a.rs", { "x/src/lib.rs": "#![cfg(unix)]\nmod a;" }],
+    [null, "x/src/a/b.rs", { "x/src/a.rs": "mod b;" }],
+    [null, "x/src/a/b.rs", { "x/src/lib.rs": "#[cfg(unix)]\nmod a;", "x/src/a.rs": "mod b;" }],
+    [null, "x/src/bin/a.rs", {}],
+    [null, "x/tests/sub/a.rs", {}],
+    [null, "x/benches/a.rs", {}],
+    [null, "x/src/a.rs", { "x/src/lib.rs": '#[cfg(all(windows, target_env = "gnu"))]\nmod a;' }],
+  ])
+    assert.equal(rs(T, file, others), want, `${file} ${JSON.stringify(others)}`);
+  assert.equal(rs(`#![cfg(all(windows, target_env = "gnu"))]\n${T}`), null);
 
   const js = (source) => runs("a.test.ts", source, "один", () => null);
   const J = 'it("один", () => {});';
