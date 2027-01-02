@@ -20,6 +20,7 @@ use std::fmt;
 
 pub mod report;
 pub mod risk;
+pub mod threat_set;
 pub mod vulns;
 
 const BUILTIN: &str = include_str!("../rules/v0.json");

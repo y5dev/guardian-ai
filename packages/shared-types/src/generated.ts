@@ -189,8 +189,8 @@ export interface AiReport {
   advice: ModelAdvice[];
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети). */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение). */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device" | "threat_data";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
@@ -198,8 +198,8 @@ export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
 /** Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось. */
 export type CloudDevice = "forgotten" | "none" | "failed";
 
-/** Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость. */
-export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history";
+/** Действие в журнале помощника: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв). Последние три не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя. */
+export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history" | "threat_data_on" | "threat_data_off";
 
 /** Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова. */
 export interface HistoryItem {
@@ -218,8 +218,8 @@ export interface History {
   other_account_data?: boolean;
 }
 
-/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра или история проверок), а не строка от вызывающего. */
-export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public" | "history";
+/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего. */
+export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public" | "history" | "threat_data";
 
 /** Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен. */
 export type ActionOutcome = "done" | "already_done" | "not_applicable" | "managed_by_policy" | "not_effective" | "rolled_back" | "no_permission" | "too_often" | "failed";
@@ -253,7 +253,7 @@ export interface IpcRequest {
   offset?: number;
 }
 
-/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports или cloud_device) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device или threat_data) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -268,4 +268,5 @@ export interface IpcResponse {
   export_total?: number;
   export_next?: number;
   cloud_device?: CloudDevice;
+  threat_data?: boolean;
 }
