@@ -71,14 +71,15 @@ function parseKey(key: string): string[] | null {
 
 /**
  * Отметка живёт, пока находка есть: пропала из неурезанного отчёта, где её компонент проверен полностью, — снимается,
- * и повторное ослабление снова видно. Неполная проверка ничего не доказывает — отметка остаётся.
+ * и повторное ослабление снова видно. Неполная проверка ничего не доказывает — отметка остаётся. Как и
+ * отчёт, где скрыты данные другой учётной записи.
  * ponytail: пропажу и возврат, пока окно закрыто, не заметить — для этого нужна история службы.
  */
 export function expire(marks: Mark[], r: ScanReport): Mark[] {
   const present = new Set(r.findings.map((f) => normalKey(r, f)));
   return marks.filter((m) => {
     const component = parseKey(m.key)?.[0] as Component;
-    return present.has(m.key) || r.truncated === true || !r.checked_components.includes(component);
+    return present.has(m.key) || r.truncated === true || r.other_account_data === true || !r.checked_components.includes(component);
   });
 }
 

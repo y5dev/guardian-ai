@@ -84,9 +84,9 @@ fn ipc_policy() -> ClientPolicy {
 struct LocalFiles;
 
 impl LocalData for LocalFiles {
-    fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage> {
+    fn export_page(&self, client_sid: &str, offset: usize, budget: usize) -> Option<HistoryPage> {
         ReportStore::new(ReportStore::default_dir()?)
-            .page(offset, budget)
+            .page(client_sid, offset, budget)
             .ok()
     }
     fn forget_device(&self) -> CloudDeviceState {
