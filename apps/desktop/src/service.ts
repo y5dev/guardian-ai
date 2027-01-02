@@ -353,9 +353,29 @@ export async function exchange(
   }
 }
 
-/** Итог `forget_device` (T-0044): учётные данные облака удалены, их не было, не удалось; служба недоступна или канал чужой. */
-export type ForgetReply = "forgotten" | "none" | "failed" | "unavailable" | "foreign";
-const FORGET: readonly ForgetReply[] = ["forgotten", "none", "failed", "unavailable", "foreign"];
+/** Фактическое состояние облака (`cloud_status`, T-0159). Не узнали — `unknown`, а не «выключено». */
+export type CloudState = "off" | "no_consent" | "on" | "revoke_pending" | "unknown";
+const CLOUD: readonly CloudState[] = ["off", "no_consent", "on", "revoke_pending"];
+
+export function parseCloud(raw: unknown): CloudState {
+  const s = (raw as { state?: unknown } | null)?.state;
+  return CLOUD.find((c) => c === s) ?? "unknown";
+}
+
+export async function cloudStatus(): Promise<CloudState> {
+  try {
+    return parseCloud(await invoke<unknown>("cloud_status"));
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * Итог `forget_device` (T-0044, T-0159): данные удалены и отзыв в очереди; удалены, отзывать нечего; их не было; не
+ * удалось; служба недоступна или канал чужой.
+ */
+export type ForgetReply = "revoke_pending" | "forgotten" | "none" | "failed" | "unavailable" | "foreign";
+const FORGET: readonly ForgetReply[] = ["revoke_pending", "forgotten", "none", "failed", "unavailable", "foreign"];
 
 export function parseForget(raw: unknown): ForgetReply {
   const s = (raw as { state?: unknown } | null)?.state;

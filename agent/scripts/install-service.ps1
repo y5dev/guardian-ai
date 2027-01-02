@@ -259,9 +259,10 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
         foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Protect-DataDir $d }
         # Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): права файла не чиним, а удаляем
         # его. Блоб DPAPI машинной области расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами,
-        # ссылка или жёсткая ссылка недопустимы; служба просто зарегистрируется заново. Remove-Item удаляет саму ссылку,
+        # ссылка или жёсткая ссылка недопустимы. Согласие на облако (T-0159) удаляется так же: без него служба в облаке не
+        # регистрируется, пользователь даёт его заново. Remove-Item удаляет саму ссылку,
         # а не её цель.
-        Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud-device|access-status)\.bin(\.tmp)?$' } | Remove-Item -Force
+        Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud-device|cloud-consent|access-status)\.bin(\.tmp)?$' } | Remove-Item -Force
         $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
         foreach ($d in $logDir, $reportDir, $updatesDir) { Reset-DataFiles $d $ours[$d] }
     } finally { $dataPin.Dispose() }

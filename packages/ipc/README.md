@@ -16,15 +16,17 @@
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
    и `scan_progress`; `action_log` у `action_log`; `history` у `history`; `export_reports` + `export_total` и `export_next` у
    `export_history`;
-   `cloud_device` у `forget_device`) или фиксированный код
+   `cloud_device` у `forget_device`; `cloud_state` у `cloud_status`) или фиксированный код
    (`bad_request`, `bad_token`, `stale_snapshot`) без входных данных.
 
 **Приватность (T-0044).** `export_history` — страница истории для выгрузки (`LocalData`, в службе —
 `ReportStore::page`): отчёты от старых к новым, начиная с файла `offset`, не больше `HISTORY_BUDGET` байт файлов;
 ответ ≤ `MAX_REPORT_MESSAGE` (не поместилось — хвост уходит на следующую страницу, один большой отчёт урезается по
 событиям с `truncated`). Неразобранный файл пропускается, но номер страницы идёт по файлам — клиент видит, сколько
-пропущено. `forget_device` — служба удаляет свой файл учётных данных облака: `forgotten`, `none` (не было),
-`failed`. Клиент принимает ответ (`history_reply`, `cloud_device`), только если в нём нет чужих полей, а следующая
+пропущено. `forget_device` (T-0159) — служба снимает согласие на облако, удаляет файл учётных данных и ставит отзыв в
+очередь: `revoke_pending`, `forgotten` (отзывать нечего), `none` (не было), `failed`. `cloud_status` — фактическое
+состояние облака: `off`, `no_consent`, `on`, `revoke_pending`, `unknown`; согласие по IPC не даётся. Клиент принимает
+ответ (`history_reply`, `cloud_device`, `cloud_state`), только если в нём нет чужих полей, а следующая
 страница дальше текущей.
 
 **Исправления (T-0033).** Служба исправлений не выполняет: команды действия в протоколе нет. `action_log` отдаёт

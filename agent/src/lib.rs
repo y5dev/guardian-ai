@@ -11,6 +11,7 @@ pub mod baseline;
 pub mod clock;
 pub mod cloud_auth;
 pub mod cloud_client;
+pub mod cloud_device;
 pub mod cloud_events;
 #[cfg(windows)]
 pub mod com;

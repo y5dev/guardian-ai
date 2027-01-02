@@ -223,9 +223,21 @@ fn action_log() -> Answer {
     }
 }
 
-/// Удалить учётные данные облака с этого устройства (T-0044), без параметров. Только локально: служба удаляет свой
-/// файл учётных данных; в облако запрос не уходит (отзыв — #330, T-0159). Ответ — `forgotten`, `none`, `failed`,
-/// `unavailable` или `foreign`.
+/// Фактическое состояние облака у службы (T-0159), без параметров, только чтение.
+#[tauri::command(async)]
+fn cloud_status() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::cloud_answer(guardian_ipc::pipe::cloud_status())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+/// Удалить устройство из облака (T-0044, T-0159), без параметров: служба снимает согласие, удаляет свой файл учётных
+/// данных и ставит отзыв в очередь. Ответ — `revoke_pending`, `forgotten`, `none`, `failed`, `unavailable` или `foreign`.
 #[tauri::command(async)]
 fn forget_device() -> Answer {
     #[cfg(windows)]
@@ -257,25 +269,26 @@ fn history() -> Answer {
 /// (прежний файл цел, временный удалён).
 #[tauri::command(async)]
 fn export_data(app: tauri::AppHandle) -> Answer {
-    let settings = {
+    let prefs = {
         let notices = app.state::<Notices>();
         let state = notices.state.lock().unwrap_or_else(|e| e.into_inner());
-        export::settings(serde_json::to_value(state.prefs()).unwrap_or_default())
+        serde_json::to_value(state.prefs()).unwrap_or_default()
     };
     #[cfg(windows)]
     {
-        export_to_file(&app, &settings)
+        export_to_file(&app, prefs)
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, settings);
+        let _ = (app, prefs);
         only("unavailable")
     }
 }
 
 #[cfg(windows)]
-fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answer {
-    use guardian_ipc::pipe::{action_log, export_history, ServiceReply};
+fn export_to_file(app: &tauri::AppHandle, prefs: serde_json::Value) -> Answer {
+    use guardian_ipc::pipe::{action_log, cloud_status, export_history, ServiceReply};
+    use guardian_ipc::CloudState;
     use tauri::Manager;
     // Журнал — до окна сохранения: службы нет — не спрашиваем путь зря.
     let log = match action_log() {
@@ -283,6 +296,12 @@ fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answe
         ServiceReply::Unavailable => return only("unavailable"),
         ServiceReply::Foreign => return only("foreign"),
     };
+    let cloud = match cloud_status() {
+        ServiceReply::Answer(CloudState::Unknown) => None,
+        ServiceReply::Answer(s) => Some(s == CloudState::On),
+        ServiceReply::Unavailable | ServiceReply::Foreign => None,
+    };
+    let settings = export::settings(prefs, cloud);
     let mut dialog = rfd::FileDialog::new()
         .set_title("Сохранить данные Guardian AI")
         .set_file_name("guardian-ai-export.json")
@@ -310,7 +329,7 @@ fn export_to_file(app: &tauri::AppHandle, settings: &serde_json::Value) -> Answe
         ServiceReply::Foreign => export::Fetch::Foreign,
     };
     match export::save(&path, |mut out| {
-        export::write(&mut out, fetch, &log, settings, now)
+        export::write(&mut out, fetch, &log, &settings, now)
     }) {
         Ok(s) => {
             serde_json::json!({ "state": "saved", "reports": s.reports, "files": s.files, "unreadable": s.unreadable })
@@ -382,7 +401,8 @@ pub fn run() {
             history,
             clear_history,
             export_data,
-            forget_device
+            forget_device,
+            cloud_status
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

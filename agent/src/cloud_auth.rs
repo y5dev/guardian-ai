@@ -139,12 +139,12 @@ impl Credentials {
 
     /// Только для своего хранилища: строки, которые шифрует DPAPI.
     #[cfg(any(windows, test))]
-    fn to_plain(&self) -> String {
+    pub(crate) fn to_plain(&self) -> String {
         format!("v1\n{}\n{}\n{}", self.key_id, self.secret, self.expires_at)
     }
 
     #[cfg(any(windows, test))]
-    fn from_plain(s: &str) -> Option<Self> {
+    pub(crate) fn from_plain(s: &str) -> Option<Self> {
         let mut it = s.split('\n');
         let (Some("v1"), Some(id), Some(sec), Some(exp), None) =
             (it.next(), it.next(), it.next(), it.next(), it.next())
@@ -181,14 +181,18 @@ pub fn server_offset(json: &[u8], local_now: u64) -> Option<i64> {
 #[cfg(windows)]
 pub mod store {
     use super::Credentials;
+    use crate::cloud_device::{Consent, Vault};
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
     pub const FILE: &str = "cloud-device.bin";
+    /// Согласие на облако и очередь на отзыв (T-0159). Отдельно от [`FILE`]: переживает удаление учётных данных.
+    pub const CONSENT_FILE: &str = "cloud-consent.bin";
 
     /// Не секрет: разделяет назначение блоба, чтобы чужой вызов DPAPI без этой метки его не расшифровал.
     const ENTROPY: &[u8] = b"GuardianAI cloud device credentials v1";
+    const CONSENT_ENTROPY: &[u8] = b"GuardianAI cloud consent v1";
 
     pub struct CredentialStore {
         dir: PathBuf,
@@ -230,8 +234,12 @@ pub mod store {
         /// Удаляет учётные данные и остаток прерванной записи (отзыв, смена ключа облака, удаление приложения,
         /// «удалить устройство» на экране «Приватность» — T-0044). `true` — файл учётных данных был.
         pub fn delete(&self) -> io::Result<bool> {
-            let _ = fs::remove_file(self.dir.join(format!("{FILE}.tmp")));
-            match fs::remove_file(self.dir.join(FILE)) {
+            self.remove(FILE)
+        }
+
+        fn remove(&self, file: &str) -> io::Result<bool> {
+            let _ = fs::remove_file(self.dir.join(format!("{file}.tmp")));
+            match fs::remove_file(self.dir.join(file)) {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e),
@@ -240,6 +248,34 @@ pub mod store {
 
         pub fn dir(&self) -> &Path {
             &self.dir
+        }
+    }
+
+    impl Vault for CredentialStore {
+        fn load(&self) -> io::Result<Option<Credentials>> {
+            CredentialStore::load(self)
+        }
+        fn save(&self, c: &Credentials) -> io::Result<()> {
+            CredentialStore::save(self, c)
+        }
+        fn delete(&self) -> io::Result<bool> {
+            CredentialStore::delete(self)
+        }
+        /// Файла нет — согласия нет. Испорченный файл — ошибка: тоже не согласие.
+        fn load_consent(&self) -> io::Result<Consent> {
+            let Some(plain) = read_protected(&self.dir, CONSENT_FILE, CONSENT_ENTROPY)? else {
+                return Ok(Consent::None);
+            };
+            std::str::from_utf8(&plain)
+                .ok()
+                .and_then(Consent::from_plain)
+                .ok_or_else(|| bad("согласие на облако"))
+        }
+        fn save_consent(&self, c: &Consent) -> io::Result<()> {
+            match c.to_plain() {
+                Some(s) => write_protected(&self.dir, CONSENT_FILE, s.as_bytes(), CONSENT_ENTROPY),
+                None => self.remove(CONSENT_FILE).map(drop),
+            }
         }
     }
 
@@ -547,8 +583,10 @@ mod tests {
 
     #[cfg(windows)]
     mod windows {
-        use super::super::store::{dpapi, CredentialStore, FILE};
+        use super::super::store::{dpapi, CredentialStore, CONSENT_FILE, FILE};
         use super::creds;
+        use crate::cloud_device::{Consent, Device, Vault};
+        use guardian_ipc::{CloudDeviceState, CloudState};
         use std::fs;
 
         fn tmp(tag: &str) -> std::path::PathBuf {
@@ -622,6 +660,30 @@ mod tests {
             assert_eq!(s.load().unwrap(), None);
             assert!(!d.join(format!("{FILE}.tmp")).exists());
             assert!(!s.delete().unwrap());
+            fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn consent_survives_restart_and_bad_file_is_not_consent() {
+            let d = tmp("consent");
+            let s = CredentialStore::new(&d);
+            assert_eq!(s.load_consent().unwrap(), Consent::None);
+            s.save_consent(&Consent::Given).unwrap();
+            s.save(&creds(u64::MAX)).unwrap();
+            assert!(Device::new(CredentialStore::new(&d)).allowed());
+            let forget = Device::new(CredentialStore::new(&d)).forget();
+            assert_eq!(forget, CloudDeviceState::RevokePending);
+            assert!(!d.join(FILE).exists());
+            let raw = fs::read(d.join(CONSENT_FILE)).unwrap();
+            assert!(!raw.windows(64).any(|w| w == "b".repeat(64).as_bytes()));
+            let again = Device::new(CredentialStore::new(&d)); // «перезапуск службы»
+            assert!(!again.allowed());
+            assert_eq!(again.status(), CloudState::RevokePending);
+            fs::write(d.join(CONSENT_FILE), b"v1\ngiven").unwrap();
+            assert!(!again.allowed(), "не блоб DPAPI — не согласие");
+            assert_eq!(again.status(), CloudState::Unknown);
+            assert_eq!(again.forget(), CloudDeviceState::None);
+            assert!(!d.join(CONSENT_FILE).exists());
             fs::remove_dir_all(&d).unwrap();
         }
 

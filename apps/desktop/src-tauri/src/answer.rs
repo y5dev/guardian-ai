@@ -80,12 +80,18 @@ pub fn history_answer(reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::Hist
     })
 }
 
-/// Ответ UI на `forget_device`: `{"state": "forgotten" | "none" | "failed"}` (код `CloudDevice`) либо
-/// `unavailable`/`foreign`.
+/// Ответ UI на `forget_device`: `{"state": "revoke_pending" | "forgotten" | "none" | "failed"}` (код `CloudDevice`)
+/// либо `unavailable`/`foreign`.
 #[cfg(windows)]
 pub fn forget_answer(
     reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::CloudDeviceState>,
 ) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| v.as_str().map(only))
+}
+
+/// Ответ UI на `cloud_status`: `{"state": код `CloudState`}` либо `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn cloud_answer(reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::CloudState>) -> Answer {
     service_answer(reply.map(serde_json::to_value), |v| v.as_str().map(only))
 }
 

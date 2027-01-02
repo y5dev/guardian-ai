@@ -4,13 +4,14 @@
 //! Здесь — политика: адрес только `https://`, ограниченное число попыток, ответы 401/426/429 по ADR 0004, поправка
 //! часов не больше суток и только в памяти. Сам HTTPS — [`crate::winhttp`] (Windows: системная проверка сертификата
 //! и системный прокси). Облако выключено по умолчанию ([`CONFIG`]): тогда поток не запускается и транспорт не
-//! создаётся — ни одного сетевого запроса.
+//! создаётся — ни одного сетевого запроса. Включено — каждый запрос, кроме отзыва, требует согласия пользователя
+//! ([`crate::cloud_device`], T-0159): оно проверяется перед каждой попыткой.
 //!
 //! В журнал идут только фиксированные строки (`&'static str`): ни секрета, ни подписи, ни тела запроса или ответа.
 
 use crate::cloud_auth::{self, Credentials};
-use std::io;
-use std::sync::mpsc;
+use crate::cloud_device::{Device, Signal, Vault, Work};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +31,9 @@ pub const CONFIG: Config = Config {
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 /// Всего попыток одного запроса (первая и повторы).
 pub const MAX_ATTEMPTS: u32 = 3;
+/// Общий срок одной попытки: имя, соединение, TLS, заголовки и тело вместе. Тайм-ауты транспорта — на шаг, и ответ по
+/// байту держал бы запрос сколько угодно.
+pub const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// Пауза перед повтором: 1 с, затем 2 с.
 const BACKOFF: Duration = Duration::from_secs(1);
 /// Как часто поток проверяет учётные данные. Срок — 1 час, ротация — за полчаса; 5 минут больше окна лимита 429.
@@ -100,6 +104,58 @@ pub trait Transport {
     ) -> Result<Response, NetError>;
 }
 
+/// Транспорт с общим сроком попытки: запрос идёт в своём потоке. Срок вышел — [`NetError::Timeout`]; синхронный WinHTTP
+/// прервать нельзя, поэтому брошенный запрос доработает сам, но пока он жив, новый не начинается: потоки не копятся.
+/// Учётные данные из его запоздалого ответа никуда не попадают и истекают у облака сами.
+pub struct Bounded<T> {
+    inner: Arc<T>,
+    limit: Duration,
+}
+
+impl<T> Bounded<T> {
+    pub fn new(inner: T, limit: Duration) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            limit,
+        }
+    }
+}
+
+impl<T: Transport + Send + Sync + 'static> Transport for Bounded<T> {
+    fn post(
+        &self,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Response, NetError> {
+        // Вторая ссылка есть только у потока прежнего запроса.
+        if Arc::strong_count(&self.inner) > 1 {
+            return Err(NetError::Timeout);
+        }
+        let inner = self.inner.clone();
+        let (path, body) = (path.to_owned(), body.to_vec());
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("guardian-cloud-request".into())
+            .spawn(move || {
+                let headers: Vec<(&str, String)> = headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.clone()))
+                    .collect();
+                let r = inner.post(&path, &headers, &body);
+                drop(inner); // до отправки: кто получил ответ, уже может начать следующий запрос
+                let _ = tx.send(r);
+            })
+            .map_err(|_| NetError::Network)?;
+        rx.recv_timeout(self.limit)
+            .unwrap_or(Err(NetError::Timeout))
+    }
+}
+
 /// Чтение тела с пределом: больше `limit` — [`NetError::TooLarge`], дальше не читаем. `read` возвращает 0 в конце.
 pub fn read_limited(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, NetError>,
@@ -133,6 +189,8 @@ pub enum CloudError {
     Rejected(u16),
     /// Нет одноразового значения из генератора ОС.
     Random,
+    /// Согласия пользователя нет или его сняли между попытками: запрос не отправлен.
+    NoConsent,
 }
 
 fn error_code(body: &[u8]) -> Option<String> {
@@ -140,22 +198,38 @@ fn error_code(body: &[u8]) -> Option<String> {
     Some(v.get("error")?.as_str()?.to_owned())
 }
 
-/// Клиент: транспорт, поправка часов (в памяти) и часы/пауза (подменяются в тестах).
+/// Единственный запрос, который уходит без согласия: он и есть следствие его отзыва.
+const REVOKE: &str = "/v1/devices/revoke";
+
+/// Есть ли согласие пользователя прямо сейчас.
+pub type Allowed = Box<dyn Fn() -> bool + Send>;
+
+/// Клиент: транспорт, согласие, поправка часов (в памяти) и часы/пауза (подменяются в тестах).
 pub struct Client<T> {
     transport: T,
+    allowed: Allowed,
+    /// Облако ответило 426: до перезапуска службы (обновления) — только отзыв.
+    upgrade_required: bool,
     offset: i64,
     now: fn() -> u64,
     sleep: fn(Duration),
 }
 
 impl<T: Transport> Client<T> {
-    pub fn new(transport: T) -> Self {
-        Self::with_clock(transport, crate::clock::now_secs, thread::sleep)
+    pub fn new(transport: T, allowed: Allowed) -> Self {
+        Self::with_clock(transport, allowed, crate::clock::now_secs, thread::sleep)
     }
 
-    pub fn with_clock(transport: T, now: fn() -> u64, sleep: fn(Duration)) -> Self {
+    pub fn with_clock(
+        transport: T,
+        allowed: Allowed,
+        now: fn() -> u64,
+        sleep: fn(Duration),
+    ) -> Self {
         Self {
             transport,
+            allowed,
+            upgrade_required: false,
             offset: 0,
             now,
             sleep,
@@ -184,6 +258,14 @@ impl<T: Transport> Client<T> {
             if attempt > 0 {
                 (self.sleep)(BACKOFF * attempt);
             }
+            if path != REVOKE {
+                if self.upgrade_required {
+                    return Err(CloudError::UpgradeRequired);
+                }
+                if !(self.allowed)() {
+                    return Err(CloudError::NoConsent);
+                }
+            }
             let mut headers = vec![("x-guardian-agent-version", VERSION.to_owned())];
             if let Some(c) = creds {
                 let nonce = cloud_auth::new_nonce().map_err(|_| CloudError::Random)?;
@@ -205,7 +287,10 @@ impl<T: Transport> Client<T> {
                 (401, Some("stale_timestamp")) => return Err(CloudError::ClockSkew),
                 (401, Some("replay")) => {} // новое одноразовое значение в следующей попытке
                 (401, _) => return Err(CloudError::Unauthorized),
-                (426, _) => return Err(CloudError::UpgradeRequired),
+                (426, _) => {
+                    self.upgrade_required = true;
+                    return Err(CloudError::UpgradeRequired);
+                }
                 (429, _) => return Err(CloudError::RateLimited),
                 (500..=599, _) => {}
                 (s, _) => return Err(CloudError::Rejected(s)),
@@ -232,7 +317,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn revoke(&mut self, c: &Credentials) -> Result<(), CloudError> {
-        self.call("/v1/devices/revoke", Some(c), b"").map(drop)
+        self.call(REVOKE, Some(c), b"").map(drop)
     }
 
     /// Учётные данные в силе: `Ok(None)` — текущие годятся; `Ok(Some)` — новые (сохранить). Пора — ротация; нет,
@@ -253,61 +338,57 @@ impl<T: Transport> Client<T> {
     }
 }
 
-/// Где служба держит учётные данные. В службе — `cloud_auth::store::CredentialStore`.
-pub trait Vault {
-    fn load(&self) -> io::Result<Option<Credentials>>;
-    fn save(&self, c: &Credentials) -> io::Result<()>;
-}
-
-#[cfg(windows)]
-impl Vault for cloud_auth::store::CredentialStore {
-    fn load(&self) -> io::Result<Option<Credentials>> {
-        cloud_auth::store::CredentialStore::load(self)
-    }
-    fn save(&self, c: &Credentials) -> io::Result<()> {
-        cloud_auth::store::CredentialStore::save(self, c)
-    }
-}
-
-/// Один круг потока: строка журнала и продолжать ли. Только фиксированный текст.
-pub fn tick<T: Transport>(client: &mut Client<T>, vault: &impl Vault) -> (&'static str, bool) {
-    // Испорченный файл — как «нет данных»: регистрируемся заново, новый файл его заменит.
-    let current = vault.load().unwrap_or_default();
-    match client.ensure(current.as_ref()) {
-        Ok(None) => ("cloud: credentials valid", true),
-        Ok(Some(c)) => match vault.save(&c) {
-            Ok(()) => ("cloud: credentials updated", true),
-            Err(_) => ("cloud: credentials not saved", true),
-        },
-        Err(CloudError::UpgradeRequired) => ("cloud: agent upgrade required, cloud paused", false),
-        Err(CloudError::RateLimited) => ("cloud: rate limited", true),
-        Err(CloudError::ClockSkew) => ("cloud: clock skew too large", true),
-        Err(CloudError::Net(NetError::Tls)) => ("cloud: tls rejected", true),
-        Err(CloudError::Net(_)) => ("cloud: bad response", true),
-        Err(CloudError::Unavailable) => ("cloud: unavailable", true),
-        Err(CloudError::Unauthorized | CloudError::Rejected(_)) => {
-            ("cloud: request rejected", true)
+/// Один круг потока облака: строка журнала, только фиксированный текст. Состояние и файлы — у [`Device`].
+pub fn tick<T: Transport>(client: &mut Client<T>, device: &Device<impl Vault>) -> &'static str {
+    let current = match device.begin() {
+        Work::Idle(line) => return line,
+        Work::Revoke(c) => {
+            // 401 — облако эти учётные данные уже не признаёт: отзывать больше нечего.
+            let r = client.revoke(&c);
+            return device.revoked(matches!(r, Ok(()) | Err(CloudError::Unauthorized)));
         }
-        Err(CloudError::Random) => ("cloud: no random", true),
+        Work::Issue(c) => c,
+    };
+    let r = client.ensure(current.as_ref());
+    if let Some(line) = device.issued(r.as_ref().ok().and_then(Option::as_ref)) {
+        return line;
+    }
+    match r {
+        Ok(_) => "cloud: credentials valid",
+        Err(CloudError::UpgradeRequired) => "cloud: agent upgrade required, cloud paused",
+        Err(CloudError::RateLimited) => "cloud: rate limited",
+        Err(CloudError::ClockSkew) => "cloud: clock skew too large",
+        Err(CloudError::Net(NetError::Tls)) => "cloud: tls rejected",
+        Err(CloudError::Net(_)) => "cloud: bad response",
+        Err(CloudError::Unavailable) => "cloud: unavailable",
+        Err(CloudError::Unauthorized | CloudError::Rejected(_)) => "cloud: request rejected",
+        Err(CloudError::Random) => "cloud: no random",
+        Err(CloudError::NoConsent) => "cloud: no consent",
     }
 }
 
 /// Поток облака. Остановка — `drop`: поток выходит на ближайшем ожидании (не ждём его: запрос ограничен по времени,
 /// а служба остановится и без него).
 pub struct Worker {
-    _stop: mpsc::Sender<()>,
+    signal: mpsc::Sender<Signal>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.signal.send(Signal::Stop);
+    }
 }
 
 /// Запускает поток облака. Облако выключено или адрес не `https://` — `None`: ни потока, ни транспорта, ни запроса.
-/// `transport` вызывается уже в потоке; `None` — транспорт не открылся.
+/// `transport` вызывается уже в потоке; `None` — транспорт не открылся. Повторяющаяся строка журнала не пишется.
 pub fn start<T, V>(
     config: &Config,
     transport: impl FnOnce(&Endpoint) -> Option<T> + Send + 'static,
-    vault: V,
+    device: Arc<Device<V>>,
     log: impl Fn(&'static str) + Send + 'static,
 ) -> Option<Worker>
 where
-    T: Transport,
+    T: Transport + Send + Sync + 'static,
     V: Vault + Send + 'static,
 {
     if !config.enabled {
@@ -317,27 +398,38 @@ where
         log("cloud: bad endpoint, cloud off");
         return None;
     };
-    let (stop, stopped) = mpsc::channel::<()>();
+    let (signal, signals) = mpsc::channel();
+    device.set_worker(Some(signal.clone()));
     thread::spawn(move || {
-        let Some(t) = transport(&ep) else {
-            return log("cloud: transport unavailable, cloud off");
-        };
-        let mut client = Client::new(t);
-        loop {
-            let (line, more) = tick(&mut client, &vault);
-            log(line);
-            if !more || stopped.recv_timeout(CHECK_INTERVAL) != Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                return;
+        if let Some(t) = transport(&ep) {
+            let gate = device.clone();
+            let t = Bounded::new(t, REQUEST_LIMIT);
+            let mut client = Client::new(t, Box::new(move || gate.allowed()));
+            let mut last = "";
+            loop {
+                let line = tick(&mut client, &device);
+                if line != last {
+                    log(line);
+                    last = line;
+                }
+                match signals.recv_timeout(CHECK_INTERVAL) {
+                    Ok(Signal::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(Signal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
+        } else {
+            log("cloud: transport unavailable, cloud off");
         }
+        device.set_worker(None);
     });
-    Some(Worker { _stop: stop })
+    Some(Worker { signal })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud_device::{tests::Mem, Consent};
+    use guardian_ipc::{CloudDeviceState, CloudState};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -396,8 +488,16 @@ mod tests {
         }
     }
 
+    /// Транспорт, до которого дело не доходит.
+    struct Nothing;
+    impl Transport for Nothing {
+        fn post(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
+            unreachable!()
+        }
+    }
+
     fn client(f: &Fake) -> Client<&Fake> {
-        Client::with_clock(f, || T0, |_| {})
+        Client::with_clock(f, Box::new(|| true), || T0, |_| {})
     }
     fn header<'a>(s: &'a Sent, name: &str) -> Option<&'a str> {
         s.1.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -443,20 +543,21 @@ mod tests {
     fn disabled_cloud_makes_no_requests() {
         let calls = Arc::new(Mutex::new(0));
         let c = calls.clone();
-        let vault = Mem::default();
+        let vault = Mem::new(None, Consent::Given);
+        let device = Arc::new(Device::new(vault.clone()));
         let w = start(
             &CONFIG,
-            move |_: &Endpoint| -> Option<Fake> {
+            move |_: &Endpoint| -> Option<Nothing> {
                 *c.lock().unwrap() += 1;
                 None
             },
-            vault.clone(),
+            device.clone(),
             |_| {},
         );
         assert!(w.is_none());
         thread::sleep(Duration::from_millis(50));
         assert_eq!(*calls.lock().unwrap(), 0, "транспорт не создаётся");
-        assert_eq!(*vault.loads.lock().unwrap(), 0, "хранилище не читается");
+        assert_eq!(device.status(), CloudState::Off);
         // Адрес http:// при включённом облаке — тоже ни потока, ни транспорта.
         let http = Config {
             enabled: true,
@@ -464,11 +565,12 @@ mod tests {
         };
         assert!(start(
             &http,
-            |_: &Endpoint| -> Option<Fake> { panic!("транспорт") },
-            Mem::default(),
+            |_: &Endpoint| -> Option<Nothing> { panic!("транспорт") },
+            device.clone(),
             |_| {}
         )
         .is_none());
+        assert_eq!(device.status(), CloudState::Off);
     }
 
     #[test]
@@ -534,7 +636,12 @@ mod tests {
     fn backoff_pauses_between_attempts() {
         static PAUSES: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
         let f = Fake::default();
-        let mut c = Client::with_clock(&f, || T0, |d| PAUSES.lock().unwrap().push(d));
+        let mut c = Client::with_clock(
+            &f,
+            Box::new(|| true),
+            || T0,
+            |d| PAUSES.lock().unwrap().push(d),
+        );
         assert_eq!(c.register(), Err(CloudError::Unavailable));
         assert_eq!(*PAUSES.lock().unwrap(), [BACKOFF, BACKOFF * 2]);
     }
@@ -666,27 +773,208 @@ mod tests {
         );
     }
 
-    /// Хранилище в памяти.
-    #[derive(Clone, Default)]
-    struct Mem {
-        c: Arc<Mutex<Option<Credentials>>>,
-        loads: Arc<Mutex<usize>>,
-    }
-    impl Vault for Mem {
-        fn load(&self) -> io::Result<Option<Credentials>> {
-            *self.loads.lock().unwrap() += 1;
-            Ok(self.c.lock().unwrap().clone())
+    /// Транспорт, у которого во время каждого запроса происходит `during` — так воспроизводятся гонки без сна.
+    struct During<'a, F>(&'a Fake, F);
+    impl<F: Fn(&str)> Transport for During<'_, F> {
+        fn post(&self, p: &str, h: &[(&str, String)], b: &[u8]) -> Result<Response, NetError> {
+            (self.1)(p);
+            self.0.post(p, h, b)
         }
-        fn save(&self, c: &Credentials) -> io::Result<()> {
-            *self.c.lock().unwrap() = Some(c.clone());
-            Ok(())
+    }
+    fn paths(f: &Fake) -> Vec<String> {
+        f.sent.borrow().iter().map(|s| s.0.clone()).collect()
+    }
+    fn gated<T: Transport>(t: T, d: &Arc<Device<Mem>>) -> Client<T> {
+        let gate = d.clone();
+        Client::with_clock(t, Box::new(move || gate.allowed()), || T0, |_| {})
+    }
+    fn setup(creds: Option<Credentials>, consent: Consent) -> (Arc<Device<Mem>>, Mem) {
+        let m = Mem::new(creds, consent);
+        (Arc::new(Device::with_clock(m.clone(), || T0)), m)
+    }
+
+    #[test]
+    fn forget_sends_revoke_and_nothing_is_registered_until_new_consent() {
+        let fresh = String::from_utf8(creds_json(KEY, SECRET, T0 + 3600)).unwrap();
+        let (d, m) = setup(Some(creds(T0 + 3600)), Consent::Given);
+        assert_eq!(d.forget(), CloudDeviceState::RevokePending);
+        let f = Fake::with(vec![Ok((204, "")), Ok((201, &fresh))]);
+        assert_eq!(tick(&mut gated(&f, &d), &d), "cloud: device revoked");
+        assert_eq!(header(&f.sent.borrow()[0], "x-guardian-key-id"), Some(KEY));
+        // Перезапуск службы: новое состояние над теми же файлами.
+        let d = Arc::new(Device::with_clock(m.clone(), || T0));
+        for _ in 0..3 {
+            assert_eq!(tick(&mut gated(&f, &d), &d), "cloud: no consent");
+        }
+        assert_eq!(paths(&f), [REVOKE]);
+        assert!(d.give_consent().unwrap());
+        assert_eq!(tick(&mut gated(&f, &d), &d), "cloud: credentials updated");
+        assert_eq!(paths(&f), [REVOKE, "/v1/devices/register"]);
+        assert!(m.creds.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn without_consent_only_revoke_reaches_the_network() {
+        let c = creds(T0 + 3600);
+        let f = Fake::with(vec![Ok((204, ""))]);
+        let mut cl = Client::with_clock(&f, Box::new(|| false), || T0, |_| {});
+        assert_eq!(cl.register(), Err(CloudError::NoConsent));
+        assert_eq!(cl.rotate(&c), Err(CloudError::NoConsent));
+        assert!(f.sent.borrow().is_empty());
+        assert!(cl.revoke(&c).is_ok());
+        assert_eq!(paths(&f), [REVOKE]);
+    }
+
+    #[test]
+    fn consent_is_checked_before_every_attempt() {
+        // Удаление во время первого запроса: ни повтора, ни регистрации после 401 на ротацию.
+        for reply in [
+            Err(NetError::Network),
+            Ok((401, r#"{"error":"unauthorized"}"#)),
+        ] {
+            let (d, m) = setup(Some(creds(T0 + 1000)), Consent::Given);
+            let f = Fake::with(vec![reply]);
+            let t = During(&f, |_: &str| {
+                d.forget();
+            });
+            assert_eq!(tick(&mut gated(t, &d), &d), "cloud: no consent");
+            assert_eq!(paths(&f), ["/v1/devices/rotate"]);
+            assert_eq!(*m.creds.lock().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn forget_during_rotation_or_registration_leaves_no_credentials() {
+        const NEW: &str = "11111111111111111111111111111111";
+        let fresh = String::from_utf8(creds_json(NEW, SECRET, T0 + 3600)).unwrap();
+        for old in [Some(creds(T0 + 1000)), None] {
+            let (d, m) = setup(old, Consent::Given);
+            let f = Fake::with(vec![Ok((200, &fresh)), Ok((204, ""))]);
+            let t = During(&f, |p: &str| {
+                if p != REVOKE {
+                    assert_eq!(d.forget(), CloudDeviceState::RevokePending);
+                }
+            });
+            let mut cl = gated(t, &d);
+            let line = tick(&mut cl, &d);
+            assert_eq!(line, "cloud: consent withdrawn, revoke queued");
+            assert_eq!(*m.creds.lock().unwrap(), None, "файл не появился снова");
+            // Отзываются именно выданные во время удаления учётные данные.
+            assert_eq!(tick(&mut cl, &d), "cloud: device revoked");
+            let sent = f.sent.borrow();
+            assert_eq!(header(&sent[1], "x-guardian-key-id"), Some(NEW));
+            assert_eq!(*m.consent.lock().unwrap(), Consent::None);
+        }
+    }
+
+    #[test]
+    fn failed_revoke_is_repeated_and_shown_as_pending() {
+        let (d, _) = setup(Some(creds(T0 + 3600)), Consent::Given);
+        d.forget();
+        let f = Fake::default(); // сети нет
+        for _ in 0..2 {
+            let line = tick(&mut gated(&f, &d), &d);
+            assert_eq!(line, "cloud: revoke not finished, will retry");
+            assert_eq!(d.status(), CloudState::RevokePending);
+        }
+        assert!(paths(&f).iter().all(|p| p == REVOKE));
+        // Сеть вернулась; 401 — облако учётных данных уже не знает, это тоже конец.
+        let f = Fake::with(vec![Ok((401, r#"{"error":"unauthorized"}"#))]);
+        assert_eq!(tick(&mut gated(&f, &d), &d), "cloud: device revoked");
+        assert_eq!(d.status(), CloudState::Off);
+    }
+
+    #[test]
+    fn upgrade_required_stops_everything_but_revoke() {
+        let (d, _) = setup(None, Consent::Given);
+        let f = Fake::with(vec![
+            Ok((426, r#"{"error":"upgrade_required"}"#)),
+            Ok((204, "")),
+        ]);
+        let mut cl = gated(&f, &d);
+        for _ in 0..3 {
+            let line = tick(&mut cl, &d);
+            assert_eq!(line, "cloud: agent upgrade required, cloud paused");
+        }
+        assert_eq!(f.sent.borrow().len(), 1);
+        assert!(cl.revoke(&creds(T0 + 3600)).is_ok());
+    }
+
+    #[test]
+    fn hung_request_is_abandoned_and_not_piled_up() {
+        struct Hung(Arc<Mutex<usize>>, Mutex<mpsc::Receiver<()>>);
+        impl Transport for Hung {
+            fn post(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
+                *self.0.lock().unwrap() += 1;
+                let _ = self.1.lock().unwrap().recv();
+                Ok(Response {
+                    status: 200,
+                    body: vec![],
+                })
+            }
+        }
+        let calls = Arc::new(Mutex::new(0));
+        let (release, hold) = mpsc::channel();
+        let b = Bounded::new(
+            Hung(calls.clone(), Mutex::new(hold)),
+            Duration::from_millis(300),
+        );
+        let post = || b.post("/x", &[], b"").map(|r| r.status);
+        assert_eq!(post(), Err(NetError::Timeout));
+        assert_eq!(post(), Err(NetError::Timeout), "прежний ещё жив");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        drop(release); // завис — отпустило
+        let t = std::time::Instant::now();
+        while post() != Ok(200) {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Настоящий поток: удаление будит его сразу, не дожидаясь пяти минут.
+    #[test]
+    fn worker_revokes_right_after_forget() {
+        struct Net(mpsc::Sender<String>);
+        impl Transport for Net {
+            fn post(&self, p: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
+                self.0.send(p.to_owned()).unwrap();
+                let body = match p {
+                    REVOKE => vec![],
+                    _ => creds_json(KEY, SECRET, crate::clock::now_secs() + 3600),
+                };
+                Ok(Response { status: 200, body })
+            }
+        }
+        let on = Config {
+            enabled: true,
+            url: CONFIG.url,
+        };
+        let device = Arc::new(Device::new(Mem::new(None, Consent::Given)));
+        let (tx, rx) = mpsc::channel();
+        let wait = Duration::from_secs(10);
+        let worker = start(
+            &on,
+            move |_: &Endpoint| Some(Net(tx)),
+            device.clone(),
+            |_| {},
+        );
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "/v1/devices/register");
+        assert_eq!(device.forget(), CloudDeviceState::RevokePending);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), REVOKE);
+        drop(worker);
+        // Поток вышел — облако честно «не работает».
+        let t = std::time::Instant::now();
+        while device.status() != CloudState::Off {
+            assert!(t.elapsed() < wait, "{:?}", device.status());
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
     #[test]
     fn log_has_no_secret_signature_or_body() {
         let fresh = String::from_utf8(creds_json(KEY, SECRET, T0 + 3600)).unwrap();
-        let vault = Mem::default();
+        let vault = Mem::new(None, Consent::Given);
+        let device = Device::with_clock(vault.clone(), || T0);
         let mut lines = vec![];
         let f = Fake::with(vec![
             Ok((201, &fresh)),                        // регистрация
@@ -697,14 +985,14 @@ mod tests {
             Ok((426, r#"{"error":"upgrade_required"}"#)),
         ]);
         let mut cl = client(&f);
-        lines.push(tick(&mut cl, &vault).0);
-        *vault.c.lock().unwrap() = Some(creds(T0 + 1000)); // пора ротировать
+        lines.push(tick(&mut cl, &device));
+        *vault.creds.lock().unwrap() = Some(creds(T0 + 1000)); // пора ротировать
         for _ in 0..2 {
-            lines.push(tick(&mut cl, &vault).0); // ротация 401 → регистрация 500 → TLS; затем 429
+            lines.push(tick(&mut cl, &device)); // ротация 401 → регистрация 500 → TLS; затем 429
         }
         assert_eq!(
-            tick(&mut cl, &vault),
-            ("cloud: agent upgrade required, cloud paused", false)
+            tick(&mut cl, &device),
+            "cloud: agent upgrade required, cloud paused"
         );
         let sent = f.sent.borrow();
         let sigs: Vec<&str> = sent

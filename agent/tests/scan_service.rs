@@ -558,9 +558,8 @@ fn unread_user_sources_make_autostart_and_program_incomplete() {
 #[test]
 fn cloud_network_failure_does_not_affect_local_scan() {
     use guardian_agent::cloud_auth::Credentials;
-    use guardian_agent::cloud_client::{
-        self, Config, Endpoint, NetError, Response, Transport, Vault,
-    };
+    use guardian_agent::cloud_client::{self, Config, Endpoint, NetError, Response, Transport};
+    use guardian_agent::cloud_device::{Consent, Device, Vault};
 
     struct Down(Arc<AtomicUsize>);
     impl Transport for Down {
@@ -576,6 +575,15 @@ fn cloud_network_failure_does_not_affect_local_scan() {
             Ok(None)
         }
         fn save(&self, _: &Credentials) -> io::Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn load_consent(&self) -> io::Result<Consent> {
+            Ok(Consent::Given)
+        }
+        fn save_consent(&self, _: &Consent) -> io::Result<()> {
             Ok(())
         }
     }
@@ -599,7 +607,8 @@ fn cloud_network_failure_does_not_affect_local_scan() {
         enabled: true,
         url: "https://cloud.guardian.invalid",
     };
-    let worker = cloud_client::start(&on, move |_: &Endpoint| Some(Down(c)), NoVault, |_| {})
+    let device = Arc::new(Device::new(NoVault));
+    let worker = cloud_client::start(&on, move |_: &Endpoint| Some(Down(c)), device, |_| {})
         .expect("поток облака запущен");
     let t = std::time::Instant::now();
     let with_cloud_down = summary(&scan_once(&collect()));

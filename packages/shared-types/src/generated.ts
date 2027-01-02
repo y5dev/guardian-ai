@@ -171,14 +171,17 @@ export interface AiReport {
   advice: ModelAdvice[];
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети). */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — снять согласие на облако, удалить учётные данные с этого устройства и поставить их отзыв в очередь (сам ответ сети не ждёт, T-0159). cloud_status — фактическое состояние облака, только чтение. Команды «дать согласие» нет. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device" | "cloud_status";
 
 /** Отказ службы: только фиксированный код, без входных данных. */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot";
 
-/** Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось. */
-export type CloudDevice = "forgotten" | "none" | "failed";
+/** Ответ на forget_device: revoke_pending — учётные данные удалены с устройства, отзыв в облаке ещё не выполнен (завершение — в cloud_status); forgotten — файл учётных данных удалён, отзывать было нечего (не читался); none — учётных данных не было; failed — удалить не удалось. */
+export type CloudDevice = "forgotten" | "none" | "failed" | "revoke_pending";
+
+/** Ответ на cloud_status, фактическое состояние облака (T-0159): off — облачная часть не работает, запросов нет; no_consent — работает, но согласия пользователя нет, запросов нет; on — согласие есть, устройство обращается к облаку; revoke_pending — устройство удалено, но облако отзыв ещё не подтвердило; unknown — состояние не прочиталось. */
+export type CloudState = "off" | "no_consent" | "on" | "revoke_pending" | "unknown";
 
 /** Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость. */
 export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history";
@@ -234,7 +237,7 @@ export interface IpcRequest {
   offset?: number;
 }
 
-/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports или cloud_device) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device или cloud_state) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -249,4 +252,5 @@ export interface IpcResponse {
   export_total?: number;
   export_next?: number;
   cloud_device?: CloudDevice;
+  cloud_state?: CloudState;
 }

@@ -279,9 +279,9 @@
       }
     },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети).",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории не команда IPC: его делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — снять согласие на облако, удалить учётные данные с этого устройства и поставить их отзыв в очередь (сам ответ сети не ждёт, T-0159). cloud_status — фактическое состояние облака, только чтение. Команды «дать согласие» нет.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history", "export_history", "forget_device"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history", "export_history", "forget_device", "cloud_status"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных.",
@@ -289,9 +289,14 @@
       "enum": ["bad_request", "bad_token", "stale_snapshot"]
     },
     "CloudDevice": {
-      "description": "Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось.",
+      "description": "Ответ на forget_device: revoke_pending — учётные данные удалены с устройства, отзыв в облаке ещё не выполнен (завершение — в cloud_status); forgotten — файл учётных данных удалён, отзывать было нечего (не читался); none — учётных данных не было; failed — удалить не удалось.",
       "type": "string",
-      "enum": ["forgotten", "none", "failed"]
+      "enum": ["forgotten", "none", "failed", "revoke_pending"]
+    },
+    "CloudState": {
+      "description": "Ответ на cloud_status, фактическое состояние облака (T-0159): off — облачная часть не работает, запросов нет; no_consent — работает, но согласия пользователя нет, запросов нет; on — согласие есть, устройство обращается к облаку; revoke_pending — устройство удалено, но облако отзыв ещё не подтвердило; unknown — состояние не прочиталось.",
+      "type": "string",
+      "enum": ["off", "no_consent", "on", "revoke_pending", "unknown"]
     },
     "RecordedAction": {
       "description": "Действие в журнале помощника: действия из ActionId и clear_history (удаление истории по запросу пользователя). clear_history не входит в ActionId: правило движка и ответ модели не могут его рекомендовать, оно ослабляет видимость.",
@@ -383,7 +388,7 @@
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports или cloud_device) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device или cloud_state) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -400,7 +405,8 @@
         "export_reports": { "description": "Ответ на export_history: отчёты истории этой страницы, от старых к новым (каждый проверен схемой при чтении с диска; файл, который не разобрался, пропущен). Вместе с export_total, без прочих полей. Лимит ответа — MAX_REPORT_MESSAGE крейта ipc.", "type": "array", "maxItems": 5000, "items": { "$ref": "#/$defs/ScanReport" } },
         "export_total": { "description": "Ответ на export_history: сколько файлов истории у службы сейчас.", "type": "integer", "minimum": 0, "maximum": 5000 },
         "export_next": { "description": "Ответ на export_history: offset следующей страницы; нет поля — страница последняя.", "type": "integer", "minimum": 1, "maximum": 5000 },
-        "cloud_device": { "$ref": "#/$defs/CloudDevice" }
+        "cloud_device": { "$ref": "#/$defs/CloudDevice" },
+        "cloud_state": { "$ref": "#/$defs/CloudState" }
       }
     }
   }

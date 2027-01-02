@@ -20,8 +20,8 @@ use crate::{
     IO_TIMEOUT, MAX_MESSAGE, MAX_REPORT_MESSAGE, PIPE_NAME, SERVICE_NAME,
 };
 use guardian_shared_types::{
-    parse_ipc_hello, parse_ipc_response, ActionRecord, CloudDevice, History, IpcCommand,
-    IpcRequest, IpcResponse, SchemaVersion, ServiceState,
+    parse_ipc_hello, parse_ipc_response, ActionRecord, CloudDevice, CloudState, History,
+    IpcCommand, IpcRequest, IpcResponse, SchemaVersion, ServiceState,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -1089,7 +1089,13 @@ pub fn export_history(offset: u32) -> ServiceReply<HistoryReply> {
     })
 }
 
-/// Удалить учётные данные облака с устройства (`forget_device`). Только локально: в облако служба не обращается.
+/// Фактическое состояние облака (`cloud_status`), только чтение.
+pub fn cloud_status() -> ServiceReply<CloudState> {
+    service_request(IpcCommand::CloudStatus, None, crate::cloud_state)
+}
+
+/// Удалить устройство из облака (`forget_device`): служба снимает согласие, удаляет учётные данные и ставит отзыв в
+/// очередь. Ответ сети не ждёт; завершён ли отзыв — [`cloud_status`].
 pub fn forget_device() -> ServiceReply<CloudDevice> {
     service_request(IpcCommand::ForgetDevice, None, crate::cloud_device)
 }
