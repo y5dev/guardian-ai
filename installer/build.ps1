@@ -8,7 +8,7 @@
 # `update` сравнивает манифест). -Version — только сверка: не совпала с exe — сборка падает.
 # Время сборки MSI (ADR 0003): SOURCE_DATE_EPOCH (секунды Unix) — то же значение, что build.rs кладёт в exe. Из него
 # берутся времена файлов в cab и «создан»/«сохранён» в сводке MSI. Без переменной времена — текущие, как их ставит WiX.
-# Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
+# Нужны: Rust (MSVC), .NET SDK 8+, Node.js 22+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
     [string]$Version,
     [switch]$WithDesktop,
@@ -81,6 +81,12 @@ try {
         }
         $defs += "-dDesktopExe=$desktopExe"
     }
+    # Лицензии (T-0212). Список сторонних компонентов строится из lock-файлов при каждой сборке; после npm ci десктопа.
+    $thirdParty = Join-Path $out 'THIRD-PARTY-LICENSES.txt'
+    $listArgs = @((Join-Path $PSScriptRoot 'third-party.mjs'), $thirdParty)
+    if ($WithDesktop) { $listArgs += '--desktop' }
+    Invoke-Native node $listArgs
+    $defs += "-dLicense=$root\LICENSE", "-dNotice=$root\NOTICE", "-dThirdParty=$thirdParty"
     if ($buildTime) {
         # Cab хранит время изменения файла-источника. Меняем его у копий: у файлов репозитория и target (cargo) не трогаем.
         $stage = Join-Path $out 'stage'
@@ -131,7 +137,16 @@ try {
     $msiVersion = $view.Fetch().StringData(1)
     $view.Close()
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    # Файлы лицензий (T-0212) есть в пакете и лежат в каталоге программы.
+    $missing = foreach ($id in 'License', 'Notice', 'ThirdParty') {
+        $view = $db.OpenView("SELECT File.File FROM File, Component WHERE File.Component_=Component.Component AND File.File='$id' AND Component.Directory_='installfolder'")
+        $view.Execute()
+        if (-not $view.Fetch()) { $id }
+        $view.Close()
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    }
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    if ($missing) { Remove-Item -LiteralPath $msi; throw "В MSI нет файлов лицензий: $($missing -join ', ')" }
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
     # Проверка MSI (все ICE) той же закреплённой версией WiX; -wx: предупреждение тоже останавливает сборку.
     # Отключать ICE — только поимённо (-sice), причина — в README.

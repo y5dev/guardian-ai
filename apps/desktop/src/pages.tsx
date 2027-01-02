@@ -1401,6 +1401,17 @@ export function Settings() {
         </ul>
         {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
       </section>
+      <section aria-labelledby="about-h">
+        <h2 id="about-h">О программе</h2>
+        <p>
+          Guardian AI — бесплатная программа с открытым исходным кодом под лицензией Apache License 2.0. Распространяется
+          «как есть», без каких-либо гарантий.
+        </p>
+        <p>
+          Текст лицензии и список сторонних компонентов — в каталоге программы: файлы LICENSE, NOTICE и
+          THIRD-PARTY-LICENSES.txt.
+        </p>
+      </section>
     </section>
   );
 }

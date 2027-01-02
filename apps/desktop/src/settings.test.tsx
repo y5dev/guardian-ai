@@ -82,3 +82,13 @@ it("у автозагрузки сказано, чем грозит выключ
   expect(host.textContent).not.toContain("Показано за последние");
   close();
 });
+
+it("«О программе»: лицензия, «как есть» и список сторонних компонентов", async () => {
+  const { host, close } = await open();
+  const text = host.textContent ?? "";
+  expect(text).toContain("О программе");
+  expect(text).toContain("Apache License 2.0");
+  expect(text).toContain("«как есть», без каких-либо гарантий");
+  expect(text).toContain("THIRD-PARTY-LICENSES.txt");
+  close();
+});
