@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 const AGENT: &str = env!("CARGO_BIN_EXE_guardian-agent");
 
 fn say(line: String) {
-    writeln!(io::stderr(), "T0223 {line}").unwrap();
+    // Не eprintln!: его libtest перехватывает и у прошедшего теста не показывает.
+    let text = format!("T0223 {line}\n");
+    io::stderr().write_all(text.as_bytes()).unwrap();
 }
 
 /// (до первого вопроса `go`, от него до возврата `run`), мс.
