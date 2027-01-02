@@ -7,8 +7,8 @@
 use crate::clock;
 use crate::report_store::{read_report, ReportStore, RETENTION_DAYS};
 use guardian_shared_types::{
-    data_scope, Component, DataScope, EventKind, History, HistoryItem, ReportFinding, ScanReport,
-    SecurityEvent, Severity,
+    data_scope, Component, DataScope, EventKind, History, HistoryItem, IncompleteReason,
+    ReportFinding, ScanReport, SecurityEvent, Severity,
 };
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -45,6 +45,16 @@ fn rank(s: Severity) -> u8 {
         Severity::High => 3,
         Severity::Critical => 4,
     }
+}
+
+/// Доказывает ли отчёт, что пропавшей находки этого компонента больше нет: он проверен. SmartScreen «проверен» не бывает
+/// (личные настройки не читаются), но его находки — только по HKLM: хватает того, что HKLM прочитан целиком.
+fn proves_gone(r: &ScanReport, c: Component) -> bool {
+    r.checked_components().contains(&c)
+        || c == Component::Smartscreen
+            && r.incomplete_reasons()
+                .iter()
+                .any(|g| g.component() == c && g.reason() == IncompleteReason::UserProfileUnread)
 }
 
 /// Отчёты — от старых к новым, уже такие, какими их видит учётная запись; `own` — собран ли отчёт в её сеансе.
@@ -104,8 +114,7 @@ fn collect(reports: impl IntoIterator<Item = (ScanReport, bool)>) -> Vec<Entry> 
             if (own || !e.user)
                 && !present.contains(key)
                 && !still_gone
-                && e.component
-                    .is_some_and(|c| r.checked_components().contains(&c))
+                && e.component.is_some_and(|c| proves_gone(&r, c))
             {
                 e.gone_at = Some(r.generated_at().to_owned());
             }
@@ -307,6 +316,42 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// SmartScreen «проверен» не бывает: пропажу доказывает прочитанный HKLM, а сбой чтения — нет.
+    #[test]
+    fn smartscreen_finding_is_gone_when_machine_settings_were_read() {
+        let rep = |n: u32, rules: &[&str], read: bool| {
+            let mut v =
+                serde_json::to_value(report(n, &format!("2026-12-{n:02}T10:00:00Z"), rules, &[]))
+                    .unwrap();
+            for f in v["findings"].as_array_mut().unwrap() {
+                f["component"] = "smartscreen".into();
+            }
+            if read {
+                v["incomplete_components"] = serde_json::json!(["smartscreen"]);
+                v["incomplete_reasons"] = serde_json::json!([
+                    { "component": "smartscreen", "reason": "user_profile_unread" }
+                ]);
+            }
+            guardian_shared_types::parse_scan_report(&v.to_string()).unwrap()
+        };
+        let gone = |reports: Vec<ScanReport>| {
+            finish(
+                collect(reports.into_iter().map(|r| (r, true))),
+                vec![],
+                false,
+            )
+            .items()[0]
+                .gone_at()
+                .map(str::to_owned)
+        };
+        let off = rep(1, &["SS-001"], true);
+        assert_eq!(gone(vec![off.clone(), rep(2, &[], false)]), None);
+        assert_eq!(
+            gone(vec![off, rep(2, &[], true)]),
+            Some("2026-12-02T10:00:00Z".into())
+        );
     }
 
     #[test]

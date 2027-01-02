@@ -5,12 +5,13 @@ import { loadNormal } from "./normal";
 // «состояние сменилось», тихие часы, группировку и тексты решает ядро (packages/notify) по отчётам, которые само
 // получает от службы.
 
-export const CATEGORIES = ["defender", "firewall", "windows_update", "autostart", "programs"] as const;
+export const CATEGORIES = ["defender", "firewall", "smartscreen", "windows_update", "autostart", "programs"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
 export const CATEGORY_LABEL: Record<Category, string> = {
   defender: "Защита Defender выключена",
   firewall: "Брандмауэр выключен или ослаблен",
+  smartscreen: "SmartScreen выключен",
   windows_update: "Обновления Windows выключены или не работают",
   autostart: "Появилась новая запись в автозагрузке",
   programs: "Установлена новая программа",
@@ -37,6 +38,7 @@ export type NotifySettings = Record<Category, boolean> & {
 export const DEFAULT_SETTINGS: NotifySettings = {
   defender: true,
   firewall: true,
+  smartscreen: true,
   windows_update: true,
   autostart: true,
   programs: true,
