@@ -179,3 +179,25 @@ fn threat_data_answer_is_on_off_or_no_answer() {
         assert_eq!(answer::threat_data_answer(reply), answer::only(state));
     }
 }
+
+#[test]
+fn update_status_reaches_the_ui_with_version_only_when_available() {
+    use guardian_ipc::pipe::ServiceReply;
+    use guardian_ipc::{UpdateChecks, UpdateResult, UpdateStatus};
+    let status = |checks, result, version: Option<&str>| {
+        let s = UpdateStatus::new(checks, result, version.map(str::to_owned), None).unwrap();
+        answer::update_status_answer(ServiceReply::Answer(s))
+    };
+    assert_eq!(
+        status(UpdateChecks::On, UpdateResult::Available, Some("1.2.3")),
+        serde_json::json!({ "state": "on", "result": "available", "version": "1.2.3" })
+    );
+    assert_eq!(
+        status(UpdateChecks::Off, UpdateResult::Unconfirmed, None),
+        serde_json::json!({ "state": "off", "result": "unconfirmed" })
+    );
+    assert_eq!(
+        answer::update_status_answer(ServiceReply::Foreign),
+        answer::only("foreign")
+    );
+}
