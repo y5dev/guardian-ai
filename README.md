@@ -42,7 +42,7 @@ Guardian AI — не ещё один антивирус. Это пользова
 
 ## Документация
 
-- Пользователям: [руководство](docs/user/GUIDE.md), [частые вопросы](docs/user/FAQ.md), [поддержка](docs/user/SUPPORT.md).
+- Пользователям: [руководство](docs/user/GUIDE.md), [частые вопросы](docs/user/FAQ.md), [помощь и диагностика](docs/user/SUPPORT.md).
 - [docs/VISION.md](docs/VISION.md) — видение и принципы.
 - [docs/PRD.md](docs/PRD.md) — функции MVP и что в него не входит.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — служба, десктоп, облако и границы доверия.
