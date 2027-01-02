@@ -1,6 +1,6 @@
 import assert from 'node:assert';
 import { test } from 'node:test';
-import { checkInventory, checkCollectors, renderInventory, syncDoc } from './check-data-inventory.mjs';
+import { checkInventory, checkCollectors, renderInventory, renderTrust, syncDoc } from './check-data-inventory.mjs';
 
 const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status'];
 const e = (o) => ({ id: 'DI-001', leaves_device: 'never', ...Object.fromEntries(FIELDS.map((k) => [k, 'x'])), ...o });
@@ -72,4 +72,19 @@ test('doc block is generated from inventory and must be in sync', () => {
   assert.strictEqual(syncDoc(fixed, data), fixed);
   assert.ok(renderInventory(data).includes('нет, никогда'));
   assert.strictEqual(syncDoc('без маркеров', data), null);
+});
+
+test('trust page list is generated from inventory: planned is not shown as collected', () => {
+  const data = inv([
+    e({ title: 'Журнал', status: 'implemented', retention: '1 год' }),
+    e({ id: 'DI-002', title: 'Будущее', status: 'planned', leaves_device: 'on_consent', schema: 'kind=x' }),
+    e({ id: 'DI-003', title: 'Часть', status: 'implemented частично: только CLI' }),
+  ]);
+  const out = renderTrust(data);
+  assert.ok(out.includes('DI-001. Журнал') && out.includes('1 год') && out.includes('нет, никогда'));
+  assert.ok(out.includes('**Сейчас:** пока не собирается (план)'));
+  assert.ok(out.includes('**Сейчас:** реализовано частично: только CLI'));
+  assert.ok(out.includes('**Событие:** kind=x') && out.includes('пароли'));
+  const doc = '<!-- inventory:begin -->\n<!-- inventory:end -->\n';
+  assert.strictEqual(syncDoc(doc, data, renderTrust), `<!-- inventory:begin -->\n${out}<!-- inventory:end -->\n`);
 });
