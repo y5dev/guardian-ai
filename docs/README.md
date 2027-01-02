@@ -11,4 +11,4 @@
 
 Риск-движок: [RISK_ENGINE](RISK_ENGINE.md). Источники данных об уязвимостях и их лицензии: [THREAT_SOURCES](THREAT_SOURCES.md).
 
-Тестирование: [политика безопасных тестов](TEST_POLICY.md) и [тестовая лаборатория](TEST_LAB.md). Замер ресурсов службы — [PERF_BASELINE](PERF_BASELINE.md).
+Тестирование: [политика безопасных тестов](TEST_POLICY.md), [тестовая лаборатория](TEST_LAB.md) и [угрозы и тесты](SECURITY_TESTS.md). Замер ресурсов службы — [PERF_BASELINE](PERF_BASELINE.md).
