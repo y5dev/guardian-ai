@@ -185,7 +185,7 @@ describe("«это нормально»", () => {
       severity: "medium",
       subject: { name: "Private" },
     });
-    for (const rule of ["FW-002", "FW-004", "FW-005"]) {
+    for (const rule of ["FW-002", "FW-004", "FW-005", "SS-003"]) {
       const r = report([fw], [finding(rule, "medium", 9)]);
       expect(normalKey(r, r.findings[0]), rule).toBeNull();
     }

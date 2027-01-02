@@ -954,7 +954,7 @@ function FullReport({
           )}
           {v.hidden > 0 && <p className="muted">Отмеченное вами как нормальное не показано: вернуть его можно на главной.</p>}
         </section>
-        {report.vulnerabilities && <Vulnerable check={report.vulnerabilities} />}
+        <Vulnerable check={report.vulnerabilities} otherAccount={v.otherAccount} />
       </div>
       <div className="home-side">
         <Checked v={v} />
@@ -979,26 +979,52 @@ const SOURCE_TEXT: Record<ThreatSourceState, string> = {
 const FIRST_MATCHES = 20;
 
 /** Совпадения установленных программ с CISA KEV и NVD (T-0155). Имена программ — недоверенный текст. */
-function Vulnerable({ check }: { check: NonNullable<ScanReport["vulnerabilities"]> }) {
+function Vulnerable({ check, otherAccount }: { check: ScanReport["vulnerabilities"]; otherAccount: boolean }) {
   const [all, setAll] = useState(false);
+  // Поля нет — согласия на загрузку не было при проверке (или служба скрыла чужие данные): это не «всё в порядке».
+  if (!check) {
+    return (
+      <section aria-labelledby="vuln-h">
+        <h2 id="vuln-h">Уязвимые программы: нет данных</h2>
+        <p>
+          В этом отчёте программы не сравнивались со списками уязвимостей. Чтобы сравнивать, разрешите загрузку данных в разделе «Настройки»
+          и запустите проверку.{otherAccount ? " Возможна и другая причина: раздел скрыт, потому что данные относятся к другой учётной записи." : ""}
+        </p>
+      </section>
+    );
+  }
   const shown = all ? check.items : check.items.slice(0, FIRST_MATCHES);
   const total = check.items.length + check.omitted;
+  const checked = check.sources.some((s) => s.state === "fresh" || s.state === "partial");
+  const stale = check.sources.some((s) => s.state === "expired");
+  const gaps = check.sources.some((s) => s.state !== "fresh");
+  const onlyLow = total > 0 && check.items.every((m) => m.confidence === "low");
+  const title = onlyLow ? "Возможные совпадения" : "Уязвимые программы";
+  const count = total > 0 || checked ? total : stale ? "данные устарели" : "нет данных";
+  const empty = !checked
+    ? stale
+      ? "Данные об уязвимостях устарели, и сравнивать с ними нельзя. Есть ли уязвимые программы, неизвестно."
+      : "Данных для сравнения нет. Есть ли уязвимые программы, неизвестно."
+    : `Совпадений не найдено${gaps ? ", но не всё проверено: часть данных отсутствует или устарела" : ""}. Это не значит, что уязвимостей нет: в списках есть не всё.`;
   return (
     <section aria-labelledby="vuln-h">
-      <h2 id="vuln-h">Уязвимые программы: {total}</h2>
+      <h2 id="vuln-h">
+        {title}: {count}
+      </h2>
       <p>
         {total > 0
           ? "Совпадения установленных программ с открытыми списками уязвимостей. Это повод обновить программу, а не доказательство, что компьютер взломан."
-          : "Совпадений не найдено. Это не значит, что уязвимостей нет: в списках есть не всё."}
+          : empty}
       </p>
       <ul>
         {shown.map((m, i) => (
           <li key={i}>
+            {m.confidence === "low" ? "Не подтверждено: " : ""}
             <strong>
               {safeText(m.program)} {safeText(m.version ?? "", 60)}
             </strong>{" "}
             — {safeText(m.cve, 30)}
-            {m.known_exploited ? ", уже используется в атаках" : ""} ({SOURCE_NAME[m.source]};{" "}
+            {m.known_exploited ? (m.confidence === "low" ? ", саму уязвимость используют в атаках" : ", уже используется в атаках") : ""} ({SOURCE_NAME[m.source]};{" "}
             {CONFIDENCE_TEXT[m.confidence]})
           </li>
         ))}
@@ -1010,7 +1036,10 @@ function Vulnerable({ check }: { check: NonNullable<ScanReport["vulnerabilities"
       )}
       {check.omitted > 0 && <p>Ещё {check.omitted} не показано: список ограничен, самые важные — в начале.</p>}
       <p className="muted">
-        {check.sources.map((s) => `${SOURCE_NAME[s.source]}: ${SOURCE_TEXT[s.state]}`).join("; ")}.
+        {check.sources
+          .map((s) => `${SOURCE_NAME[s.source]}: ${SOURCE_TEXT[s.state]}${s.as_of ? ` (дата данных: ${formatReportTime(s.as_of)})` : ""}`)
+          .join("; ")}
+        .
       </p>
     </section>
   );
@@ -1537,6 +1566,17 @@ export function Settings() {
         {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
       </section>
       <ThreatData />
+      <section aria-labelledby="about-h">
+        <h2 id="about-h">О программе</h2>
+        <p>
+          Guardian AI — бесплатная программа с открытым исходным кодом под лицензией Apache License 2.0. Распространяется
+          «как есть», без каких-либо гарантий.
+        </p>
+        <p>
+          Текст лицензии и список сторонних компонентов — в каталоге программы: файлы LICENSE, NOTICE и
+          THIRD-PARTY-LICENSES.txt.
+        </p>
+      </section>
     </section>
   );
 }
