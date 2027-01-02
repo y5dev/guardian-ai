@@ -138,6 +138,21 @@ Check (-not (Get-Item -LiteralPath (Join-Path $files 'agent.log.old') -Force -Er
 Check ((Test-Path -LiteralPath $outside) -and (Test-Path -LiteralPath $ext)) 'junction с нашим именем: содержимое цели цело'
 Check (Marked $foreign) 'чужое имя: права не тронуты'
 
+# T-0196: журнал и настройка уведомлений — те же унаследованные права каталога, что у остальных файлов данных; шаблоны
+# берутся из самого установщика.
+$notices = Join-Path $Work 'notices'
+New-Dir $notices
+$text = [IO.File]::ReadAllText($Script)
+foreach ($case in @('logDir', @('notifications.log', 'notifications.log.old')), @('reportDir', @('notifications.json', 'notifications.json.tmp'))) {
+    $shape = [regex]::Match($text, '\$' + $case[0] + " = '(\^[^']+)'").Groups[1].Value
+    foreach ($n in $case[1]) { $p = Join-Path $notices $n; Set-Content -LiteralPath $p -Value x; Add-Mark $p }
+    Reset-DataFiles $notices $shape 3>$null
+    foreach ($n in $case[1]) {
+        $p = Join-Path $notices $n
+        Check ($shape -and (-not (Marked $p)) -and @(Rules $p | Where-Object { -not $_.IsInherited }).Count -eq 0) "${n}: явные права сняты, остались права каталога"
+    }
+}
+
 # 5а. Остальные записи с нашими именами: жёсткая ссылка на файл «только чтение», пустой каталог и символьные ссылки (если
 # есть право их создать; в CI есть) удаляются, цели и их права прежние.
 $entries = Join-Path $Work 'entries'

@@ -1698,7 +1698,7 @@ pub fn parse_ai_report(s: &str) -> Result<AiReport, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. update_status — состояние обновлений программы, только чтение: разрешить или запретить проверку обновлений по IPC нельзя, это делает помощник guardian-fix.exe после окна UAC. Команды установки обновления нет: её запускает только пользователь через окно UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение).
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. update_status — состояние обновлений программы, только чтение: разрешить или запретить проверку обновлений по IPC нельзя, это делает помощник guardian-fix.exe после окна UAC. Команды установки обновления нет: её запускает только пользователь через окно UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение); notifications — какие уведомления выключены у учётной записи клиента (только чтение); set_notifications — выключить или включить их (T-0196), единственная команда, которая меняет настройку: объект — поле notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1721,9 +1721,13 @@ pub enum IpcCommand {
     ThreatData,
     #[serde(rename = "update_status")]
     UpdateStatus,
+    #[serde(rename = "notifications")]
+    Notifications,
+    #[serde(rename = "set_notifications")]
+    SetNotifications,
 }
 
-/// Отказ службы: только фиксированный код, без входных данных.
+/// Отказ службы: только фиксированный код, без входных данных. not_saved — запись в журнал или настройка не сохранились, ничего не изменено; too_often — слишком частое выключение уведомлений, ничего не изменено (оба — только у set_notifications).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcError {
     #[serde(rename = "bad_request")]
@@ -1732,6 +1736,167 @@ pub enum IpcError {
     BadToken,
     #[serde(rename = "stale_snapshot")]
     StaleSnapshot,
+    #[serde(rename = "not_saved")]
+    NotSaved,
+    #[serde(rename = "too_often")]
+    TooOften,
+}
+
+/// Категория уведомлений, которую можно выключить (T-0196).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationCategory {
+    #[serde(rename = "defender")]
+    Defender,
+    #[serde(rename = "firewall")]
+    Firewall,
+    #[serde(rename = "smartscreen")]
+    Smartscreen,
+    #[serde(rename = "windows_update")]
+    WindowsUpdate,
+    #[serde(rename = "autostart")]
+    Autostart,
+    #[serde(rename = "programs")]
+    Programs,
+}
+
+/// Что включить или выключить: одна категория (NotificationCategory) или все сразу (all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotificationChoice {
+    #[serde(rename = "all")]
+    All,
+    #[serde(rename = "defender")]
+    Defender,
+    #[serde(rename = "firewall")]
+    Firewall,
+    #[serde(rename = "smartscreen")]
+    Smartscreen,
+    #[serde(rename = "windows_update")]
+    WindowsUpdate,
+    #[serde(rename = "autostart")]
+    Autostart,
+    #[serde(rename = "programs")]
+    Programs,
+}
+
+/// Объект set_notifications. Учётной записи здесь нет и быть не может: служба берёт её из токена подключения.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "NotificationChangeRaw")]
+pub struct NotificationChange {
+    category: NotificationChoice,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationChangeRaw {
+    category: NotificationChoice,
+    enabled: bool,
+}
+
+impl TryFrom<NotificationChangeRaw> for NotificationChange {
+    type Error = Error;
+
+    fn try_from(r: NotificationChangeRaw) -> Result<Self, Error> {
+        let v = Self {
+            category: r.category,
+            enabled: r.enabled,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl NotificationChange {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(category: NotificationChoice, enabled: bool) -> Result<Self, Error> {
+        let v = Self { category, enabled };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    pub fn category(&self) -> NotificationChoice {
+        self.category
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_notification_change(s: &str) -> Result<NotificationChange, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Выключенная категория уведомлений; since — время записи об этом в журнале службы.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "NotificationOffRaw")]
+pub struct NotificationOff {
+    category: NotificationCategory,
+    since: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationOffRaw {
+    category: NotificationCategory,
+    since: String,
+}
+
+impl TryFrom<NotificationOffRaw> for NotificationOff {
+    type Error = Error;
+
+    fn try_from(r: NotificationOffRaw) -> Result<Self, Error> {
+        let v = Self {
+            category: r.category,
+            since: r.since,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl NotificationOff {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(category: NotificationCategory, since: String) -> Result<Self, Error> {
+        let v = Self { category, since };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        {
+            let v = &self.since;
+if v.chars().count() > 40 { return Err(err("since", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("since", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn category(&self) -> NotificationCategory {
+        self.category
+    }
+
+    pub fn since(&self) -> &str {
+        &self.since
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_notification_off(s: &str) -> Result<NotificationOff, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
 /// Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось.
@@ -1745,7 +1910,7 @@ pub enum CloudDevice {
     Failed,
 }
 
-/// Действие в журнале помощника: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв), update_checks_on и update_checks_off (согласие на проверку обновлений программы и его отзыв). Кроме первых, они не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.
+/// Действие в журнале: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв), update_checks_on и update_checks_off (согласие на проверку обновлений программы и его отзыв) — пишет помощник; notifications_on и notifications_off (уведомления включены или выключены, T-0196) — пишет служба. Кроме первых, они не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordedAction {
     #[serde(rename = "enable_defender_realtime")]
@@ -1764,6 +1929,10 @@ pub enum RecordedAction {
     UpdateChecksOn,
     #[serde(rename = "update_checks_off")]
     UpdateChecksOff,
+    #[serde(rename = "notifications_on")]
+    NotificationsOn,
+    #[serde(rename = "notifications_off")]
+    NotificationsOff,
 }
 
 /// Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.
@@ -1945,7 +2114,7 @@ pub fn parse_history(s: &str) -> Result<History, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок, загрузка данных об уязвимостях или проверка обновлений программы), а не строка от вызывающего.
+/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок, загрузка данных об уязвимостях или проверка обновлений программы), а не строка от вызывающего. notify_* — какие уведомления включены или выключены (NotificationChoice); чьи — в записи не сказано.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionTarget {
     #[serde(rename = "firewall_domain")]
@@ -1960,6 +2129,20 @@ pub enum ActionTarget {
     ThreatData,
     #[serde(rename = "updates")]
     Updates,
+    #[serde(rename = "notify_all")]
+    NotifyAll,
+    #[serde(rename = "notify_defender")]
+    NotifyDefender,
+    #[serde(rename = "notify_firewall")]
+    NotifyFirewall,
+    #[serde(rename = "notify_smartscreen")]
+    NotifySmartscreen,
+    #[serde(rename = "notify_windows_update")]
+    NotifyWindowsUpdate,
+    #[serde(rename = "notify_autostart")]
+    NotifyAutostart,
+    #[serde(rename = "notify_programs")]
+    NotifyPrograms,
 }
 
 /// Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.
@@ -1985,7 +2168,7 @@ pub enum ActionOutcome {
     Failed,
 }
 
-/// Запись журнала действий (DI-012): какое действие из перечня, над каким объектом, когда и чем кончилось. Пишет помощник исправлений в каталог журналов службы (у пользователя нет записи), служба только читает. Без путей, имён и текста модели.
+/// Запись журнала действий (DI-012): какое действие из перечня, над каким объектом, когда и чем кончилось. Пишет помощник исправлений, об уведомлениях — служба (у пользователя записи в каталог журналов нет); команды удалить или изменить запись нет. Без путей, имён, учётной записи и текста модели.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ActionRecordRaw")]
 pub struct ActionRecord {
@@ -2277,6 +2460,8 @@ pub struct IpcRequest {
     command: IpcCommand,
     #[serde(skip_serializing_if = "Option::is_none")]
     offset: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notifications: Option<NotificationChange>,
 }
 
 #[derive(Deserialize)]
@@ -2288,6 +2473,8 @@ struct IpcRequestRaw {
     command: IpcCommand,
     #[serde(default)]
     offset: Option<u32>,
+    #[serde(default)]
+    notifications: Option<NotificationChange>,
 }
 
 impl TryFrom<IpcRequestRaw> for IpcRequest {
@@ -2300,6 +2487,7 @@ impl TryFrom<IpcRequestRaw> for IpcRequest {
             snapshot_id: r.snapshot_id,
             command: r.command,
             offset: r.offset,
+            notifications: r.notifications,
         };
         v.validate()?;
         Ok(v)
@@ -2308,8 +2496,8 @@ impl TryFrom<IpcRequestRaw> for IpcRequest {
 
 impl IpcRequest {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, token: String, snapshot_id: String, command: IpcCommand, offset: Option<u32>) -> Result<Self, Error> {
-        let v = Self { schema_version, token, snapshot_id, command, offset };
+    pub fn new(schema_version: SchemaVersion, token: String, snapshot_id: String, command: IpcCommand, offset: Option<u32>, notifications: Option<NotificationChange>) -> Result<Self, Error> {
+        let v = Self { schema_version, token, snapshot_id, command, offset, notifications };
         v.validate()?;
         Ok(v)
     }
@@ -2349,6 +2537,10 @@ if *v > 5000 { return Err(err("offset", "больше 5000")); }
     pub fn offset(&self) -> Option<u32> {
         self.offset
     }
+
+    pub fn notifications(&self) -> Option<&NotificationChange> {
+        self.notifications.as_ref()
+    }
 }
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
@@ -2359,7 +2551,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data или update_status) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data, update_status или notifications_off) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -2391,6 +2583,8 @@ pub struct IpcResponse {
     threat_data: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_status: Option<UpdateStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notifications_off: Option<Vec<NotificationOff>>,
 }
 
 #[derive(Deserialize)]
@@ -2424,6 +2618,8 @@ struct IpcResponseRaw {
     threat_data: Option<bool>,
     #[serde(default)]
     update_status: Option<UpdateStatus>,
+    #[serde(default)]
+    notifications_off: Option<Vec<NotificationOff>>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -2446,6 +2642,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             cloud_device: r.cloud_device,
             threat_data: r.threat_data,
             update_status: r.update_status,
+            notifications_off: r.notifications_off,
         };
         v.validate()?;
         Ok(v)
@@ -2454,8 +2651,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>, threat_data: Option<bool>, update_status: Option<UpdateStatus>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device, threat_data, update_status };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>, threat_data: Option<bool>, update_status: Option<UpdateStatus>, notifications_off: Option<Vec<NotificationOff>>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device, threat_data, update_status, notifications_off };
         v.validate()?;
         Ok(v)
     }
@@ -2481,6 +2678,9 @@ if *v > 5000 { return Err(err("export_total", "больше 5000")); }
         if let Some(v) = &self.export_next {
 if *v < 1 { return Err(err("export_next", "меньше 1")); }
 if *v > 5000 { return Err(err("export_next", "больше 5000")); }
+        }
+        if let Some(v) = &self.notifications_off {
+if v.len() > 6 { return Err(err("notifications_off", "больше 6 элементов")); }
         }
         Ok(())
     }
@@ -2543,6 +2743,10 @@ if *v > 5000 { return Err(err("export_next", "больше 5000")); }
 
     pub fn update_status(&self) -> Option<&UpdateStatus> {
         self.update_status.as_ref()
+    }
+
+    pub fn notifications_off(&self) -> Option<&[NotificationOff]> {
+        self.notifications_off.as_deref()
     }
 }
 

@@ -7,6 +7,7 @@ use crate::baseline::{self, Baseline};
 use crate::clock;
 use crate::log::Log;
 use crate::monitor::{self, Signal};
+use crate::notifications::Notifications;
 use crate::report_journal::Journal;
 use crate::report_state::LiveReport;
 use crate::report_store::ReportStore;
@@ -14,7 +15,7 @@ use crate::scan::{self, Scanner};
 use crate::security_center::{self, Kind};
 use guardian_ipc::pipe::{console_user, token_is_restricted, ClientPolicy, Server};
 use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, ReportBackend};
-use guardian_shared_types::ReportState;
+use guardian_shared_types::{IpcError, NotificationChange, NotificationOff, ReportState};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +82,10 @@ fn ipc_policy() -> ClientPolicy {
 /// Данные на устройстве для экрана «Приватность» (T-0044): страницы истории — из хранилища отчётов, учётные данные
 /// облака — файл `cloud_auth`. Только локальные файлы: `forget_device` в облако не обращается (отзыв через клиент
 /// T-0146 — #330, T-0159).
-struct LocalFiles;
+struct LocalFiles {
+    /// `None` — каталог данных не определён: всё включено, изменить нельзя.
+    notifications: Option<Notifications>,
+}
 
 impl LocalData for LocalFiles {
     fn export_page(&self, client_sid: &str, offset: usize, budget: usize) -> Option<HistoryPage> {
@@ -98,6 +102,22 @@ impl LocalData for LocalFiles {
             _ => CloudDeviceState::Failed,
         }
     }
+    fn notifications_off(&self, client_sid: &str) -> Vec<NotificationOff> {
+        self.notifications
+            .as_ref()
+            .map(|n| n.off(client_sid))
+            .unwrap_or_default()
+    }
+    fn set_notifications(
+        &self,
+        client_sid: &str,
+        change: &NotificationChange,
+    ) -> Result<Vec<NotificationOff>, IpcError> {
+        self.notifications
+            .as_ref()
+            .ok_or(IpcError::NotSaved)?
+            .set_now(client_sid, change)
+    }
 }
 
 /// Сервер IPC до остановки службы. Имя канала занято (канал поднял кто-то другой) — пишем в журнал и пробуем снова.
@@ -105,6 +125,9 @@ fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()>
     thread::spawn(move || {
         let log = Log::new(&log_dir());
         // ponytail: снимок — UUID на время работы службы; меняться будет, когда к IPC подключат сборщики.
+        let files = LocalFiles {
+            notifications: ReportStore::default_dir().map(|d| Notifications::new(d, log_dir())),
+        };
         let Ok(snapshot) = guardian_ipc::new_uuid() else {
             log.line("ipc: no random source");
             return;
@@ -134,7 +157,7 @@ fn ipc_thread(stop: Arc<AtomicBool>, reports: Scanner) -> thread::JoinHandle<()>
                             &reports,
                             // Журнал действий пишет помощник исправлений; служба его только читает (T-0033).
                             &crate::journal::Reader(log_dir()),
-                            &LocalFiles,
+                            &files,
                             &stop,
                             &|m| log.line(m),
                         )

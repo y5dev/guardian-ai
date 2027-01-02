@@ -7,8 +7,8 @@
 
 use guardian_shared_types::{
     parse_ipc_request, CloudDevice, Error, IpcCommand, IpcError, IpcHello, IpcResponse,
-    ReportState, ScanReport, SchemaVersion, SecurityEvent, ServiceState, Severity,
-    VulnerabilityCheck, MAX_DOCUMENT_BYTES,
+    NotificationChange, NotificationOff, ReportState, ScanReport, SchemaVersion, SecurityEvent,
+    ServiceState, Severity, VulnerabilityCheck, MAX_DOCUMENT_BYTES,
 };
 use std::collections::HashSet;
 use std::io;
@@ -21,8 +21,9 @@ pub mod pipe;
 
 /// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
 pub use guardian_shared_types::{
-    ActionId, ActionOutcome, ActionRecord, CloudDevice as CloudDeviceState, History, UpdateChecks,
-    UpdateResult, UpdateStatus,
+    ActionId, ActionOutcome, ActionRecord, CloudDevice as CloudDeviceState, History,
+    IpcError as Refusal, NotificationCategory, NotificationChange as Change, NotificationChoice,
+    NotificationOff as Off, UpdateChecks, UpdateResult, UpdateStatus,
 };
 
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
@@ -119,8 +120,8 @@ impl ActionJournal for NoJournal {
 /// Сколько последних записей журнала уходит в ответе `action_log` (предел схемы): ответ не больше `MAX_MESSAGE`.
 pub const MAX_LOG: usize = 20;
 
-/// Данные на устройстве для экрана «Приватность» (T-0044): страницы истории отчётов для экспорта и удаление
-/// учётных данных облака с этого устройства. Только локальные файлы службы, без сети.
+/// Данные службы на устройстве: страницы истории отчётов для экспорта и удаление учётных данных облака (T-0044), какие
+/// уведомления выключены (T-0196). Только локальные файлы службы, без сети.
 pub trait LocalData: Sync {
     /// Отчёты истории от старых к новым, начиная с файла номер `offset`, пока сумма размеров прочитанных файлов не
     /// больше `budget` (хотя бы один файл). Файл, который не прошёл разбор схемой, пропускается. `None` — историю
@@ -128,6 +129,19 @@ pub trait LocalData: Sync {
     /// `client_sid` — как у [`ReportBackend`].
     fn export_page(&self, client_sid: &str, offset: usize, budget: usize) -> Option<HistoryPage>;
     fn forget_device(&self) -> CloudDevice;
+    /// Что выключено у учётной записи `client_sid`; пусто — включено всё.
+    fn notifications_off(&self, _client_sid: &str) -> Vec<NotificationOff> {
+        Vec::new()
+    }
+    /// Меняет настройку учётной записи `client_sid` и возвращает новую. Отказ ([`IpcError::NotSaved`],
+    /// [`IpcError::TooOften`]) — настройка прежняя.
+    fn set_notifications(
+        &self,
+        _client_sid: &str,
+        _change: &NotificationChange,
+    ) -> Result<Vec<NotificationOff>, IpcError> {
+        Err(IpcError::NotSaved)
+    }
 }
 
 /// Страница истории: отчёты с номерами их файлов, всего файлов, номер следующего файла (`None` — дальше нет).
@@ -232,6 +246,7 @@ impl Session {
                 cloud,
                 None,
                 None,
+                None,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
@@ -253,7 +268,20 @@ impl Session {
         if req.offset().is_some() && req.command() != IpcCommand::ExportHistory {
             return reply(None, None, Some(IpcError::BadRequest));
         }
+        // Что включить или выключить — только у `set_notifications`, и без этого она не имеет смысла.
+        if req.notifications().is_some() != (req.command() == IpcCommand::SetNotifications) {
+            return reply(None, None, Some(IpcError::BadRequest));
+        }
         match req.command() {
+            IpcCommand::Notifications => {
+                notifications_response(current_snapshot, Ok(local.notifications_off(client_sid)))
+            }
+            IpcCommand::SetNotifications => notifications_response(
+                current_snapshot,
+                req.notifications()
+                    .ok_or(IpcError::BadRequest)
+                    .and_then(|change| local.set_notifications(client_sid, change)),
+            ),
             IpcCommand::History => history_response(
                 current_snapshot,
                 reports.history(client_sid),
@@ -289,6 +317,7 @@ impl Session {
                 None,
                 Some(reports.threat_data()),
                 None,
+                None,
             )
             .expect("снимок службы — валидный UUID"),
             IpcCommand::UpdateStatus => update_response(current_snapshot, reports.updates()),
@@ -309,6 +338,36 @@ impl Session {
     }
 }
 
+/// Ответ на `notifications` и `set_notifications`: что выключено либо код отказа.
+fn notifications_response(
+    snapshot: &str,
+    result: Result<Vec<NotificationOff>, IpcError>,
+) -> IpcResponse {
+    let (off, error) = match result {
+        Ok(off) => (Some(off), None),
+        Err(e) => (None, Some(e)),
+    };
+    IpcResponse::new(
+        SchemaVersion::V20,
+        snapshot.to_owned(),
+        None,
+        None,
+        None,
+        None,
+        error,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        off,
+    )
+    .expect("снимок службы — валидный UUID, категорий не больше предела схемы")
+}
+
 /// Ответ с отчётом целиком; не помещается в `limit` — урезаны `events` (находки, `checked_components` и
 /// `incomplete_components`, `incomplete_reasons` не трогаются) и у отчёта выставлен `truncated`. Без событий всё ещё не
 /// помещается — урезаны совпадения с уязвимостями, их число прибавлено к `omitted`. Молча не режем. И так не
@@ -322,6 +381,7 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             Some(a.state),
             report,
             a.progress.map(|p| p.min(100)),
+            None,
             None,
             None,
             None,
@@ -388,6 +448,7 @@ fn update_response(snapshot: &str, status: Option<UpdateStatus>) -> IpcResponse 
         None,
         None,
         status,
+        None,
     )
     .expect("снимок службы — валидный UUID")
 }
@@ -412,6 +473,7 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             None,
             None,
             Some(cut),
+            None,
             None,
             None,
             None,
@@ -448,6 +510,7 @@ fn export_response(snapshot: &str, mut page: HistoryPage, limit: usize) -> IpcRe
             Some(total),
             next.filter(|n| (1..=MAX_HISTORY).contains(n))
                 .map(|n| n as u32),
+            None,
             None,
             None,
             None,
@@ -612,12 +675,13 @@ pub fn history(resp: &IpcResponse) -> Option<History> {
     resp.history().filter(|_| alone).cloned()
 }
 
-/// Есть ли в ответе поля `export_history` или `forget_device`.
+/// Есть ли в ответе поля `export_history`, `forget_device` или уведомлений.
 fn privacy_fields(r: &IpcResponse) -> bool {
     r.export_reports().is_some()
         || r.export_total().is_some()
         || r.export_next().is_some()
         || r.cloud_device().is_some()
+        || r.notifications_off().is_some()
 }
 
 /// Ответ без полей отчёта, состояния, журнала, истории находок и отказа.
@@ -631,6 +695,7 @@ fn no_other_fields(r: &IpcResponse) -> bool {
         && r.report().is_none()
         && r.scan_progress().is_none()
         && r.action_log().is_none()
+        && r.notifications_off().is_none()
 }
 
 /// Страница истории из ответа `export_history` (клиент).
@@ -663,6 +728,28 @@ pub fn cloud_device(resp: &IpcResponse) -> Option<CloudDevice> {
         && resp.export_total().is_none()
         && resp.export_next().is_none();
     resp.cloud_device().filter(|_| alone)
+}
+
+/// Что выключено, из ответа `notifications` или `set_notifications` (клиент); отказ — его код. `None` — ответ не про это
+/// или противоречив.
+pub fn notifications_off(resp: &IpcResponse) -> Option<Result<Vec<NotificationOff>, IpcError>> {
+    let alone = resp.history().is_none()
+        && resp.threat_data().is_none()
+        && resp.update_status().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.action_log().is_none()
+        && resp.export_reports().is_none()
+        && resp.export_total().is_none()
+        && resp.export_next().is_none()
+        && resp.cloud_device().is_none();
+    match (resp.notifications_off(), resp.error()) {
+        (Some(off), None) if alone => Some(Ok(off.to_vec())),
+        (None, Some(e)) if alone => Some(Err(e)),
+        _ => None,
+    }
 }
 
 /// Согласие из ответа `threat_data` (клиент): только `threat_data`, без прочего; иначе `None`.
@@ -757,7 +844,9 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use guardian_shared_types::{parse_ipc_response, IpcRequest};
-    use guardian_shared_types::{HistoryItem, RealtimeState};
+    use guardian_shared_types::{
+        HistoryItem, NotificationCategory, NotificationChoice, RealtimeState,
+    };
 
     fn snap() -> String {
         new_uuid().unwrap()
@@ -774,6 +863,7 @@ mod tests {
             hello.token().into(),
             hello.snapshot_id().into(),
             IpcCommand::ServiceStatus,
+            None,
             None,
         )
         .unwrap();
@@ -819,6 +909,7 @@ mod tests {
                 hello.token().into(),
                 hello.snapshot_id().into(),
                 c,
+                None,
                 None,
             )
             .unwrap();
@@ -1280,6 +1371,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap()
         };
@@ -1318,6 +1410,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -1337,6 +1430,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&action).is_none());
@@ -1348,6 +1442,7 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
             None,
             None,
             None,
@@ -1390,6 +1485,7 @@ mod tests {
                 hello.snapshot_id().into(),
                 c,
                 None,
+                None,
             )
             .unwrap();
             let r = session.answer(&serde_json::to_vec(&req).unwrap(), &s, &Fixed);
@@ -1430,7 +1526,7 @@ mod tests {
                 .map(|i| {
                     ActionRecord::new(
                         guardian_shared_types::RecordedAction::UpdateDefenderSignatures,
-                        guardian_shared_types::ActionTarget::FirewallPrivate,
+                        guardian_shared_types::ActionTarget::NotifyWindowsUpdate,
                         format!("2026-12-24T10:00:{:02}.{:019}Z", i % 60, i),
                         ActionOutcome::ManagedByPolicy,
                     )
@@ -1528,6 +1624,112 @@ mod tests {
         }
     }
 
+    /// Служба с одной настройкой: помнит, чей SID и что просили.
+    #[derive(Default)]
+    struct Switch {
+        asked: std::sync::Mutex<Vec<(String, Option<NotificationChange>)>>,
+        refuse: Option<IpcError>,
+    }
+    impl LocalData for Switch {
+        fn export_page(&self, _: &str, _: usize, _: usize) -> Option<HistoryPage> {
+            None
+        }
+        fn forget_device(&self) -> CloudDevice {
+            CloudDevice::None
+        }
+        fn notifications_off(&self, sid: &str) -> Vec<NotificationOff> {
+            self.asked.lock().unwrap().push((sid.into(), None));
+            vec![off_entry()]
+        }
+        fn set_notifications(
+            &self,
+            sid: &str,
+            change: &NotificationChange,
+        ) -> Result<Vec<NotificationOff>, IpcError> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push((sid.into(), Some(change.clone())));
+            self.refuse.map_or(Ok(vec![off_entry()]), Err)
+        }
+    }
+    fn off_entry() -> NotificationOff {
+        NotificationOff::new(
+            NotificationCategory::Defender,
+            "2027-01-02T10:00:00Z".into(),
+        )
+        .unwrap()
+    }
+
+    /// T-0196: настройку меняет одна команда со своим объектом; всё лишнее, в том числе SID, — отказ до службы.
+    #[test]
+    fn only_set_notifications_changes_them_and_takes_no_account() {
+        let change = r#""notifications":{"category":"all","enabled":false}"#;
+        for body in [
+            r#""command":"set_notifications""#.to_owned(),
+            r#""command":"set_notifications","notifications":{"category":"all"}"#.into(),
+            r#""command":"set_notifications","notifications":{"category":"network","enabled":false}"#.into(),
+            r#""command":"set_notifications","notifications":{"category":"all","enabled":false,"sid":"S-1-5-21-1-2-3-1001"}"#.into(),
+            format!(r#""command":"set_notifications",{change},"sid":"S-1-5-21-1-2-3-1001""#),
+            format!(r#""command":"set_notifications",{change},"offset":1"#),
+            format!(r#""command":"notifications",{change}"#),
+            format!(r#""command":"service_status",{change}"#),
+            format!(r#""command":"rescan",{change}"#),
+        ] {
+            let s = Switch::default();
+            assert_eq!(ask_local(&s, &body).error(), Some(IpcError::BadRequest), "{body}");
+            assert!(s.asked.lock().unwrap().is_empty(), "{body}");
+        }
+        let s = Switch::default();
+        let r = ask_local(&s, &format!(r#""command":"set_notifications",{change}"#));
+        assert_eq!(notifications_off(&r), Some(Ok(vec![off_entry()])));
+        let r = ask_local(&s, r#""command":"notifications""#);
+        assert_eq!(notifications_off(&r), Some(Ok(vec![off_entry()])));
+        assert!(
+            report_info(&r).is_none() && action_log(&r).is_none() && cloud_device(&r).is_none()
+        );
+        let want = NotificationChange::new(NotificationChoice::All, false).unwrap();
+        let asked = s.asked.lock().unwrap().clone();
+        assert_eq!(asked, [(String::new(), Some(want)), (String::new(), None)]);
+        for e in [IpcError::NotSaved, IpcError::TooOften] {
+            let s = Switch {
+                refuse: Some(e),
+                ..Switch::default()
+            };
+            let r = ask_local(&s, &format!(r#""command":"set_notifications",{change}"#));
+            assert_eq!(notifications_off(&r), Some(Err(e)));
+        }
+    }
+
+    /// T-0196: команд, которые удаляют или меняют записи журнала, нет. Новая команда не скомпилируется, пока её не
+    /// отнесут к одной из двух ветвей.
+    #[test]
+    fn no_command_deletes_or_edits_the_journal() {
+        let _appends_a_record = |command: IpcCommand| match command {
+            // Только дописывает запись о самой себе.
+            IpcCommand::SetNotifications => true,
+            IpcCommand::ServiceStatus
+            | IpcCommand::LatestReport
+            | IpcCommand::Rescan
+            | IpcCommand::CancelScan
+            | IpcCommand::ActionLog
+            | IpcCommand::History
+            | IpcCommand::ExportHistory
+            | IpcCommand::ForgetDevice
+            | IpcCommand::ThreatData
+            | IpcCommand::UpdateStatus
+            | IpcCommand::Notifications => false,
+        };
+        for name in [
+            "clear_log",
+            "delete_record",
+            "edit_record",
+            "clear_history",
+            "clear_action_log",
+        ] {
+            let r = ask(&Long, &format!(r#""command":"{name}""#));
+            assert_eq!(r.error(), Some(IpcError::BadRequest), "{name}");
+        }
+    }
+
     #[test]
     fn export_history_pages_cover_all_files_and_say_what_was_skipped() {
         let h = Files {
@@ -1599,6 +1801,7 @@ mod tests {
                 total,
                 next,
                 cloud,
+                None,
                 None,
                 None,
             )

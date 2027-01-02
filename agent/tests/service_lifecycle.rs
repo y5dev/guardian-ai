@@ -925,6 +925,7 @@ fn ipc_checks() {
         h1.snapshot_id().into(),
         IpcCommand::ServiceStatus,
         None,
+        None,
     )
     .unwrap();
     c2.send(&serde_json::to_vec(&replay).unwrap()).unwrap();

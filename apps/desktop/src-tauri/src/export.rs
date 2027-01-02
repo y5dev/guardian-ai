@@ -80,9 +80,11 @@ pub fn write(
     Ok(s)
 }
 
-/// Настройки для файла экспорта: настройки уведомлений, которые хранит ядро (`notify.json`; окно их не присылает), и
+/// Настройки для файла экспорта: настройки уведомлений, которые хранит ядро (`notify.json`; окно их не присылает),
+/// выключенные категории по словам службы (`off`; `null` — служба не ответила) и
 /// облачная аналитика — выключена: облачная часть не подключена, переключатель недоступен.
-pub fn settings(notifications: Value) -> Value {
+pub fn settings(mut notifications: Value, off: Value) -> Value {
+    notifications["off"] = off;
     serde_json::json!({ "notifications": notifications, "cloud_analytics": false })
 }
 

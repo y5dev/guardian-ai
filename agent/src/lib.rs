@@ -27,6 +27,7 @@ mod long_path;
 pub mod monitor;
 pub mod network;
 pub mod network_watch;
+pub mod notifications;
 pub mod owner;
 pub mod part;
 pub mod process;

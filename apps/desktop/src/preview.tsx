@@ -2,17 +2,18 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AiReportPage, type AiLoad } from "./ai";
-import { AI_REPLY, aiSample, historyOf, report, vulnerabilitiesOf } from "./fixtures";
+import { AI_REPLY, aiSample, historyOf, LONG_AGO, report, vulnerabilitiesOf } from "./fixtures";
 import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
+import { CATEGORIES, type Category } from "./notify";
 import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
 
 type State =
-  | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
+  | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply; off?: readonly Category[] }
   | { title: string; log: LogLoad }
   | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; threats?: boolean | null }
   | { title: string; history: HistoryLoad }
-  | { title: string; settings: true }
+  | { title: string; settings: true; off?: readonly Category[] }
   | { title: string; ai: AiLoad };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
@@ -32,6 +33,7 @@ const MANY = [
   { rule_id: "PRG-002", severity: "info" as const, points: 0 },
   { rule_id: "PRG-002", severity: "info" as const, points: 0 },
 ];
+const offOf = (c: readonly Category[] = []) => c.map((category) => ({ category, since: "2027-01-02T10:00:00Z" }));
 const UNKNOWN = describeService("unavailable");
 
 export const STATES = {
@@ -69,6 +71,17 @@ export const STATES = {
   },
   running: { title: "Идёт проверка", load: show(), scan: { running: true, progress: 40 } },
   canceled: { title: "Прежний отчёт после отмены", load: show(), scan: { lastEnd: "canceled", notice: "canceled" } },
+  outdated: {
+    title: "Данные устарели",
+    load: show({ generated_at: LONG_AGO, defender_summary: { realtime: "on", signature_age_days: 1 } }),
+  },
+  outdatedRunning: {
+    title: "Данные устарели, идёт проверка",
+    load: show({ generated_at: LONG_AGO }),
+    scan: { running: true, progress: 10 },
+  },
+  noticesOff: { title: "Уведомления выключены", load: show(), off: CATEGORIES },
+  noticesPartial: { title: "Часть уведомлений выключена", load: show(RISK), off: ["defender", "programs"] },
   defOn: { title: "Defender: вкл", load: show({ defender_summary: { realtime: "on", signature_age_days: 1 } }) },
   defOff: {
     title: "Defender: выкл, базы устарели",
@@ -95,6 +108,7 @@ export const STATES = {
   defNone: { title: "Отчёт без сводки Defender", load: show() },
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
+  reportOutdated: { title: "Отчёт: данные устарели", report: show({ generated_at: LONG_AGO }) },
   reportVulnerable: { title: "Отчёт: уязвимые программы", report: show({ status: "attention", vulnerabilities: vulnerabilitiesOf(25, 3) }) },
   reportNoConsent: { title: "Отчёт: сравнения нет, согласия нет", report: show(), threats: false },
   reportOtherAccount: { title: "Отчёт: сравнения нет, другая учётная запись", report: show({ other_account_data: true }), threats: true },
@@ -117,6 +131,17 @@ export const STATES = {
       })),
     },
   },
+  logNotices: {
+    title: "Журнал: уведомления",
+    log: {
+      kind: "log",
+      log: [
+        { action_id: "notifications_off", target: "notify_all", at: "2027-01-02T10:00:00Z", outcome: "done" },
+        { action_id: "clear_history", target: "history", at: "2027-01-02T10:05:00Z", outcome: "done" },
+        { action_id: "notifications_on", target: "notify_firewall", at: "2027-01-02T10:10:00Z", outcome: "done" },
+      ],
+    },
+  },
   logUnavailable: { title: "Журнал: служба недоступна", log: { kind: "unavailable" } },
   logLoading: { title: "Журнал: загрузка", log: { kind: "loading" } },
   logForeign: { title: "Журнал: тревога связи", log: { kind: "foreign" } },
@@ -128,6 +153,7 @@ export const STATES = {
   historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
   historyLoading: { title: "История: загрузка", history: { kind: "loading" } },
   settings: { title: "Настройки", settings: true },
+  settingsOff: { title: "Настройки: часть уведомлений выключена", settings: true, off: ["defender", "programs"] },
   aiReply: { title: "ИИ-отчёт: ответ", ai: { kind: "reply", reply: AI_REPLY } },
   aiOff: { title: "ИИ-отчёт: выключен", ai: { kind: "off" } },
   aiLoading: { title: "ИИ-отчёт: загрузка", ai: { kind: "loading" } },
@@ -193,7 +219,7 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
         ) : "ai" in s ? (
           <AiReportPage key={id} report={aiSample()} load={s.ai} apply={async () => "cancelled"} />
         ) : "settings" in s ? (
-          <Settings />
+          <Settings key={id} noticesOff={offOf(s.off)} />
         ) : (
           <Dashboard
             key={id}
@@ -201,6 +227,7 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
             load={s.load}
             scan={{ ...IDLE, ...s.scan }}
             onFix={async () => s.fix ?? "cancelled"}
+            noticesOff={offOf(s.off)}
             log={DASH_LOG[id] ?? STATES.logEntries.log}
           />
         )}

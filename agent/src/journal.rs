@@ -1,6 +1,8 @@
 //! Журнал действий (DI-012): `actions.log` в каталоге журналов службы (`%ProgramData%\GuardianAI\logs`). Каталог
 //! создаёт установщик: запись — только у SYSTEM, администраторов и службы, у пользователя доступа нет. Пишет
 //! помощник исправлений (он идёт с правами администратора), служба только читает для команды `action_log`.
+//! Записи о выключении уведомлений (T-0196) пишет сама служба — в соседний `notifications.log` того же вида: время
+//! последней записи помощника ограничивает частоту его действий и меняться от них не должно.
 //!
 //! Строка — `<время> <действие> <объект> <итог>`: только метка времени и коды из перечней схемы, без путей, имён и
 //! текста. Чтение строгое: строка, не прошедшая схему, пропускается. Ссылки и файлы с несколькими жёсткими ссылками
@@ -10,13 +12,15 @@
 
 use crate::log::{is_safe, open_checked, open_shared, SHARE_ALL};
 use guardian_ipc::MAX_LOG;
-use guardian_shared_types::ActionRecord;
+use guardian_shared_types::{ActionRecord, RecordedAction};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub const FILE: &str = "actions.log";
+/// Записи службы о выключении и включении уведомлений.
+pub const NOTIFICATIONS: &str = "notifications.log";
 /// Предел файла; больше — уходит в `.old` (один предыдущий файл).
 const MAX_BYTES: u64 = 256 * 1024;
 #[cfg(windows)]
@@ -59,8 +63,15 @@ pub fn parse(line: &str) -> Option<ActionRecord> {
 
 /// Последние записи (не больше `MAX_LOG`), от старых к новым. Нет файла или он небезопасен — пусто.
 pub fn read(dir: &Path) -> Vec<ActionRecord> {
+    let mut out = tail(&path(dir));
+    out.drain(..out.len().saturating_sub(MAX_LOG));
+    out
+}
+
+/// Записи из последних `TAIL` байт файла.
+fn tail(path: &Path) -> Vec<ActionRecord> {
     // Общий доступ на запись: помощник держит журнал открытым всё действие, и чтение не должно мешать ни ему, ни себе.
-    let Some(mut f) = open_shared(&path(dir), false, SHARE_ALL) else {
+    let Some(mut f) = open_shared(path, false, SHARE_ALL) else {
         return Vec::new();
     };
     let len = f.metadata().map_or(0, |m| m.len());
@@ -72,9 +83,7 @@ pub fn read(dir: &Path) -> Vec<ActionRecord> {
     let text = String::from_utf8_lossy(&buf);
     // С середины файла первая строка может быть обрезана — её не берём.
     let lines = text.lines().skip(usize::from(from > 0));
-    let mut out: Vec<ActionRecord> = lines.filter_map(parse).collect();
-    out.drain(..out.len().saturating_sub(MAX_LOG));
-    out
+    lines.filter_map(parse).collect()
 }
 
 /// Последняя запись была меньше `MIN_GAP` назад. Время в будущем (часы перевели) — не «недавно».
@@ -193,20 +202,54 @@ pub(crate) fn hold(dir: &Path) -> Option<[File; 2]> {
 /// каталог данных, поэтому ни `logs`, ни `GuardianAI` не должны быть ссылками.
 pub fn open(dir: &Path) -> Option<Journal> {
     let held = hold(dir)?;
-    let p = path(dir);
+    open_file(&path(dir)).map(|file| Journal { file, _held: held })
+}
+
+fn open_file(p: &Path) -> Option<File> {
     let old = p.with_extension("log.old");
-    if fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) && is_safe(&p) && is_safe(&old) {
-        let _ = fs::rename(&p, &old);
+    if fs::metadata(p).is_ok_and(|m| m.len() > MAX_BYTES) && is_safe(p) && is_safe(&old) {
+        let _ = fs::rename(p, &old);
     }
-    open_checked(&p, true).map(|file| Journal { file, _held: held })
+    open_checked(p, true)
+}
+
+/// Дозаписывает запись службы об уведомлениях и сбрасывает её на диск. Каталоги не удерживаются, в отличие от [`open`]:
+/// служба пишет под своей учётной записью, подмена каталога прав ей не добавит.
+pub fn append(dir: &Path, r: &ActionRecord) -> std::io::Result<()> {
+    // Каталог неизвестен (пустой путь) или удалён: в рабочий каталог процесса не пишем.
+    if !dir.is_dir() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let mut file = open_file(&dir.join(NOTIFICATIONS)).ok_or(std::io::ErrorKind::InvalidInput)?;
+    write_line(&mut file, r)
+}
+
+fn write_line(file: &mut File, r: &ActionRecord) -> std::io::Result<()> {
+    let l = line(r).ok_or(std::io::ErrorKind::InvalidInput)?;
+    writeln!(file, "{l}")?;
+    file.sync_data()
 }
 
 /// Чтение журнала для команды `action_log` службы (без WMI и системных вызовов кроме чтения файла).
 pub struct Reader(pub PathBuf);
 
 impl guardian_ipc::ActionJournal for Reader {
+    /// Оба журнала по времени. Записей об уведомлениях — не больше половины: повторами их не вытеснить записи помощника.
+    /// Лишние убираются со старых включений: ими нельзя спрятать выключение (предел — `notifications::MAX_OFF`).
+    /// Самая новая запись остаётся всегда.
     fn log(&self) -> Vec<ActionRecord> {
-        read(&self.0)
+        let mut own = tail(&self.0.join(NOTIFICATIONS));
+        while own.len() > MAX_LOG / 2 {
+            let old = &own[..own.len() - 1];
+            let on = |r: &ActionRecord| r.action_id() == RecordedAction::NotificationsOn;
+            let extra = old.iter().position(on).unwrap_or(0);
+            own.remove(extra);
+        }
+        let mut all = read(&self.0);
+        all.drain(..(all.len() + own.len()).saturating_sub(MAX_LOG));
+        all.append(&mut own);
+        all.sort_by(|a, b| a.at().cmp(b.at()));
+        all
     }
 }
 
@@ -221,9 +264,7 @@ pub struct Journal {
 impl Journal {
     /// Дозаписывает и сбрасывает на диск: ошибка возвращается — необратимое действие без записи не выполняется.
     pub fn write(&mut self, r: &ActionRecord) -> std::io::Result<()> {
-        let l = line(r).ok_or(std::io::ErrorKind::InvalidInput)?;
-        writeln!(self.file, "{l}")?;
-        self.file.sync_data()
+        write_line(&mut self.file, r)
     }
 }
 

@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { report } from "./fixtures";
+import { FRESH, report } from "./fixtures";
 import { Dashboard } from "./pages";
 import { formatReportTime } from "./report";
 import type { LogLoad } from "./service";
@@ -29,7 +29,7 @@ describe("Последние события (T-0133)", () => {
     const h = html(LOG);
     expect(h).toContain("Проверка компьютера");
     expect(h).toContain("Среди проверенного проблем не найдено.");
-    expect(h).toContain(`<time dateTime="2026-12-20T10:05:00Z">${formatReportTime("2026-12-20T10:05:00Z")}</time>`);
+    expect(h).toContain(`<time dateTime="${FRESH}">${formatReportTime(FRESH)}</time>`);
   });
 
   it("не больше 4 записей журнала, самые новые первыми; время — formatReportTime", () => {

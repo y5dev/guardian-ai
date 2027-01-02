@@ -1,4 +1,6 @@
 mod answer;
+#[cfg(windows)]
+mod confirm;
 mod export;
 mod nav;
 #[cfg(windows)]
@@ -11,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use answer::{only, Answer};
 use guardian_notify::{Prefs, State};
 
+use tauri::ipc::{InvokeBody, Request};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
@@ -92,7 +95,8 @@ fn cancel_scan(app: AppHandle) -> Answer {
 }
 
 /// Уведомления (T-0040): решение «состояние сменилось» принимает ядро по отчётам, которые само получает от службы
-/// (см. `guardian_notify`). Окно присылает только настройки. Плагин вызывается из ядра: у окна прав на плагин нет.
+/// (см. `guardian_notify`), что выключено — по словам службы (T-0196). Окно присылает только тихие часы, частоту и
+/// отметки. Плагин вызывается из ядра: у окна прав на плагин нет.
 struct Notices {
     state: Mutex<State>,
     path: PathBuf,
@@ -147,15 +151,97 @@ fn with_notices<T>(app: &AppHandle, change: impl FnOnce(&mut State) -> T) -> T {
     result
 }
 
-/// Отчёт из ответа службы учитывается до того, как уйти в окно.
+/// Отчёт из ответа службы учитывается до того, как уйти в окно. Сначала — что выключено: служба не ответила —
+/// остаётся последнее, что она сказала этому процессу, а если не говорила ничего, включено всё.
 fn observed(app: &AppHandle, answer: Answer) -> Answer {
     if let Some(report) = answer.get("report") {
+        with_off(app, ask_off);
         with_notices(app, |s| s.observe(report));
     }
     answer
 }
 
-/// Настройки уведомлений из окна. Возвращает число уведомлений, показанных за 30 дней (локальная метрика).
+/// Порядок ответов службы о выключенных уведомлениях: более ранний ответ не затирает более поздний.
+static OFF_ORDER: Mutex<()> = Mutex::new(());
+
+/// Спросить службу и учесть, какие категории выключены.
+fn with_off(app: &AppHandle, ask: impl FnOnce() -> Answer) -> Answer {
+    let _order = OFF_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let answer = ask();
+    if let Some(off) = answer::off_categories(&answer) {
+        with_notices(app, |s| s.set_off(off));
+    }
+    answer
+}
+
+fn ask_off() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::off_answer(guardian_ipc::pipe::notifications_off().map(Ok))
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+/// Какие уведомления выключены у этой учётной записи и с какого времени — по словам службы, без параметров.
+#[tauri::command(async)]
+fn notifications(app: AppHandle) -> Answer {
+    with_off(&app, ask_off)
+}
+
+/// Выключить категорию или все (`{"category": код}`, другие аргументы — `bad_request`). Сначала системное окно
+/// подтверждения из ядра; отказ — `cancelled`, к службе обращения нет.
+#[tauri::command(async)]
+fn notifications_off(app: AppHandle, request: Request<'_>) -> Answer {
+    change_notifications(&app, &request, false)
+}
+
+/// Включить обратно, с тем же аргументом и без подтверждения.
+#[tauri::command(async)]
+fn notifications_on(app: AppHandle, request: Request<'_>) -> Answer {
+    change_notifications(&app, &request, true)
+}
+
+static OFF_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn change_notifications(app: &AppHandle, request: &Request<'_>, enabled: bool) -> Answer {
+    let InvokeBody::Json(args) = request.body() else {
+        return only("bad_request");
+    };
+    #[cfg(windows)]
+    {
+        let Some(category) = answer::choice(args) else {
+            return only("bad_request");
+        };
+        let Ok(change) = guardian_ipc::Change::new(category, enabled) else {
+            return only("bad_request");
+        };
+        let send = || {
+            with_off(app, || {
+                answer::off_answer(guardian_ipc::pipe::set_notifications(change))
+            })
+        };
+        if enabled {
+            return send();
+        }
+        let owner = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map_or(std::ptr::null_mut(), |h| h.0);
+        answer::one_prompt(&OFF_PROMPT, answer::PROMPT_GAP, || {
+            answer::turn_off(|| confirm::ask(owner, category), send)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, args, enabled, &OFF_PROMPT);
+        only("unavailable")
+    }
+}
+
+/// Настройки уведомлений из окна (без категорий: их хранит служба). Возвращает число уведомлений, показанных за 30 дней (локальная метрика).
 #[tauri::command(async)]
 fn notify_prefs(app: AppHandle, prefs: Prefs) -> u32 {
     with_notices(&app, |s| {
@@ -254,15 +340,17 @@ fn history() -> Answer {
 }
 
 /// Экспорт истории отчётов, журнала действий и настроек в файл (T-0044), без аргументов. Путь выбирает пользователь
-/// в окне сохранения ядра; настройки уведомлений — те, что хранит ядро (`notify.json`). Ответ —
+/// в окне сохранения ядра; настройки уведомлений — те, что хранит ядро (`notify.json`), выключенные — от службы. Ответ —
 /// `{"state": "saved", "reports", "files", "unreadable"}`, `cancelled`, `unavailable`, `foreign` или `failed`
 /// (прежний файл цел, временный удалён).
 #[tauri::command(async)]
 fn export_data(app: tauri::AppHandle) -> Answer {
+    let off = with_off(&app, ask_off).get("off").cloned();
     let settings = {
         let notices = app.state::<Notices>();
         let state = notices.state.lock().unwrap_or_else(|e| e.into_inner());
-        export::settings(serde_json::to_value(state.prefs()).unwrap_or_default())
+        let prefs = serde_json::to_value(state.prefs()).unwrap_or_default();
+        export::settings(prefs, off.unwrap_or_default())
     };
     #[cfg(windows)]
     {
@@ -453,6 +541,9 @@ fn open() {
             rescan,
             cancel_scan,
             notify_prefs,
+            notifications,
+            notifications_off,
+            notifications_on,
             enable_firewall,
             action_log,
             history,

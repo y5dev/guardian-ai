@@ -67,6 +67,8 @@
 | `forget_device` | — | Удаляет файл учётных данных облака; сети нет |
 | `threat_data` | — | Отвечает, дано ли согласие на загрузку данных об уязвимостях; изменить его через IPC нельзя |
 | `update_status` | — | Отвечает, разрешена ли проверка обновлений и что служба о них знает, без файлов и адресов; изменить согласие через IPC нельзя |
+| `notifications` | — | Отвечает, какие уведомления выключены у учётной записи подключения и с какого времени |
+| `set_notifications` | `notifications`: категория из перечня или `all` и «включить или выключить» | Единственная команда, меняющая настройку службы: сначала запись в `notifications.log`, затем настройка этой учётной записи. Не больше 5 выключений в час |
 
 - Канал открыт SYSTEM и пользователю консольной сессии, экземпляр один, клиент проверяется до первого сообщения —
   [pipe.rs](../packages/ipc/src/pipe.rs): `sddl_has_only_system_and_user`, `second_server_instance_is_refused`,
@@ -79,17 +81,26 @@
 - Данные компьютера видят все проверенные клиенты, данные пользователя — только их учётная запись; её SID служба берёт из
   токена клиента, в запросе такого поля нет. О скрытом говорит только пометка `other_account_data` —
   [user_data.rs](../agent/tests/user_data.rs): `user_data_goes_only_to_its_account_in_every_command`,
-  `sid_or_name_in_the_request_is_rejected`, `report_without_owner_gives_machine_data_only`.
+  `sid_or_name_in_the_request_is_rejected`, `report_without_owner_gives_machine_data_only`,
+  `notifications_belong_to_the_connected_account`.
+- Уведомления: запись в журнал — до изменения, не записалась — не изменено; команды, которая удаляет или правит журнал, нет —
+  [notifications.rs](../agent/src/notifications.rs): `nothing_changes_when_the_record_is_not_written`, `record_comes_before_the_change`;
+  [lib.rs](../packages/ipc/src/lib.rs): `only_set_notifications_changes_them_and_takes_no_account`, `no_command_deletes_or_edits_the_journal`.
 - Десктоп проверяет, что сервер канала — процесс службы — [pipe.rs](../packages/ipc/src/pipe.rs): `client_rejects_foreign_server`.
 
 ### Команды окна ядру десктопа
 
 `service_status`, `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `forget_device`, `enable_firewall`,
-`clear_history`, `export_data`, `threat_data`, `threat_data_on`, `threat_data_off` — без аргументов. `notify_prefs` — с одним: настройки уведомлений заданной формы.
+`clear_history`, `export_data`, `threat_data`, `threat_data_on`, `threat_data_off`, `notifications` — без аргументов. `notify_prefs` — с одним: тихие часы, частота и отметки
+заданной формы. `notifications_off` и `notifications_on` — ровно с одним: категория из перечня.
 
 - Перечень один в хуке изоляции, `build.rs` и capabilities; остальное отклоняется —
   [isolation.test.ts](../apps/desktop/src/isolation.test.ts): `перечень совпадает с build.rs и capabilities`,
   `неизвестные, внутренние и плагинные команды отклоняются`, `аргументы к команде отклоняются`.
+- Выключение уведомлений подтверждает системное окно ядра; без согласия служба не вызывается, аргумента «подтверждено» нет —
+  [wiring.rs](../apps/desktop/src-tauri/tests/wiring.rs): `notifications_are_turned_off_only_after_the_core_dialog`;
+  [answer.rs](../apps/desktop/src-tauri/tests/answer.rs): `notification_commands_take_a_category_and_nothing_else`, `refusal_never_reaches_the_service`;
+  [confirm.rs](../apps/desktop/src-tauri/tests/confirm.rs): `only_ok_turns_notifications_off_and_cancel_is_the_default`.
 - CSP, права окна, единственный плагин (уведомления, вызывает его ядро) —
   [config.rs](../apps/desktop/src-tauri/tests/config.rs): `config_is_locked_down`, `no_devtools_and_single_plugin`.
 - Внешняя навигация и новые окна закрыты — [wiring.rs](../apps/desktop/src-tauri/tests/wiring.rs):
@@ -129,7 +140,7 @@
 | Исполняемые файлы | SHA-256 и подпись; только локальные диски, с пределом размера и времени | [signature.rs](../agent/src/signature.rs) |
 | Процессы, службы, соединения | Снимок процессов и пути к exe, перечень служб, таблицы TCP и UDP | [process.rs](../agent/src/process.rs), [security_center.rs](../agent/src/security_center.rs), [network.rs](../agent/src/network.rs) |
 | Сети | Отпечаток подключённых сетей (Network List Manager) | [network_watch.rs](../agent/src/network_watch.rs) |
-| Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
+| Свои файлы службы | Отчёты, `baseline.json`, `notifications.json`, `actions.log`, `notifications.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [notifications.rs](../agent/src/notifications.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
 | Данные об уязвимостях | Ответы `www.cisa.gov` и `nvd.nist.gov` (gzip, JSON, `.meta`); в `threats` — согласие, индекс и наборы | [threat_data.rs](../agent/src/threat_data.rs): `bad_file_is_dropped_and_previous_set_stays`, `damaged_store_gives_no_source` |
 | Обновления (служба) | Ответы сервера выпусков (адрес — заглушка): `release-v1.json`, подписи, MSI; в `updates` — согласие, `state.json` и скачанное | [update_download.rs](../agent/src/update_download.rs) |
 | Вход `update` | `release-v1.json`, подписи `.minisig` и MSI из `updates`; запись в HKLM | [update.rs](../agent/src/update.rs): `links_in_updates_are_refused`, `package_copy_is_bound_to_manifest_hash` |
@@ -200,14 +211,14 @@
 |---|---|---|
 | `%ProgramFiles%\GuardianAI` | Exe и скрипты | SYSTEM и администраторы — полный доступ; LocalService и пользователи — чтение и запуск |
 | `%ProgramFiles%\GuardianAI\staging` | Копия MSI, `update.log`, журнал `msiexec` | Только SYSTEM и администраторы |
-| `%ProgramData%\GuardianAI\logs` | `agent.log`, `actions.log`, их `.old` | Права каталога данных — ниже |
-| `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней (рядом с отчётом — SID учётной записи, в сеансе которой шла проверка), `baseline.json` | То же |
+| `%ProgramData%\GuardianAI\logs` | `agent.log`, `actions.log`, `notifications.log` (выключение и включение уведомлений, без учётной записи), их `.old` | Права каталога данных — ниже |
+| `%ProgramData%\GuardianAI\reports` | `report-<uuid>.json` до 90 дней (рядом с отчётом — SID учётной записи, в сеансе которой шла проверка), `baseline.json`, `notifications.json` (SID учётной записи — что у неё выключено и с какого времени) | То же |
 | `%ProgramData%\GuardianAI\updates` | Входящие обновления; сейчас пусто | То же |
 | `%ProgramData%\GuardianAI\threats` | Согласие, `index.json`, наборы CISA KEV и NVD; без согласия набор не загружается; после отзыва согласия данные удаляются в течение минуты, если служба работает ([DI-026](DATA_INVENTORY.md)) | То же |
 | `%ProgramData%\GuardianAI\cloud-device.bin`, `access-status.bin` | Секрет устройства и статус доступа; сейчас не создаются | То же, плюс шифрование DPAPI |
 | `HKLM\SOFTWARE\GuardianAI\Update` | Номер принятого манифеста; сейчас не создаётся | Ключ и его родитель — только SYSTEM и администраторы |
 | `HKLM\...\EventLog\Application\GuardianAI` | Источник событий: служба пишет туда, если нет каталога журналов | Записи журнала Application видят все пользователи, поэтому текст — фиксированный |
-| `%LOCALAPPDATA%\dev.y5.guardian-ai` | `notify.json`, данные окна (отметки «это нормально», настройки) | Профиль пользователя; содержимое считается недоверенным |
+| `%LOCALAPPDATA%\dev.y5.guardian-ai` | `notify.json` (тихие часы, частота, отметки, состояние показов), данные окна (отметки «это нормально», настройки) | Профиль пользователя; содержимое считается недоверенным |
 | `%LOCALAPPDATA%\GuardianAI\cli` | Отчёты CLI | Профиль пользователя |
 | Файл, который выбрал пользователь | Выгрузка истории, журнала и настроек | Права выбранной папки |
 | D1 (облако, не развёрнуто) | Хеш учётных данных и срок; одноразовое значение и отметка времени | Доступ Worker и владельца аккаунта |

@@ -10,7 +10,6 @@ const svc = { text: "работает", alarm: false };
 const EV = "11111111-1111-4111-8111-000000000001";
 const report = (rule: string) =>
   base({
-    generated_at: "2026-12-24T10:00:00Z",
     score: 80,
     status: "risk",
     events: [

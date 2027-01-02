@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { loadNormal } from "./normal";
 
-// Локальные уведомления о значимых изменениях (T-0035, T-0040). Окно хранит только настройки и отдаёт их ядру:
-// «состояние сменилось», тихие часы, группировку и тексты решает ядро (packages/notify) по отчётам, которые само
-// получает от службы.
+// Локальные уведомления о значимых изменениях (T-0035, T-0040). Окно хранит только тихие часы и частоту и отдаёт их
+// ядру: «состояние сменилось», группировку и тексты решает ядро (packages/notify) по отчётам, которые само получает от
+// службы. Какие категории выключены, хранит служба отдельно для каждой учётной записи (T-0196).
 
 export const CATEGORIES = ["defender", "firewall", "smartscreen", "windows_update", "autostart", "programs"] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -17,6 +17,16 @@ export const CATEGORY_LABEL: Record<Category, string> = {
   programs: "Установлена новая программа",
 };
 
+/** Короткое название категории: «Выключены: …». */
+export const CATEGORY_SHORT: Record<Category, string> = {
+  defender: "защита Defender",
+  firewall: "брандмауэр",
+  smartscreen: "SmartScreen",
+  windows_update: "обновления Windows",
+  autostart: "автозагрузка",
+  programs: "новые программы",
+};
+
 // Настройки: только на этом компьютере (localStorage окна приложения), без облака и без службы.
 // data-inventory: DI-023
 /** УГ-17: запретить чужое окно «под Guardian» нельзя, поэтому пользователь заранее знает, чего Guardian не делает. */
@@ -28,7 +38,7 @@ export const FAKE_WARNING =
 const KEY = "guardian.notify.v1";
 /** Как часто напоминать рекомендациями одной категории, минуты. */
 export const GAPS = [10, 60, 1440] as const;
-export type NotifySettings = Record<Category, boolean> & {
+export type NotifySettings = {
   quiet: boolean;
   /** Часы местного времени 0–23; конец меньше начала — через полночь. */
   quiet_from: number;
@@ -36,12 +46,6 @@ export type NotifySettings = Record<Category, boolean> & {
   gap_minutes: (typeof GAPS)[number];
 };
 export const DEFAULT_SETTINGS: NotifySettings = {
-  defender: true,
-  firewall: true,
-  smartscreen: true,
-  windows_update: true,
-  autostart: true,
-  programs: true,
   quiet: false,
   quiet_from: 22,
   quiet_to: 8,
@@ -56,7 +60,6 @@ export function loadSettings(storage: Pick<Storage, "getItem"> | undefined = glo
     const raw: unknown = JSON.parse(storage?.getItem(KEY) ?? "null");
     const o = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
     return {
-      ...(Object.fromEntries(CATEGORIES.map((c) => [c, o[c] !== false])) as Record<Category, boolean>),
       quiet: o.quiet === true,
       quiet_from: hour(o.quiet_from, DEFAULT_SETTINGS.quiet_from),
       quiet_to: hour(o.quiet_to, DEFAULT_SETTINGS.quiet_to),
