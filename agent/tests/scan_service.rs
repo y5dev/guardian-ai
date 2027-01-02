@@ -682,3 +682,56 @@ fn broken_smartscreen_stage_does_not_stop_the_scan() {
         wait_stages_free(&s);
     }
 }
+
+/// ВРЕМЕННО (T-0237): тесты крейта 20 раз подряд. В конце всегда паникует, чтобы CI не шёл дальше.
+#[test]
+fn t0237_stress_20() {
+    if std::env::var_os("T0237_STRESS").is_some() || std::env::var_os("CI").is_none() {
+        return;
+    }
+    let mut args = vec![
+        "test",
+        "-p",
+        "guardian-agent",
+        "--locked",
+        "--offline",
+        "--lib",
+        "--bins",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension()? == "rs").then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .filter(|n| n != "service_lifecycle")
+        .collect();
+    names.sort();
+    for n in &names {
+        args.extend(["--test", n]);
+    }
+    let mut log = String::new();
+    for i in 1..=20 {
+        let t = std::time::Instant::now();
+        let o = std::process::Command::new(env!("CARGO"))
+            .args(&args)
+            .env("T0237_STRESS", "1")
+            .env_remove("GUARDIAN_SERVICE_IT")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let passed: usize = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("test result: ok. "))
+            .filter_map(|l| l.split(' ').next()?.parse::<usize>().ok())
+            .sum();
+        assert!(
+            o.status.success(),
+            "STRESS FAIL run {i}\n{log}{out}\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        log += &format!("run {i}: ok, passed {passed}, {}s\n", t.elapsed().as_secs());
+    }
+    panic!("STRESS 20/20 OK, targets: lib bins {names:?}\n{log}");
+}
