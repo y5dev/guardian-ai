@@ -3,9 +3,9 @@
 //! после согласия человека в окне UAC — на каждое обновление отдельно, и этой проверке служба не нужна и не верится.
 // data-inventory: DI-026 (docs/DATA_INVENTORY.md)
 //!
-//! - **Согласие.** Пока пользователь не ответил «да» (команда IPC `update_checks_on`), нет ни одного запроса; ответ
-//!   проверяется перед каждым запросом, на каждой части ответа и перед каждой заменой файла. Отозвал — скачанное удаляется.
-//!   Файл состояния не читается — согласия нет.
+//! - **Согласие.** Пока в каталоге нет файла [`CONSENT`], нет ни одного запроса; он проверяется перед каждым запросом, на
+//!   каждой части ответа и перед каждой заменой файла. Создаёт и удаляет его только `guardian-fix.exe` после окна UAC
+//!   (`actions::run_update_checks`), служба только читает. Отозвал — скачанное удаляется в течение минуты.
 //! - **Запросы** — `GET` постоянных имён с вшитого адреса [`URL`] общим клиентом (`winhttp::WinHttp::get`): без версии,
 //!   идентификатора устройства и параметров. Вшитых ключей нет (как сейчас) — принять нечего, и запросов тоже нет.
 //! - **Порядок.** Манифест проверен (`update_manifest::accept`) → его номер запомнен → манифест и подписи на диске → пакеты
@@ -31,7 +31,11 @@ use std::time::{Duration, Instant};
 /// вопрос 7). Вшит в сборку: ни настройки, ни переменной среды для него нет.
 pub const URL: &str = "https://updates.guardian.invalid";
 
-/// Ответ пользователя и память службы. Имя есть в шаблоне файлов `updates` у install-service.ps1 и uninstall-service.ps1.
+/// Согласие на проверку обновлений. Имена [`CONSENT`] и [`STATE`] есть в шаблоне файлов `updates` у install-service.ps1 и uninstall-service.ps1.
+pub const CONSENT: &str = "consent";
+/// Единственное содержимое, которое считается согласием: обрыв записи согласием не станет.
+pub const CONSENT_TEXT: &str = "guardian update checks consent 1\n";
+/// Память службы.
 const STATE: &str = "state.json";
 const MAX_STATE: u64 = 4096;
 const DAY: u64 = 86_400;
@@ -61,24 +65,10 @@ pub fn web(name: &str, limit: u64, sink: Chunk) -> Result<u16, NetError> {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct State {
-    /// Ответ на вопрос о проверке обновлений; `None` — ещё не отвечал.
-    checks: Option<bool>,
     /// Последний принятый манифест (своя память, отдельно от `update`).
     record: Option<Record>,
     /// Последняя удачная проверка, секунды Unix.
     confirmed: Option<u64>,
-}
-
-struct Memory {
-    state: State,
-    /// Отзыв согласия не записался на диск: запросов нет всё равно.
-    halted: bool,
-}
-
-impl Memory {
-    fn allowed(&self) -> bool {
-        self.state.checks == Some(true) && !self.halted
-    }
 }
 
 /// Почему проверка не удалась; в журнал идёт только [`Fail::line`].
@@ -115,19 +105,26 @@ fn disk(_: io::Error) -> Fail {
     Fail::Disk
 }
 
-/// Согласие, память и файлы службы в каталоге `updates`.
+/// Память и файлы службы в каталоге `updates`.
 pub struct Updates {
     dir: PathBuf,
     keys: Vec<ReleaseKey>,
     current: Version,
-    memory: Mutex<Memory>,
+    memory: Mutex<State>,
 }
 
-/// Каталог по умолчанию: `%ProgramData%\GuardianAI\updates`. Создаёт установщик с тем же ACL, что у отчётов.
-pub fn default_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
-        .join("GuardianAI")
-        .join("updates")
+/// `%ProgramData%\GuardianAI\updates` по известной папке Windows (`update::known_folder`), как у помощника и `cloud_auth`, а
+/// не по переменной окружения. Создаёт установщик с тем же ACL, что у отчётов. `None` — папку узнать не удалось:
+/// согласия и загрузки нет.
+#[cfg(windows)]
+pub fn default_dir() -> Option<PathBuf> {
+    Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("updates"))
+}
+
+/// Дано ли согласие: файл на месте, обычный и с ожидаемым содержимым. Любое сомнение — «нет».
+pub fn consented(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && small(&dir.join(CONSENT), 256).is_some_and(|t| t == CONSENT_TEXT.as_bytes())
 }
 
 fn small(path: &Path, limit: u64) -> Option<Vec<u8>> {
@@ -205,20 +202,17 @@ impl Updates {
             dir,
             keys: keys.to_vec(),
             current,
-            memory: Mutex::new(Memory {
-                state,
-                halted: false,
-            }),
+            memory: Mutex::new(state),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Memory> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Дано ли согласие на проверку обновлений.
     pub fn allowed(&self) -> bool {
-        self.lock().allowed()
+        consented(&self.dir)
     }
 
     fn tmp(&self, name: &str) -> io::Result<(File, PathBuf)> {
@@ -242,7 +236,7 @@ impl Updates {
         self.write(STATE, &serde_json::to_vec(state)?)
     }
 
-    /// Удаляет наши файлы обновлений (не [`STATE`] и не чужие), кроме тех, что оставляет `keep`.
+    /// Удаляет наши файлы обновлений (не [`STATE`], не [`CONSENT`] и не чужие), кроме тех, что оставляет `keep`.
     fn remove_except(&self, keep: impl Fn(&str) -> bool) -> io::Result<()> {
         for e in fs::read_dir(&self.dir)? {
             let e = e?;
@@ -255,26 +249,6 @@ impl Updates {
             }
         }
         Ok(())
-    }
-
-    /// Ответ пользователя на вопрос о проверке. `None` — не сохранён. Отзыв действует сразу, даже если не записался.
-    pub fn set_checks(&self, on: bool) -> Option<UpdateStatus> {
-        {
-            let mut m = self.lock();
-            let next = State {
-                checks: Some(on),
-                ..m.state.clone()
-            };
-            m.halted |= !on;
-            self.save(&next).ok()?;
-            m.state = next;
-            m.halted = false;
-            if !on {
-                // Не удалилось сейчас — удалит поток загрузки ([`run`]); предлагать скачанное без согласия всё равно нельзя.
-                let _ = self.remove_except(|_| false);
-            }
-        }
-        Some(self.status())
     }
 
     /// Действующий манифест на диске: проверяется заново при каждом чтении (срок, номер, подпись).
@@ -300,10 +274,7 @@ impl Updates {
     }
 
     fn status_at(&self, now: u64) -> UpdateStatus {
-        let (state, allowed) = {
-            let m = self.lock();
-            (m.state.clone(), m.allowed())
-        };
+        let (state, allowed) = (self.lock().clone(), self.allowed());
         let release = allowed
             .then(|| self.stored(state.record.as_ref(), manifest::trusted_now(now)))
             .flatten();
@@ -319,10 +290,10 @@ impl Updates {
             }
             _ => (UpdateResult::Unconfirmed, None),
         };
-        let checks = match state.checks {
-            None => UpdateChecks::Unanswered,
-            Some(true) => UpdateChecks::On,
-            Some(false) => UpdateChecks::Off,
+        let checks = if allowed {
+            UpdateChecks::On
+        } else {
+            UpdateChecks::Off
         };
         UpdateStatus::new(
             checks,
@@ -335,7 +306,7 @@ impl Updates {
 
     /// Пора ли проверять: раз в сутки. Время ушло назад — тоже пора.
     fn due(&self, now: u64) -> bool {
-        let last = self.lock().state.confirmed;
+        let last = self.lock().confirmed;
         last.is_none_or(|t| t > now || now - t >= DAY)
     }
 }
@@ -349,13 +320,13 @@ pub struct Check<'a> {
 }
 
 impl Check<'_> {
-    /// Изменение на диске — только пока есть согласие: отзыв и запись не пересекаются.
+    /// Изменение на диске — только пока есть согласие. Отозвали между проверкой и записью — файл удалит [`run`].
     fn commit<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> Result<T, Fail> {
         let mut m = self.updates.lock();
-        if !m.allowed() || !(self.running)() {
+        if !self.updates.allowed() || !(self.running)() {
             return Err(Fail::Stopped);
         }
-        f(&mut m.state).map_err(disk)
+        f(&mut m).map_err(disk)
     }
 
     fn remember(&self, f: impl FnOnce(&mut State)) -> Result<(), Fail> {
@@ -442,7 +413,7 @@ impl Check<'_> {
             signed.push((name, sig));
         }
         let sigs: Vec<_> = signed.iter().map(|(_, s)| s.as_deref()).collect();
-        let record = u.lock().state.record.clone();
+        let record = u.lock().record.clone();
         let time = manifest::trusted_now(now);
         let release = manifest::accept(&raw, &sigs, &u.keys, record.as_ref(), time)
             .map_err(Fail::Manifest)?;
@@ -470,7 +441,8 @@ impl Check<'_> {
     }
 }
 
-/// Цикл службы: раз в минуту смотрит на согласие и расписание. `wait` ждёт до следующего раза; `false` — остановка.
+/// Цикл службы: раз в минуту смотрит на согласие и расписание; согласие дали заново — проверяет сразу (скачанное удалено
+/// при отзыве). `wait` ждёт до следующего раза; `false` — остановка.
 pub fn run(c: &Check, mut wait: impl FnMut(Duration) -> bool, log: impl Fn(&'static str)) {
     let (mut retry, mut fails, mut idle) = (None::<Instant>, 0u32, false);
     loop {
@@ -484,7 +456,9 @@ pub fn run(c: &Check, mut wait: impl FnMut(Duration) -> bool, log: impl Fn(&'sta
                 });
             }
             (retry, fails) = (None, 0);
-        } else if retry.map_or_else(|| c.updates.due(clock::now_secs()), |t| Instant::now() >= t) {
+        } else if idle
+            || retry.map_or_else(|| c.updates.due(clock::now_secs()), |t| Instant::now() >= t)
+        {
             idle = false;
             match c.pass(clock::now_secs()) {
                 Ok(()) => {
@@ -535,13 +509,17 @@ impl Drop for Worker {
     }
 }
 
-/// Запускает поток обновлений службы.
+/// Запускает поток обновлений службы. `None` — каталога данных не узнать.
 #[cfg(windows)]
-pub fn start(log: crate::log::Log) -> Worker {
+pub fn start(log: crate::log::Log) -> Option<Worker> {
     use std::sync::{atomic::AtomicBool, atomic::Ordering, mpsc, Arc};
     const CURRENT: &str = env!("CARGO_PKG_VERSION");
     let current = Version::parse(CURRENT).expect("версия крейта — x.y.z (тест update_manifest)");
-    let updates = Arc::new(Updates::new(default_dir(), manifest::RELEASE_KEYS, current));
+    let updates = Arc::new(Updates::new(
+        default_dir()?,
+        manifest::RELEASE_KEYS,
+        current,
+    ));
     let stopped = Arc::new(AtomicBool::new(false));
     let (wake, sleep) = mpsc::channel::<()>();
     let (shared, flag) = (updates.clone(), stopped.clone());
@@ -554,11 +532,11 @@ pub fn start(log: crate::log::Log) -> Worker {
         let wait = |d| sleep.recv_timeout(d) == Err(mpsc::RecvTimeoutError::Timeout);
         run(&check, wait, |m| log.line(m));
     });
-    Worker {
+    Some(Worker {
         updates,
         stopped,
         _wake: wake,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -582,6 +560,15 @@ mod tests {
 
     fn updates(dir: &Path, k: &TestKey) -> Updates {
         Updates::new(dir.to_path_buf(), &[k.release("main")], CURRENT)
+    }
+
+    /// То, что делает помощник после окна UAC.
+    fn allow(dir: &Path, on: bool) {
+        if on {
+            fs::write(dir.join(CONSENT), CONSENT_TEXT).unwrap();
+        } else {
+            fs::remove_file(dir.join(CONSENT)).unwrap();
+        }
     }
 
     /// Подделка сервера: файлы по именам и журнал запросов.
@@ -669,17 +656,24 @@ mod tests {
         };
         let u = updates(&d, &k);
         cycle(&u);
-        assert_eq!(seen(&u).0, UpdateChecks::Unanswered);
-        u.set_checks(false).unwrap();
-        cycle(&u);
         assert_eq!(seen(&u).0, UpdateChecks::Off);
-        for bad in ["", "{}x", r#"{"checks":"yes"}"#, r#"{"checks":true,"x":1}"#] {
-            fs::write(d.join(STATE), bad).unwrap();
-            cycle(&updates(&d, &k));
+        for bad in [
+            "",
+            "1",
+            CONSENT_TEXT.trim_end(),
+            "guardian update checks consent 1\n\n",
+        ] {
+            fs::write(d.join(CONSENT), bad).unwrap();
+            cycle(&u);
+            assert_eq!(seen(&u).0, UpdateChecks::Off);
         }
+        // Память службы согласием не бывает, что бы в ней ни было.
+        fs::remove_file(d.join(CONSENT)).unwrap();
+        fs::write(d.join(STATE), r#"{"checks":true}"#).unwrap();
+        cycle(&updates(&d, &k));
         assert!(s.asked.borrow().is_empty(), "{:?}", s.asked);
         // Тот же цикл с согласием запрос делает: проверка выше не пустая.
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         let get = |n: &str, l: u64, c: Chunk| s.get(n, l, c);
         let check = Check {
             updates: &u,
@@ -696,17 +690,36 @@ mod tests {
         let (d, k, s) = (tmp("answer"), key(1), Server::default());
         s.publish(&k, 2027020101, "0.3.1", b"new package");
         let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         s.pass(&u).unwrap();
         fs::write(d.join("foreign.txt"), "x").unwrap();
         assert!(updates(&d, &k).allowed(), "ответ пережил перезапуск");
-        u.set_checks(false).unwrap();
-        assert_eq!(files(&d), ["foreign.txt", STATE]);
-        assert!(!updates(&d, &k).allowed());
-        assert_eq!(
-            seen(&u),
-            (UpdateChecks::Off, UpdateResult::Unconfirmed, None)
-        );
+        allow(&d, false);
+        // Отозвано: скачанное не предлагается сразу, а удаляет его ближайший проход цикла.
+        let off = (UpdateChecks::Off, UpdateResult::Unconfirmed, None);
+        assert_eq!(seen(&u), off);
+        let before = s.asked.borrow().len();
+        let get = |n: &str, l: u64, c: Chunk| s.get(n, l, c);
+        let check = Check {
+            updates: &u,
+            get: &get,
+            running: &|| true,
+        };
+        let step = Cell::new(0);
+        let wait = |_| {
+            step.set(step.get() + 1);
+            if step.get() == 1 {
+                assert_eq!(files(&d), ["foreign.txt", STATE]);
+                assert_eq!(s.asked.borrow().len(), before);
+                assert!(!updates(&d, &k).allowed(), "после перезапуска «да» нет");
+                // Удачная проверка была только что, но файлов нет: новое согласие не ждёт суток.
+                u.lock().confirmed = Some(clock::now_secs());
+                allow(&d, true);
+            }
+            step.get() < 2
+        };
+        run(&check, wait, |_| ());
+        assert!(s.asked.borrow().len() > before);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -716,14 +729,14 @@ mod tests {
         let (d, k, s) = (tmp("midway"), key(1), Server::default());
         s.publish(&k, 2027020101, "0.3.1", b"new package");
         let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         let parts = Cell::new(0);
         let get = |n: &str, l: u64, sink: Chunk| {
             s.get(n, l, &mut |b| {
                 if n.ends_with(".msi") {
                     parts.set(parts.get() + 1);
                     if parts.get() == 2 {
-                        u.set_checks(false).unwrap();
+                        allow(&d, false);
                     }
                 }
                 sink(b)
@@ -736,22 +749,13 @@ mod tests {
         };
         assert_eq!(check.pass(NOW), Err(Fail::Stopped));
         assert_eq!(parts.get(), 2);
+        assert_eq!(
+            files(&d),
+            [manifest::MANIFEST_NAME, SIG, STATE],
+            "недокачанного нет"
+        );
+        run(&check, |_| false, |_| ());
         assert_eq!(files(&d), [STATE]);
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// Отзыв не записался на диск: служба всё равно замолкает и не говорит, что сохранила.
-    #[test]
-    fn unsaved_withdrawal_still_stops_requests() {
-        let (d, k, s) = (tmp("unsaved"), key(1), Server::default());
-        let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
-        // На месте временного файла — непустой каталог: записать нельзя.
-        fs::create_dir_all(d.join("state.json.tmp").join("x")).unwrap();
-        assert!(u.set_checks(false).is_none());
-        assert!(!u.allowed());
-        assert_eq!(s.pass(&u), Err(Fail::Stopped));
-        assert!(s.asked.borrow().is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -765,14 +769,14 @@ mod tests {
             s.publish(&k, 2027020101, "0.3.1", b"new package");
             s.files.borrow_mut().insert(package.into(), bad.to_vec());
             let u = updates(&d, &k);
-            u.set_checks(true).unwrap();
+            allow(&d, true);
             let want = if bad.len() > 11 {
                 Fail::Network // предел — размер из манифеста: лишнее не читается
             } else {
                 Fail::Package
             };
             assert_eq!(s.pass(&u), Err(want));
-            assert_eq!(files(&d), [manifest::MANIFEST_NAME, SIG, STATE]);
+            assert_eq!(files(&d), [CONSENT, manifest::MANIFEST_NAME, SIG, STATE]);
             assert_eq!(seen(&u).1, UpdateResult::Unconfirmed);
             // Исправили на сервере — следующий проход принимает.
             s.publish(&k, 2027020101, "0.3.1", b"new package");
@@ -782,7 +786,7 @@ mod tests {
             fs::write(d.join(package), b"new packagX").unwrap();
             s.pass(&u).unwrap();
             assert_eq!(fs::read(d.join(package)).unwrap(), b"new package");
-            u.set_checks(false).unwrap();
+            fs::remove_file(d.join(package)).unwrap();
         }
         let _ = fs::remove_dir_all(&d);
     }
@@ -791,10 +795,10 @@ mod tests {
     fn rejected_manifest_changes_nothing() {
         let (d, k, s) = (tmp("manifest"), key(1), Server::default());
         let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         s.publish(&key(2), 2027020101, "0.3.1", b"foreign key");
         assert_eq!(s.pass(&u), Err(Fail::Manifest(manifest::Reject::Signature)));
-        assert_eq!(files(&d), [STATE]);
+        assert_eq!(files(&d), [CONSENT]);
         assert!(!s.asked.borrow().iter().any(|n| n.ends_with(".msi")));
         s.publish(&k, 2027020102, "0.3.1", b"new package");
         s.pass(&u).unwrap();
@@ -810,7 +814,7 @@ mod tests {
     fn recalled_release_is_no_longer_offered() {
         let (d, k, s) = (tmp("recall"), key(1), Server::default());
         let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         s.publish(&k, 2027020101, "0.3.1", b"bad release");
         s.pass(&u).unwrap();
         s.publish(&k, 2027020102, "0.3.2", b"fixed release");
@@ -821,7 +825,7 @@ mod tests {
         s.publish(&k, 2027020103, "0.3.0", b"installed");
         s.pass(&u).unwrap();
         assert_eq!(seen(&u).1, UpdateResult::UpToDate);
-        assert_eq!(files(&d), [manifest::MANIFEST_NAME, SIG, STATE]);
+        assert_eq!(files(&d), [CONSENT, manifest::MANIFEST_NAME, SIG, STATE]);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -832,12 +836,18 @@ mod tests {
         let (d, k, s) = (tmp("waits"), key(1), Server::default());
         s.publish(&k, 2027020101, "0.3.1", b"new package");
         let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         s.pass(&u).unwrap();
         s.pass(&u).unwrap();
         assert_eq!(
             files(&d),
-            ["GuardianAI-0.3.1.msi", manifest::MANIFEST_NAME, SIG, STATE]
+            [
+                "GuardianAI-0.3.1.msi",
+                CONSENT,
+                manifest::MANIFEST_NAME,
+                SIG,
+                STATE
+            ]
         );
         assert_eq!(
             s.asked
@@ -880,7 +890,7 @@ mod tests {
     fn expired_manifest_is_not_up_to_date() {
         let (d, k, s) = (tmp("expired"), key(1), Server::default());
         let u = updates(&d, &k);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         s.publish(&k, 2027020101, "0.3.0", b"installed");
         s.pass(&u).unwrap();
         assert_eq!(seen(&u).1, UpdateResult::UpToDate);
@@ -896,7 +906,7 @@ mod tests {
         assert!(URL.starts_with("https://") && URL.ends_with(".invalid"));
         let (d, s) = (tmp("nokeys"), Server::default());
         let u = Updates::new(d.clone(), manifest::RELEASE_KEYS, CURRENT);
-        u.set_checks(true).unwrap();
+        allow(&d, true);
         assert_eq!(s.pass(&u), Err(Fail::NoKeys));
         assert!(s.asked.borrow().is_empty());
         assert_eq!(pause(0), RETRY);
@@ -906,7 +916,7 @@ mod tests {
             include_str!("../scripts/install-service.ps1"),
             include_str!("../scripts/uninstall-service.ps1"),
         ] {
-            assert!(script.contains(r"\.msi|state\.json)(\.tmp)?$'"));
+            assert!(script.contains(r"\.msi|state\.json|consent)(\.tmp)?$'"));
         }
         let _ = fs::remove_dir_all(&d);
     }

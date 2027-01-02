@@ -77,7 +77,7 @@ if ($PurgeLogs) {
     $r = Join-Path $d 'reports'
     $u = Join-Path $d 'updates'
     # Шаблон имён — как $UpdatesFiles в install-service.ps1.
-    $updatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json)(\.tmp)?$'
+    $updatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json|consent)(\.tmp)?$'
     foreach ($dir in $l, $r, $u, $d) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
         if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }

@@ -280,7 +280,9 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     scanner.watch_history(crate::history::Reader::new(ReportStore::default_dir()));
     // Обновления программы (T-0116): без разрешения пользователя запросов нет; служба только скачивает, не ставит.
     let updates = crate::update_download::start(Log::new(&log_dir()));
-    scanner.watch_updates(updates.shared());
+    if let Some(u) = &updates {
+        scanner.watch_updates(u.shared());
+    }
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
     let background = monitor_thread(wake_rx, scanner);

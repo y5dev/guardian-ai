@@ -21,7 +21,7 @@ if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба
 # Пути — через API, а не переменные среды (их может подменить запустивший процесс).
 # Имена файлов в updates (agent/src/update_manifest.rs: манифест, подписи `<манифест>.<ключ>.minisig`, пакет) и их
 # временные копии. Тот же шаблон у uninstall-service.ps1 — меняйте вместе.
-$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json)(\.tmp)?$'
+$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json|consent)(\.tmp)?$'
 $progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
 $dataDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GuardianAI'
 $logDir = Join-Path $dataDir 'logs'

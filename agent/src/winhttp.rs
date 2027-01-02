@@ -149,7 +149,13 @@ impl WinHttp {
         let ok = set_u32(
             &req,
             WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS,
+            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION,
+        ) && set_u32(
+            // Сервер или прокси просит вход — учётная запись службы не отправляется никому. Одной этой политики мало: на
+            // запрос NTLM уходит первое сообщение с именем компьютера, поэтому вход ещё и выключен целиком (выше).
+            &req,
+            WINHTTP_OPTION_AUTOLOGON_POLICY,
+            WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
         ) && (flags != 0
             || set_u32(
                 &req,
@@ -556,6 +562,32 @@ mod tests {
         for req in seen.iter() {
             assert_eq!(String::from_utf8_lossy(req), expected);
         }
+    }
+
+    /// Сервер просит NTLM: учётная запись службы наружу не уходит, повторного запроса нет, 401 — просто код ответа.
+    #[test]
+    fn windows_credentials_are_never_sent() {
+        let ask = "www-authenticate: NTLM\r\nwww-authenticate: Negotiate\r\n";
+        let (ep, seen) = server(Some(Cert::Good), Some(http("401 Unauthorized", ask, b"")));
+        let c = client(&ep, TEST_CA, TIMEOUT);
+        assert_eq!(get(&c, 9), Ok((401, vec![])));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "повторного запроса нет");
+        let req = String::from_utf8_lossy(&seen[0]).to_lowercase();
+        assert!(!req.contains("authorization"), "{req}");
+        // Политика задана явно, а не по умолчанию (там вход разрешён узлам интрасети).
+        let (req, _) = c.request("GET", "/", "", &[]).unwrap();
+        let (mut policy, mut size) = (0u32, 4u32);
+        // SAFETY: буфер — u32 на стеке, длина его.
+        let ok = unsafe {
+            WinHttpQueryOption(
+                req.0,
+                WINHTTP_OPTION_AUTOLOGON_POLICY,
+                (&mut policy as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        assert_eq!((ok, policy), (1, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH));
     }
 
     #[test]

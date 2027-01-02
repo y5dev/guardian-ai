@@ -51,6 +51,10 @@ pub fn arg(id: ActionId) -> &'static str {
 /// Аргумент помощника «удалить историю проверок».
 pub const CLEAR_HISTORY: &str = "clear_history";
 
+/// Аргументы помощника: согласие на проверку обновлений программы (T-0116) и его отзыв.
+pub const UPDATE_CHECKS_ON: &str = "update_checks_on";
+pub const UPDATE_CHECKS_OFF: &str = "update_checks_off";
+
 /// Разбор аргумента помощника: только точное совпадение с кодом из перечня.
 pub fn parse_arg(s: &str) -> Option<ActionId> {
     [
@@ -145,6 +149,17 @@ pub fn launch(id: ActionId) -> Launch {
 #[cfg(windows)]
 pub fn launch_clear_history() -> Launch {
     launch_arg(CLEAR_HISTORY)
+}
+
+/// Согласие на проверку обновлений программы или отзыв — тем же помощником и с тем же окном UAC (УГ-03: решение о том, что
+/// уходит с устройства, подтверждается вне WebView). Не действие из [`ActionId`].
+#[cfg(windows)]
+pub fn launch_update_checks(on: bool) -> Launch {
+    launch_arg(if on {
+        UPDATE_CHECKS_ON
+    } else {
+        UPDATE_CHECKS_OFF
+    })
 }
 
 #[cfg(windows)]

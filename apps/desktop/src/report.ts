@@ -178,12 +178,15 @@ export const ACTION_NAME: Record<RecordedAction, string> = {
   update_defender_signatures: "обновить базы Defender",
   enable_firewall: "включить брандмауэр",
   clear_history: "удалить историю проверок",
+  update_checks_on: "разрешить проверку обновлений программы",
+  update_checks_off: "запретить проверку обновлений программы",
 };
 export const TARGET_TEXT: Record<ActionTarget, string> = {
   firewall_domain: "доменный профиль",
   firewall_private: "частный профиль",
   firewall_public: "публичный профиль",
   history: "сохранённые отчёты",
+  updates: "обновления Guardian AI",
 };
 export const OUTCOME_SHORT: Record<ActionOutcome, string> = {
   done: "выполнено, результат проверен",

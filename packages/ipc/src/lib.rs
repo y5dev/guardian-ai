@@ -48,9 +48,9 @@ pub trait ReportBackend: Sync {
     fn history(&self) -> History {
         History::new(Vec::new(), Vec::new(), false).expect("пустая история проходит схему")
     }
-    /// Состояние обновлений программы (T-0116). `set` — ответ пользователя на вопрос о проверке обновлений: сохранить, затем
-    /// вернуть состояние. `None` — обновлений у службы нет или ответ не сохранён. Установить обновление служба не может.
-    fn updates(&self, _set: Option<bool>) -> Option<UpdateStatus> {
+    /// Состояние обновлений программы (T-0116), только чтение: разрешить или запретить проверку, как и установить
+    /// обновление, по IPC нельзя. `None` — обновлений у службы нет.
+    fn updates(&self) -> Option<UpdateStatus> {
         None
     }
     /// Отчёт записан в канал клиенту.
@@ -190,13 +190,7 @@ impl Session {
                 log.drain(..log.len().saturating_sub(MAX_LOG));
                 full(None, None, None, Some(log))
             }
-            IpcCommand::UpdateStatus => update_response(current_snapshot, reports.updates(None)),
-            IpcCommand::UpdateChecksOn => {
-                update_response(current_snapshot, reports.updates(Some(true)))
-            }
-            IpcCommand::UpdateChecksOff => {
-                update_response(current_snapshot, reports.updates(Some(false)))
-            }
+            IpcCommand::UpdateStatus => update_response(current_snapshot, reports.updates()),
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
             IpcCommand::LatestReport => report_response(
                 current_snapshot,
@@ -859,11 +853,11 @@ mod tests {
         assert!(report_info(&resp).is_none());
     }
 
-    /// T-0116: команды обновлений доходят до службы как «спросить», «да» и «нет» и ничего, кроме состояния, не дают;
-    /// противоречивый ответ клиент отвергает.
+    /// T-0116: по IPC состояние обновлений только читается. Команд «разрешить», «запретить» и «установить» нет: до службы они
+    /// не доходят, кто бы их ни прислал. Противоречивый ответ клиент отвергает.
     #[test]
-    fn update_commands_carry_only_the_answer() {
-        struct Backend(std::sync::Mutex<Vec<Option<bool>>>);
+    fn update_checks_cannot_be_changed_over_ipc() {
+        struct Backend(std::sync::atomic::AtomicUsize);
         impl ReportBackend for Backend {
             fn latest_report(&self) -> ReportAnswer {
                 NoReports.latest_report()
@@ -874,8 +868,8 @@ mod tests {
             fn cancel_scan(&self) -> ReportAnswer {
                 unreachable!()
             }
-            fn updates(&self, set: Option<bool>) -> Option<UpdateStatus> {
-                self.0.lock().unwrap().push(set);
+            fn updates(&self) -> Option<UpdateStatus> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 UpdateStatus::new(UpdateChecks::On, UpdateResult::UpToDate, None, None).ok()
             }
         }
@@ -884,25 +878,20 @@ mod tests {
             let (session, hello) = Session::new(&s).unwrap();
             session.answer(&request(hello.token(), &s, command), &s, b)
         };
-        for c in ["update_status", "update_checks_on", "update_checks_off"] {
+        let r = ask("update_status", &b);
+        assert_eq!(update_status(&r).unwrap().checks(), UpdateChecks::On);
+        assert!(report_info(&r).is_none() && action_log(&r).is_none() && history(&r).is_none());
+        for c in ["update_checks_on", "update_checks_off", "update_install"] {
             let r = ask(c, &b);
-            assert_eq!(update_status(&r).unwrap().checks(), UpdateChecks::On);
-            assert!(report_info(&r).is_none() && action_log(&r).is_none() && history(&r).is_none());
+            assert_eq!(r.error(), Some(IpcError::BadRequest), "{c}");
+            assert!(update_status(&r).is_none(), "{c}");
         }
-        assert_eq!(*b.0.lock().unwrap(), [None, Some(true), Some(false)]);
-        assert_eq!(
-            ask("update_install", &b).error(),
-            Some(IpcError::BadRequest),
-            "команды установки нет"
-        );
-        assert!(
-            update_status(&ask("update_checks_on", &NoReports)).is_none(),
-            "ответ не сохранён — клиент не видит «да»"
-        );
+        assert_eq!(b.0.into_inner(), 1, "до службы дошёл только вопрос");
+        assert!(update_status(&ask("update_status", &NoReports)).is_none());
         use {UpdateChecks as C, UpdateResult as R};
         for (c, r, v, good) in [
             (C::On, R::Available, Some("0.3.1"), true),
-            (C::Unanswered, R::Unconfirmed, None, true),
+            (C::Off, R::Unconfirmed, None, true),
             (C::On, R::Available, None, false),
             (C::On, R::UpToDate, Some("0.3.1"), false),
             (C::Off, R::Available, Some("0.3.1"), false),

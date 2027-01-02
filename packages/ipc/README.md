@@ -11,7 +11,7 @@
 
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
-   `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `update_status`, `update_checks_on`, `update_checks_off`).
+   `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `update_status`).
    Параметров у команд нет.
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
    и `scan_progress`; `action_log` у `action_log`) или фиксированный код
@@ -24,10 +24,8 @@
 единственного аргумента (код `ActionId`) и запуск из десктопа через `ShellExecuteExW` `runas` (окно UAC — подтверждение
 вне WebView, отказ — `Launch::Cancelled`, итог — код выхода).
 
-**Обновления (T-0116).** `update_checks_on` и `update_checks_off` сохраняют ответ пользователя на вопрос о проверке обновлений и,
-как `update_status`, возвращают состояние (`UpdateStatus`). Не сохранилось — ответ без состояния, клиент его отвергает.
-Команды установки нет. Ответить может любой процесс, прошедший проверку клиента; худшее, чего он добьётся, — запросы к
-вшитому адресу или их отсутствие (УГ-19 в модели угроз).
+**Обновления (T-0116).** `update_status` только возвращает состояние (`UpdateStatus`). Разрешить и запретить проверку обновлений по
+IPC нельзя: это делает помощник после окна UAC (`fix::launch_update_checks`). Команды установки тоже нет.
 
 Состояния отчёта (`ReportState`, без параметров): `no_report` — отчёта нет, проверка не идёт (не «в порядке»);
 `report` — проверка завершена, отчёт приложен; `scan_started` — `rescan` принят; `scan_running` — проверка уже идёт

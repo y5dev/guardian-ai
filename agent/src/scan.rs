@@ -528,7 +528,7 @@ struct Shared {
     baseline: OnceLock<Arc<Baseline>>,
     /// История по сохранённым отчётам (команда `history`).
     history: OnceLock<history::Reader>,
-    /// Обновления программы (команды `update_*`).
+    /// Обновления программы (команда `update_status`).
     updates: OnceLock<Arc<Updates>>,
 }
 
@@ -567,12 +567,13 @@ impl Scanner {
     }
 
     /// Повторный вызов ничего не меняет.
-    pub fn watch_updates(&self, updates: Arc<Updates>) {
-        let _ = self.0.updates.set(updates);
-    }
-
     pub fn watch_history(&self, reader: history::Reader) {
         let _ = self.0.history.set(reader);
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_updates(&self, updates: Arc<Updates>) {
+        let _ = self.0.updates.set(updates);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -633,12 +634,8 @@ impl ReportBackend for Scanner {
         }
     }
 
-    fn updates(&self, set: Option<bool>) -> Option<UpdateStatus> {
-        let u = self.0.updates.get()?;
-        match set {
-            Some(on) => u.set_checks(on),
-            None => Some(u.status()),
-        }
+    fn updates(&self) -> Option<UpdateStatus> {
+        self.0.updates.get().map(|u| u.status())
     }
 
     fn latest_report(&self) -> ReportAnswer {
