@@ -474,7 +474,9 @@ fn installed(ids: &[&str]) -> Value {
     for e in r["events"].as_array_mut().unwrap() {
         e["kind"] = json!("program_installed");
         e["component"] = json!("program");
-        e["subject"] = json!({ "name": "SecretTool", "publisher": "Acme" });
+        e["subject"] = json!({
+            "name": "SecretTool", "publisher": "Acme", "path": "C:\\Users\\vymysel\\SecretTool\\tool.exe"
+        });
     }
     r
 }
@@ -521,8 +523,11 @@ fn new_program_is_announced_once_including_the_first_report() {
     let t = s.due(T0, NOON).unwrap();
     assert_eq!(t.notices, ["programs"]);
     assert!(!t.warning);
-    assert!(!format!("{} {}", t.title, t.body).contains("SecretTool"));
-    assert!(!format!("{} {}", t.title, t.body).contains("Acme"));
+    for text in [t.title, t.body.as_str()] {
+        for private in ["SecretTool", "Acme", "vymysel", "C:\\", "Users"] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -561,7 +566,7 @@ fn programs_setting_and_normal_mark_mute() {
     let mut r = installed(&["a"]);
     r["findings"] = json!([{ "rule_id": "PRG-001", "severity": "info", "points": 0, "event_id": "a", "component": "program" }]);
     let marked = Prefs {
-        normal: vec![r#"["program","PRG-001","info","SecretTool","","a"]"#.into()],
+        normal: vec![r#"["program","PRG-001","info","SecretTool","c:\\users\\vymysel\\secrettool\\tool.exe","a"]"#.into()],
         ..Prefs::default()
     };
     assert_eq!(run_with(marked.clone(), &[r.clone()]), [NONE]);

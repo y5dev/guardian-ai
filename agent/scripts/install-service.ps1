@@ -3,7 +3,9 @@
 #   powershell -ExecutionPolicy Bypass -File install-service.ps1 -Exe <путь\к\guardian-agent.exe> [-Start] [-KeepData] [-KeepFiles]
 # -KeepData — обновление: данные прошлой версии (%ProgramData%\GuardianAI) остаются и принимаются, если создал
 # администратор и они не ссылки; без флага существующий каталог — отказ. Любая ошибка после создания службы откатывает
-# установку (uninstall-service.ps1): половинчатой установки не остаётся.
+# установку (uninstall-service.ps1): половинчатой установки не остаётся. Служба прошлой версии, остановленная
+# `uninstall-service.ps1 -KeepService`, при -KeepData настраивается заново, а не создаётся; при ошибке она остаётся
+# остановленной и отключённой.
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [switch]$Start,
@@ -15,7 +17,15 @@ $ErrorActionPreference = 'Stop'
 $name = 'GuardianAI'
 
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Не найден файл: $Exe" }
-if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "Служба $name уже установлена; сначала uninstall-service.ps1." }
+$svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+if ($svc) {
+    # DeleteFlag — служба помечена к удалению: ни настроить её, ни создать новую с тем же именем Windows не даст.
+    if ([Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name", 'DeleteFlag', 0) -eq 1) {
+        throw "Служба $name помечена к удалению; ничего не изменено. Закройте программы, где она открыта (например, «Службы»), или перезагрузите компьютер и повторите."
+    }
+    if (-not $KeepData) { throw "Служба $name уже установлена; сначала uninstall-service.ps1." }
+    if ($svc.Status -ne 'Stopped') { throw "Служба $name работает; сначала uninstall-service.ps1 -KeepFiles -KeepService." }
+}
 
 # SID вместо имён — не зависит от локализации Windows: SYSTEM, Администраторы, LocalService, Пользователи.
 # Пути — через API, а не переменные среды (их может подменить запустивший процесс).
@@ -56,9 +66,20 @@ $dest = Join-Path $progDir 'guardian-agent.exe'
 if ((Resolve-Path -LiteralPath $Exe).Path -ne $dest) { Copy-Item -LiteralPath $Exe -Destination $dest -Force }
 
 # ImagePath в кавычках (защита от unquoted path); New-Service передаёт строку в CreateService как есть.
-New-Service -Name $name -BinaryPathName ('"{0}" service' -f $dest) -DisplayName 'Guardian AI' `
-    -Description 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' `
-    -StartupType Disabled | Out-Null  # Automatic — последним шагом, когда учётная запись и sidtype уже заданы
+# Automatic — последним шагом, когда учётная запись и sidtype уже заданы.
+$imagePath = '"{0}" service' -f $dest
+$about = @{ DisplayName = 'Guardian AI'; Description = 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' }
+if ($svc) {
+    # Обновление: всё, что задаёт New-Service, задаём заново — прежним настройкам не доверяем. Start-Process, а не `&`:
+    # строку с кавычками внутри PowerShell 5.1 и 7 передают по-разному. Поэтому же сверяем результат.
+    $sc = Start-Process (Join-Path ([Environment]::SystemDirectory) 'sc.exe') -NoNewWindow -Wait -PassThru -ArgumentList (
+        'config {0} type= own start= disabled error= normal depend= / binPath= "\"{1}\" service"' -f $name, $dest)
+    if ($sc.ExitCode -ne 0) { throw 'sc config binPath' }
+    if ([Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name", 'ImagePath', '') -cne $imagePath) { throw 'ImagePath службы не тот' }
+    Set-Service -Name $name @about
+} else {
+    New-Service -Name $name -BinaryPathName $imagePath -StartupType Disabled @about | Out-Null
+}
 
 # Учётная запись: встроенная LocalService (минимум привилегий). Итоговая модель привилегий — открытый вопрос (docs/ARCHITECTURE.md).
 & sc.exe config $name obj= 'NT AUTHORITY\LocalService' | Out-Null
@@ -331,7 +352,7 @@ if ($Start) { Start-Service -Name $name }
     $ErrorActionPreference = 'Continue'
     # При обновлении (-KeepData) -PurgeLogs нет никогда, даже если каталог данных создали мы: он убрал бы и staging (там пакет,
     # который сейчас ставит msiexec), и запись HKLM о принятых манифестах (защита от понижения версии).
-    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:($createdData -and -not $KeepData) -KeepFiles:$KeepFiles 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
+    try { & "$PSScriptRoot\uninstall-service.ps1" -PurgeLogs:($createdData -and -not $KeepData) -KeepFiles:$KeepFiles -KeepService:([bool]$svc) 2>&1 | Out-Null } catch { Write-Warning "Откат не завершён: $_" }
     throw $err
 }
 Write-Host "Служба $name установлена."

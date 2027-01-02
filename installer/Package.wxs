@@ -7,15 +7,23 @@
            UpgradeCode="6f1d3a52-8c4e-4b7a-9d21-5e0c7a3b94f8" Scope="perMachine" Compressed="yes">
     <!-- afterInstallInitialize: старая версия удаляется внутри транзакции новой, и при срыве обновления откатывается вместе
          с ней (её rollback-действия, в том числе RestoreService, выполняются). По умолчанию (afterInstallValidate) удаление
-         было бы отдельной завершённой операцией. Порядок: удаление старой службы → файлы → установка новой; откат обратный:
-         сначала новая служба снимается, затем старая версия возвращает свою. -->
+         было бы отдельной завершённой операцией. Сама служба не удаляется (-KeepService): старая версия её останавливает →
+         файлы → новая настраивает заново; откат обратный: служба останавливается, затем старая версия настраивает свою. -->
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="Уже установлена более новая версия Guardian AI." />
     <!-- Служба GuardianAI уже есть, а MSI её не ставил (ручной install-service.ps1 или остаток): чистую установку не
          начинаем, иначе откат снёс бы чужую службу. Обновление, ремонт и удаление условием не затронуты. -->
     <Property Id="GUARDIANSERVICEKEY">
       <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GuardianAI" Name="ImagePath" Type="raw" Bitness="always64" />
     </Property>
-    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR NOT GUARDIANSERVICEKEY"
+    <!-- Служба помечена к удалению (DeleteFlag=1 ставит сама Windows, пока дескриптор службы держит другой процесс): создать
+         или настроить её нельзя, поэтому отказ до изменений. Порядок условий Windows Installer не обещает, поэтому
+         условие о чужой службе ниже в этом случае молчит. Удаление (Installed) не блокируется. -->
+    <Property Id="GUARDIANDELETEFLAG">
+      <RegistrySearch Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GuardianAI" Name="DeleteFlag" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR NOT (GUARDIANDELETEFLAG = &quot;#1&quot;)"
+            Message="Служба GuardianAI помечена к удалению, но её держит открытой другая программа. Закройте окно «Службы» и похожие программы или перезагрузите компьютер и повторите. Ничего не изменено." />
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR WIX_DOWNGRADE_DETECTED OR NOT GUARDIANSERVICEKEY OR GUARDIANDELETEFLAG = &quot;#1&quot;"
             Message="Служба GuardianAI уже установлена. Если Guardian AI есть в списке приложений, удалите его там. Если службу ставили скриптом, запустите uninstall-service.ps1 -PurgeLogs. Журнал и отчёты при этом удаляются, нужные скопируйте заранее." />
     <!-- Откат выключен (политика DisableRollback): Windows Installer не выполнит ни отката файлов, ни наших rollback-действий,
          и сорванная установка оставила бы машину без службы. Microsoft советует не начинать установку. Installed — ремонт и
@@ -62,13 +70,13 @@
     <CustomAction Id="InstallService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Inst)" />
     <CustomAction Id="UpgradeService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Inst) -KeepData" />
     <CustomAction Id="RemoveService" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Uninst) -PurgeLogs" />
-    <CustomAction Id="RemoveServiceKeepData" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Uninst)" />
+    <CustomAction Id="RemoveServiceKeepData" Directory="installfolder" Execute="deferred" Impersonate="no" Return="check" ExeCommand="$(Run) $(Uninst) -KeepService" />
     <!-- Откат (rollback): стоит в расписании перед парным действием. Чистая установка: службу и данные, которые она
          создала, убираем только если служба уже есть (-OnlyIfInstalled: сорванная предпроверка ничего не трогает).
-         Обновление: данные не трогаем. Отмена удаления с -KeepData возвращает службу прежней версии (файлы к этому
+         Обновление: данные и службу не удаляем. Отмена удаления с -KeepData возвращает службу прежней версии (файлы к этому
          моменту уже вернул MSI). Откат удаления с очисткой данных (RemoveService) невозможен: данные стёрты. -->
     <CustomAction Id="RollbackInstall" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Uninst) -PurgeLogs -OnlyIfInstalled" />
-    <CustomAction Id="RollbackUpgrade" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Uninst) -OnlyIfInstalled" />
+    <CustomAction Id="RollbackUpgrade" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Uninst) -KeepService -OnlyIfInstalled" />
     <CustomAction Id="RestoreService" Directory="installfolder" Execute="rollback" Impersonate="no" Return="ignore" ExeCommand="$(Run) $(Inst) -KeepData" />
 
     <InstallExecuteSequence>
