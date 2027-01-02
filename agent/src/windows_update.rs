@@ -1134,6 +1134,7 @@ pub fn report_part_noting<E>(
         }
     };
     Ok(crate::part::ReportPart {
+        foreign: vec![],
         events,
         checked,
         incomplete: partial
