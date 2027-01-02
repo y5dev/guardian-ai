@@ -37,7 +37,8 @@
 
 1. Кладёт `guardian-agent.exe` (и `guardian-desktop.exe`, если собран) и скрипты в `%ProgramFiles%\GuardianAI`. С десктопом —
    ещё ярлык «Guardian AI» в меню «Пуск» для всех пользователей (T-0173; `build.ps1` проверяет его в готовом MSI
-   скриптом [check-shortcut.ps1](check-shortcut.ps1)).
+   скриптом [check-shortcut.ps1](check-shortcut.ps1)). Туда же кладутся `LICENSE`, `NOTICE` и `THIRD-PARTY-LICENSES.txt`
+   ([ниже](#лицензии)); MSI удаляет их вместе с программой.
 2. `install-service.ps1` (от SYSTEM): закрывает ACL каталога установки; регистрирует службу под
    `NT AUTHORITY\LocalService` с recovery «только перезапуск»; ставит `sidtype restricted` и **проверяет его через
    `sc qsidtype` — не `RESTRICTED` значит установка прерывается** и откатывается (служба, источник событий, файлы);
@@ -58,7 +59,7 @@ COM и реестра без особых прав. Что служба с эт�
 `agent/tests/service_lifecycle.rs` и шаг 1 ниже.
 
 **`updates`** — входящие обновления: пишет служба, читает подкоманда `update` от администратора (`agent/README.md`,
-«Обновление»). Права — как у `reports`; ссылка вместо каталога — отказ (и при обновлении, как у `logs` и `reports`).
+«Обновление»). Там же `consent` — согласие на проверку обновлений (пишет `guardian-fix.exe`) и `state.json` — память службы о последнем манифесте. Права — как у `reports`; ссылка вместо каталога — отказ (и при обновлении, как у `logs` и `reports`).
 
 **`threats`** — согласие на загрузку данных об уязвимостях и сами данные (T-0155): пишут служба и `guardian-fix.exe`. Права —
 как у `reports`. При обновлении остаются, при удалении приложения удаляются.
@@ -107,7 +108,8 @@ TrustedInstaller. Та же сверка повторяется последне
 
 В обоих случаях удалите продукт и поставьте заново. Перед обновлением такой сборки закройте окно «Службы».
 
-Откат удаления с очисткой данных невозможен: данные уже стёрты. Откат на ВМ не проверен — см. шаг 5б ниже.
+Откат удаления с очисткой данных невозможен: данные уже стёрты. Те же действия с ключами из `Package.wxs` проверяет в CI на
+настоящей службе `service_lifecycle.rs` (`failed_update_returns_previous_version`); весь MSI на ВМ не проверен — см. шаг 5б ниже.
 
 **Служба помечена к удалению.** Если дескриптор службы держит другой процесс (например, открыто `services.msc`), Windows
 удалённую службу только помечает (`DeleteFlag=1` в её ключе реестра) и убирает, когда дескриптор закроют или компьютер
@@ -152,7 +154,7 @@ TrustedInstaller. Та же сверка повторяется последне
 Удаляет службу, `%ProgramFiles%\GuardianAI`, **источник событий `GuardianAI`**, значения `GuardianAI` в `Run`/`RunOnce`
 (машина и загруженные профили; v0 автозапуск не создаёт — очистка на будущее) и **данные службы**
 `%ProgramData%\GuardianAI`: только свои файлы (`agent.log*`, `report-<uuid>.json[.tmp]`, `baseline.json[.tmp]`, в `updates` — манифест
-`release-v1.json`, подписи `release-v1.json.<ключ>.minisig`, пакет `GuardianAI-<версия>.msi`, их `.tmp`, в `threats` — согласие, индекс и наборы данных об уязвимостях, их `.tmp`, в корне — `cloud-device.bin[.tmp]` и `access-status.bin[.tmp]`), затем пустые каталоги. Запись с именем
+`release-v1.json`, подписи `release-v1.json.<ключ>.minisig`, пакет `GuardianAI-<версия>.msi`, `state.json`, `consent`, их `.tmp`, в `threats` — согласие, индекс и наборы данных об уязвимостях, их `.tmp`, в корне — `cloud-device.bin[.tmp]` и `access-status.bin[.tmp]`), затем пустые каталоги. Запись с именем
 файла данных удаляется, чем бы она ни была: ссылка и junction — сами, без изменения цели и её прав, каталог — вместе с
 содержимым. Так же удаляются каталоги `<имя>.moved-<guid>`, которые оставило обновление (имя — точное: имя файла данных,
 `.moved-`, 32 шестнадцатеричных знака). Обход идёт по открытым дескрипторам, по ссылкам не переходит; пределы на одну
@@ -192,6 +194,11 @@ TrustedInstaller. Та же сверка повторяется последне
 pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop] [-Lab]   # результат: installer\out\GuardianAI-<версия>-unsigned.msi
 ```
 
+**Сведения о версии exe.** `FileVersion`, `ProductVersion`, `ProductName` и `FileDescription` всех exe заполнены, номер равен
+версии MSI (сборка это проверяет): у службы и помощника ресурс пишет `agent/build.rs`, у окна — Tauri. По версии файла
+Windows Installer решает, заменять ли exe: новый номер заменяет прежний файл и файл без версии (сборки до T-0218). Exe с
+тем же номером он поверх не ставит, поэтому изменённые exe выпускаются только с новым номером.
+
 **Номер версии один** — `version` в `agent/Cargo.toml`. `build.ps1` берёт его из собранного `guardian-agent.exe` (exe без
 параметров печатает `guardian-agent <версия>`; с этим же номером подкоманда `update` сравнивает манифест) и передаёт в MSI.
 Сборка падает, если `-Version` задан и не равен версии exe, если номер не вида `x.y.z` и если `ProductVersion` готового MSI
@@ -225,9 +232,26 @@ MSI называется `GuardianAI-<версия>-lab-unsigned.msi`. Без `-
 предупреждение останавливают сборку, MSI удаляется. Ни одна проверка не отключена; если придётся — только поимённо (`-sice ICExx`) и с
 причиной здесь.
 
-Нужны Rust (MSVC) и .NET SDK 8+. Лежащий в `installer\out\wix` `wix.exe` используется, только если `wix --version` совпадает
+Нужны Rust (MSVC), .NET SDK 8+ и Node.js 22+. Лежащий в `installer\out\wix` `wix.exe` используется, только если `wix --version` совпадает
 с `$WixVersion`; иначе сборка останавливается (удалите этот каталог и запустите снова). Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
 сливаются после явного «да» владельца.
+
+## Лицензии
+
+`THIRD-PARTY-LICENSES.txt` — сторонние компоненты, попавшие в пакет, с текстами их лицензий. **Обновлять его руками не
+нужно:** `build.ps1` при каждой сборке строит список из `Cargo.lock` обоих workspace (`cargo metadata`, обычные зависимости
+для Windows x64) и, с `-WithDesktop`, из `apps/desktop/package-lock.json` ([third-party.mjs](third-party.mjs)). Посмотреть
+без сборки MSI (после `npm ci` в `apps/desktop`; сам скрипт в сеть не ходит, крейты должны быть в кеше — их скачивает
+`cargo fetch --locked` в корне и в `apps/desktop/src-tauri`):
+
+```powershell
+node installer\third-party.mjs list.txt --desktop
+```
+
+Новая зависимость с лицензией не из списка `ALLOWED` в `third-party.mjs` роняет тест и сборку: решение описывают в PR, а не
+меняют зависимость молча. Если в пакете нет файла лицензии, его текст берётся из репозитория автора и кладётся в
+[licenses/](licenses) как `<имя>.txt`; там же тексты стандартной библиотеки Rust и Microsoft WebView2Loader (его `LICENSE.txt`
+из NuGet-пакета WebView2 SDK).
 
 ## Проверка на чистых ВМ (владелец, #170)
 
@@ -255,7 +279,8 @@ MSI называется `GuardianAI-<версия>-lab-unsigned.msi`. Без `-
    ```powershell
    $fake = "$env:TEMP\not-a-service.exe"; Copy-Item "$env:SystemRoot\System32\whoami.exe" $fake
    installer\out\wix\wix.exe build installer\Package.wxs -arch x64 -o installer\out\GuardianAI-0.2.0-fail.msi `
-     -d Version=0.2.0 -d AgentExe=$fake -d ScriptsDir="$PWD\agent\scripts"
+     -d Version=0.2.0 -d AgentExe=$fake -d FixExe=$PWD\target\release\guardian-fix.exe -d ScriptsDir="$PWD\agent\scripts" `
+     -d License=$PWD\LICENSE -d Notice=$PWD\NOTICE -d ThirdParty=$PWD\installer\out\THIRD-PARTY-LICENSES.txt
    ```
    (те же параметры, что передаёт `build.ps1`, но без десктопа и с другим `AgentExe`; `-d DesktopExe=...` добавляйте, только
    если ставили 0.1.0 с десктопом). Команда собирает MSI без запуска, проверена сборкой во временном каталоге; файл назван `-fail`, чтобы не затереть

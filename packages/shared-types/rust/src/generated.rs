@@ -631,6 +631,12 @@ pub enum SubjectLabel {
     ThirdPartyAvUnverified,
     #[serde(rename = "third_party_firewall_unverified")]
     ThirdPartyFirewallUnverified,
+    #[serde(rename = "smartscreen_off_policy")]
+    SmartscreenOffPolicy,
+    #[serde(rename = "smartscreen_off_machine")]
+    SmartscreenOffMachine,
+    #[serde(rename = "smartscreen_edge_off_policy")]
+    SmartscreenEdgeOffPolicy,
 }
 
 /// Оценка вероятности заражения — отдельно от score (состояния защиты компьютера) и на него не влияет. not_assessed — проверка на заражение не выполнялась (это не «чисто»); indicators_found — есть событие threat_detected.
@@ -1700,7 +1706,7 @@ pub fn parse_ai_report(s: &str) -> Result<AiReport, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение).
+/// Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. update_status — состояние обновлений программы, только чтение: разрешить или запретить проверку обновлений по IPC нельзя, это делает помощник guardian-fix.exe после окна UAC. Команды установки обновления нет: её запускает только пользователь через окно UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
     #[serde(rename = "service_status")]
@@ -1721,6 +1727,8 @@ pub enum IpcCommand {
     ForgetDevice,
     #[serde(rename = "threat_data")]
     ThreatData,
+    #[serde(rename = "update_status")]
+    UpdateStatus,
 }
 
 /// Отказ службы: только фиксированный код, без входных данных.
@@ -1745,7 +1753,7 @@ pub enum CloudDevice {
     Failed,
 }
 
-/// Действие в журнале помощника: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв). Последние три не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.
+/// Действие в журнале помощника: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв), update_checks_on и update_checks_off (согласие на проверку обновлений программы и его отзыв). Кроме первых, они не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordedAction {
     #[serde(rename = "enable_defender_realtime")]
@@ -1760,6 +1768,10 @@ pub enum RecordedAction {
     ThreatDataOn,
     #[serde(rename = "threat_data_off")]
     ThreatDataOff,
+    #[serde(rename = "update_checks_on")]
+    UpdateChecksOn,
+    #[serde(rename = "update_checks_off")]
+    UpdateChecksOff,
 }
 
 /// Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.
@@ -1941,7 +1953,7 @@ pub fn parse_history(s: &str) -> Result<History, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего.
+/// Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок, загрузка данных об уязвимостях или проверка обновлений программы), а не строка от вызывающего.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionTarget {
     #[serde(rename = "firewall_domain")]
@@ -1954,6 +1966,8 @@ pub enum ActionTarget {
     History,
     #[serde(rename = "threat_data")]
     ThreatData,
+    #[serde(rename = "updates")]
+    Updates,
 }
 
 /// Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.
@@ -2050,6 +2064,111 @@ if !check_timestamp(v) { return Err(err("at", "не соответствует �
 
 /// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
 pub fn parse_action_record(s: &str) -> Result<ActionRecord, Error> {
+    if s.len() > MAX_DOCUMENT_BYTES {
+        return Err(err("document", "слишком большой"));
+    }
+    serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
+}
+
+/// Разрешил ли пользователь проверку обновлений. off — не разрешал или отозвал разрешение: запросов нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateChecks {
+    #[serde(rename = "on")]
+    On,
+    #[serde(rename = "off")]
+    Off,
+}
+
+/// Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateResult {
+    #[serde(rename = "unconfirmed")]
+    Unconfirmed,
+    #[serde(rename = "up_to_date")]
+    UpToDate,
+    #[serde(rename = "available")]
+    Available,
+}
+
+/// Состояние обновлений программы у службы. version — только при available. confirmed_at — время последней удачной проверки.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "UpdateStatusRaw")]
+pub struct UpdateStatus {
+    checks: UpdateChecks,
+    result: UpdateResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateStatusRaw {
+    checks: UpdateChecks,
+    result: UpdateResult,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    confirmed_at: Option<String>,
+}
+
+impl TryFrom<UpdateStatusRaw> for UpdateStatus {
+    type Error = Error;
+
+    fn try_from(r: UpdateStatusRaw) -> Result<Self, Error> {
+        let v = Self {
+            checks: r.checks,
+            result: r.result,
+            version: r.version,
+            confirmed_at: r.confirmed_at,
+        };
+        v.validate()?;
+        Ok(v)
+    }
+}
+
+impl UpdateStatus {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(checks: UpdateChecks, result: UpdateResult, version: Option<String>, confirmed_at: Option<String>) -> Result<Self, Error> {
+        let v = Self { checks, result, version, confirmed_at };
+        v.validate()?;
+        Ok(v)
+    }
+
+    /// Проверка ограничений схемы (длины, диапазоны, шаблоны); вложенные типы проверены при их создании.
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(v) = &self.version {
+if v.chars().count() < 5 { return Err(err("version", "короче 5 символов")); }
+if v.chars().count() > 13 { return Err(err("version", "длиннее 13 символов")); }
+if !check_safe_text(v) { return Err(err("version", "не соответствует шаблону")); }
+        }
+        if let Some(v) = &self.confirmed_at {
+if v.chars().count() > 40 { return Err(err("confirmed_at", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("confirmed_at", "не соответствует шаблону")); }
+        }
+        Ok(())
+    }
+
+    pub fn checks(&self) -> UpdateChecks {
+        self.checks
+    }
+
+    pub fn result(&self) -> UpdateResult {
+        self.result
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn confirmed_at(&self) -> Option<&str> {
+        self.confirmed_at.as_deref()
+    }
+}
+
+/// Разбор документа с проверкой: serde (структура, неизвестные поля) + validate().
+pub fn parse_update_status(s: &str) -> Result<UpdateStatus, Error> {
     if s.len() > MAX_DOCUMENT_BYTES {
         return Err(err("document", "слишком большой"));
     }
@@ -2248,7 +2367,7 @@ pub fn parse_ipc_request(s: &str) -> Result<IpcRequest, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device или threat_data) либо код отказа (error).
+/// Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data или update_status) либо код отказа (error).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "IpcResponseRaw")]
 pub struct IpcResponse {
@@ -2278,6 +2397,8 @@ pub struct IpcResponse {
     cloud_device: Option<CloudDevice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     threat_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_status: Option<UpdateStatus>,
 }
 
 #[derive(Deserialize)]
@@ -2309,6 +2430,8 @@ struct IpcResponseRaw {
     cloud_device: Option<CloudDevice>,
     #[serde(default)]
     threat_data: Option<bool>,
+    #[serde(default)]
+    update_status: Option<UpdateStatus>,
 }
 
 impl TryFrom<IpcResponseRaw> for IpcResponse {
@@ -2330,6 +2453,7 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
             export_next: r.export_next,
             cloud_device: r.cloud_device,
             threat_data: r.threat_data,
+            update_status: r.update_status,
         };
         v.validate()?;
         Ok(v)
@@ -2338,8 +2462,8 @@ impl TryFrom<IpcResponseRaw> for IpcResponse {
 
 impl IpcResponse {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>, threat_data: Option<bool>) -> Result<Self, Error> {
-        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device, threat_data };
+    pub fn new(schema_version: SchemaVersion, snapshot_id: String, service_state: Option<ServiceState>, report_state: Option<ReportState>, report: Option<ScanReport>, scan_progress: Option<u32>, error: Option<IpcError>, history: Option<History>, action_log: Option<Vec<ActionRecord>>, export_reports: Option<Vec<ScanReport>>, export_total: Option<u32>, export_next: Option<u32>, cloud_device: Option<CloudDevice>, threat_data: Option<bool>, update_status: Option<UpdateStatus>) -> Result<Self, Error> {
+        let v = Self { schema_version, snapshot_id, service_state, report_state, report, scan_progress, error, history, action_log, export_reports, export_total, export_next, cloud_device, threat_data, update_status };
         v.validate()?;
         Ok(v)
     }
@@ -2423,6 +2547,10 @@ if *v > 5000 { return Err(err("export_next", "больше 5000")); }
 
     pub fn threat_data(&self) -> Option<bool> {
         self.threat_data
+    }
+
+    pub fn update_status(&self) -> Option<&UpdateStatus> {
+        self.update_status.as_ref()
     }
 }
 

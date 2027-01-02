@@ -8,6 +8,7 @@
 use crate::anonymize::{normalize_path, redact, Identity};
 use crate::part::{self, ReportPart};
 use guardian_shared_types::{Component, IncompleteReason, Subject};
+use std::collections::HashMap;
 
 /// Метка вместо имени, не прошедшего проверку схемы (управляющие/невидимые символы и т. п.).
 const BAD_NAME: &str = "<invalid>";
@@ -23,6 +24,17 @@ pub struct RawProcess {
     pub image_path: Option<String>,
 }
 
+/// Сеанс и время создания процесса. PID переиспользуются, поэтому «тот же процесс» — это тот же PID и та же пара.
+/// Только в памяти: в событие, отчёт и журнал не попадает (УГ-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub session: u32,
+    pub created: i64,
+}
+
+/// PID → сеанс и время создания.
+pub type Marks = HashMap<u32, Mark>;
+
 /// Процесс в формате схемы: `subject` — проверенный `Subject` (имя, обезличенный путь).
 /// `parent_pid` может указывать на уже завершённый процесс (PID переиспользуются) — это не ошибка.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +46,8 @@ pub struct ProcessInfo {
     /// признак «путь нестандартный или скрыт», а не нейтральное состояние; имя без пути и родительский PID
     /// сигналом доверия не являются. Сырой путь не уходит никогда.
     pub path_dropped: bool,
+    /// `None` — сеанс не определён.
+    pub mark: Option<Mark>,
 }
 
 pub(crate) fn file_name_matches(path: &str, name: &str) -> bool {
@@ -43,15 +57,21 @@ pub(crate) fn file_name_matches(path: &str, name: &str) -> bool {
 
 /// Приводит сырые данные к `ProcessInfo`; недопустимые строки не роняют сборку, а заменяются/отбрасываются.
 pub fn normalize(raw: RawProcess, id: &Identity) -> ProcessInfo {
+    normalize_with(raw, id, str::to_owned)
+}
+
+/// [`normalize`] с раскрытием коротких имён 8.3 (`long_path::expand`): программа, запущенная по короткому пути, — тот же
+/// объект, что её запись автозапуска.
+fn normalize_with(raw: RawProcess, id: &Identity, expand: impl Fn(&str) -> String) -> ProcessInfo {
     let name: String = redact(&raw.name, id).chars().take(MAX_NAME_CHARS).collect();
     // Гонка: PID мог смениться между снимком и запросом пути — тогда путь чужого процесса. Имя файла в пути
     // обязано совпасть с `szExeFile` (без учёта регистра), иначе путь отбрасываем. Проверка — по сырому пути
-    // и сырому имени, до нормализатора.
+    // и сырому имени, до раскрытия 8.3 (в `szExeFile` имя тоже короткое) и нормализатора.
     let path = raw
         .image_path
         .as_deref()
         .filter(|p| file_name_matches(p, &raw.name))
-        .and_then(|p| normalize_path(p, id));
+        .and_then(|p| normalize_path(&expand(p), id));
     let had_path = raw.image_path.is_some();
 
     let build = |n: &str, p: Option<String>| Subject::new(n.to_owned(), None, p);
@@ -71,6 +91,7 @@ pub fn normalize(raw: RawProcess, id: &Identity) -> ProcessInfo {
         parent_pid: raw.parent_pid,
         subject,
         path_dropped,
+        mark: None,
     }
 }
 
@@ -109,15 +130,21 @@ pub fn report_part<E>(
 }
 
 #[cfg(windows)]
-pub use win::collect;
-#[cfg(windows)]
 pub(crate) use win::image_path;
+#[cfg(windows)]
+pub use win::{collect, marks};
 
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::io;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use std::mem::{offset_of, size_of};
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -125,6 +152,7 @@ mod win {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
     fn from_wide(w: &[u16]) -> String {
         let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
@@ -150,8 +178,64 @@ mod win {
         (ok != 0).then(|| from_wide(&buf[..len as usize]))
     }
 
-    /// Список процессов текущей системы. Ошибка — только если не удалось получить снимок.
+    /// Сеансы всех процессов одним снимком. Процессы не открываются: службе (LocalService, restricted SID) чужие
+    /// процессы недоступны, поэтому `ProcessIdToSessionId` не подходит. Прав вызов не требует.
+    pub fn marks() -> io::Result<Marks> {
+        type Row = SYSTEM_PROCESS_INFORMATION;
+        /// `CreateTime` внутри `Reserved1` (после WorkingSetPrivateSize, двух `u32` и CycleTime).
+        const CREATED: usize = offset_of!(Row, Reserved1) + 24;
+        let mut buf = vec![0u64; 64 * 1024];
+        for _ in 0..8 {
+            let (size, mut need) = ((buf.len() * 8) as u32, 0);
+            // SAFETY: buf — size байт, выровнен по 8; need валиден.
+            let st = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                    &mut need,
+                )
+            };
+            if st == STATUS_INFO_LENGTH_MISMATCH {
+                // С запасом: между вызовами появляются новые процессы.
+                buf = vec![0; (need.max(size) as usize).div_ceil(8) + 8 * 1024];
+                continue;
+            }
+            if st != 0 {
+                break;
+            }
+            let (base, len) = (buf.as_ptr().cast::<u8>(), buf.len() * 8);
+            let mut out = Marks::new();
+            let mut at = 0usize;
+            while at + size_of::<Row>() <= len {
+                // SAFETY: запись целиком внутри буфера (условие цикла), чтение без требований к выравниванию.
+                let (row, created) = unsafe {
+                    (
+                        base.add(at).cast::<Row>().read_unaligned(),
+                        base.add(at + CREATED).cast::<i64>().read_unaligned(),
+                    )
+                };
+                out.insert(
+                    row.UniqueProcessId as usize as u32,
+                    Mark {
+                        session: row.SessionId,
+                        created,
+                    },
+                );
+                if row.NextEntryOffset == 0 {
+                    return Ok(out);
+                }
+                at += row.NextEntryOffset as usize;
+            }
+            break;
+        }
+        Err(io::Error::other("сеансы процессов не прочитаны"))
+    }
+
+    /// Список процессов текущей системы. Сеансы не прочитаны — процессы без них (владелец неизвестен). Ошибка — только
+    /// если не удалось получить снимок.
     pub fn collect(id: &Identity) -> io::Result<Vec<ProcessInfo>> {
+        let marks = marks().unwrap_or_default();
         // SAFETY: снимок процессов, 0 — без привязки к конкретному PID.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
@@ -164,7 +248,7 @@ mod win {
         // SAFETY: snap валиден, e инициализирована.
         let mut more = unsafe { Process32FirstW(snap, &mut e) } != 0;
         while more {
-            out.push(normalize(
+            let mut p = normalize_with(
                 RawProcess {
                     pid: e.th32ProcessID,
                     parent_pid: e.th32ParentProcessID,
@@ -172,7 +256,10 @@ mod win {
                     image_path: image_path(e.th32ProcessID),
                 },
                 id,
-            ));
+                |p| crate::long_path::expand(p, id.system_drive),
+            );
+            p.mark = marks.get(&p.pid).copied();
+            out.push(p);
             // SAFETY: как выше.
             more = unsafe { Process32NextW(snap, &mut e) } != 0;
         }
@@ -219,6 +306,18 @@ mod tests {
     fn inaccessible_path_is_not_an_error() {
         let p = normalize(raw("System", None));
         assert_eq!(p.subject.path(), None);
+        assert!(!p.path_dropped);
+    }
+
+    /// Имя процесса короткое, как и путь: сверка идёт до раскрытия, путь не отбрасывается.
+    #[test]
+    fn short_image_path_is_expanded_after_the_name_check() {
+        let p = normalize_with(
+            raw("PROGRA~1.EXE", Some(r"C:\Tools\PROGRA~1.EXE")),
+            &id(),
+            |_| r"C:\Tools\program file.exe".into(),
+        );
+        assert_eq!(p.subject.path(), Some(r"C:\Tools\program file.exe"));
         assert!(!p.path_dropped);
     }
 
@@ -295,6 +394,13 @@ mod tests {
             .find(|p| p.pid == me)
             .expect("свой процесс в списке");
         assert!(mine.subject.name().to_ascii_lowercase().ends_with(".exe"));
+        // Сеанс — тот же, что говорит Windows о своём процессе; пара не меняется, пока процесс жив.
+        let session = guardian_ipc::pipe::current_user().unwrap().session;
+        assert_eq!(mine.mark.unwrap().session, session);
+        assert_eq!(marks().unwrap().get(&me).copied(), mine.mark);
+        assert!(mine.mark.unwrap().created > 0);
+        // Сеанс виден и у процессов, открыть которые нельзя.
+        assert!(list.iter().filter(|p| p.mark.is_some()).count() * 10 > list.len() * 9);
         // Все записи уже прошли Subject::new; повторная проверка + нет сырых профильных путей и имени
         // пользователя (сообщения без значений: журнал CI публичный).
         let user = std::env::var("USERNAME").unwrap().to_lowercase();

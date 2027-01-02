@@ -185,7 +185,7 @@ describe("«это нормально»", () => {
       severity: "medium",
       subject: { name: "Private" },
     });
-    for (const rule of ["FW-002", "FW-004", "FW-005"]) {
+    for (const rule of ["FW-002", "FW-004", "FW-005", "SS-001", "SS-002", "CHK-005"]) {
       const r = report([fw], [finding(rule, "medium", 9)]);
       expect(normalKey(r, r.findings[0]), rule).toBeNull();
     }
@@ -216,6 +216,66 @@ describe("«это нормально»", () => {
     const v = buildView(r, false, false, empty);
     expect(v.problems.map((p) => p.ruleId)).toEqual(["AUT-002", "THR"]);
     expect(v.hidden).toBe(0);
+  });
+});
+
+describe("SmartScreen: отметить можно только SS-003", () => {
+  const ss = (n: number, rule: string, severity: ReportFinding["severity"], name: string) =>
+    [
+      event(n, { kind: "protection_state_changed", component: "smartscreen", severity, subject: { name } }),
+      finding(rule, severity, n),
+    ] as const;
+  const edge = ss(11, "SS-003", "medium", "smartscreen_edge_off_policy");
+  const apps = ss(12, "SS-001", "high", "smartscreen_off_policy");
+  const machine = ss(13, "SS-002", "high", "smartscreen_off_machine");
+  /** Отчёт службы: `read` — настройки компьютера прочитаны целиком; «проверен» SmartScreen не бывает. */
+  const rep = (found: (readonly [SecurityEvent, ReportFinding])[], read = true): ScanReport => ({
+    ...report(
+      found.map((x) => x[0]),
+      found.map((x) => x[1]),
+    ),
+    incomplete_components: ["smartscreen"],
+    incomplete_reasons: read ? [{ component: "smartscreen", reason: "user_profile_unread" }] : [],
+  });
+  const off = rep([edge]);
+  const key = normalKey(off, off.findings[0])!;
+
+  it("отмеченная SS-003 не показывается и не даёт рекомендаций", () => {
+    const v = buildView(off, false, false, new Set([key]));
+    expect(v.problems).toEqual([]);
+    expect(v.hidden).toBe(1);
+    expect(v.next.text).not.toBe(buildView(off).next.text);
+  });
+
+  it("появилась SS-001 или SS-002 — предупреждение есть", () => {
+    for (const other of [apps, machine]) {
+      const v = buildView(rep([edge, other]), false, false, new Set([key]));
+      expect(v.problems.map((p) => p.ruleId)).toEqual([other[1].rule_id]);
+    }
+  });
+
+  it("SS-001, SS-002 и CHK-005 не отметить и ключом, записанным в хранилище вручную", () => {
+    const chk = ss(14, "CHK-005", "medium", "smartscreen");
+    for (const [e, f] of [apps, machine, chk]) {
+      const r = rep([[e, f]]);
+      expect(normalKey(r, r.findings[0]), f.rule_id).toBeNull();
+      for (const severity of [f.severity, "medium"]) {
+        const forged = JSON.stringify(["smartscreen", f.rule_id, severity, e.subject!.name, "", ""]);
+        localStorage.setItem("guardian.normal.v1", JSON.stringify([{ key: forged, title: "t" }]));
+        expect(loadNormal(), forged).toEqual([]);
+        expect(buildView(r, false, false, new Set([forged])).problems).toHaveLength(1);
+      }
+    }
+  });
+
+  it("политика прочитана и SmartScreen включён — отметка снята, новое выключение видно; не прочиталась — остаётся", () => {
+    saveNormal([{ key, title: "t" }]);
+    expect(syncNormal(off)).toHaveLength(1);
+    expect(syncNormal(rep([], false))).toHaveLength(1);
+    expect(syncNormal(rep([]))).toEqual([]);
+    expect(loadNormal()).toEqual([]);
+    const host = render(<Dashboard service={svc} load={{ kind: "report", report: off }} />);
+    expect(queryByRole(host, "button", { name: /Это нормально/ })).not.toBeNull();
   });
 });
 

@@ -827,8 +827,8 @@ pub enum UnknownField {
     HostsBlocksUpdates,
     LastInstallDay,
     RebootPending,
-    /// Служба лицензирования не ответила про ESU. Не `check_failed`, а «неполно» ([`RawUpdate::is_incomplete`]): так в
-    /// журнале и отчёте сбой отличается от «подписку определить нельзя».
+    /// Служба лицензирования не ответила про ESU. Не `check_failed` и не «неполно»: неизвестно только наличие ESU, его
+    /// отмечает `os_esu_unknown` (T-0206). Строка журнала отличает сбой от «подписку определить нельзя».
     EsuLicense,
 }
 
@@ -872,11 +872,11 @@ pub fn journal_lines(last: &mut Vec<UnknownField>, now: &[UnknownField]) -> Vec<
 }
 
 impl RawUpdate {
-    /// Результат неполон: правила брандмауэра не прочитались (признак «серверы закрыты брандмауэром» не проверен) или
-    /// служба лицензирования не ответила про ESU.
+    /// Результат неполон: правила брандмауэра не прочитались (признак «серверы закрыты брандмауэром» не проверен).
     /// Это не «здорово»: компонент не отмечается проверенным, а находки по остальным признакам сохраняются.
+    /// Молчание службы лицензирования сюда не входит: иначе уведомления о других находках терялись бы (T-0206).
     pub fn is_incomplete(&self) -> bool {
-        self.firewall_blocks_updates == Val::Unknown || self.esu_year == Val::Unknown
+        self.firewall_blocks_updates == Val::Unknown
     }
 
     /// Находки в формате схемы. Исправное состояние — пустой список. `now` — метка `…Z`; `new_id` даёт UUID
@@ -1216,7 +1216,9 @@ pub fn report_part_noting<E>(
 }
 
 #[cfg(windows)]
-pub use win::collect;
+pub use win::{collect, esu_license};
+#[cfg(windows)]
+pub(crate) use win::{read_dword, read_short_string};
 
 #[cfg(windows)]
 mod win {
@@ -1400,11 +1402,29 @@ mod win {
         }
     }
 
-    fn read_dword(path: &str, name: &str) -> Val<u32> {
+    pub(crate) fn read_dword(path: &str, name: &str) -> Val<u32> {
         let mut b = [0u8; 4];
         match query(path, name, &mut b) {
             Ok(None) => Val::Unset,
             Ok(Some((REG_DWORD, 4))) => Val::Set(u32::from_le_bytes(b)),
+            _ => Val::Unknown,
+        }
+    }
+
+    /// Короткая строка `REG_SZ` (до 31 знака); длиннее или другого типа — неизвестно.
+    pub(crate) fn read_short_string(path: &str, name: &str) -> Val<String> {
+        let mut b = [0u8; 64];
+        match query(path, name, &mut b) {
+            Ok(None) => Val::Unset,
+            Ok(Some((REG_SZ, size))) => {
+                let w: Vec<u16> = b[..(size as usize).min(b.len())]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                Val::Set(from_wide(&w))
+            }
             _ => Val::Unknown,
         }
     }
@@ -1684,6 +1704,13 @@ mod win {
         // SAFETY: h открыт выше.
         unsafe { SLClose(h) };
         res
+    }
+
+    /// Запрос лицензий ESU для Windows 10 22H2 на любой сборке: им тест службы проверяет, отвечает ли служба
+    /// лицензирования под учётной записью службы Guardian (T-0206, `tests/service_lifecycle.rs`).
+    #[doc(hidden)]
+    pub fn esu_license() -> Val<u32> {
+        esu_year(&ESU_22H2)
     }
 
     /// Читает состояние Windows Update. Ошибка — только если не прочиталось вообще ничего осмысленного;
@@ -2861,9 +2888,10 @@ mod tests {
         }
     }
 
-    /// Сбой службы лицензирования и домашняя ESU дают одну находку, но сбой виден как «неполно» и в журнале.
+    /// Сбой службы лицензирования и домашняя ESU дают одну находку, но сбой виден в журнале.
+    /// Компонент при этом проверен (T-0206): неизвестно только наличие ESU, остальное прочитано.
     #[test]
-    fn licensing_failure_is_incomplete_and_journaled() {
+    fn licensing_failure_is_journaled_and_component_stays_checked() {
         let id = || "00000000-0000-4000-8000-000000000001".to_owned();
         for (lic, failed) in [(Val::Unknown, true), (Val::Unset, false)] {
             let r = win10("Core", Val::Set(7943), lic);
@@ -2871,9 +2899,8 @@ mod tests {
             let mut fields = None;
             let p =
                 report_part_noting::<()>(Ok(r), NOW, id, |f| fields = Some(f.to_vec())).unwrap();
-            let gap = (Component::WindowsUpdate, IncompleteReason::SourceUnread);
-            assert_eq!(p.incomplete, if failed { vec![gap] } else { vec![] });
-            assert_eq!(p.checked, (!failed).then_some(Component::WindowsUpdate));
+            assert!(p.incomplete.is_empty());
+            assert_eq!(p.checked, Some(Component::WindowsUpdate));
             let want = if failed {
                 vec![UnknownField::EsuLicense]
             } else {

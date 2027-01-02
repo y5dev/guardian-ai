@@ -47,7 +47,7 @@ fn background_scan_cost_is_within_thresholds() {
     // Второй проход — установившийся режим службы: кэш подписей прогрет, база снята.
     for pass in ["first", "steady"] {
         let (cpu, t) = (cpu_secs(), Instant::now());
-        let out = full_scan(com, &live, &base, &Run::default());
+        let out = full_scan(com, &live, &base, None, &Run::default());
         let (cpu, wall, peak) = (cpu_secs() - cpu, t.elapsed().as_secs_f64(), peak_ws_mb());
         println!("background scan ({pass}): cpu {cpu:.2} s, wall {wall:.2} s, peak working set {peak:.1} MiB");
         assert!(matches!(out, Outcome::Done(_)), "проверка не завершилась");

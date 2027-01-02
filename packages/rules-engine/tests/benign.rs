@@ -7,11 +7,15 @@ use guardian_shared_types::{parse_security_event, Component, ScanReport};
 use serde_json::{json, Value};
 
 /// Сколько безобидных сценариев сейчас получают «attention». Изменение — осознанное, вместе с документом.
-const ATTENTION_NOW: usize = 14;
+const ATTENTION_NOW: usize = 17;
 
 /// Контрольные сценарии поимённо. Новый — осознанное изменение: пометкой `control` иначе можно спрятать безобидный
 /// сценарий, на котором правила дают ложную тревогу.
-const CONTROL: [&str; 1] = ["windows10_esu_licensed_without_updates"];
+const CONTROL: [&str; 3] = [
+    "windows10_esu_licensed_without_updates",
+    "smartscreen_off_for_computer",
+    "smartscreen_off_by_policy",
+];
 
 fn scenarios() -> Vec<Value> {
     serde_json::from_str(include_str!("benign/scenarios.json")).unwrap()

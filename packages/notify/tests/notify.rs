@@ -1,6 +1,6 @@
 //! Решение «состояние сменилось» и доставка уведомлений. Перенесено из `apps/desktop/src/notify.test.ts` и
 //! `src-tauri/tests/notify.rs` (T-0040): то же поведение, теперь в ядре.
-use guardian_notify::{Prefs, State, Toast, CATEGORIES, MIN_GAP};
+use guardian_notify::{protection, Prefs, State, Toast, CATEGORIES, MIN_GAP};
 use serde_json::{json, Value};
 
 const NOON: Option<u16> = Some(12 * 60);
@@ -94,8 +94,10 @@ fn unknown_keeps_what_was_remembered() {
         run(&[ok(), unknown, bad("DEF-001")]),
         [NONE, NONE, vec!["defender"]]
     );
+    // T-0205: правило общее для всех категорий — находка high предупреждает и при неполной проверке Defender (раньше
+    // здесь ждали молчания); без high неполная проверка по-прежнему ничего не меняет.
     let unchecked = report(&[("DEF-001", "high")], &[], &[]);
-    assert_eq!(run(&[ok(), unchecked]), [NONE, NONE]);
+    assert_eq!(run(&[ok(), unchecked]), [NONE, vec!["defender"]]);
 }
 
 #[test]
@@ -261,6 +263,10 @@ fn unmarkable_keys_do_not_mute() {
         ("AUT-002", "critical", "autostart"),
         ("CHK-003", "medium", "autostart"),
         ("FW-002", "medium", "autostart"),
+        // Правило, а не только серьёзность: medium тоже не глушит.
+        ("SS-001", "medium", "smartscreen"),
+        ("SS-002", "medium", "smartscreen"),
+        ("CHK-005", "medium", "smartscreen"),
         ("AUT-002", "info", "nonsense"),
     ] {
         let mut r = added(&["a"]);
@@ -826,7 +832,8 @@ fn stopped(subjects: &[&str]) -> Value {
 fn window_mark_keys_mute_exactly_their_finding() {
     let all = marks();
     for (i, (finding, event, _)) in all.iter().enumerate() {
-        let mut r = ok();
+        // База — с прочитанными настройками SmartScreen: без этого SS-003 не учитывается вовсе.
+        let mut r = smartscreen(&[]);
         r["findings"] = json!([finding]);
         r["events"] = json!([event]);
         for (j, (_, _, key)) in all.iter().enumerate() {
@@ -834,7 +841,9 @@ fn window_mark_keys_mute_exactly_their_finding() {
                 normal: vec![key.clone()],
                 ..Prefs::default()
             };
-            let said = run_with(prefs, &[ok(), r.clone()]).pop().unwrap();
+            let said = run_with(prefs, &[smartscreen(&[]), r.clone()])
+                .pop()
+                .unwrap();
             assert_eq!(said.is_empty(), i == j, "находка {i}, ключ {key}");
         }
     }
@@ -956,6 +965,146 @@ fn incomplete_check_warning_is_not_muted_by_a_mark() {
     }
 }
 
+/// Отчёт службы о SmartScreen: настройки компьютера прочитаны, личные — нет, поэтому «проверен» он не бывает.
+fn smartscreen(findings: &[(&str, &str)]) -> Value {
+    let mut r = report(findings, &[], &ALL);
+    r["incomplete_components"] = json!(["smartscreen"]);
+    r["incomplete_reasons"] =
+        json!([{ "component": "smartscreen", "reason": "user_profile_unread" }]);
+    r
+}
+
+#[test]
+fn smartscreen_off_warns_once_and_again_after_recovery() {
+    let w = vec!["smartscreen"];
+    for rule in ["SS-001", "SS-002"] {
+        let off = smartscreen(&[(rule, "high")]);
+        let on = smartscreen(&[]);
+        assert_eq!(
+            run(&[on.clone(), off.clone(), off.clone(), on, off]),
+            [NONE, w.clone(), NONE, NONE, w.clone()],
+            "{rule}"
+        );
+    }
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    s.observe(&smartscreen(&[]));
+    s.observe(&smartscreen(&[("SS-003", "medium")]));
+    assert_eq!(deliver(&mut s, T0, NIGHT), NONE);
+    assert!(!s.due(T0, NOON).unwrap().warning);
+    s.observe(&smartscreen(&[("SS-001", "high")]));
+    assert!(s.due(T0, NIGHT).unwrap().warning);
+}
+
+/// После предупреждения настройки компьютера прочитаны целиком и SmartScreen в них включён — это «в порядке», хотя
+/// компонент не «проверен»: новое выключение снова предупреждает.
+#[test]
+fn smartscreen_read_as_on_is_a_recovery() {
+    let w = vec!["smartscreen"];
+    let partly = report(&[("SS-001", "high"), ("CHK-005", "medium")], &[], &ALL);
+    for off in [partly, smartscreen(&[("SS-002", "high")])] {
+        let mut s = State::default();
+        s.set_prefs(quiet_prefs());
+        let seen = [smartscreen(&[]), off.clone(), smartscreen(&[])];
+        let said: Vec<_> = (0..)
+            .zip(&seen)
+            .map(|(i, r)| step(&mut s, r, T0 + i * DAY))
+            .collect();
+        assert_eq!(said, [NONE, w.clone(), NONE]);
+        let state = serde_json::to_value(&s).unwrap();
+        assert_eq!(state["known"]["smartscreen"], "ok");
+        s.observe(&off);
+        let t = s.due(T0 + 3 * DAY, NIGHT).unwrap();
+        assert!(t.warning);
+        assert_eq!(t.notices, w);
+
+        // Кроме личных настроек не прочитано что-то ещё — это «неизвестно», а не «снова включён».
+        for reasons in [
+            json!([]),
+            json!([{ "component": "smartscreen", "reason": "source_unread" }]),
+            json!([
+                { "component": "smartscreen", "reason": "user_profile_unread" },
+                { "component": "smartscreen", "reason": "source_unread" }
+            ]),
+            json!([{ "component": "autostart", "reason": "user_profile_unread" }]),
+        ] {
+            let mut unknown = smartscreen(&[]);
+            unknown["incomplete_reasons"] = reasons;
+            assert_eq!(
+                run(&[smartscreen(&[]), off.clone(), unknown, off.clone()]),
+                [NONE, w.clone(), NONE, NONE]
+            );
+        }
+    }
+}
+
+#[test]
+fn marked_edge_smartscreen_is_quiet_and_does_not_hide_the_others() {
+    let w = vec!["smartscreen"];
+    let (finding, event, key) = mark("smartscreen_edge_off_policy");
+    let with = |other: Option<&str>| {
+        let mut r = smartscreen(&[]);
+        r["findings"] = json!([finding]);
+        r["events"] = json!([event]);
+        if let Some(rule) = other {
+            r["findings"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "rule_id": rule, "severity": "high", "points": 25 }));
+        }
+        r
+    };
+    let prefs = Prefs {
+        normal: vec![key],
+        ..Prefs::default()
+    };
+    for rule in ["SS-001", "SS-002"] {
+        let both = with(Some(rule));
+        assert_eq!(
+            run_with(
+                prefs.clone(),
+                &[smartscreen(&[]), with(None), both.clone(), with(None), both]
+            ),
+            [NONE, NONE, w.clone(), NONE, w.clone()],
+            "{rule}"
+        );
+    }
+    // Отметку поставили, пока рекомендация ждала: она больше не придёт.
+    let mut s = State::default();
+    s.observe(&smartscreen(&[]));
+    s.observe(&with(None));
+    s.set_prefs(prefs);
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+}
+
+#[test]
+fn failed_smartscreen_check_keeps_the_state() {
+    // Сбой чтения: причины `user_profile_unread` нет — это «неизвестно», а не «снова включён».
+    let failed = report(&[("CHK-005", "medium")], &[], &ALL);
+    let off = smartscreen(&[("SS-001", "high")]);
+    assert_eq!(
+        run(&[smartscreen(&[]), off.clone(), failed, off.clone()]),
+        [NONE, vec!["smartscreen"], NONE, NONE]
+    );
+    // Политика выключена, а настройка Edge не прочиталась: предупреждение приходит, рекомендация ждёт полного чтения.
+    let partly = |rule, sev| report(&[(rule, sev), ("CHK-005", "medium")], &[], &ALL);
+    for (rule, sev, want) in [
+        ("SS-001", "high", vec!["smartscreen"]),
+        ("SS-003", "medium", NONE),
+    ] {
+        assert_eq!(
+            run(&[smartscreen(&[]), partly(rule, sev)]),
+            [NONE, want],
+            "{rule}"
+        );
+    }
+    let prefs = Prefs {
+        smartscreen: false,
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(prefs, &[smartscreen(&[]), off]), [NONE, NONE]);
+}
+
 /// Отчёт, где брандмауэр проверен не полностью.
 fn fw_partly(findings: &[(&str, &str)]) -> Value {
     report(findings, &[], &["defender", "windows_update", "autostart"])
@@ -1034,5 +1183,220 @@ fn disabled_firewall_category_is_silent_for_an_incomplete_check() {
     assert_eq!(
         run_with(prefs, &[ok(), fw_partly(&[("FW-001", "high")])]),
         [NONE, NONE]
+    );
+}
+
+// T-0205: одно правило неполной проверки для всех категорий защиты.
+/// Категория и её находка high; новая категория с состоянием «выключено» добавляется и сюда.
+const PROTECTION: [(&str, &str); 4] = [
+    ("defender", "DEF-001"),
+    ("firewall", "FW-001"),
+    ("smartscreen", "SS-001"),
+    ("windows_update", "WU-007"),
+];
+/// Новая категория защиты без проверок общего правила роняет сборку.
+#[test]
+fn every_protection_category_is_covered() {
+    assert!(protection().eq(PROTECTION.map(|(category, _)| category)));
+}
+
+/// Отчёт, где `category` проверена не полностью.
+fn incomplete(category: &str, findings: &[(&str, &str)]) -> Value {
+    let checked: Vec<&str> = ALL.into_iter().filter(|c| *c != category).collect();
+    report(findings, &[], &checked)
+}
+/// Отчёт, по которому о `category` известно всё, что служба умеет читать.
+fn complete(category: &str, findings: &[(&str, &str)]) -> Value {
+    if category == "smartscreen" {
+        smartscreen(findings)
+    } else {
+        report(findings, &[], &ALL)
+    }
+}
+/// Как [`incomplete`] для Defender, с прочитанным состоянием защиты в реальном времени (`defender_summary`).
+fn defender_read(realtime: &str, findings: &[(&str, &str)]) -> Value {
+    let mut r = incomplete("defender", findings);
+    r["defender_summary"] = json!({ "realtime": realtime });
+    r
+}
+
+#[test]
+fn incomplete_check_only_raises_in_every_category() {
+    for (c, rule) in PROTECTION {
+        let w = vec![c];
+        let high = incomplete(c, &[(rule, "high")]);
+        let (ok, bad) = (complete(c, &[]), complete(c, &[(rule, "high")]));
+        // Одно предупреждение, и в тихие часы; повтор и полная проверка с тем же молчат.
+        let mut s = State::default();
+        s.set_prefs(quiet_prefs());
+        step(&mut s, &ok, T0);
+        s.observe(&high);
+        let t = s.due(T0, NIGHT).expect(c);
+        assert!(t.warning, "{c}");
+        assert_eq!(t.notices, w);
+        s.shown(&t, T0);
+        for (i, r) in [&high, &high, &bad].into_iter().enumerate() {
+            assert_eq!(step(&mut s, r, T0 + (i as u64 + 1) * DAY), NONE, "{c} {i}");
+        }
+        // Без high — молчание и прежнее состояние: и «в порядке», и «выключено».
+        for quiet in [incomplete(c, &[]), incomplete(c, &[(rule, "medium")])] {
+            assert_eq!(
+                run(&[ok.clone(), quiet.clone(), high.clone(), quiet, high.clone()]),
+                [NONE, NONE, w.clone(), NONE, NONE],
+                "{c}"
+            );
+        }
+        // Восстановление подтверждает только полная проверка.
+        assert_eq!(
+            run(&[ok.clone(), high.clone(), ok.clone(), high.clone()]),
+            [NONE, w.clone(), NONE, w],
+            "{c}"
+        );
+        // Первый отчёт — точка отсчёта.
+        assert_eq!(run(&[high.clone(), high.clone()]), [NONE, NONE], "{c}");
+        // Выключенная категория молчит.
+        let mut prefs = serde_json::to_value(Prefs::default()).unwrap();
+        prefs[c] = json!(false);
+        let prefs: Prefs = serde_json::from_value(prefs).unwrap();
+        assert_eq!(run_with(prefs, &[ok, high]), [NONE, NONE], "{c}");
+    }
+}
+
+#[test]
+fn third_party_products_raise_no_false_alarms_when_incomplete() {
+    let all: Value = serde_json::from_str(include_str!(
+        "../../rules-engine/tests/third_party/scenarios.json"
+    ))
+    .unwrap();
+    for s in all.as_array().unwrap() {
+        let (c, severity) = (
+            s["component"].as_str().unwrap(),
+            s["severity"].as_str().unwrap(),
+        );
+        let findings: Vec<(&str, &str)> = s["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r.as_str().unwrap(), severity))
+            .collect();
+        let want = if s["notify"] == json!(true) {
+            vec![c]
+        } else {
+            NONE
+        };
+        let mut now = incomplete(c, &findings);
+        now["defender_summary"] = json!({ "realtime": "not_applicable" });
+        assert_eq!(
+            run(&[ok(), now.clone(), now]),
+            [NONE, want, NONE],
+            "{}",
+            s["name"]
+        );
+    }
+}
+
+#[test]
+fn defender_read_as_on_allows_the_next_warning() {
+    let w = vec!["defender"];
+    let off = defender_read("off", &[("DEF-001", "high")]);
+    let on = defender_read("on", &[]);
+    assert_eq!(
+        run(&[
+            ok(),
+            off.clone(),
+            off.clone(),
+            on.clone(),
+            on.clone(),
+            off.clone(),
+            off.clone()
+        ]),
+        [NONE, w.clone(), NONE, NONE, NONE, w.clone(), NONE]
+    );
+    // После полной проверки — так же.
+    assert_eq!(
+        run(&[ok(), bad("DEF-001"), on.clone(), bad("DEF-001")]),
+        [NONE, w.clone(), NONE, w.clone()]
+    );
+    // Это не «в порядке»: состояние отличается от подтверждённого полной проверкой.
+    let known = |reports: &[Value]| {
+        let mut s = State::default();
+        reports.iter().for_each(|r| s.observe(r));
+        serde_json::to_value(&s).unwrap()["known"]["defender"].clone()
+    };
+    assert_ne!(known(&[ok(), off.clone(), on.clone()]), "ok");
+    assert_eq!(known(&[ok(), off.clone(), on.clone(), ok()]), "ok");
+    // Без предупреждения до этого ничего не меняется.
+    assert_eq!(known(&[ok(), on.clone()]), "ok");
+    assert_eq!(known(&[incomplete("defender", &[]), on]), Value::Null);
+}
+
+#[test]
+fn only_defender_read_as_on_allows_the_next_warning() {
+    let w = vec!["defender"];
+    let off = defender_read("off", &[("DEF-001", "high")]);
+    for other in [
+        defender_read("unknown", &[]),
+        defender_read("off", &[]),
+        defender_read("not_applicable", &[]),
+        defender_read("on", &[("DEF-001", "medium")]),
+        incomplete("defender", &[]),
+    ] {
+        assert_eq!(
+            run(&[ok(), off.clone(), other, off.clone()]),
+            [NONE, w.clone(), NONE, NONE]
+        );
+    }
+    // Сводка Defender не говорит о других категориях.
+    for (c, rule) in &PROTECTION[1..] {
+        let high = incomplete(c, &[(rule, "high")]);
+        let mut on = incomplete(c, &[]);
+        on["defender_summary"] = json!({ "realtime": "on" });
+        assert_eq!(
+            run(&[ok(), high.clone(), on, high]),
+            [NONE, vec![*c], NONE, NONE]
+        );
+    }
+}
+
+#[test]
+fn repeated_defender_warning_obeys_the_limit_and_is_not_lost() {
+    let off = defender_read("off", &[("DEF-001", "high")]);
+    let on = defender_read("on", &[]);
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &off, T0), ["defender"]);
+    assert_eq!(step(&mut s, &on, T0 + 1), NONE);
+    assert_eq!(step(&mut s, &off, T0 + 2), NONE);
+    // Неполная проверка отложенное предупреждение не снимает.
+    assert_eq!(step(&mut s, &on, T0 + 3), NONE);
+    assert_eq!(deliver(&mut s, T0 + MIN_GAP - 1, NIGHT), NONE);
+    let t = s.due(T0 + MIN_GAP, NIGHT).unwrap();
+    assert!(t.warning);
+    assert_eq!(t.notices, ["defender"]);
+    assert_eq!(
+        Some((t.title, t.body.as_str())),
+        guardian_notify::text("defender", true)
+    );
+    s.shown(&t, T0 + MIN_GAP);
+    assert_eq!(s.due(T0 + DAY, NOON), None);
+}
+
+#[test]
+fn defender_warning_cannot_be_marked_normal() {
+    let off = defender_read("off", &[("DEF-001", "high")]);
+    let normal = ["high", "medium"]
+        .map(|severity| json!(["defender", "DEF-001", severity, "", "", ""]).to_string())
+        .to_vec();
+    let prefs = Prefs {
+        normal,
+        ..Prefs::default()
+    };
+    assert_eq!(
+        run_with(
+            prefs,
+            &[ok(), off, defender_read("on", &[]), bad("DEF-001")]
+        ),
+        [NONE, vec!["defender"], NONE, vec!["defender"]]
     );
 }

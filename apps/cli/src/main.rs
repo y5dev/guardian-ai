@@ -41,9 +41,10 @@ const MAX_HINT: usize = 400;
 const MAX_FEED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Компоненты, чью проверку CLI обязан показать: без отметки «проверен» компонент — «не проверен».
-const SHOWN: [(Component, &str); 7] = [
+const SHOWN: [(Component, &str); 8] = [
     (Component::Defender, "Защитник Windows (Defender)"),
     (Component::Firewall, "Брандмауэр"),
+    (Component::Smartscreen, "SmartScreen"),
     (Component::WindowsUpdate, "Обновления Windows"),
     (Component::Autostart, "Автозагрузка"),
     (Component::Program, "Установленные программы"),
@@ -433,7 +434,8 @@ fn with_vulnerabilities(
 #[cfg(windows)]
 fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
     use guardian_agent::{
-        autostart, defender, firewall, network, process, programs, security_center, windows_update,
+        autostart, defender, firewall, network, process, programs, security_center, smartscreen,
+        windows_update,
     };
     use security_center::Kind;
     let com =
@@ -464,14 +466,19 @@ fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
             .map_err(err)?,
     );
 
+    smartscreen::report_part(&smartscreen::collect(), now, uuid_v4)
+        .map_err(err)?
+        .merge_into(&mut events, &mut checked, &mut incomplete);
+
     windows_update::report_part(windows_update::collect(), now, uuid_v4)
         .map_err(err)?
         .merge_into(&mut events, &mut checked, &mut incomplete);
 
     // Первый снимок — базовая линия: «новых» записей нет, есть только «не удалось прочитать источник».
-    let snap = autostart::collect();
+    let ident = Identity::from_system();
+    let snap = autostart::collect(ident.system_drive);
     let (e, c, i) = (&mut events, &mut checked, &mut incomplete);
-    autostart::diff_events(None, &snap, now, &Identity::from_system(), uuid_v4)
+    autostart::diff_events(None, &snap, now, &ident, uuid_v4)
         .map_err(err)?
         .merge_into(e, c, i);
 
@@ -484,10 +491,10 @@ fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
         .map_err(err)?
         .merge_into(e, c, i);
     // Соединения привязываются к процессам по PID; пути процессов не видны (LocalService) → «неполно», не «чисто».
-    let ident = Identity::from_system();
     let procs = process::collect(&ident);
     let net = match &procs {
-        Ok(list) => network::scan(list, &mut std::collections::HashSet::new()),
+        // Сеанс не задан: CLI читает систему с правами самого пользователя и делить отчёт по учётным записям не с кем.
+        Ok(list) => network::scan(list, &mut std::collections::HashSet::new(), None),
         Err(_) => Err(std::io::Error::other("нет списка процессов")),
     };
     let hidden = procs.as_ref().is_ok_and(|l| process::is_incomplete(l));

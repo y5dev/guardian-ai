@@ -7,8 +7,10 @@ use guardian_agent::autostart::{self, RawEntry, Snapshot, Source};
 use guardian_agent::baseline::Baseline;
 use guardian_agent::cloud_events;
 use guardian_agent::history::Reader;
+use guardian_agent::network::{self, Proto, RawConn, State};
 use guardian_agent::owner::{OwnedReport, Owner};
 use guardian_agent::part::ReportPart;
+use guardian_agent::process::{self, Mark, Marks, RawProcess};
 use guardian_agent::report_journal::Journal;
 use guardian_agent::report_state::{LiveReport, Parts};
 use guardian_agent::report_store::{read_report, ReportStore};
@@ -16,9 +18,9 @@ use guardian_agent::scan::{Outcome, Scanner};
 use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, NoJournal, ReportBackend, Session};
 use guardian_rules_engine::vulns;
 use guardian_shared_types::{
-    parse_ipc_response, Component, DataScope, EventKind, InfectionAssessment, IpcError,
-    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity,
-    SUBJECT_LISTENS_ALL_INTERFACES,
+    parse_ipc_response, Component, Confidence, DataScope, EventKind, InfectionAssessment, IpcError,
+    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity, ThreatSourceId,
+    VulnerabilityCheck, VulnerabilityMatch, SUBJECT_LISTENS_ALL_INTERFACES,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -302,25 +304,34 @@ fn user_data_goes_only_to_its_account_in_every_command() {
 }
 
 /// Сопоставление программ с уязвимостями (T-0155) — данные пользователя: и из памяти, и из файла — только владельцу.
+/// В `history` поля с совпадениями нет (только находки и события): имени программы там не должно быть ни у кого.
 #[test]
 fn vulnerability_matches_go_only_to_their_account() {
+    const PROGRAM: &str = "UserVulnerableProgram";
     let s = Service::new();
     let mut p = parts(events()[..3].to_vec(), Some(A));
-    let check = vulns::check(&[], None, &[], 0).unwrap();
-    p.vulnerabilities = Some(check.clone());
+    let found = VulnerabilityMatch::new(
+        "CVE-2026-0001".into(),
+        PROGRAM.into(),
+        Some("1.0".into()),
+        ThreatSourceId::Nvd,
+        "2026-12-20T00:00:00Z".into(),
+        Confidence::High,
+        false,
+    )
+    .unwrap();
+    let sources = vulns::check(&[], None, &[], 0).unwrap().sources().to_vec();
+    p.vulnerabilities = Some(VulnerabilityCheck::new(sources, vec![found], 0).unwrap());
     s.scan(p);
-    for c in ["latest_report", "export_history"] {
-        let found = |sid| {
-            let r = s.ask(sid, c, "");
-            let v = match r.export_reports() {
-                Some(list) => list[0].vulnerabilities().cloned(),
-                None => r.report().unwrap().vulnerabilities().cloned(),
-            };
-            (v, says_hidden(&r))
-        };
-        assert_eq!(found(A), (Some(check.clone()), false), "{c}");
+    for c in COMMANDS {
+        let own = s.ask(A, c, "");
+        let seen: &[&str] = if c == "history" { &[] } else { &[PROGRAM] };
+        assert_sees(&own, seen, &[], c);
+        assert!(!says_hidden(&own), "{c}");
         for other in [B, ""] {
-            assert_eq!(found(other), (None, true), "{c}");
+            let r = s.ask(other, c, "");
+            assert_sees(&r, &[], &[PROGRAM], c);
+            assert!(says_hidden(&r), "{c}: о скрытом не сказано");
         }
     }
 }
@@ -594,4 +605,191 @@ fn task_is_seen_only_by_the_account_it_runs_as() {
             c,
         );
     }
+}
+
+/// Номера сеансов, которые нигде больше не встретятся: их поиск в тексте — проверка, что номер наружу не вышел.
+const SESSION_A: u32 = 71_301;
+const SESSION_B: u32 = 71_302;
+
+fn mark(session: u32) -> Option<Mark> {
+    Some(Mark {
+        session,
+        created: 5,
+    })
+}
+
+/// Вклад соединений тем же путём, что у службы: процесс `C:\Apps\<имя>.exe` слушает порт. `after` — сеанс и время
+/// создания того же PID после чтения таблицы соединений (`None` — процесс завершился).
+fn listeners(list: &[(&str, Option<Mark>, Option<Mark>)], console: u32) -> ReportPart {
+    let (mut procs, mut raws, mut after) = (vec![], vec![], Marks::new());
+    for (pid, (name, before, later)) in (100..).zip(list) {
+        let mut p = process::normalize(
+            RawProcess {
+                pid,
+                parent_pid: 1,
+                name: format!("{name}.exe"),
+                image_path: Some(format!(r"C:\Apps\{name}.exe")),
+            },
+            &Identity::default(),
+        );
+        p.mark = *before;
+        procs.push(p);
+        after.extend(later.map(|m| (pid, m)));
+        raws.push(RawConn {
+            proto: Proto::Tcp,
+            state: State::Listen,
+            local: "0.0.0.0".parse().unwrap(),
+            local_port: 5000,
+            remote: None,
+            pid,
+        });
+    }
+    let mut conns = network::join(raws, &procs);
+    network::attribute(&mut conns, &procs, &after, Some(console));
+    let found = network::analyze(&conns, 'C', |_| None);
+    let now = "2026-12-20T10:00:00Z";
+    network::report_part::<()>(Ok(found), false, now, &Identity::default(), id).unwrap()
+}
+
+/// Проверка, где из данных пользователя есть только соединения `part`; за консолью — `owner`.
+fn scan_listeners(s: &Service, part: ReportPart, owner: &str) {
+    let mut p = parts(vec![], None);
+    p.owner = Owner::new(Some(owner.into()), part.foreign.clone());
+    p.other.retain(|o| o.checked != Some(Component::Network));
+    p.other.push(part);
+    s.scan(p);
+}
+
+/// Соединение принадлежит учётной записи своего сеанса, а не тому, кто за консолью; одна программа в двух сеансах —
+/// два соединения. Сеанс 0 (службы) — как прочие данные проверки.
+#[test]
+fn connections_are_seen_only_by_the_account_of_their_session() {
+    let s = Service::new();
+    let (a, b) = (mark(SESSION_A), mark(SESSION_B));
+    let all = [
+        ("AppOfA", a, a),
+        ("AppOfB", b, b),
+        ("Shared", a, a),
+        ("Shared", b, b),
+        ("Service", mark(0), mark(0)),
+    ];
+    for (sid, session, own, other) in [
+        (A, SESSION_A, "AppOfA", "AppOfB"),
+        (B, SESSION_B, "AppOfB", "AppOfA"),
+    ] {
+        let part = listeners(&all, session);
+        assert_eq!((part.events.len(), part.foreign.len()), (5, 2));
+        scan_listeners(&s, part, sid);
+        let r = s.ask(sid, "latest_report", "");
+        assert_sees(&r, &[own, "Shared", "Service"], &[other], sid);
+        assert_eq!(r.report().unwrap().events().len(), 3);
+        assert!(says_hidden(&r));
+        // Номера сеанса нет ни в файле службы, ни в отладочном выводе; ответы проверены ниже.
+        let stored = fs::read_to_string(s.file()).unwrap();
+        let latest = s.scanner.live().latest().unwrap();
+        for text in [stored, format!("{latest:?}")] {
+            assert!(!text.contains("7130"), "{text}");
+        }
+        assert!(cloud_events::batches(true, latest.for_viewer(sid).events()).is_empty());
+    }
+    // Отчёт сеанса B: у A своих соединений в нём нет, но о скрытом сказано — без числа и подробностей.
+    let r = s.ask(A, "latest_report", "");
+    assert_sees(&r, &[], &["AppOf", "Shared", "Service"], "A");
+    assert!(says_hidden(&r));
+    for (sid, own, other) in [(A, "AppOfA", "AppOfB"), (B, "AppOfB", "AppOfA")] {
+        for c in COMMANDS {
+            let r = s.ask(sid, c, "");
+            let text = serde_json::to_string(&r).unwrap();
+            assert!(!text.contains("7130") && !text.contains("session"), "{c}");
+            assert_sees(&r, &[], &[other], c);
+            if c != "latest_report" {
+                assert_sees(&r, &[own], &[], c);
+            }
+        }
+    }
+    assert!(s.log.lock().unwrap().is_empty());
+}
+
+/// Открыто несколько сеансов: сеанс процесса не определён, процесс завершился или его PID достался другому за время
+/// сбора — соединения не видит никто.
+#[test]
+fn connection_of_unknown_session_is_shown_to_nobody() {
+    let s = Service::new();
+    let (a, b) = (mark(SESSION_A), mark(SESSION_B));
+    let reused = Some(Mark {
+        session: SESSION_A,
+        created: 6,
+    });
+    let list = [
+        ("Known", a, a),
+        ("Other", b, b),
+        ("Unread", None, a),
+        ("Exited", a, None),
+        ("Reused", a, reused),
+        ("Moved", a, b),
+    ];
+    for (sid, session) in [(B, SESSION_B), (A, SESSION_A)] {
+        scan_listeners(&s, listeners(&list, session), sid);
+    }
+    let lost = ["Unread", "Exited", "Reused", "Moved"];
+    for c in COMMANDS {
+        for sid in [A, B, ""] {
+            let r = s.ask(sid, c, "");
+            assert_sees(&r, &[], &lost, c);
+            assert!(says_hidden(&r), "{c}");
+        }
+    }
+    assert_sees(&s.ask(A, "latest_report", ""), &["Known"], &["Other"], "A");
+}
+
+/// Открыт один сеанс (кроме служб) — отчёт как до разделения по сеансам: всё у пользователя за консолью, пометки нет.
+#[test]
+fn single_session_report_is_unchanged() {
+    let s = Service::new();
+    let a = mark(SESSION_A);
+    let list = [
+        ("Known", a, a),
+        ("Unread", None, a),
+        ("Exited", a, None),
+        ("Service", mark(0), mark(0)),
+    ];
+    let part = listeners(&list, SESSION_A);
+    assert!(part.foreign.is_empty());
+    scan_listeners(&s, part, A);
+    let r = s.ask(A, "latest_report", "");
+    assert_sees(&r, &["Known", "Unread", "Exited", "Service"], &[], "A");
+    assert!(!says_hidden(&r));
+    // Ответ — отчёт службы без изменений.
+    let stored: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(s.file()).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(r.report().unwrap()).unwrap(),
+        stored["report"]
+    );
+}
+
+/// Оценка и статус не строятся на скрытых соединениях молча: находок и «обратить внимание» от них нет, но итог не «в
+/// порядке», и сказано, что показано не всё.
+#[test]
+fn hidden_connections_do_not_change_the_result_silently() {
+    let s = Service::new();
+    let (a, b) = (mark(SESSION_A), mark(SESSION_B));
+    scan_listeners(&s, listeners(&[("AppOfB", b, b)], SESSION_A), A);
+    let hidden = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert!(hidden.events().is_empty() && hidden.findings().is_empty());
+    assert_eq!(hidden.status(), ReportStatus::Attention);
+    assert_eq!(
+        hidden.infection_assessment(),
+        InfectionAssessment::NotAssessed
+    );
+    assert_eq!(hidden.other_account_data(), Some(true));
+    // Своё соединение рядом с чужим: оценка — по своему.
+    scan_listeners(
+        &s,
+        listeners(&[("AppOfA", a, a), ("AppOfB", b, b)], SESSION_A),
+        A,
+    );
+    let r = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert_eq!((r.events().len(), r.findings().len()), (1, 1));
+    assert_eq!(r.other_account_data(), Some(true));
 }
