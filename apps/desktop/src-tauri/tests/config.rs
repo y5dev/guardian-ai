@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const PERMISSIONS: [&str; 9] = [
+const PERMISSIONS: [&str; 11] = [
     "allow-service-status",
     "allow-latest-report",
     "allow-rescan",
@@ -14,6 +14,8 @@ const PERMISSIONS: [&str; 9] = [
     "allow-action-log",
     "allow-history",
     "allow-clear-history",
+    "allow-export-data",
+    "allow-forget-device",
 ];
 // Полный набор ключей: новое поле (devCsp, assetProtocol, capabilities, remote, webviews…) роняет проверку.
 const SECURITY_KEYS: [&str; 3] = ["csp", "freezePrototype", "pattern"];
@@ -244,6 +246,6 @@ fn isolation_feature_and_hook() {
     let hook = include_str!("../../isolation/index.js");
     assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
     assert!(hook.contains(
-        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history"])"#
+        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history", "export_data", "forget_device"])"#
     ));
 }
