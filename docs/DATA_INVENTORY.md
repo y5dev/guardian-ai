@@ -103,7 +103,7 @@
 - **Уходит ли с устройства:** по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя
 - **Обезличивание:** Персональных данных нет.
 - **Кто имеет доступ:** Служба — чтение и запись; текущий пользователь — чтение через приложение.
-- **Схема событий:** SecurityEvent: component=windows_update, kind=update_missing (давно не ставились обновления; порог 60 дней) или protection_state_changed (метки updates_disabled, reboot_pending, os_unsupported, os_esu_2027, os_esu_2028, os_esu_unknown, updates_redirected, updates_access_disabled, update_service_disabled, updates_paused, updates_internet_blocked, updates_server_missing, updates_servers_blocked) или check_failed (состояние не удалось определить)
+- **Схема событий:** SecurityEvent: component=windows_update, kind=update_missing (давно не ставились обновления; порог 60 дней) или protection_state_changed (метки updates_disabled, reboot_pending, os_unsupported, os_esu_2027, os_esu_2028, os_esu_unknown, updates_redirected, updates_access_disabled, update_service_disabled, updates_paused, updates_internet_blocked, updates_server_missing, updates_blocked_hosts, updates_blocked_firewall) или check_failed (состояние не удалось определить)
 - **Статус:** implemented частично: состояние и срок поддержки через реестр; список отсутствующих обновлений planned
 
 ### DI-005. Программы в автозапуске

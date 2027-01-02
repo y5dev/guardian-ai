@@ -163,6 +163,8 @@ fn indirect_update_blocking_fixtures_give_expected_findings() {
     r = healthy();
     r.firewall_blocks_updates = Val::Set(true);
     assert_eq!(ids(&r), ["WU-011"]);
+    r.hosts_blocks_updates = Val::Set(true);
+    assert_eq!(ids(&r), ["WU-011", "WU-011"]);
     // Неожиданное или нечитаемое значение — «не проверено», а не «здоров».
     for f in [
         |r: &mut RawUpdate| r.use_wu_server = Val::Set(2),

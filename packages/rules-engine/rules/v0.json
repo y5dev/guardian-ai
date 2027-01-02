@@ -182,7 +182,7 @@
     "title": "Серверы обновлений Windows закрыты файлом hosts или брандмауэром",
     "severity": "medium",
     "reason": "Файл hosts направляет адреса Windows Update в никуда, либо правило брандмауэра запрещает исходящие подключения службы обновлений. Так останавливают обновления, не трогая их настройки. Содержимое hosts и правил Guardian не передаёт.",
-    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_name": "updates_servers_blocked" }
+    "when": { "kind": "protection_state_changed", "component": "windows_update", "event_severity": ["medium"], "subject_names": ["updates_blocked_hosts", "updates_blocked_firewall"] }
   },
   {
     "id": "WU-012",

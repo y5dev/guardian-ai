@@ -550,7 +550,7 @@ pub fn parse_event_batch(s: &str) -> Result<EventBatch, Error> {
     serde_json::from_str(s).map_err(|e| err("json", &format!("{:?} at {}:{}", e.classify(), e.line(), e.column())))
 }
 
-/// Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает.
+/// Метки subject.name, которые ставят только наши сборщики (SUBJECT_* в shared-types); имя из данных системы сюда не попадает. updates_servers_blocked служба больше не ставит (T-0195), значение — для чтения прежних отчётов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubjectLabel {
     #[serde(rename = "defender_passive")]
@@ -585,6 +585,10 @@ pub enum SubjectLabel {
     UpdatesServerMissing,
     #[serde(rename = "updates_servers_blocked")]
     UpdatesServersBlocked,
+    #[serde(rename = "updates_blocked_hosts")]
+    UpdatesBlockedHosts,
+    #[serde(rename = "updates_blocked_firewall")]
+    UpdatesBlockedFirewall,
     #[serde(rename = "third_party_av_active")]
     ThirdPartyAvActive,
     #[serde(rename = "third_party_firewall_active")]
