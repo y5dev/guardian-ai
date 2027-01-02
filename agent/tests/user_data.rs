@@ -540,7 +540,12 @@ fn task_is_seen_only_by_the_account_it_runs_as() {
                 .into_iter()
                 .filter(|n| !own.contains(n))
                 .collect();
-            assert_sees(&r, &["TaskOfSystem"], &hidden, "latest_report");
+            assert_sees(
+                &r,
+                &["TaskOfSystem", "<unknown owner>"],
+                &hidden,
+                "latest_report",
+            );
             assert_sees(&r, own, &[], "latest_report");
             assert!(says_hidden(&r));
         }

@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const BAD_NAME: &str = "<invalid>";
+/// Вместо имени задачи, владелец которой не определён (УГ-13).
+const UNKNOWN_OWNER: &str = "<unknown owner>";
 const MAX_NAME_CHARS: usize = 256;
 /// Расширения, по которым в неэкранированной команде отделяется путь от аргументов.
 const EXTS: &[&str] = &[
@@ -88,9 +90,7 @@ pub struct Entry {
     key: String,
     name: String,
     path: Option<String>,
-    /// Чья запись (УГ-13): HKLM и общая папка — компьютера; задача — по [`task_owner`].
-    scope: DataScope,
-    /// SID владельца задачи пользователя; `None` — неизвестен.
+    /// SID владельца задачи пользователя (УГ-13, [`task_owner`]); `None` — запись компьютера.
     account: Option<String>,
 }
 
@@ -164,9 +164,14 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
             BAD_NAME.to_owned()
         };
         let path = r.command.as_deref().and_then(exe_of).map(clip);
-        let (scope, account) = match r.source {
-            Source::Tasks => task_owner(content),
-            _ => (DataScope::Machine, None),
+        let (name, path, account) = match r.source {
+            Source::Tasks => match task_owner(content) {
+                TaskOwner::Machine => (name, path, None),
+                TaskOwner::User(sid) => (name, path, Some(sid)),
+                // О записи узнают все, имя и путь не получает никто: чьи они, неизвестно.
+                TaskOwner::Unknown => (UNKNOWN_OWNER.to_owned(), None, None),
+            },
+            _ => (name, path, None),
         };
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
             entries.push(Entry {
@@ -174,7 +179,6 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
                 key,
                 name,
                 path,
-                scope,
                 account,
             });
         }
@@ -263,9 +267,7 @@ pub fn report_part(
     part.foreign = cur
         .entries
         .iter()
-        .filter(|e| {
-            e.scope == DataScope::User && (e.account.is_none() || e.account.as_deref() != session)
-        })
+        .filter(|e| e.account.is_some() && e.account.as_deref() != session)
         .filter_map(|e| added(e).flatten().map(|(_, id)| id))
         .collect();
     Ok(part)
@@ -333,7 +335,14 @@ fn emit(
         // Путь не прошёл схему (управляющие символы и т. п.) — событие без пути, запись не теряется.
         let ev = event(k, s, subject(e.path.clone()), &at, id.clone(), ident)
             .or_else(|_| event(k, s, subject(None), &at, id, ident))
-            .and_then(|ev| scoped(&ev, e.scope))?;
+            .and_then(|ev| {
+                let scope = if e.account.is_some() {
+                    DataScope::User
+                } else {
+                    DataScope::Machine
+                };
+                scoped(&ev, scope)
+            })?;
         out.push(ev);
     }
     if !cur.failed.is_empty() {
@@ -421,34 +430,36 @@ pub fn task_actions(xml: &str) -> Option<String> {
 }
 
 /// Чья задача (УГ-13) — по учётной записи, от которой она выполняется (`<Principals>`), а не по сеансу проверки.
-/// Системная учётная запись — компьютера. Группа — тоже, если пользователя нет ни в одном `<UserId>` (триггеры).
-/// Остальное — данные пользователя: вторым значением SID владельца; `None` — не разобрано или задано именем.
-fn task_owner(xml: &str) -> (DataScope, Option<String>) {
+#[derive(Debug, PartialEq)]
+enum TaskOwner {
+    /// Системная учётная запись или группа.
+    Machine,
+    /// SID пользователя.
+    User(String),
+    /// Не разобрано или задано именем.
+    Unknown,
+}
+
+fn task_owner(xml: &str) -> TaskOwner {
     const SYSTEM: [&str; 4] = ["S-1-5-18", "S-1-5-19", "S-1-5-20", "SYSTEM"];
-    let unknown = (DataScope::User, None);
     let Some(s) = structural(xml) else {
-        return unknown;
-    };
-    // `None` в списке — `<UserId>` с атрибутом или без конца.
-    let users = |block: &str| -> Vec<Option<String>> {
-        let ids = block.split("<UserId").skip(1);
-        ids.map(|r| {
-            let (id, _) = r.strip_prefix('>')?.split_once("</UserId>")?;
-            Some(id.trim().to_owned())
-        })
-        .collect()
+        return TaskOwner::Unknown;
     };
     let principals = s
         .split_once("<Principals>")
         .and_then(|(_, r)| r.split_once("</Principals>"))
         .map_or("", |(block, _)| block);
-    match users(principals).as_slice() {
-        [Some(id)] if SYSTEM.contains(&id.as_str()) => (DataScope::Machine, None),
-        [Some(id)] if is_user_sid(id) => (DataScope::User, Some(id.clone())),
-        [] if principals.contains("<GroupId>") && users(&s).is_empty() => {
-            (DataScope::Machine, None)
-        }
-        _ => unknown,
+    // `None` — `<UserId>` с атрибутом или без конца.
+    let users: Vec<Option<&str>> = principals
+        .split("<UserId")
+        .skip(1)
+        .map(|r| Some(r.strip_prefix('>')?.split_once("</UserId>")?.0.trim()))
+        .collect();
+    match users.as_slice() {
+        [Some(id)] if SYSTEM.contains(id) => TaskOwner::Machine,
+        [Some(id)] if is_user_sid(id) => TaskOwner::User((*id).to_owned()),
+        [] if principals.contains("<GroupId>") => TaskOwner::Machine,
+        _ => TaskOwner::Unknown,
     }
 }
 
@@ -721,8 +732,9 @@ mod tests {
             (task(&uid("SYSTEM"), ""), true),
             (task(&uid("S-1-5-18"), &uid("PC\\user")), true),
             (task(group, ""), true),
-            (task(group, &uid("PC\\user")), false),
+            (task(group, &uid("PC\\user")), true),
             (task(&uid(ME), ""), false),
+            (task(&uid(ME), &uid("PC\\user")), false),
             (task(&uid("PC\\user"), ""), false),
             (task(&(uid("S-1-5-18") + &uid(ME)), ""), false),
             (task("<UserId x=\"1\">S-1-5-18</UserId>", ""), false),
@@ -731,26 +743,23 @@ mod tests {
             ("".into(), false),
             (format!("<!--{}", task(&uid("S-1-5-18"), "")), false),
         ] {
-            // Владелец — только один SID в `<Principals>`; имя в триггере его не меняет.
-            assert_eq!(
-                task_owner(&xml).1.is_some(),
-                xml == task(&uid(ME), ""),
-                "{xml}"
-            );
+            let own = xml.contains(&format!("<Principal id=\"A\">{}</Principal>", uid(ME)));
             let entry = RawEntry {
                 content: Some(xml.clone()),
-                ..raw(Source::Tasks, "t", None)
+                ..raw(Source::Tasks, "t", Some("C:\\a.exe"))
             };
             let ev = run(Some(&snap(vec![])), &snap(vec![entry]));
-            let want = if shared {
-                DataScope::Machine
-            } else {
-                DataScope::User
+            // Владелец неизвестен — запись видна всем, но без имени и пути.
+            let (scope, name) = match (own, shared) {
+                (true, _) => (DataScope::User, "t"),
+                (_, true) => (DataScope::Machine, "t"),
+                _ => (DataScope::Machine, UNKNOWN_OWNER),
             };
-            assert_eq!(ev[0].scope(), Some(want), "{xml}");
+            assert_eq!(ev[0].scope(), Some(scope), "{xml}");
+            let subject = ev[0].subject().unwrap();
+            assert_eq!(subject.name(), name, "{xml}");
+            assert_eq!(subject.path().is_some(), name == "t", "{xml}");
         }
-        let own = task_owner(&task(&uid(ME), &uid("PC\\user")));
-        assert_eq!(own, (DataScope::User, Some(ME.into())));
         let machine = snap(vec![raw(Source::RunHklm, "r", Some("a.exe"))]);
         let ev = run(Some(&snap(vec![])), &machine);
         assert_eq!(ev[0].scope(), Some(DataScope::Machine));
