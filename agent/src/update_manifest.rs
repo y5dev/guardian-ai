@@ -216,9 +216,8 @@ pub fn parse_time(s: &str) -> Option<u64> {
     (clock::utc(secs) == s).then_some(secs)
 }
 
-/// Проверить манифест. `signatures[i]` — содержимое файла подписи для `keys[i]` (если файл есть). `now` — часы
-/// компьютера через `trusted_now` (секунды Unix); раньше `issued` своей записи им не верим. `current` — версия
-/// запущенной программы.
+/// Проверить манифест выпуска, который можно поставить поверх `current` (версии запущенной программы): всё из
+/// [`accept`], и версия строго больше.
 pub fn verify(
     raw: &[u8],
     signatures: &[Option<&str>],
@@ -226,6 +225,23 @@ pub fn verify(
     record: Option<&Record>,
     now: u64,
     current: Version,
+) -> Result<Release, Reject> {
+    let release = accept(raw, signatures, keys, record, now)?;
+    if release.version <= current {
+        return Err(Reject::Version);
+    }
+    Ok(release)
+}
+
+/// Проверить сам манифест, без сравнения с установленной версией: действующий манифест может указывать и на неё (новее
+/// нет) или на прежнюю (выпуск отозван) — служба запоминает и такой. `signatures[i]` — содержимое файла подписи для `keys[i]` (если файл есть). `now` — часы
+/// компьютера через `trusted_now` (секунды Unix); раньше `issued` своей записи им не верим.
+pub fn accept(
+    raw: &[u8],
+    signatures: &[Option<&str>],
+    keys: &[ReleaseKey],
+    record: Option<&Record>,
+    now: u64,
 ) -> Result<Release, Reject> {
     if keys.is_empty() {
         return Err(Reject::NoKeys);
@@ -290,9 +306,6 @@ pub fn verify(
         }
     }
     let version = Version::parse(&m.version).ok_or(Reject::Version)?;
-    if version <= current {
-        return Err(Reject::Version);
-    }
     let p = &m.package;
     let digest = (p.sha256.len() == 64
         && p.sha256
@@ -327,7 +340,7 @@ pub fn verify(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_compact::{KeyPair, Seed};
 
@@ -351,13 +364,13 @@ mod tests {
     }
 
     /// Ключ minisign, созданный в тесте: (открытая часть base64, пара).
-    struct TestKey {
+    pub(crate) struct TestKey {
         id: [u8; 8],
         kp: KeyPair,
-        public: &'static str,
+        pub(crate) public: &'static str,
     }
 
-    fn key(n: u8) -> TestKey {
+    pub(crate) fn key(n: u8) -> TestKey {
         let kp = KeyPair::from_seed(Seed::new([n; 32]));
         let id = [n; 8];
         let public: Vec<u8> = [&b"Ed"[..], &id, &kp.pk[..]].concat();
@@ -369,14 +382,14 @@ mod tests {
     }
 
     impl TestKey {
-        fn release(&self, name: &'static str) -> ReleaseKey {
+        pub(crate) fn release(&self, name: &'static str) -> ReleaseKey {
             ReleaseKey {
                 name,
                 public: self.public,
             }
         }
         /// Подпись в формате minisign (Ed25519ph: подписывается BLAKE2b-512 файла).
-        fn sign(&self, data: &[u8]) -> String {
+        pub(crate) fn sign(&self, data: &[u8]) -> String {
             let h = blake2::Blake2b512::digest(data);
             let sig = self.kp.sk.sign(&h[..], None);
             let comment = "timestamp:0\tfile:release-v1.json\tprehashed";

@@ -44,7 +44,7 @@
 | Г3. Windows и служба | Сборщики — раздел «Что читают служба и помощники»; обезличивание — [anonymize.rs](../agent/src/anonymize.rs) |
 | Г4. Служба и облако | [cloud_client.rs](../agent/src/cloud_client.rs), [winhttp.rs](../agent/src/winhttp.rs), [auth.ts](../services/cloud/src/core/auth.ts) |
 | Г5. Ответ модели | [report.ts](../services/cloud/src/core/report.ts), показ — [ai.tsx](../apps/desktop/src/ai.tsx) |
-| Г6. Обновления и данные об уязвимостях | [update_manifest.rs](../agent/src/update_manifest.rs), [update.rs](../agent/src/update.rs), [threat_data.rs](../agent/src/threat_data.rs) |
+| Г6. Обновления и данные об уязвимостях | [update_manifest.rs](../agent/src/update_manifest.rs), [update_download.rs](../agent/src/update_download.rs), [update.rs](../agent/src/update.rs), [threat_data.rs](../agent/src/threat_data.rs) |
 | Г7. Разработка и поставка | [ci.yml](../.github/workflows/ci.yml), [check-harness.mjs](../tools/check-harness.mjs), [DEPENDENCIES](DEPENDENCIES.md) |
 
 ## Входы
@@ -66,6 +66,7 @@
 | `export_history` | `offset`, целое 0–5000 | Отдаёт страницу сохранённых отчётов службы; данные пользователя в них — только его учётной записи |
 | `forget_device` | — | Удаляет файл учётных данных облака; сети нет |
 | `threat_data` | — | Отвечает, дано ли согласие на загрузку данных об уязвимостях; изменить его через IPC нельзя |
+| `update_status` | — | Отвечает, разрешена ли проверка обновлений и что служба о них знает, без файлов и адресов; изменить согласие через IPC нельзя |
 
 - Канал открыт SYSTEM и пользователю консольной сессии, экземпляр один, клиент проверяется до первого сообщения —
   [pipe.rs](../packages/ipc/src/pipe.rs): `sddl_has_only_system_and_user`, `second_server_instance_is_refused`,
@@ -99,7 +100,7 @@
 | Кто | Что принимает |
 |---|---|
 | `guardian-agent.exe` | `service`; `update` (других аргументов быть не должно); `parse-threat-data kev` или `nvd` — для процесса разбора; иначе печатает версию. В отладочной сборке служба понимает ещё `--dev-any-client` и `--dev-check-threat-parser`, в выпуске этого кода нет |
-| `guardian-fix.exe` | Ровно один аргумент: `enable_firewall`, `clear_history`, `threat_data_on` или `threat_data_off`; остальное — код 50 без обращения к системе |
+| `guardian-fix.exe` | Ровно один аргумент: `enable_firewall`, `clear_history`, `threat_data_on`, `threat_data_off`, `update_checks_on` или `update_checks_off`; остальное — код 50 без обращения к системе |
 | `guardian` (CLI) | `--out <каталог>`, `--threat-data <каталог>`, `--help`; переменная `LOCALAPPDATA` |
 | `install-service.ps1` | `-Exe`, `-Start`, `-KeepData`, `-KeepFiles` |
 | `uninstall-service.ps1` | `-PurgeLogs`, `-KeepFiles`, `-OnlyIfInstalled`, `-KeepService` |
@@ -130,6 +131,7 @@
 | Сети | Отпечаток подключённых сетей (Network List Manager) | [network_watch.rs](../agent/src/network_watch.rs) |
 | Свои файлы службы | Отчёты, `baseline.json`, `actions.log`, учётные данные облака (только при включённом облаке) | [report_store.rs](../agent/src/report_store.rs), [baseline.rs](../agent/src/baseline.rs), [journal.rs](../agent/src/journal.rs), [cloud_auth.rs](../agent/src/cloud_auth.rs) |
 | Данные об уязвимостях | Ответы `www.cisa.gov` и `nvd.nist.gov` (gzip, JSON, `.meta`); в `threats` — согласие, индекс и наборы | [threat_data.rs](../agent/src/threat_data.rs): `bad_file_is_dropped_and_previous_set_stays`, `damaged_store_gives_no_source` |
+| Обновления (служба) | Ответы сервера выпусков (адрес — заглушка): `release-v1.json`, подписи, MSI; в `updates` — согласие, `state.json` и скачанное | [update_download.rs](../agent/src/update_download.rs) |
 | Вход `update` | `release-v1.json`, подписи `.minisig` и MSI из `updates`; запись в HKLM | [update.rs](../agent/src/update.rs): `links_in_updates_are_refused`, `package_copy_is_bound_to_manifest_hash` |
 | Помощник | Профили брандмауэра, `ROOT\SecurityCenter2`, `actions.log`; при удалении истории — каталог отчётов | [actions.rs](../agent/src/actions.rs): `clear_history_fails_when_reports_or_data_dir_is_a_link` |
 | CLI | Те же источники, что у службы, но под пользователем; файлы CISA KEV и NVD из `--threat-data` | [main.rs](../apps/cli/src/main.rs) |
@@ -173,6 +175,7 @@
 |---|---|---|
 | Служба | `https://cloud.guardian.invalid` — заглушка в зоне, которой не существует | Никогда: облако выключено константой `CONFIG` в [cloud_client.rs](../agent/src/cloud_client.rs) |
 | Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — когда изменились |
+| Служба | `https://updates.guardian.invalid` — заглушка: `GET` постоянных имён, без версии, параметров и cookies | Никогда: ключей выпуска в сборке нет. С ключами — только с согласия пользователя (по умолчанию его нет), раз в сутки |
 | `guardian-agent.exe update` | Списки отзыва по адресам из сертификата MSI | Только после проверки подписи манифеста; сейчас до этого шага не доходит — ключей нет |
 | Помощник, CLI, код десктопа | — | Сетевых запросов нет |
 
