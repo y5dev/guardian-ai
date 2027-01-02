@@ -3,6 +3,7 @@ use guardian_agent::defender::{
     classify, events_from_check, summary_from_check, DefenderStatus, Mode, RawDefender,
 };
 use guardian_agent::security_center::{Host, ThirdParty};
+use guardian_notify::State;
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
 use guardian_shared_types::{Component, RealtimeState, ReportStatus, Severity};
@@ -169,4 +170,60 @@ fn incomplete_check_gives_high_only_from_read_values() {
         }
     }
     assert!(incomplete > 0 && high_seen > 0 && on_seen > 0);
+}
+
+/// T-0205: защита от подделки неизвестна, а выключение прочитано — проверка неполная, но предупреждение приходит.
+/// Весь путь: прочитанное → отчёт → уведомление.
+#[test]
+fn off_is_warned_about_when_tamper_protection_is_unknown() {
+    let report = |raw: RawDefender| {
+        let status = classify(Some(raw));
+        let summary = summary_from_check::<()>(&Ok(status), ThirdParty::None).unwrap();
+        let mut n = 0u32;
+        let events = status
+            .to_events_with(ThirdParty::None, Host::Client, NOW, || {
+                n += 1;
+                format!("00000000-0000-4000-8000-{n:012}")
+            })
+            .unwrap();
+        build_report(
+            &Engine::builtin(),
+            &Weights::builtin(),
+            ReportInput {
+                report_id: "22222222-2222-4222-8222-222222222222".into(),
+                generated_at: NOW.into(),
+                events,
+                checked: vec![Component::Defender],
+                incomplete: vec![],
+                defender_summary: Some(summary),
+            },
+        )
+        .unwrap()
+    };
+    let healthy = report(raw(true, "Normal", 0));
+    assert!(healthy.checked_components().contains(&Component::Defender));
+    for (antivirus, realtime) in [
+        (Some(true), Some(false)),
+        (Some(false), Some(false)),
+        (None, Some(false)),
+    ] {
+        let off = report(RawDefender {
+            antivirus_enabled: antivirus,
+            realtime_enabled: realtime,
+            tamper_protected: None,
+            ..raw(false, "Normal", 0)
+        });
+        assert!(!off.checked_components().contains(&Component::Defender));
+        let found = |id: &str| off.findings().iter().find(|f| f.rule_id() == id);
+        assert!(found("CHK-001").is_some());
+        assert_eq!(found("DEF-001").unwrap().severity(), Severity::High);
+
+        let mut state = State::default();
+        state.observe(&serde_json::to_value(&healthy).unwrap());
+        assert_eq!(state.due(0, None), None);
+        state.observe(&serde_json::to_value(&off).unwrap());
+        let toast = state.due(0, None).unwrap();
+        assert!(toast.warning);
+        assert_eq!(toast.notices, ["defender"]);
+    }
 }
