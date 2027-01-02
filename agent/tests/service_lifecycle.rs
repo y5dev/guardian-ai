@@ -52,6 +52,94 @@ fn sid_type(out: &str) -> &str {
         .map_or("", str::trim)
 }
 
+/// Права обычных пользователей в DACL службы: только чтение настроек и состояния. Всё, что вне списка (смена настроек
+/// `DC`, остановка `WP`, запуск `RP`, пауза `DT`, удаление `SD`, смена прав `WD` и владельца `WO`, общие права), — отказ.
+fn check_service_dacl(sddl: &str) -> Result<(), String> {
+    const READ: [&str; 6] = ["CC", "LC", "SW", "LO", "CR", "RC"];
+    let aces = sddl.strip_prefix("D:").ok_or("нет DACL")?;
+    let aces = aces
+        .strip_prefix('(')
+        .and_then(|a| a.strip_suffix(')'))
+        .ok_or("DACL не по форме")?;
+    for ace in aces.split(")(") {
+        let f: Vec<&str> = ace.split(';').collect();
+        let [kind, "", rights, "", "", who] = f[..] else {
+            return Err(format!("запись не по форме: {ace}"));
+        };
+        if kind == "A" && ["SY", "BA"].contains(&who) {
+            continue;
+        }
+        let only_read = rights.len() % 2 == 0
+            && rights
+                .as_bytes()
+                .chunks(2)
+                .all(|r| READ.iter().any(|x| x.as_bytes() == r));
+        if kind != "A" || !only_read {
+            return Err(format!("лишние права: {ace}"));
+        }
+    }
+    Ok(())
+}
+
+/// Владелец и права раздела службы в реестре и его подразделов: строки `O|SID` и `Allow|SID|права|наследование`.
+/// Только чтение.
+fn service_key_acl() -> String {
+    let script = r"$ErrorActionPreference = 'Stop'
+$root = 'HKLM:\SYSTEM\CurrentControlSet\Services\GuardianAI'
+$sid = [Security.Principal.SecurityIdentifier]
+@(Get-Item -LiteralPath $root) + @(Get-ChildItem -LiteralPath $root -Recurse) | ForEach-Object {
+    $acl = $_.GetAccessControl()
+    'O|' + $acl.GetOwner($sid).Value
+    $acl.GetAccessRules($true, $true, $sid) | ForEach-Object {
+        '{0}|{1}|{2}|{3}' -f $_.AccessControlType, $_.IdentityReference.Value, [int]$_.RegistryRights, $_.PropagationFlags
+    }
+}";
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", script])
+        .output()
+        .expect("powershell");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Менять раздел службы могут только SYSTEM, администраторы и TrustedInstaller (УГ-12).
+fn check_service_key(acl: &str) -> Result<(), String> {
+    const TRUSTED: [&str; 3] = [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ];
+    // SetValue, CreateSubKey, CreateLink, Delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
+    const WRITE: u32 =
+        0x2 | 0x4 | 0x20 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+    let (mut owners, mut rules) = (0, 0);
+    for line in acl.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let f: Vec<&str> = line.split('|').collect();
+        let ok = match f[..] {
+            ["O", sid] => {
+                owners += 1;
+                TRUSTED.contains(&sid)
+            }
+            ["Allow", sid, rights, flags] => {
+                rules += 1;
+                let rights = rights.parse::<i32>().map_err(|_| line.to_string())?;
+                // CREATOR OWNER действует только на новые подразделы, а создать их может лишь доверенный.
+                let creator = sid == "S-1-3-0" && flags.contains("InheritOnly");
+                TRUSTED.contains(&sid) || creator || rights as u32 & WRITE == 0
+            }
+            ["Deny", ..] => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("раздел службы: {line}"));
+        }
+    }
+    if owners == 0 || rules == 0 {
+        return Err("раздел службы: права не прочитаны".into());
+    }
+    Ok(())
+}
+
 /// Права из вывода `sc qprivs` (`PRIVILEGES : …` и строки продолжения), по порядку.
 fn privileges(out: &str) -> Vec<&str> {
     out.split(|c: char| c.is_whitespace() || c == ':')
@@ -142,6 +230,50 @@ fn sid_type_is_exact() {
     assert_eq!(sid_type("[SC] QueryServiceConfig2 SUCCESS\r\nSERVICE_NAME: GuardianAI\r\nSERVICE_SID_TYPE:  RESTRICTED\r\n"), "RESTRICTED");
     assert_eq!(sid_type("SERVICE_SID_TYPE:  UNRESTRICTED"), "UNRESTRICTED");
     assert_eq!(sid_type("[SC] OpenService FAILED 1060"), "");
+}
+
+#[test]
+fn service_dacl_gives_users_only_read() {
+    let ok = install_sddl();
+    check_service_dacl(&ok).unwrap();
+    // Права, с которыми обычный пользователь подменил бы или остановил службу, — каждому из получателей.
+    for who in ["IU", "SU", "WD", "AU", "BU"] {
+        for right in ["DC", "WD", "WO", "SD", "WP", "RP", "DT", "GA", "GW"] {
+            let bad = format!("{ok}(A;;CCLC{right};;;{who})");
+            assert!(check_service_dacl(&bad).is_err(), "{who} {right}");
+        }
+    }
+    for bad in [
+        "",
+        "D:",
+        "O:SYD:(A;;CC;;;IU)",
+        "D:(A;;0xF01FF;;;WD)",
+        "D:(OA;;CC;;;IU)",
+    ] {
+        assert!(check_service_dacl(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn service_key_check_rejects_foreign_writers() {
+    let ok = "O|S-1-5-18\r\nAllow|S-1-5-18|983103|None\r\nAllow|S-1-5-32-545|131097|None\r\n\
+              Allow|S-1-5-32-545|-2147483648|InheritOnly\r\nAllow|S-1-3-0|268435456|InheritOnly\r\n";
+    check_service_key(ok).unwrap();
+    for bad in [
+        "Allow|S-1-5-32-545|131103|None", // запись значений и подразделов
+        "Allow|S-1-1-0|262144|None",      // WRITE_DAC
+        "Allow|S-1-5-11|524288|None",     // WRITE_OWNER
+        "Allow|S-1-5-4|1073741824|InheritOnly",
+        "Allow|S-1-3-0|983103|None",
+        "O|S-1-5-21-1-2-3-1001",
+        "мусор",
+    ] {
+        assert!(
+            check_service_key(&format!("{ok}{bad}\r\n")).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(check_service_key("").is_err());
 }
 
 fn wait_state(state: &str) {
@@ -910,6 +1042,8 @@ fn install_start_stop_uninstall() {
         install_sddl(),
         "DACL службы должен совпадать с константой установщика"
     );
+    check_service_dacl(sd.trim()).unwrap();
+    check_service_key(&service_key_acl()).unwrap();
     wait_state("STOPPED");
     start_stop();
 
