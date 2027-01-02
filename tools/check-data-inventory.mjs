@@ -8,7 +8,8 @@ import { pathToFileURL } from 'node:url';
 
 const JSON_PATH = 'docs/data-inventory.json';
 const DOC_PATH = 'docs/DATA_INVENTORY.md';
-const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status'];
+const TRUST_PATH = 'docs/trust/DATA.md';
+const FIELDS = ['title', 'collected', 'source', 'purpose', 'storage', 'retention', 'anonymization', 'access', 'status', 'status_public'];
 const LEAVES = {
   never: 'нет, никогда — даже при включённом облаке',
   on_consent: 'по умолчанию нет; только обезличенным событием после решения владельца и согласия пользователя',
@@ -36,6 +37,14 @@ export function checkInventory(inv) {
     }
     if (!(x.leaves_device in LEAVES)) {
       out.push(err(`${id}: leaves_device «${x.leaves_device}»`, `допустимы: ${Object.keys(LEAVES).join(', ')}`, 'по умолчанию ничего не уходит с устройства; credential_to_cloud — только для учётных данных облака'));
+    }
+    const status = String(x.status ?? '');
+    const pub = String(x.status_public ?? '');
+    if ((status.startsWith('planned') && /^реализовано/i.test(pub)) || (status.includes('частично') && /(?<!не )реализовано(?! частично)/i.test(pub))) {
+      out.push(err(`${id}: status_public «${pub}» сильнее status`, 'страница доверия не обещает того, чего нет в коде', 'planned — не «реализовано»; «частично» — только «реализовано частично»'));
+    }
+    for (const [, kind] of String(x.schema ?? '').matchAll(/kind=(\w+)/g)) {
+      if (!Object.hasOwn(EVENTS, kind)) out.push(err(`${id}: kind=${kind} нет в EVENTS`, 'вид события молча пропадёт со страницы доверия', 'добавь название в EVENTS'));
     }
   }
   return out;
@@ -96,26 +105,55 @@ export function renderInventory(inv) {
   return sections.join('\n\n') + '\n';
 }
 
+// Перечень для страницы доверия: только пользовательские формулировки (status_public, при нужде retention_public),
+// из поля schema — лишь виды событий. Внутренние подробности остаются в DATA_INVENTORY.md.
+const EVENTS = {
+  protection_state_changed: 'изменилось состояние защиты',
+  update_missing: 'давно не ставились обновления',
+  check_failed: 'не удалось проверить',
+  threat_detected: 'обнаружена угроза',
+  autostart_added: 'новая запись в автозапуске',
+  program_installed: 'установлена программа',
+  unusual_connection: 'необычное соединение',
+};
+
+export function renderTrust(inv) {
+  const row = (k, v) => `- **${k}:** ${v}`;
+  const sections = inv.entries.map((x) => {
+    const kinds = Object.keys(EVENTS).filter((k) => new RegExp(`\\b${k}\\b`).test(x.schema ?? ''));
+    return [
+      `### ${x.id}. ${x.title}`, '',
+      row('Сейчас', x.status_public), row('Уходит ли с устройства', LEAVES[x.leaves_device] ?? x.leaves_device),
+      row('Сколько хранится', x.retention_public ?? x.retention),
+      ...(kinds.length ? [row('События', kinds.map((k) => EVENTS[k]).join('; '))] : []),
+    ].join('\n');
+  });
+  sections.push(['### Что не собирается', '', ...inv.not_collected.map((s) => `- ${s}`)].join('\n'));
+  return sections.join('\n\n') + '\n';
+}
+
 const BEGIN = '<!-- inventory:begin -->\n';
 const END = '<!-- inventory:end -->';
 
 // Возвращает документ с перегенерированным разделом или null, если маркеров нет.
-export function syncDoc(doc, inv) {
+export function syncDoc(doc, inv, render = renderInventory) {
   const a = doc.indexOf(BEGIN);
   const b = doc.indexOf(END);
   if (a < 0 || b < a) return null;
-  return doc.slice(0, a + BEGIN.length) + renderInventory(inv) + doc.slice(b);
+  return doc.slice(0, a + BEGIN.length) + render(inv) + doc.slice(b);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const inv = JSON.parse(readFileSync(JSON_PATH, 'utf8'));
   const errors = checkInventory(inv);
   if (!errors.length) {
-    const doc = readFileSync(DOC_PATH, 'utf8');
-    const synced = syncDoc(doc, inv);
-    if (synced === null) errors.push(err(`${DOC_PATH}: нет маркеров ${BEGIN.trim()} … ${END}`, 'раздел каталога генерируется из JSON', 'верни маркеры'));
-    else if (process.argv.includes('--write')) writeFileSync(DOC_PATH, synced);
-    else if (synced !== doc) errors.push(err(`${DOC_PATH} расходится с ${JSON_PATH}`, 'документ и машиночитаемый каталог должны совпадать', 'node tools/check-data-inventory.mjs --write'));
+    for (const [path, render] of [[DOC_PATH, renderInventory], [TRUST_PATH, renderTrust]]) {
+      const doc = readFileSync(path, 'utf8');
+      const synced = syncDoc(doc, inv, render);
+      if (synced === null) errors.push(err(`${path}: нет маркеров ${BEGIN.trim()} … ${END}`, 'раздел каталога генерируется из JSON', 'верни маркеры'));
+      else if (process.argv.includes('--write')) writeFileSync(path, synced);
+      else if (synced !== doc) errors.push(err(`${path} расходится с ${JSON_PATH}`, 'документ и машиночитаемый каталог должны совпадать', 'node tools/check-data-inventory.mjs --write'));
+    }
   }
   const self = /^tools\/check-data-inventory(\.test)?\.mjs$/;
   const files = execFileSync('git', ['ls-files'], { encoding: 'utf8' }).split('\n').filter((p) => p && !self.test(p))

@@ -20,6 +20,7 @@
   },
   "bundle": {
     "active": false,
+    "publisher": "Guardian AI",
     "windows": { "webviewInstallMode": { "type": "embedBootstrapper" } }
   }
 }

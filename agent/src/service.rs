@@ -312,15 +312,21 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         |m| Log::new(&log_dir()).line(m),
     ));
     let delivery_base = base.clone();
+    let threats = crate::threat_data::default_dir();
     let scanner = Scanner::new(
         live.clone(),
-        Box::new(move |run| scan::full_scan(com, &scan_live, &base, run)),
+        Box::new(move |run| scan::full_scan(com, &scan_live, &base, threats.as_deref(), run)),
         Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
     scanner.watch_baseline(delivery_base);
     scanner.watch_history(crate::history::Reader::new(reports));
     if let Some(dir) = crate::threat_data::default_dir() {
         scanner.watch_threats(dir);
+    }
+    // Обновления программы (T-0116): без разрешения пользователя запросов нет; служба только скачивает, не ставит.
+    let updates = crate::update_download::start(Log::new(&log_dir()));
+    if let Some(u) = &updates {
+        scanner.watch_updates(u.shared());
     }
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
@@ -413,6 +419,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     journal.flush_on_stop(Duration::from_secs(5)); // SCM ждёт: запись не дольше 5 с
     drop(watch); // отписка от NLM и остановка потока перепроверки
     drop(threats); // загрузка обрывается на ближайшей части, процесс разбора — сразу
+    drop(updates); // загрузка обрывается на ближайшей части ответа
     drop(cloud); // поток облака выходит на ближайшем ожидании
     log.line("service: stopped");
     set(
