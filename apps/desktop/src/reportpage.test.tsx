@@ -132,13 +132,26 @@ describe("экран «Отчёт»", () => {
     // Чистый итог и неполный (как под службой: список программ без профиля) — приписка в обоих.
     const full = { checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const };
     const missing = [{}, { vulnerabilities: sources("unavailable", "unavailable") }, { vulnerabilities: sources("expired", "unavailable") }];
-    const done = [{ vulnerabilities: sources("fresh", "fresh") }, { vulnerabilities: sources("partial", "unavailable") }];
+    const done = [{ vulnerabilities: sources("fresh", "fresh") }, { vulnerabilities: sources("partial", "partial") }];
     for (const base of [{}, { checked_components: [...full.checked_components] }]) {
       for (const o of missing) expect(view({ ...base, ...o }).next.text).toContain(NOT);
       for (const o of done) expect(view({ ...base, ...o }).next.text).not.toContain(NOT);
     }
     const outcome = (o: Parameters<typeof report>[0]) => [view(o).score, view(o).verdict];
     for (const o of [...missing, ...done]) expect(outcome(o)).toEqual(outcome({}));
+  });
+
+  it("свежи данные только одного списка — совет называет второй; свежи оба — не упоминает", () => {
+    const next = (vulnerabilities: ReturnType<typeof sources>) => buildView(report({ vulnerabilities })).next.text;
+    for (const state of ["unavailable", "expired"] as const) {
+      expect(next(sources("fresh", state))).toContain("Со списком NVD программы не сравнивались");
+      expect(next(sources(state, "fresh"))).toContain("Со списком CISA KEV программы не сравнивались");
+      // С совпадениями из одного списка — тоже.
+      const found = { ...sources("fresh", state), items: vulnerabilitiesOf(1).items };
+      expect(next(found)).toContain("Со списком NVD");
+    }
+    expect(next(sources("fresh", "fresh"))).not.toContain("не сравнивались");
+    expect(next({ ...sources("fresh", "fresh"), items: vulnerabilitiesOf(1).items })).not.toContain("не сравнивались");
   });
 
   it("нет данных, данные устарели и совпадений нет — три разных состояния; дата данных показана", () => {

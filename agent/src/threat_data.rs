@@ -363,8 +363,22 @@ impl Updater<'_> {
     }
 
     /// Скачивает, разбирает и проверяет один файл; в индекс вносит вызывающий. `expected` — `.meta`, `add_to` —
-    /// накопленные изменения, к которым добавить этот `modified`.
+    /// накопленные изменения, к которым добавить этот `modified`. Временные файлы после отказа не остаются.
     fn download(
+        &self,
+        s: Source,
+        expected: Option<&Meta>,
+        add_to: Option<&Entry>,
+        now: u64,
+    ) -> Result<Entry, Fail> {
+        let got = self.receive(s, expected, add_to, now);
+        // Здесь все файлы уже закрыты. Не удалился — удалит следующая попытка (`tmp`).
+        let _ = fs::remove_file(self.dir.join(DOWNLOAD_TMP));
+        let _ = fs::remove_file(self.dir.join(PARSED_TMP));
+        got
+    }
+
+    fn receive(
         &self,
         s: Source,
         expected: Option<&Meta>,
@@ -423,8 +437,6 @@ impl Updater<'_> {
         }
         let to = self.dir.join(set_name(&s.name(), &entry.sha256));
         fs::rename(self.dir.join(ready), to).map_err(disk)?;
-        let _ = fs::remove_file(self.dir.join(DOWNLOAD_TMP));
-        let _ = fs::remove_file(self.dir.join(PARSED_TMP));
         Ok(entry)
     }
 
@@ -494,6 +506,14 @@ impl Updater<'_> {
 
     /// Заменяет действующий набор на `next` одной операцией и убирает ненужные файлы.
     fn commit(&self, next: &Index) -> Result<(), Fail> {
+        let got = self.write_index(next);
+        if got.is_err() {
+            let _ = fs::remove_file(self.dir.join(INDEX_TMP));
+        }
+        got
+    }
+
+    fn write_index(&self, next: &Index) -> Result<(), Fail> {
         let mut f = self.tmp(INDEX_TMP)?;
         let json = serde_json::to_vec(next).map_err(|_| Fail::Disk)?;
         f.write_all(&json)
@@ -591,9 +611,40 @@ pub const NO_COST_MANAGER: i32 = 0x8000_4002_u32 as i32;
 #[cfg(windows)]
 const COST_TIME: Duration = Duration::from_secs(10);
 
+/// `HRESULT_FROM_WIN32(ERROR_TIMEOUT)`: Windows не ответила о типе подключения за отведённое время.
+#[cfg(any(windows, test))]
+const COST_TIMED_OUT: i32 = 0x8007_05B4_u32 as i32;
+
+/// Лимитное ли подключение для загрузки: нет ответа вовремя — да, другая ошибка — нет. В журнал — по одной строке на
+/// каждый вид отказа: спрашиваем перед каждым запросом годового файла.
+#[cfg(any(windows, test))]
+fn or_default(
+    answer: Result<bool, i32>,
+    told: &[std::sync::atomic::AtomicBool; 2],
+    log: impl Fn(&'static str, Option<i32>),
+) -> bool {
+    answer.unwrap_or_else(|code| {
+        let slow = code == COST_TIMED_OUT;
+        if !told[usize::from(slow)].swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if slow {
+                log(
+                    "threat data: connection cost query timed out, treated as metered",
+                    None,
+                );
+            } else {
+                log(
+                    "threat data: connection cost unknown, treated as unmetered",
+                    Some(code),
+                );
+            }
+        }
+        slow
+    })
+}
+
 /// Вопрос «лимитное ли подключение» в отдельном потоке: зависший вызов COM не держит загрузку. Ответа нет за `limit` —
-/// считаем лимитным: годовые файлы подождут. Зависший поток не убить, поэтому, пока он жив (`busy`), новый не
-/// запускается и ответ тот же.
+/// [`COST_TIMED_OUT`]. Зависший поток не убить, поэтому, пока он жив (`busy`), новый не запускается и ответ тот же.
+/// Паника в `f` освобождает `busy`, а ответ на этот раз — «лимитное».
 #[cfg(any(windows, test))]
 fn ask(
     busy: &'static std::sync::atomic::AtomicBool,
@@ -602,19 +653,28 @@ fn ask(
 ) -> Result<bool, i32> {
     use std::sync::{atomic::Ordering::SeqCst, mpsc};
     if busy.swap(true, SeqCst) {
-        return Ok(true);
+        return Err(COST_TIMED_OUT);
     }
-    let (tx, rx) = mpsc::sync_channel(1);
-    let thread = std::thread::Builder::new().spawn(move || {
+    // Освобождает и при панике, и если поток не запустился (замыкание уничтожается).
+    struct Free(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Free {
+        fn drop(&mut self) {
+            self.0.store(false, SeqCst);
+        }
+    }
+    let (free, (tx, rx)) = (Free(busy), mpsc::sync_channel(1));
+    let _ = std::thread::Builder::new().spawn(move || {
+        let free = free;
         let answer = f();
         // До ответа: следующий вопрос не должен застать этот поток «зависшим».
-        busy.store(false, SeqCst);
+        drop(free);
         let _ = tx.send(answer);
     });
-    if thread.is_err() {
-        busy.store(false, SeqCst);
+    match rx.recv_timeout(limit) {
+        Ok(answer) => answer,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(COST_TIMED_OUT),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(true),
     }
-    rx.recv_timeout(limit).unwrap_or(Ok(true))
 }
 
 #[cfg(windows)]
@@ -731,24 +791,18 @@ pub fn start(log: crate::log::Log) -> Updates {
         };
         // Флаг в ImagePath (его задаёт только администратор) и только в debug-сборке: проверка песочницы под учётной
         // записью службы без согласия и без сети (`tests/service_lifecycle.rs`).
-        let known = AtomicBool::new(true);
+        let told = <[AtomicBool; 2]>::default();
         let metered = || {
-            metered().unwrap_or_else(|code| {
-                // Один раз: спрашиваем перед каждым запросом годового файла.
-                if known.swap(false, Ordering::Relaxed) {
-                    log.line_code(
-                        "threat data: connection cost unknown, treated as unmetered",
-                        code,
-                    );
-                }
-                false
+            or_default(metered(), &told, |m, code| match code {
+                Some(code) => log.line_code(m, code),
+                None => log.line(m),
             })
         };
         #[cfg(debug_assertions)]
         if std::env::args().any(|a| a == "--dev-check-threat-parser") {
             ready();
             metered();
-            if known.load(Ordering::Relaxed) {
+            if !told.iter().any(|t| t.load(Ordering::SeqCst)) {
                 log.line("threat data: connection cost readable");
             }
             use crate::threat_sandbox::{run_probe, PROBES};
@@ -1003,6 +1057,11 @@ mod tests {
         v
     }
 
+    fn no_tmp(dir: &Path) {
+        let f = files(dir);
+        assert!(!f.iter().any(|n| n.ends_with(".tmp")), "{f:?}");
+    }
+
     fn editor(version: &str) -> Vec<InstalledProgram> {
         let p = InstalledProgram::new(
             "Editor".into(),
@@ -1168,6 +1227,7 @@ mod tests {
             metered: &|| false,
         };
         assert_eq!((u.pass(NOW), site.take().len()), (Err(Fail::Stopped), 1));
+        no_tmp(&d);
 
         agree(&d);
         let on = AtomicBool::new(true);
@@ -1183,6 +1243,7 @@ mod tests {
             metered: &|| false,
         };
         assert_eq!((u.pass(NOW), site.take().len()), (Err(Fail::Stopped), 1));
+        no_tmp(&d);
         let _ = fs::remove_dir_all(d);
     }
 
@@ -1193,6 +1254,7 @@ mod tests {
         agree(&d);
         pass(&d, &site, NOW).unwrap();
         let (before, later) = (files(&d), NOW + DAY);
+        let accepted = index(&d).files["modified"].clone();
         let meta = Source::Modified.meta_path().unwrap();
         let data = Source::Modified.data_path();
         let fresh = nvd(later - 60, "CVE-2003-0003", "9.0");
@@ -1271,6 +1333,8 @@ mod tests {
             set(&data, f);
             // Второй раз — файл прошлой попытки уже на диске: правила те же.
             assert_eq!(pass(&d, &site, later), Err(why), "{what}");
+            no_tmp(&d);
+            assert_eq!(index(&d).files["modified"], accepted, "{what}");
             assert_eq!(pass(&d, &site, later), Err(why), "{what}, повтор");
             assert_eq!(
                 cves(&d, later),
@@ -1331,6 +1395,55 @@ mod tests {
         assert_eq!(parsed.lock().unwrap().get(), 0, "до разбора не дошло");
         assert_eq!(run(0), Ok(true));
         assert_eq!(parsed.lock().unwrap().get(), 1);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Индекс не заменяется (на его месте каталог) — временный файл индекса не остаётся.
+    #[test]
+    fn failed_index_replace_leaves_no_temporary_file() {
+        let (d, site) = (tmp("indexdir"), Site::full(NOW));
+        agree(&d);
+        fs::create_dir(d.join(INDEX)).unwrap();
+        assert_eq!(pass(&d, &site, NOW), Err(Fail::Disk));
+        no_tmp(&d);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// Каждый файл в пределе `MAX_RECORDS`, а вместе — нет: слияние отвергается, прежний набор действует.
+    #[test]
+    fn too_many_records_after_merge_keeps_previous_set() {
+        use std::fmt::Write as _;
+        use threat_set::MAX_RECORDS;
+        let (d, site) = (tmp("toomany"), Site::full(NOW));
+        agree(&d);
+        pass(&d, &site, NOW).unwrap();
+        // Накопленное — ровно предел.
+        let old = index(&d).files["modified"].clone();
+        let mut set = String::new();
+        for n in 0..MAX_RECORDS {
+            writeln!(
+                set,
+                r#"{{"record":{{"cve":"CVE-2001-{:07}","cpes":[]}}}}"#,
+                n
+            )
+            .unwrap();
+        }
+        let ts = clock::utc(old.content);
+        writeln!(
+            set,
+            r#"{{"end":{{"timestamp":"{ts}","sha256":"{}","records":{MAX_RECORDS}}}}}"#,
+            old.sha256
+        )
+        .unwrap();
+        let path = d.join(set_name("modified", &old.sha256));
+        fs::write(&path, &set).unwrap();
+        let later = NOW + DAY;
+        site.put(Source::Modified, &nvd(later - 60, "CVE-2003-0003", "9.0"));
+        let before = files(&d);
+        assert_eq!(pass(&d, &site, later), Err(Fail::Data));
+        assert_eq!(files(&d), before);
+        assert_eq!(index(&d).files["modified"], old);
+        assert!(fs::read(&path).unwrap() == set.as_bytes());
         let _ = fs::remove_dir_all(d);
     }
 
@@ -1512,9 +1625,9 @@ mod tests {
             let _ = hang.recv();
             Ok(false)
         });
-        assert_eq!(hung, Ok(true));
+        assert_eq!(hung, Err(COST_TIMED_OUT));
         let second = ask(&BUSY, short, || panic!("второй поток не нужен"));
-        assert_eq!(second, Ok(true));
+        assert_eq!(second, Err(COST_TIMED_OUT));
         drop(release);
         let end = Instant::now() + Duration::from_secs(30);
         while BUSY.load(Ordering::SeqCst) {
@@ -1524,6 +1637,39 @@ mod tests {
         let long = Duration::from_secs(30);
         assert_eq!(ask(&BUSY, long, || Ok(false)), Ok(false));
         assert_eq!(ask(&BUSY, long, || Err(-5)), Err(-5));
+    }
+
+    /// Паника в запросе не оставляет его занятым: следующий вопрос снова идёт в Windows.
+    #[test]
+    fn panic_in_cost_query_does_not_stay_busy() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let long = Duration::from_secs(30);
+        assert_eq!(ask(&BUSY, long, || panic!("имитация сбоя")), Ok(true));
+        assert_eq!(ask(&BUSY, long, || Ok(false)), Ok(false));
+    }
+
+    #[test]
+    fn cost_failure_is_logged_once_per_kind() {
+        let (told, lines) = (<[AtomicBool; 2]>::default(), Mutex::new(vec![]));
+        let on = |answer| or_default(answer, &told, |m, c| lines.lock().unwrap().push((m, c)));
+        for _ in 0..3 {
+            assert!(on(Err(COST_TIMED_OUT)));
+        }
+        assert!(!on(Ok(false)) && on(Ok(true)));
+        assert!(!on(Err(-5)) && !on(Err(-5)));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                (
+                    "threat data: connection cost query timed out, treated as metered",
+                    None
+                ),
+                (
+                    "threat data: connection cost unknown, treated as unmetered",
+                    Some(-5)
+                ),
+            ]
+        );
     }
 
     /// Настоящий запрос к Windows: ответ есть, какой — зависит от сети. В серверной Windows (раннер CI) интерфейса нет,

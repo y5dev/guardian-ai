@@ -394,6 +394,7 @@ const NEXT_POSSIBLE =
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
 const NOT_COMPARED = "Установленные программы со списками уязвимостей не сравнивались.";
+const LISTS = [["cisa_kev", "CISA KEV"], ["nvd", "NVD"]] as const;
 
 /**
  * Windows без поддержки — режим диагностики: предупреждаем и не предлагаем изменений. WU-004 — на случай урезанного
@@ -498,7 +499,10 @@ export function buildView(
   }));
   // «Срочного нет»: под службой список программ всегда неполный, поэтому приписка нужна не только чистому итогу.
   const calm = gaps ? NEXT_PARTIAL : r.truncated === true ? NEXT_TRUNCATED : NEXT_CLEAN;
-  const compared = r.vulnerabilities?.sources.some((s) => s.state === "fresh" || s.state === "partial") ?? false;
+  const missed = LISTS.filter(([id]) => !r.vulnerabilities?.sources.some((s) => s.source === id && (s.state === "fresh" || s.state === "partial")));
+  const compared = missed.length < LISTS.length;
+  // Сравнили только с одним списком — называем второй.
+  const oneList = compared && missed.length > 0 ? ` Со списком ${missed[0][1]} программы не сравнивались.` : "";
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
     : problems.length > 0
@@ -509,13 +513,11 @@ export function buildView(
               ? NEXT_WAIT
               : NEXT_STALE
             : r.vulnerabilities?.items.length
-              ? r.vulnerabilities.items.every((m) => m.confidence === "low")
-                ? NEXT_POSSIBLE
-                : NEXT_VULNERABLE
+              ? `${r.vulnerabilities.items.every((m) => m.confidence === "low") ? NEXT_POSSIBLE : NEXT_VULNERABLE}${oneList}`
               : otherAccount
                 ? NEXT_OTHER_ACCOUNT
                 : compared
-                  ? calm
+                  ? `${calm}${oneList}`
                   : `${calm} ${NOT_COMPARED}`,
         };
   return {
