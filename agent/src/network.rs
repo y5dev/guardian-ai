@@ -453,22 +453,26 @@ impl Analysis {
     ) -> Result<Vec<SecurityEvent>, Error> {
         self.unusual
             .iter()
-            .map(|u| {
-                anonymize::event(
-                    new_id(),
-                    now.to_owned(),
-                    EventKind::UnusualConnection,
-                    Component::Network,
-                    u.label.severity(),
-                    Some(RawSubject {
-                        name: u.label.subject().to_owned(),
-                        publisher: None,
-                        path: u.path.clone(),
-                    }),
-                    id,
-                )
-            })
+            .map(|u| u.to_event(now, id, new_id()))
             .collect()
+    }
+}
+
+impl Unusual {
+    fn to_event(&self, now: &str, id: &Identity, event_id: String) -> Result<SecurityEvent, Error> {
+        anonymize::event(
+            event_id,
+            now.to_owned(),
+            EventKind::UnusualConnection,
+            Component::Network,
+            self.label.severity(),
+            Some(RawSubject {
+                name: self.label.subject().to_owned(),
+                publisher: None,
+                path: self.path.clone(),
+            }),
+            id,
+        )
     }
 }
 
@@ -485,10 +489,16 @@ pub fn report_part<E>(
     match result {
         Err(_) => part::failed(Component::Network, now, new_id()),
         Ok(a) => {
-            let events = a.to_events(now, id, new_id)?;
-            let foreign = a.unusual.iter().zip(&events).filter(|(u, _)| u.foreign);
+            let (mut events, mut foreign) = (vec![], vec![]);
+            for u in &a.unusual {
+                let e = u.to_event(now, id, new_id())?;
+                if u.foreign {
+                    foreign.push(e.event_id().to_owned());
+                }
+                events.push(e);
+            }
             Ok(ReportPart {
-                foreign: foreign.map(|(_, e)| e.event_id().to_owned()).collect(),
+                foreign,
                 events,
                 checked: Some(Component::Network),
                 incomplete: (processes_incomplete || a.unverified)
