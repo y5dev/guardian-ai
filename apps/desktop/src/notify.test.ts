@@ -20,6 +20,7 @@ describe("настройки уведомлений", () => {
       firewall: true,
       windows_update: true,
       autostart: true,
+      programs: true,
       quiet: false,
       quiet_from: 22,
       quiet_to: 8,
@@ -32,6 +33,9 @@ describe("настройки уведомлений", () => {
 
   it("настройки прежней версии и выбранные значения читаются", () => {
     expect(loadSettings({ getItem: () => '{"firewall":false}' })).toEqual({ ...DEFAULT_SETTINGS, firewall: false });
+    // T-0157: файл прежней версии без новой настройки — она включена; выключенная читается.
+    expect(loadSettings({ getItem: () => '{"autostart":false}' }).programs).toBe(true);
+    expect(loadSettings({ getItem: () => '{"programs":false}' }).programs).toBe(false);
     const s = store();
     const chosen = { ...DEFAULT_SETTINGS, quiet: true, quiet_from: 0, quiet_to: 23, gap_minutes: 1440 as const };
     saveSettings(chosen, s);
@@ -41,7 +45,7 @@ describe("настройки уведомлений", () => {
   it("хранилища нет или оно падает — без исключений", () => {
     expect(loadSettings(undefined)).toEqual(DEFAULT_SETTINGS);
     expect(() => saveSettings(DEFAULT_SETTINGS, { setItem: () => { throw new Error("quota"); } })).not.toThrow();
-    expect(CATEGORIES).toHaveLength(4);
+    expect(CATEGORIES).toHaveLength(5);
   });
 
   it("ядру уходят настройки и только ключи отметок; в ответ — число уведомлений", async () => {
