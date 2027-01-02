@@ -29,6 +29,12 @@ fn text_says_that_protection_warnings_stop_too() {
         let t = confirm::text(c);
         assert!(t.contains("Предупреждения о выключенн"), "{t}");
         assert!(t.contains("тоже перестанут приходить"), "{t}");
+        // Смена антивируса молчит вместе с Defender (guardian-notify, `enabled`) — окно говорит и об этом.
+        assert_eq!(
+            t.contains("другой антивирус"),
+            matches!(c, All | Defender),
+            "{t}"
+        );
     }
     for c in [Autostart, Programs] {
         let t = confirm::text(c);
