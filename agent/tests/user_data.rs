@@ -484,10 +484,16 @@ fn history_is_built_for_each_account() {
     s.scan(parts(events(), Some(A)));
     for _ in 0..2 {
         assert_sees(&s.ask(A, "history", ""), shown("history"), &[], "A");
-        assert_sees(&s.ask(B, "history", ""), &MACHINE, &USER, "B");
+        let other = s.ask(B, "history", "");
+        assert_sees(&other, &MACHINE, &USER, "B");
+        // Проверок в сеансе B не было: время проверки A ей не сообщаем.
+        assert_eq!(other.history().unwrap().earliest_report_at(), None);
     }
     s.scan(parts(vec![], Some(B)));
+    let own = s.ask(B, "history", "").history().unwrap().clone();
+    assert!(own.earliest_report_at().is_some());
     let h = s.ask(A, "history", "").history().unwrap().clone();
+    assert!(h.earliest_report_at().is_some());
     let find = |name: &str| {
         h.items()
             .iter()

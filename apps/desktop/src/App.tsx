@@ -143,6 +143,7 @@ export function App() {
             onCancel={() => void run(cancelScan, "cancel")}
             onOpenLog={() => setPage("actions")}
             onReport={() => setPage("report")}
+            onHistory={() => setPage("history")}
           />
         )}
         {page === "report" && <Report service={status} load={screen.load} scan={screen} />}

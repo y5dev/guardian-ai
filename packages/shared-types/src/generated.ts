@@ -203,6 +203,7 @@ export interface History {
   unread: string[];
   truncated: boolean;
   other_account_data?: boolean;
+  earliest_report_at?: string;
 }
 
 /** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего. */

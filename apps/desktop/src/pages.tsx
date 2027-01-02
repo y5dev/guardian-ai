@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { ActionOutcome, Component, Confidence, ScanReport, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
+import { RecentChanges } from "./changes";
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
@@ -676,6 +677,8 @@ export function Dashboard({
   log: initialLog,
   getLog = actionLog,
   onReport,
+  history: initialHistory,
+  onHistory,
 }: {
   service: ServiceView;
   load: ReportLoad;
@@ -689,6 +692,10 @@ export function Dashboard({
   getLog?: () => Promise<LogLoad>;
   /** Переход в раздел «Отчёт». */
   onReport?: () => void;
+  /** Готовая история (стенд, тесты) — тогда службу не спрашиваем. */
+  history?: HistoryLoad;
+  /** Переход в раздел «История». */
+  onHistory?: () => void;
 }) {
   // Журнал: один запрос при открытии экрана и ещё один после исправления (`fixes`); опроса по таймеру нет.
   const [log, setLog] = useState<LogLoad>(initialLog ?? { kind: "loading" });
@@ -714,15 +721,23 @@ export function Dashboard({
   // Щит повторяет вердикт из заголовка; прежний «без проблем» текущим зелёным не показываем.
   const tone = !v || (stale && v.verdict === "ok") ? "unknown" : v.verdict;
   const events = (
-    <Events
-      check={
-        v && load.kind === "report"
-          ? { tone, text: v.verdictText, at: load.report.generated_at }
-          : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
-      }
-      log={log}
-      onOpenLog={onOpenLog}
-    />
+    <>
+      {/* Отчёт попадает в историю к концу проверки: спрашиваем и при новом отчёте, и когда проверка кончилась. */}
+      <RecentChanges
+        load={initialHistory}
+        refresh={`${load.kind === "report" ? load.report.report_id : ""} ${scan.running}`}
+        onAll={onHistory}
+      />
+      <Events
+        check={
+          v && load.kind === "report"
+            ? { tone, text: v.verdictText, at: load.report.generated_at }
+            : { tone: "unknown", text: scan.running ? "идёт сейчас" : first ? "ещё не выполнялась" : "результат неизвестен" }
+        }
+        log={log}
+        onOpenLog={onOpenLog}
+      />
+    </>
   );
   return (
     <section aria-labelledby="dash-h" aria-busy={scan.running || load.kind === "loading"}>
@@ -1149,7 +1164,7 @@ const HISTORY_MESSAGES: Record<"loading" | "unavailable" | "foreign", string> = 
   foreign: "Связь со службой заблокирована (см. тревогу на главной) — историю получить не удалось.",
 };
 
-const LEVEL_TONE: Record<Severity, [IconName, "ok" | "info" | "warn" | "danger"]> = {
+export const LEVEL_TONE: Record<Severity, [IconName, "ok" | "info" | "warn" | "danger"]> = {
   info: ["info", "info"],
   low: ["info", "info"],
   medium: ["warning", "warn"],

@@ -42,6 +42,15 @@ const historyOf = (text: string): History => ({
   unread: [text],
   truncated: false,
 });
+/** Та же история, но недавняя: строки со временем не по форме карточка «Что изменилось» не показывает. */
+const recentOf = (text: string): History => {
+  const at = new Date().toISOString();
+  return {
+    ...historyOf(text),
+    items: historyOf(text).items.map((i) => ({ ...i, first_seen: at, last_seen: at, gone_at: at })),
+    earliest_report_at: text,
+  };
+};
 const logOf = (text: string): LogLoad => ({
   kind: "log",
   log: [{ action_id: "enable_firewall", target: "firewall_public", at: text, outcome: "done" }],
@@ -54,7 +63,7 @@ const marked = (text: string) => {
 };
 
 const SCREENS: Record<string, (text: string) => ReactNode> = {
-  главная: (t) => <Dashboard service={svc} load={{ kind: "report", report: marked(t) }} log={logOf(t)} />,
+  главная: (t) => <Dashboard service={svc} load={{ kind: "report", report: marked(t) }} log={logOf(t)} history={{ kind: "history", history: recentOf(t) }} />,
   отчёт: (t) => <Report service={svc} load={{ kind: "report", report: reportOf(t) }} />,
   история: (t) => <HistoryPage load={{ kind: "history", history: historyOf(t) }} />,
 };

@@ -1866,6 +1866,8 @@ pub struct History {
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     other_account_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    earliest_report_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1876,6 +1878,8 @@ struct HistoryRaw {
     truncated: bool,
     #[serde(default)]
     other_account_data: Option<bool>,
+    #[serde(default)]
+    earliest_report_at: Option<String>,
 }
 
 impl TryFrom<HistoryRaw> for History {
@@ -1887,6 +1891,7 @@ impl TryFrom<HistoryRaw> for History {
             unread: r.unread,
             truncated: r.truncated,
             other_account_data: r.other_account_data,
+            earliest_report_at: r.earliest_report_at,
         };
         v.validate()?;
         Ok(v)
@@ -1895,8 +1900,8 @@ impl TryFrom<HistoryRaw> for History {
 
 impl History {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>) -> Result<Self, Error> {
-        let v = Self { items, unread, truncated, other_account_data };
+    pub fn new(items: Vec<HistoryItem>, unread: Vec<String>, truncated: bool, other_account_data: Option<bool>, earliest_report_at: Option<String>) -> Result<Self, Error> {
+        let v = Self { items, unread, truncated, other_account_data, earliest_report_at };
         v.validate()?;
         Ok(v)
     }
@@ -1910,6 +1915,10 @@ if v.len() > 500 { return Err(err("items", "больше 500 элементов"
         {
             let v = &self.unread;
 if v.len() > 100 { return Err(err("unread", "больше 100 элементов")); }
+        }
+        if let Some(v) = &self.earliest_report_at {
+if v.chars().count() > 40 { return Err(err("earliest_report_at", "длиннее 40 символов")); }
+if !check_timestamp(v) { return Err(err("earliest_report_at", "не соответствует шаблону")); }
         }
         Ok(())
     }
@@ -1928,6 +1937,10 @@ if v.len() > 100 { return Err(err("unread", "больше 100 элементов
 
     pub fn other_account_data(&self) -> Option<bool> {
         self.other_account_data
+    }
+
+    pub fn earliest_report_at(&self) -> Option<&str> {
+        self.earliest_report_at.as_deref()
     }
 }
 
