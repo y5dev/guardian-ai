@@ -69,7 +69,7 @@ pub enum Launch {
     Finished(ActionOutcome),
     /// Пользователь отказал в окне UAC — помощник не запускался, ничего не изменено.
     Cancelled,
-    /// Помощника нет рядом с десктопом, он не прошёл проверку пути и подписи ([`trusted_helper`]) или Windows не
+    /// Службы или помощника нет, он не прошёл проверку каталога и подписи ([`trusted_helper`]) или Windows не
     /// запустила его.
     NotStarted,
     /// Запустился, но итог неизвестен: не дождались, чужой код выхода.
@@ -79,62 +79,128 @@ pub enum Launch {
 /// Сколько десктоп ждёт помощника: у каждого шага помощника свой предел, шагов конечное число.
 pub const WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// `%ProgramFiles%` по известной папке Windows (`SHGetKnownFolderPath`), а не по переменной среды: её задаёт
-/// запустивший процесс.
+/// Каталог установки — каталог exe службы `GuardianAI` по её конфигурации в SCM (`ImagePath` в HKLM: менять его
+/// может только администратор), а не каталог запущенного десктопа и не весь `%ProgramFiles%`. Службы нет или путь
+/// не в кавычках — `None`.
 #[cfg(windows)]
-pub fn program_files() -> Option<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
-    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-    // SAFETY: выходной указатель валиден; строку освобождает CoTaskMemFree ниже в любом случае.
-    let hr =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) };
-    let out = (hr == 0 && !p.is_null()).then(|| {
-        // SAFETY: функция вернула строку с завершающим нулём; читаем `len` символов до него.
-        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
-        std::path::PathBuf::from(std::ffi::OsString::from_wide(unsafe {
-            std::slice::from_raw_parts(p, len)
-        }))
-    });
-    // SAFETY: память выделена SHGetKnownFolderPath (или null).
-    unsafe { CoTaskMemFree(p as *const std::ffi::c_void) };
-    out
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+        QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
+    };
+    let name: Vec<u16> = crate::SERVICE_NAME.encode_utf16().chain(Some(0)).collect();
+    let mut cmd = None;
+    // SAFETY: имя завершено нулём; дескрипторы закрываются ровно один раз; буфер не меньше запрошенного размера и
+    // выровнен под QUERY_SERVICE_CONFIGW; при успехе строки лежат внутри буфера и завершены нулём.
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_CONFIG);
+        if !svc.is_null() {
+            let mut needed = 0u32;
+            QueryServiceConfigW(svc, null_mut(), 0, &mut needed);
+            let mut buf = vec![0u64; needed as usize / 8 + 1];
+            if needed > 0
+                && needed <= 64 * 1024
+                && QueryServiceConfigW(
+                    svc,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    &mut needed,
+                ) != 0
+            {
+                let p = (*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()).lpBinaryPathName;
+                if !p.is_null() {
+                    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                    cmd = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+                }
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+    }
+    exe_dir(&cmd?)
 }
 
-/// `path` лежит внутри `root`: оба абсолютные, сравнение по компонентам без учёта регистра, после `root` — только
-/// обычные имена (без `..`). Короткие имена 8.3 и другие записи того же пути не совпадут — это отказ, а не допуск.
+/// Каталог exe из командной строки службы `"<абсолютный путь к exe>" <аргументы>` — так её пишет установщик.
 #[cfg(windows)]
-pub fn is_under(path: &std::path::Path, root: &std::path::Path) -> bool {
-    use std::path::Component;
-    let low = |c: Component| c.as_os_str().to_string_lossy().to_lowercase();
-    let (mut p, r) = (path.components(), root.components());
-    path.is_absolute()
-        && root.is_absolute()
-        && r.into_iter()
-            .all(|rc| p.next().is_some_and(|pc| low(pc) == low(rc)))
-        && p.clone().next().is_some()
-        && p.all(|c| matches!(c, Component::Normal(_)))
+fn exe_dir(cmd: &str) -> Option<std::path::PathBuf> {
+    let exe = std::path::Path::new(cmd.strip_prefix('"')?.split_once('"')?.0);
+    exe.is_absolute()
+        .then(|| exe.parent())
+        .flatten()
+        .map(|d| d.to_path_buf())
 }
 
-/// Помощник можно запускать (T-0120): лежит под `program_files` (запись туда — только администраторам, файл не
-/// подменить между проверкой и запуском) и подписан действительной подписью Authenticode **тем же сертификатом**,
-/// что и `desktop` — так же служба проверяет десктоп (`pipe::signer`). Неподписанный десктоп не запускает ничего.
+/// Открыть файл или каталог на чтение с режимом общего доступа `share` и вернуть дескриптор и конечный путь по
+/// нему (после всех ссылок и junction, в нижнем регистре).
+#[cfg(windows)]
+fn open_final(path: &std::path::Path, share: u32) -> Option<(std::fs::File, String)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut buf = vec![0u16; 32 * 1024];
+    // SAFETY: буфер и длина валидны, дескриптор открыт. Флаги 0: FILE_NAME_NORMALIZED | VOLUME_NAME_DOS.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    (n > 0 && n < buf.len()).then(|| (f, String::from_utf16_lossy(&buf[..n]).to_lowercase()))
+}
+
+/// `exe` — ровно `<install>\guardian-fix.exe` по конечным путям дескрипторов: проверка, что это помощник из каталога
+/// установки. Ею пользуется сам помощник при запуске.
+#[cfg(windows)]
+pub fn is_installed_helper(exe: &std::path::Path, install: &std::path::Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let any = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    match (open_final(exe, any), open_final(install, any)) {
+        (Some((_, file)), Some((_, dir))) => file == format!(r"{dir}\{FIX_EXE}"),
+        _ => false,
+    }
+}
+
+/// Помощник можно запускать (T-0120): десктоп и помощник лежат ровно в каталоге установки `install` (конечные пути
+/// по дескрипторам, а не текст пути: копия под тем же корнем, ссылка или junction не пройдут) и помощник подписан
+/// действительной подписью Authenticode **тем же сертификатом**, что и `desktop`, — так же служба проверяет десктоп
+/// (`pipe::signer`). Неподписанный десктоп не запускает ничего.
+///
+/// Возвращает дескриптор помощника, открытый без `FILE_SHARE_WRITE` и `FILE_SHARE_DELETE`: пока он жив, файл не
+/// переписать, не переименовать и не удалить. Держать его до конца запуска.
 #[cfg(windows)]
 pub fn trusted_helper(
     helper: &std::path::Path,
     desktop: &std::path::Path,
-    program_files: &std::path::Path,
-) -> bool {
-    is_under(helper, program_files)
-        && helper.is_file()
+    install: &std::path::Path,
+) -> Option<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let any = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let (held, file) = open_final(helper, FILE_SHARE_READ)?;
+    let (_, dir) = open_final(install, any)?;
+    let (_, desktop_dir) = open_final(desktop.parent()?, any)?;
+    let ok = desktop_dir == dir
+        && file == format!(r"{dir}\{FIX_EXE}")
         && crate::pipe::signer(desktop)
-            .is_some_and(|own| crate::pipe::signer(helper).as_deref() == Some(own.as_slice()))
+            .is_some_and(|own| crate::pipe::signer(helper).as_deref() == Some(own.as_slice()));
+    ok.then_some(held)
 }
 
-/// Запуск помощника через окно UAC (`runas`) и ожидание итога. Путь — `guardian-fix.exe` в каталоге этого exe
-/// (каталог установки: служба пускает по IPC только десктоп оттуда); до запуска — [`trusted_helper`]: не под
-/// `%ProgramFiles%` или без подписи продукта — `NotStarted`, окно UAC не появляется. Параметр — только код действия.
+/// Запуск помощника через окно UAC (`runas`) и ожидание итога. Путь — `guardian-fix.exe` в каталоге установки
+/// ([`install_dir`]); до запуска — [`trusted_helper`]: десктоп или помощник не оттуда либо без подписи продукта —
+/// `NotStarted`, окно UAC не появляется. Параметр — только код действия.
 #[cfg(windows)]
 pub fn launch(id: ActionId) -> Launch {
     launch_arg(arg(id))
@@ -159,15 +225,15 @@ fn launch_arg(action: &str) -> Launch {
         SHELLEXECUTEINFOW,
     };
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-    let Some(helper) = std::env::current_exe().ok().and_then(|me| {
-        let helper = me.with_file_name(FIX_EXE);
-        trusted_helper(&helper, &me, &program_files()?).then_some(helper)
-    }) else {
+    let (Some(me), Some(install)) = (std::env::current_exe().ok(), install_dir()) else {
         return Launch::NotStarted;
     };
-    let Some(dir) = helper.parent().map(|d| wide(d.as_os_str())) else {
+    let helper = install.join(FIX_EXE);
+    // Держим до возврата ShellExecuteExW: файл не меняется между проверкой и запуском.
+    let Some(_held) = trusted_helper(&helper, &me, &install) else {
         return Launch::NotStarted;
     };
+    let dir = wide(install.as_os_str());
     let (file, verb, params) = (
         wide(helper.as_os_str()),
         wide("runas".as_ref()),
@@ -267,7 +333,8 @@ mod tests {
 
         /// exe с действительной встроенной подписью (Microsoft, с меткой времени); на раннере есть PowerShell 7.
         fn signed_exe() -> Option<PathBuf> {
-            let exe = program_files()?.join(r"PowerShell\7\pwsh.exe");
+            let exe =
+                PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"PowerShell\7\pwsh.exe");
             if !exe.exists() {
                 assert!(std::env::var_os("CI").is_none(), "в CI ожидается {exe:?}");
                 eprintln!("пропуск: нет {exe:?}");
@@ -302,92 +369,234 @@ mod tests {
         }
 
         #[test]
-        fn program_files_is_the_known_folder() {
-            let pf = program_files().expect("Program Files");
-            assert!(pf.is_absolute() && pf.is_dir(), "{pf:?}");
-        }
-
-        #[test]
-        fn path_must_be_under_root() {
-            let root = Path::new(r"C:\Program Files");
-            assert!(is_under(
-                Path::new(r"c:\program files\GuardianAI\guardian-fix.exe"),
-                root
-            ));
+        fn install_dir_comes_from_quoted_service_command_line() {
+            assert_eq!(
+                exe_dir(r#""C:\Program Files\GuardianAI\guardian-agent.exe" service"#),
+                Some(PathBuf::from(r"C:\Program Files\GuardianAI"))
+            );
             for bad in [
-                r"C:\Users\u\AppData\Local\Temp\GuardianAI\guardian-fix.exe",
-                r"C:\Program Files (x86)\GuardianAI\guardian-fix.exe",
-                r"C:\Program FilesX\guardian-fix.exe",
-                r"C:\Program Files",
-                r"C:\Program Files\..\Users\u\guardian-fix.exe",
-                r"C:\PROGRA~1\GuardianAI\guardian-fix.exe",
-                r"D:\Program Files\GuardianAI\guardian-fix.exe",
-                r"\\server\share\Program Files\GuardianAI\guardian-fix.exe",
-                r"Program Files\GuardianAI\guardian-fix.exe",
-                r"guardian-fix.exe",
+                r"C:\Program Files\GuardianAI\guardian-agent.exe service",
+                r#""C:\Program Files\GuardianAI\guardian-agent.exe service"#,
+                r#""guardian-agent.exe" service"#,
+                r#""""#,
+                "",
             ] {
-                assert!(!is_under(Path::new(bad), root), "{bad}");
+                assert_eq!(exe_dir(bad), None, "{bad}");
+            }
+            // Служба есть — каталог абсолютный; нет — None, а не каталог десктопа.
+            if let Some(d) = install_dir() {
+                assert!(d.is_absolute(), "{d:?}");
             }
         }
 
-        /// Помощник вне `%ProgramFiles%` не запускается даже с подписью продукта.
+        /// Подписанные копии десктопа и помощника вне каталога установки (подкаталог `d`) — отказ без окна UAC: запуск
+        /// только из каталога установки службы, сверка по дескрипторам, а не по тексту пути.
         #[test]
-        fn helper_outside_program_files_is_refused() {
-            let Some(desktop) = signed_exe() else { return };
+        fn copy_outside_install_dir_is_refused() {
+            use crate::pipe::DESKTOP_EXE;
+            let Some(signed) = signed_exe() else { return };
             let d = tmp("outside");
+            let copy = d.join("writable");
+            std::fs::create_dir_all(&copy).unwrap();
+            for name in [DESKTOP_EXE, FIX_EXE] {
+                std::fs::copy(&signed, copy.join(name)).unwrap();
+            }
+            std::fs::copy(&signed, d.join(DESKTOP_EXE)).unwrap();
+            let (helper, desktop) = (copy.join(FIX_EXE), copy.join(DESKTOP_EXE));
+            assert!(
+                trusted_helper(&helper, &desktop, &d).is_none(),
+                "копия внутри каталога установки, а не в нём"
+            );
+            assert!(
+                trusted_helper(&helper, &d.join(DESKTOP_EXE), &d).is_none(),
+                "десктоп из каталога установки, помощник — нет"
+            );
+            assert!(
+                trusted_helper(&d.join(FIX_EXE), &desktop, &d).is_none(),
+                "помощник из каталога установки, десктоп — копия"
+            );
+            // Тот же каталог, записанный иначе (`.`), — тот же конечный путь: допуск.
+            assert!(
+                trusted_helper(&helper, &desktop, &copy.join(".")).is_some(),
+                "из каталога установки запуск разрешён"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Соседний каталог с тем же началом имени (`GuardianAI` и `GuardianAI-x`) и junction внутри каталога установки,
+        /// ведущий в другой каталог, — отказ: текст пути совпадает, конечный путь нет. Junction
+        /// `d\alias` в сам каталог установки — допуск: сверяется конечный объект, а не запись пути.
+        #[test]
+        fn prefix_sibling_and_junction_are_refused() {
+            use crate::pipe::DESKTOP_EXE;
+            let Some(signed) = signed_exe() else { return };
+            let d = tmp("prefix");
+            let (install, sibling) = (d.join("GuardianAI"), d.join("GuardianAI-x"));
+            for dir in [&install, &sibling] {
+                std::fs::create_dir_all(dir).unwrap();
+                for name in [DESKTOP_EXE, FIX_EXE] {
+                    std::fs::copy(&signed, dir.join(name)).unwrap();
+                }
+            }
+            let (helper, desktop) = (sibling.join(FIX_EXE), sibling.join(DESKTOP_EXE));
+            assert!(
+                trusted_helper(&helper, &desktop, &install).is_none(),
+                "префикс"
+            );
+            assert!(
+                !is_installed_helper(&helper, &install),
+                "префикс: сам помощник"
+            );
+
+            let link = install.join("link");
+            let st = Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&sibling)
+                .output()
+                .unwrap()
+                .status;
+            assert!(st.success(), "mklink /J");
+            let (helper, desktop) = (link.join(FIX_EXE), link.join(DESKTOP_EXE));
+            assert!(
+                trusted_helper(&helper, &desktop, &install).is_none(),
+                "junction"
+            );
+            assert!(
+                !is_installed_helper(&helper, &install),
+                "junction: сам помощник"
+            );
+
+            // Настоящий каталог установки — допуск (и для десктопа, и для самого помощника).
+            let helper = install.join(FIX_EXE);
+            assert!(trusted_helper(&helper, &install.join(DESKTOP_EXE), &install).is_some());
+            assert!(is_installed_helper(&helper, &install));
+            // Junction d\alias → каталог установки: конечный путь тот же — допуск. Сверяется объект, а не запись пути
+            // (сам launch всё равно запускает по пути из SCM).
+            let alias = d.join("alias");
+            let st = Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&alias)
+                .arg(&install)
+                .output()
+                .unwrap()
+                .status;
+            assert!(st.success(), "mklink /J alias");
+            let via = alias.join(FIX_EXE);
+            assert!(
+                trusted_helper(&via, &alias.join(DESKTOP_EXE), &install).is_some(),
+                "junction в каталог установки"
+            );
+            assert!(
+                is_installed_helper(&via, &install),
+                "junction в каталог установки: сам помощник"
+            );
+            assert!(
+                !is_installed_helper(&install.join(DESKTOP_EXE), &install),
+                "не помощник"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Проверенный помощник удерживается до запуска: записать, переименовать или удалить его нельзя.
+        #[test]
+        fn helper_cannot_be_replaced_until_launch() {
+            use crate::pipe::DESKTOP_EXE;
+            let Some(signed) = signed_exe() else { return };
+            let d = tmp("held");
+            for name in [DESKTOP_EXE, FIX_EXE] {
+                std::fs::copy(&signed, d.join(name)).unwrap();
+            }
             let helper = d.join(FIX_EXE);
-            std::fs::copy(&desktop, &helper).unwrap();
-            // Та же подпись, что у «десктопа»: допускается, только если корнем объявлен этот каталог.
-            assert!(trusted_helper(&helper, &desktop, &d));
-            assert!(!trusted_helper(
-                &helper,
-                &desktop,
-                &program_files().unwrap()
-            ));
+            let held = trusted_helper(&helper, &d.join(DESKTOP_EXE), &d);
+            assert!(held.is_some());
+            let write = std::fs::OpenOptions::new().write(true).open(&helper);
+            assert!(write.is_err(), "запись");
+            assert!(
+                std::fs::rename(&helper, d.join("old.exe")).is_err(),
+                "переименование"
+            );
+            assert!(std::fs::remove_file(&helper).is_err(), "удаление");
+            drop(held);
+            assert!(
+                std::fs::remove_file(&helper).is_ok(),
+                "после запуска файл отпущен"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Удержание не мешает Windows запустить сам файл (проверка без UAC: тот же режим общего доступа).
+        #[test]
+        fn held_file_still_starts() {
+            let d = tmp("start");
+            let exe = d.join("run.exe");
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+            std::fs::copy(system.join(r"System32\cmd.exe"), &exe).unwrap();
+            let held = open_final(
+                &exe,
+                windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ,
+            );
+            assert!(held.is_some());
+            let st = Command::new(&exe)
+                .args(["/d", "/c", "exit 7"])
+                .status()
+                .unwrap();
+            assert_eq!(st.code(), Some(7));
+            drop(held);
             let _ = std::fs::remove_dir_all(&d);
         }
 
         /// Помощник без подписи продукта не запускается: без подписи, подписан тестовым сертификатом, изменён после
-        /// подписи; и любой помощник — при неподписанном десктопе.
+        /// подписи; и любой помощник — при неподписанном десктопе. Все файлы — в каталоге установки `d`.
         #[test]
         fn helper_without_product_signature_is_refused() {
-            let Some(desktop) = signed_exe() else { return };
+            let Some(signed) = signed_exe() else { return };
             let d = tmp("unsigned");
             let helper = d.join(FIX_EXE);
+            let desktop = d.join(crate::pipe::DESKTOP_EXE);
+            std::fs::copy(&signed, &desktop).unwrap();
 
             std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
-            assert!(!trusted_helper(&helper, &desktop, &d), "без подписи");
+            assert!(
+                trusted_helper(&helper, &desktop, &d).is_none(),
+                "без подписи"
+            );
 
             sign_with_test_cert(&helper);
             assert!(
-                !trusted_helper(&helper, &desktop, &d),
+                trusted_helper(&helper, &desktop, &d).is_none(),
                 "тестовый сертификат"
             );
             // Десктоп подписан тем же тестовым сертификатом — недоверенная подпись не равна «подписи продукта».
-            let test_desktop = d.join("guardian-desktop.exe");
+            let test_desktop = d.join("test-desktop.exe");
             std::fs::copy(&helper, &test_desktop).unwrap();
             assert!(
-                !trusted_helper(&helper, &test_desktop, &d),
+                trusted_helper(&helper, &test_desktop, &d).is_none(),
                 "оба на тестовом"
             );
 
-            let mut data = std::fs::read(&desktop).unwrap();
+            let mut data = std::fs::read(&signed).unwrap();
             let mid = data.len() / 2;
             data[mid] ^= 0xff;
             std::fs::write(&helper, &data).unwrap();
             assert!(
-                !trusted_helper(&helper, &desktop, &d),
+                trusted_helper(&helper, &desktop, &d).is_none(),
                 "изменён после подписи"
             );
 
-            std::fs::copy(&desktop, &helper).unwrap();
-            let unsigned_desktop = std::env::current_exe().unwrap();
+            std::fs::copy(&signed, &helper).unwrap();
             assert!(
-                !trusted_helper(&helper, &unsigned_desktop, &d),
+                trusted_helper(&helper, &desktop, &d).is_some(),
+                "подпись продукта"
+            );
+            let unsigned_desktop = d.join("unsigned-desktop.exe");
+            std::fs::copy(std::env::current_exe().unwrap(), &unsigned_desktop).unwrap();
+            assert!(
+                trusted_helper(&helper, &unsigned_desktop, &d).is_none(),
                 "десктоп без подписи"
             );
             assert!(
-                !trusted_helper(&d.join("missing.exe"), &desktop, &d),
+                trusted_helper(&d.join("missing.exe"), &desktop, &d).is_none(),
                 "нет файла"
             );
             let _ = std::fs::remove_dir_all(&d);
