@@ -2,6 +2,7 @@
   "name": "guardian-cloud",
   "private": true,
   "version": "0.0.0",
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Облачный API Guardian AI: Hono + Cloudflare Workers + D1 (ADR 0002). Только локальный запуск и тесты.",
   "scripts": {
