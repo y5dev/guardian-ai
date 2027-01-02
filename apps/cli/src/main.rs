@@ -499,7 +499,8 @@ fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
     let ident = Identity::from_system();
     let procs = process::collect(&ident);
     let net = match &procs {
-        Ok(list) => network::scan(list, &mut std::collections::HashSet::new()),
+        // Сеанс не задан: CLI читает систему с правами самого пользователя и делить отчёт по учётным записям не с кем.
+        Ok(list) => network::scan(list, &mut std::collections::HashSet::new(), None),
         Err(_) => Err(std::io::Error::other("нет списка процессов")),
     };
     let hidden = procs.as_ref().is_ok_and(|l| process::is_incomplete(l));

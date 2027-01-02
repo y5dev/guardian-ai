@@ -704,6 +704,14 @@ fn scan_checks() {
     };
     let report = done.report.expect("отчёт");
     perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
+
+    // УГ-13 (T-0201): сеансы процессов читаются под токеном службы (LocalService, restricted SID).
+    let text = wait_log("process: sessions read");
+    assert!(!text.contains("process: sessions not read"), "{text}");
+    for line in text.lines().filter(|l| l.contains("process: sessions")) {
+        log(&format!("журнал службы: {line}"));
+    }
+
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(
