@@ -51,6 +51,10 @@ pub fn arg(id: ActionId) -> &'static str {
 /// Аргумент помощника «удалить историю проверок».
 pub const CLEAR_HISTORY: &str = "clear_history";
 
+/// Аргументы помощника: согласие на загрузку данных об уязвимостях (T-0155) и его отзыв.
+pub const THREAT_DATA_ON: &str = "threat_data_on";
+pub const THREAT_DATA_OFF: &str = "threat_data_off";
+
 /// Разбор аргумента помощника: только точное совпадение с кодом из перечня.
 pub fn parse_arg(s: &str) -> Option<ActionId> {
     [
@@ -145,6 +149,13 @@ pub fn launch(id: ActionId) -> Launch {
 #[cfg(windows)]
 pub fn launch_clear_history() -> Launch {
     launch_arg(CLEAR_HISTORY)
+}
+
+/// Согласие на загрузку данных об уязвимостях или отзыв — тем же помощником и с тем же окном UAC (УГ-03: решение о
+/// том, что уходит с устройства, подтверждается вне WebView). Не действие из [`ActionId`].
+#[cfg(windows)]
+pub fn launch_threat_data(on: bool) -> Launch {
+    launch_arg(if on { THREAT_DATA_ON } else { THREAT_DATA_OFF })
 }
 
 #[cfg(windows)]

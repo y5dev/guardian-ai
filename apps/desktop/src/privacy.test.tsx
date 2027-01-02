@@ -53,13 +53,31 @@ describe("экран «Приватность» (T-0044)", () => {
       "Может уйти только с вашего согласия",
       "Учётные данные для облака",
       "Только проверка подписи при установке обновления",
+      "Загружается с вашего согласия (CISA, NVD)",
       "Не покидает этот компьютер",
     ]);
     const shown = groups.map((g) => [...g.querySelectorAll("li")].map((li) => li.textContent));
-    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "revocation_on_consent", "never"].entries())
+    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "revocation_on_consent", "download_on_consent", "never"].entries())
       expect(shown[i]).toEqual(inventory.entries.filter((e) => e.leaves_device === leaves).map((e) => e.title));
     expect(shown.flat()).toHaveLength(inventory.entries.length);
     for (const t of inventory.not_collected) expect(text()).toContain(t);
+  });
+
+  it("загрузка CISA и NVD: что видят сайты и состояние согласия; без ответа службы — «неизвестно»", async () => {
+    for (const [state, expected] of [
+      ["on", "Сейчас загрузка разрешена"],
+      ["off", "Сейчас загрузка выключена: запросов нет"],
+      ["unavailable", "разрешена ли загрузка, неизвестно"],
+    ]) {
+      mockIPC((cmd) => (cmd === "threat_data" ? { state } : null));
+      await open();
+      const group = [...document.querySelectorAll("#catalog-h ~ div")].find((g) => g.textContent!.includes("CISA"))!;
+      expect(group.textContent).toContain("сайты источников видят IP-адрес, время и имя программы в запросе файлов");
+      expect(group.querySelector('[role="status"]')?.textContent).toContain(expected);
+      act(() => root.unmount());
+      document.body.replaceChildren();
+    }
+    await open();
   });
 
   it("экспорт — только после подтверждения с предупреждением; отмена ничего не делает", async () => {
