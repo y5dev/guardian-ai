@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { applyD1Migrations } from "cloudflare:test";
 import vector from "./vectors/access-status.json";
-import { ACCESS_TTL_SEC, GRANT_KEYS, RFC8032_TEST_SEEDS, signStatus } from "../src/core/access";
+import { ACCESS_TTL_SEC, GRANT_KEYS, MAX_GRANT_SEC, RFC8032_TEST_SEEDS, signStatus } from "../src/core/access";
 import { deriveSecret, tokenHash } from "../src/core/auth";
 import { KEY_A, VERSION, makeApp, register, send, signed, type Cred } from "./helpers";
 
@@ -75,6 +75,7 @@ describe("статус доступа: решает и подписывает с
 
   it.each<[string, (now: number) => Promise<string> | string, string[]?]>([
     ["истёк", (now) => grantBody({ ...GRANT, expiresAt: now })],
+    ["действует дольше 400 дней", (now) => grantBody({ ...GRANT, expiresAt: now + MAX_GRANT_SEC + 1 })],
     ["подписан не ключом владельца", (now) => grantBody({ ...GRANT, expiresAt: now + 86400 }, vector.seed)],
     ["ключей владельца нет (по умолчанию)", (now) => grantBody({ ...GRANT, expiresAt: now + 86400 }), []],
     ["изменён после подписи", async (now) => {
@@ -93,6 +94,14 @@ describe("статус доступа: решает и подписывает с
     expect([res.status, await res.json()]).toEqual([400, { error: "invalid_grant" }]);
   });
 
+  it("ключ доступа ровно на 400 дней принимается; предел записан в ADR 0005", async () => {
+    expect(MAX_GRANT_SEC).toBe(400 * 86400);
+    const now = Math.floor(Date.now() / 1000);
+    const { res } = await access(await grantBody({ ...GRANT, expiresAt: now + MAX_GRANT_SEC }), { now });
+    expect(res.status).toBe(200);
+    expect(await parsed(res)).toMatchObject({ access: "extended", expiresAt: now + ACCESS_TTL_SEC });
+  });
+
   it("без подписи устройства статуса нет", async () => {
     const res = await makeApp().request("/v1/access", { method: "POST", headers: VERSION, body: vector.request });
     expect(res.status).toBe(401);
@@ -101,6 +110,12 @@ describe("статус доступа: решает и подписывает с
   it("тестовых ключей RFC 8032 нет среди ключей владельца", () => {
     expect(GRANT_KEYS).not.toContain(vector.grantPublicKey);
     expect(GRANT_KEYS).not.toContain(vector.publicKey);
+  });
+
+  it("signStatus не подписывает время в миллисекундах или не целое", async () => {
+    for (const bad of [Date.now(), 1.5, 0, -1, NaN]) {
+      await expect(signStatus(vector.seed, "a".repeat(32), bad)).rejects.toThrow("now");
+    }
   });
 
   it("signStatus без ключа доступа = базовый", async () => {

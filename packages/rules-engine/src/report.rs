@@ -37,6 +37,8 @@ const BUILTIN: &str = include_str!("../rules/score-v0.json");
 pub const RULE_NOT_CHECKED: &str = "CHK-100";
 /// Находка «результат сборщика неполный».
 pub const RULE_INCOMPLETE: &str = "CHK-101";
+/// Правило из `rules/v0.json`, при котором статус не может быть «в порядке» (T-0164).
+const RULE_AV_UNVERIFIED: &str = "DEF-007";
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +326,8 @@ pub fn build_report(engine: &Engine, w: &Weights, input: ReportInput) -> Result<
     {
         ReportStatus::Risk
     } else if score < 100
+        // T-0164: частично подтверждённый сторонний антивирус — не «в порядке» при любых весах и серьёзности.
+        || findings.iter().any(|f| f.rule_id() == RULE_AV_UNVERIFIED)
         || unverified
         || unusual
         || infection == InfectionAssessment::IndicatorsFound
@@ -433,6 +437,38 @@ mod tests {
             assert_ne!(r.status(), ReportStatus::Ok);
             assert!(r.score() < 100);
         }
+    }
+
+    #[test]
+    fn unverified_third_party_av_is_not_ok_at_zero_weight() {
+        let mut w = Weights::builtin();
+        w.severity_points.low = 0;
+        let run = |events| {
+            let r = build_report(
+                &Engine::builtin(),
+                &w,
+                ReportInput {
+                    report_id: "22222222-2222-4222-8222-222222222222".into(),
+                    generated_at: "2026-12-20T10:05:00Z".into(),
+                    events,
+                    checked: DF.to_vec(),
+                    incomplete: vec![],
+                    defender_summary: None,
+                },
+            )
+            .unwrap();
+            (r.score(), r.status())
+        };
+        let partial = ev(
+            1,
+            "protection_state_changed",
+            "defender",
+            "low",
+            Some("third_party_av_unverified"),
+        );
+        assert_eq!(run(vec![partial]), (100, ReportStatus::Attention));
+        // Без DEF-007 при тех же весах — «в порядке».
+        assert_eq!(run(vec![]), (100, ReportStatus::Ok));
     }
 
     #[test]
