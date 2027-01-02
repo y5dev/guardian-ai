@@ -33,7 +33,7 @@ if ($svc) {
 # Пути — через API, а не переменные среды (их может подменить запустивший процесс).
 # Имена файлов в updates (agent/src/update_manifest.rs: манифест, подписи `<манифест>.<ключ>.minisig`, пакет) и их
 # временные копии. Тот же шаблон у uninstall-service.ps1 — меняйте вместе.
-$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?$'
+$UpdatesFiles = '^(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json|consent)(\.tmp)?$'
 # Имена файлов в threats (agent/src/threat_data.rs: согласие, индекс, наборы, временные). Тот же шаблон у uninstall-service.ps1.
 $ThreatsFiles = '^(consent|index\.(json|tmp)|(download|parsed)\.tmp|(kev|modified|[0-9]{4})-[0-9a-f]{64}\.jsonl)$'
 $progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
@@ -223,7 +223,7 @@ function Assert-ServiceConfig {
 # DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
 # (без запуска, остановки и смены конфигурации).
 $ServiceSddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)'
-$about = @{ DisplayName = 'Guardian AI'; Description = 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение; из сети — только данные об уязвимостях с сайтов CISA и NVD и только с согласия пользователя).' }
+$about = @{ DisplayName = 'Guardian AI'; Description = 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение; из сети — только данные об уязвимостях с сайтов CISA и NVD и обновления программы, и только с согласия пользователя).' }
 if ($svc) {
     # Обновление: всё, что задаёт New-Service, задаём заново — прежним настройкам не доверяем. Триггеры
     # сначала убирает SCM, затем раздел службы приводится к виду новой (Reset-ServiceKey). У службы без триггеров

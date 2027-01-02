@@ -14,7 +14,7 @@
 1. Служба → `IpcHello`: одноразовый токен (128 бит из `BCryptGenRandom`) и `snapshot_id` текущего снимка состояния.
 2. Десктоп → `IpcRequest`: тот же токен и снимок + `command` из закрытого перечня (`IpcCommand`: `service_status`,
    `latest_report`, `rescan`, `cancel_scan`, `action_log`, `history`, `export_history`, `forget_device`,
-   `threat_data`, `notifications`, `set_notifications`). Параметров у команд нет, кроме `offset` у `export_history` (целое 0–5000, номер файла истории)
+   `threat_data`, `update_status`, `notifications`, `set_notifications`). Параметров у команд нет, кроме `offset` у `export_history` (целое 0–5000, номер файла истории)
    и `notifications` у `set_notifications` (`category` из перечня или `all` и `enabled`); у других команд — `bad_request`.
 3. Служба → `IpcResponse`: результат (`service_state`; для команд отчёта — `report_state`, при необходимости `report`
    и `scan_progress`; `action_log` у `action_log`; `history` у `history`; `export_reports` + `export_total` и `export_next` у
@@ -46,6 +46,9 @@
 в нём нет других полей. Сами исправления — модуль `fix`: коды выхода помощника `guardian-fix.exe`, разбор его
 единственного аргумента (код `ActionId`) и запуск из десктопа через `ShellExecuteExW` `runas` (окно UAC — подтверждение
 вне WebView, отказ — `Launch::Cancelled`, итог — код выхода).
+
+**Обновления (T-0116).** `update_status` только возвращает состояние (`UpdateStatus`). Разрешить и запретить проверку обновлений по
+IPC нельзя: это делает помощник после окна UAC (`fix::launch_update_checks`). Команды установки тоже нет.
 
 Состояния отчёта (`ReportState`, без параметров): `no_report` — отчёта нет, проверка не идёт (не «в порядке»);
 `report` — проверка завершена, отчёт приложен; `scan_started` — `rescan` принят; `scan_running` — проверка уже идёт

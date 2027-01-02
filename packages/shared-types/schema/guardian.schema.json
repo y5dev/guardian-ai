@@ -286,9 +286,9 @@
       }
     },
     "IpcCommand": {
-      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение); notifications — какие уведомления выключены у учётной записи клиента (только чтение); set_notifications — выключить или включить их (T-0196), единственная команда, которая меняет настройку: объект — поле notifications.",
+      "description": "Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. update_status — состояние обновлений программы, только чтение: разрешить или запретить проверку обновлений по IPC нельзя, это делает помощник guardian-fix.exe после окна UAC. Команды установки обновления нет: её запускает только пользователь через окно UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение); notifications — какие уведомления выключены у учётной записи клиента (только чтение); set_notifications — выключить или включить их (T-0196), единственная команда, которая меняет настройку: объект — поле notifications.",
       "type": "string",
-      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history", "export_history", "forget_device", "threat_data", "notifications", "set_notifications"]
+      "enum": ["service_status", "latest_report", "rescan", "cancel_scan", "action_log", "history", "export_history", "forget_device", "threat_data", "update_status", "notifications", "set_notifications"]
     },
     "IpcError": {
       "description": "Отказ службы: только фиксированный код, без входных данных. not_saved — запись в журнал или настройка не сохранились, ничего не изменено; too_often — слишком частое выключение уведомлений, ничего не изменено (оба — только у set_notifications).",
@@ -331,9 +331,9 @@
       "enum": ["forgotten", "none", "failed"]
     },
     "RecordedAction": {
-      "description": "Действие в журнале: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв) — пишет помощник; notifications_on и notifications_off (уведомления включены или выключены, T-0196) — пишет служба. Последние пять не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.",
+      "description": "Действие в журнале: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв), update_checks_on и update_checks_off (согласие на проверку обновлений программы и его отзыв) — пишет помощник; notifications_on и notifications_off (уведомления включены или выключены, T-0196) — пишет служба. Кроме первых, они не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя.",
       "type": "string",
-      "enum": ["enable_defender_realtime", "update_defender_signatures", "enable_firewall", "clear_history", "threat_data_on", "threat_data_off", "notifications_on", "notifications_off"]
+      "enum": ["enable_defender_realtime", "update_defender_signatures", "enable_firewall", "clear_history", "threat_data_on", "threat_data_off", "update_checks_on", "update_checks_off", "notifications_on", "notifications_off"]
     },
     "HistoryItem": {
       "description": "Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова.",
@@ -361,9 +361,9 @@
       }
     },
     "ActionTarget": {
-      "description": "Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего. notify_* — какие уведомления включены или выключены (NotificationChoice); чьи — в записи не сказано.",
+      "description": "Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок, загрузка данных об уязвимостях или проверка обновлений программы), а не строка от вызывающего. notify_* — какие уведомления включены или выключены (NotificationChoice); чьи — в записи не сказано.",
       "type": "string",
-      "enum": ["firewall_domain", "firewall_private", "firewall_public", "history", "threat_data", "notify_all", "notify_defender", "notify_firewall", "notify_smartscreen", "notify_windows_update", "notify_autostart", "notify_programs"]
+      "enum": ["firewall_domain", "firewall_private", "firewall_public", "history", "threat_data", "updates", "notify_all", "notify_defender", "notify_firewall", "notify_smartscreen", "notify_windows_update", "notify_autostart", "notify_programs"]
     },
     "ActionOutcome": {
       "description": "Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен.",
@@ -380,6 +380,28 @@
         "target": { "$ref": "#/$defs/ActionTarget" },
         "at": { "$ref": "#/$defs/Timestamp" },
         "outcome": { "$ref": "#/$defs/ActionOutcome" }
+      }
+    },
+    "UpdateChecks": {
+      "description": "Разрешил ли пользователь проверку обновлений. off — не разрешал или отозвал разрешение: запросов нет.",
+      "type": "string",
+      "enum": ["on", "off"]
+    },
+    "UpdateResult": {
+      "description": "Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя.",
+      "type": "string",
+      "enum": ["unconfirmed", "up_to_date", "available"]
+    },
+    "UpdateStatus": {
+      "description": "Состояние обновлений программы у службы. version — только при available. confirmed_at — время последней удачной проверки.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checks", "result"],
+      "properties": {
+        "checks": { "$ref": "#/$defs/UpdateChecks" },
+        "result": { "$ref": "#/$defs/UpdateResult" },
+        "version": { "type": "string", "$ref": "#/$defs/SafeText", "minLength": 5, "maxLength": 13 },
+        "confirmed_at": { "$ref": "#/$defs/Timestamp" }
       }
     },
     "ServiceState": {
@@ -422,7 +444,7 @@
       }
     },
     "IpcResponse": {
-      "description": "Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data или notifications_off) либо код отказа (error).",
+      "description": "Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data, update_status или notifications_off) либо код отказа (error).",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "snapshot_id"],
@@ -441,6 +463,7 @@
         "export_next": { "description": "Ответ на export_history: offset следующей страницы; нет поля — страница последняя.", "type": "integer", "minimum": 1, "maximum": 5000 },
         "cloud_device": { "$ref": "#/$defs/CloudDevice" },
         "threat_data": { "description": "Ответ на threat_data: дано ли согласие на загрузку данных об уязвимостях с сайтов CISA и NVD.", "type": "boolean" },
+        "update_status": { "description": "Ответ на update_status.", "$ref": "#/$defs/UpdateStatus" },
         "notifications_off": { "description": "Ответ на notifications и на удачную set_notifications: что выключено у учётной записи клиента; пусто — включено всё.", "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/NotificationOff" } }
       }
     }

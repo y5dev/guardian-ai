@@ -944,19 +944,21 @@ export function Report({
   scan = IDLE,
   onFix,
   onRescan,
+  getThreats = threatData,
 }: {
   service: ServiceView;
   load: ReportLoad;
   scan?: Scan;
   onFix?: () => Promise<FixReply>;
   onRescan?: () => void;
+  getThreats?: () => Promise<boolean | null>;
 }) {
   const stale = load.kind === "report" && (scan.running || endedBadly(scan));
   return (
     <section aria-labelledby="report-h" aria-busy={scan.running || load.kind === "loading"}>
       <h1 id="report-h">Отчёт</h1>
       {load.kind === "report" ? (
-        <FullReport report={load.report} stale={stale} running={scan.running} apply={onFix} onRescan={onRescan} />
+        <FullReport report={load.report} stale={stale} running={scan.running} apply={onFix} onRescan={onRescan} getThreats={getThreats} />
       ) : (
         <section>
           {/* Тревогу объявляет строка состояния (App): здесь только текст. */}
@@ -985,12 +987,14 @@ function FullReport({
   running,
   apply,
   onRescan,
+  getThreats,
 }: {
   report: Parameters<typeof buildView>[0];
   stale: boolean;
   running: boolean;
   apply?: () => Promise<FixReply>;
   onRescan?: () => void;
+  getThreats: () => Promise<boolean | null>;
 }) {
   const [level, setLevel] = useState<Severity | null>(null);
   const { mark, keys } = useMarks(report);
@@ -1072,7 +1076,11 @@ function FullReport({
           )}
           {v.hidden > 0 && <p className="muted">Отмеченное вами как нормальное не показано: вернуть его можно на главной.</p>}
         </section>
-        <Vulnerable check={report.vulnerabilities} otherAccount={v.otherAccount} />
+        {report.vulnerabilities ? (
+          <Vulnerable check={report.vulnerabilities} />
+        ) : (
+          <NoComparison otherAccount={v.otherAccount} getThreats={getThreats} />
+        )}
       </div>
       <div className="home-side">
         <Checked v={v} />
@@ -1096,21 +1104,35 @@ const SOURCE_TEXT: Record<ThreatSourceState, string> = {
 };
 const FIRST_MATCHES = 20;
 
+/** Поля совпадений в отчёте нет: причину называем только ту, что знаем; совет разрешить — только если не разрешено. */
+function NoComparison({ otherAccount, getThreats }: { otherAccount: boolean; getThreats: () => Promise<boolean | null> }) {
+  const [allowed, setAllowed] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void getThreats().then((v) => alive && setAllowed(v));
+    return () => {
+      alive = false;
+    };
+  }, [getThreats]);
+  const why =
+    allowed === false
+      ? "Причина: загрузка данных об уязвимостях не разрешена. Чтобы сравнивать, разрешите её в разделе «Настройки» и запустите проверку."
+      : otherAccount
+        ? "Причина: раздел скрыт, потому что данные относятся к другой учётной записи."
+        : allowed === true
+          ? "Загрузка разрешена, но когда шла проверка, данные ещё не были загружены. Запустите проверку позже."
+          : "Возможные причины: загрузка данных не разрешена, отчёт относится к другой учётной записи или данные ещё не загружены.";
+  return (
+    <section aria-labelledby="vuln-h">
+      <h2 id="vuln-h">Уязвимые программы: нет данных</h2>
+      <p>В этом отчёте сравнения нет. {why}</p>
+    </section>
+  );
+}
+
 /** Совпадения установленных программ с CISA KEV и NVD (T-0155). Имена программ — недоверенный текст. */
-function Vulnerable({ check, otherAccount }: { check: ScanReport["vulnerabilities"]; otherAccount: boolean }) {
+function Vulnerable({ check }: { check: NonNullable<ScanReport["vulnerabilities"]> }) {
   const [all, setAll] = useState(false);
-  // Поля нет — согласия на загрузку не было при проверке (или служба скрыла чужие данные): это не «всё в порядке».
-  if (!check) {
-    return (
-      <section aria-labelledby="vuln-h">
-        <h2 id="vuln-h">Уязвимые программы: нет данных</h2>
-        <p>
-          В этом отчёте программы не сравнивались со списками уязвимостей. Чтобы сравнивать, разрешите загрузку данных в разделе «Настройки»
-          и запустите проверку.{otherAccount ? " Возможна и другая причина: раздел скрыт, потому что данные относятся к другой учётной записи." : ""}
-        </p>
-      </section>
-    );
-  }
   const shown = all ? check.items : check.items.slice(0, FIRST_MATCHES);
   const total = check.items.length + check.omitted;
   const checked = check.sources.some((s) => s.state === "fresh" || s.state === "partial");

@@ -212,7 +212,7 @@ function Clear-DataDir([string]$d) {
     $names = [ordered]@{
         logs    = '(agent|actions|notifications)\.log(\.old)?'
         reports = '(report-[0-9a-f-]{36}|baseline|notifications)\.json(\.tmp)?'
-        updates = '(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?'
+        updates = '(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi|state\.json|consent)(\.tmp)?'
         threats = 'consent|index\.(json|tmp)|(download|parsed)\.tmp|(kev|modified|[0-9]{4})-[0-9a-f]{64}\.jsonl'
     }
     [GuardianPurge]::Start()

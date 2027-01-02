@@ -23,7 +23,7 @@ pub mod pipe;
 pub use guardian_shared_types::{
     ActionId, ActionOutcome, ActionRecord, CloudDevice as CloudDeviceState, History,
     IpcError as Refusal, NotificationCategory, NotificationChange as Change, NotificationChoice,
-    NotificationOff as Off,
+    NotificationOff as Off, UpdateChecks, UpdateResult, UpdateStatus,
 };
 
 /// Имя службы в SCM: по нему клиент проверяет, что сервер канала — наша служба.
@@ -58,6 +58,11 @@ pub trait ReportBackend: Sync {
     /// Дано ли согласие на загрузку данных об уязвимостях (T-0155).
     fn threat_data(&self) -> bool {
         false
+    }
+    /// Состояние обновлений программы (T-0116), только чтение: разрешить или запретить проверку, как и установить
+    /// обновление, по IPC нельзя. `None` — обновлений у службы нет.
+    fn updates(&self) -> Option<UpdateStatus> {
+        None
     }
     /// Отчёт записан в канал клиенту.
     fn delivered(&self, _report: &ScanReport) {}
@@ -241,6 +246,7 @@ impl Session {
                 cloud,
                 None,
                 None,
+                None,
             )
             .expect("снимок службы — валидный UUID, журнал не длиннее MAX_LOG")
         };
@@ -311,8 +317,10 @@ impl Session {
                 None,
                 Some(reports.threat_data()),
                 None,
+                None,
             )
             .expect("снимок службы — валидный UUID"),
+            IpcCommand::UpdateStatus => update_response(current_snapshot, reports.updates()),
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
             IpcCommand::LatestReport => report_response(
                 current_snapshot,
@@ -354,6 +362,7 @@ fn notifications_response(
         None,
         None,
         None,
+        None,
         off,
     )
     .expect("снимок службы — валидный UUID, категорий не больше предела схемы")
@@ -372,6 +381,7 @@ fn report_response(snapshot: &str, a: ReportAnswer, limit: usize) -> IpcResponse
             Some(a.state),
             report,
             a.progress.map(|p| p.min(100)),
+            None,
             None,
             None,
             None,
@@ -420,6 +430,29 @@ fn fits(r: &IpcResponse, limit: usize) -> bool {
     serde_json::to_vec(r).is_ok_and(|v| v.len() <= limit)
 }
 
+/// Состояние обновлений; `None` — ответ без результата, клиент его отвергнет (`update_status`).
+fn update_response(snapshot: &str, status: Option<UpdateStatus>) -> IpcResponse {
+    IpcResponse::new(
+        SchemaVersion::V20,
+        snapshot.to_owned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        status,
+        None,
+    )
+    .expect("снимок службы — валидный UUID")
+}
+
 /// История целиком; не помещается в `limit` — остаются самые новые пункты и выставлен `truncated`.
 fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
     let mut keep = h.items().len();
@@ -440,6 +473,7 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             None,
             None,
             Some(cut),
+            None,
             None,
             None,
             None,
@@ -476,6 +510,7 @@ fn export_response(snapshot: &str, mut page: HistoryPage, limit: usize) -> IpcRe
             Some(total),
             next.filter(|n| (1..=MAX_HISTORY).contains(n))
                 .map(|n| n as u32),
+            None,
             None,
             None,
             None,
@@ -589,6 +624,7 @@ pub fn report_info(resp: &IpcResponse) -> Option<ReportInfo> {
         || resp.service_state().is_some()
         || resp.action_log().is_some()
         || resp.history().is_some()
+        || resp.update_status().is_some()
         || resp.threat_data().is_some()
         || privacy_fields(resp)
     {
@@ -620,6 +656,7 @@ pub fn action_log(resp: &IpcResponse) -> Option<Vec<ActionRecord>> {
         && resp.scan_progress().is_none()
         && resp.history().is_none()
         && resp.threat_data().is_none()
+        && resp.update_status().is_none()
         && !privacy_fields(resp);
     resp.action_log().filter(|_| alone).map(<[_]>::to_vec)
 }
@@ -633,6 +670,7 @@ pub fn history(resp: &IpcResponse) -> Option<History> {
         && resp.scan_progress().is_none()
         && resp.action_log().is_none()
         && resp.threat_data().is_none()
+        && resp.update_status().is_none()
         && !privacy_fields(resp);
     resp.history().filter(|_| alone).cloned()
 }
@@ -651,6 +689,7 @@ fn no_other_fields(r: &IpcResponse) -> bool {
     r.error().is_none()
         && r.history().is_none()
         && r.threat_data().is_none()
+        && r.update_status().is_none()
         && r.service_state().is_none()
         && r.report_state().is_none()
         && r.report().is_none()
@@ -696,6 +735,7 @@ pub fn cloud_device(resp: &IpcResponse) -> Option<CloudDevice> {
 pub fn notifications_off(resp: &IpcResponse) -> Option<Result<Vec<NotificationOff>, IpcError>> {
     let alone = resp.history().is_none()
         && resp.threat_data().is_none()
+        && resp.update_status().is_none()
         && resp.service_state().is_none()
         && resp.report_state().is_none()
         && resp.report().is_none()
@@ -721,8 +761,28 @@ pub fn threat_data(resp: &IpcResponse) -> Option<bool> {
         && resp.scan_progress().is_none()
         && resp.action_log().is_none()
         && resp.history().is_none()
+        && resp.update_status().is_none()
         && !privacy_fields(resp);
     resp.threat_data().filter(|_| alone)
+}
+
+/// Состояние обновлений из ответа (клиент): только `update_status`, без прочего и непротиворечивое (версия — ровно при
+/// `available`, а `available` и `up_to_date` — только при разрешённой проверке); иначе `None`.
+pub fn update_status(resp: &IpcResponse) -> Option<UpdateStatus> {
+    let alone = resp.error().is_none()
+        && resp.service_state().is_none()
+        && resp.report_state().is_none()
+        && resp.report().is_none()
+        && resp.scan_progress().is_none()
+        && resp.history().is_none()
+        && resp.action_log().is_none()
+        && resp.threat_data().is_none()
+        && !privacy_fields(resp);
+    let fits = |u: &&UpdateStatus| {
+        u.version().is_some() == (u.result() == UpdateResult::Available)
+            && (u.checks() == UpdateChecks::On || u.result() == UpdateResult::Unconfirmed)
+    };
+    resp.update_status().filter(|_| alone).filter(fits).cloned()
 }
 
 /// Сравнение токенов без раннего выхода по первому различию.
@@ -1240,6 +1300,56 @@ mod tests {
         assert!(report_info(&resp).is_none());
     }
 
+    /// T-0116: по IPC состояние обновлений только читается. Команд «разрешить», «запретить» и «установить» нет: до службы они
+    /// не доходят, кто бы их ни прислал. Противоречивый ответ клиент отвергает.
+    #[test]
+    fn update_checks_cannot_be_changed_over_ipc() {
+        struct Backend(std::sync::atomic::AtomicUsize);
+        impl ReportBackend for Backend {
+            fn latest_report(&self, client_sid: &str) -> ReportAnswer {
+                NoReports.latest_report(client_sid)
+            }
+            fn rescan(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn cancel_scan(&self) -> ReportAnswer {
+                unreachable!()
+            }
+            fn updates(&self) -> Option<UpdateStatus> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                UpdateStatus::new(UpdateChecks::On, UpdateResult::UpToDate, None, None).ok()
+            }
+        }
+        let (b, s) = (Backend(Default::default()), snap());
+        let ask = |command: &str, b: &dyn ReportBackend| {
+            let (session, hello) = Session::new(&s).unwrap();
+            session.answer(&request(hello.token(), &s, command), &s, b)
+        };
+        let r = ask("update_status", &b);
+        assert_eq!(update_status(&r).unwrap().checks(), UpdateChecks::On);
+        assert!(report_info(&r).is_none() && action_log(&r).is_none() && history(&r).is_none());
+        for c in ["update_checks_on", "update_checks_off", "update_install"] {
+            let r = ask(c, &b);
+            assert_eq!(r.error(), Some(IpcError::BadRequest), "{c}");
+            assert!(update_status(&r).is_none(), "{c}");
+        }
+        assert_eq!(b.0.into_inner(), 1, "до службы дошёл только вопрос");
+        assert!(update_status(&ask("update_status", &NoReports)).is_none());
+        use {UpdateChecks as C, UpdateResult as R};
+        for (c, r, v, good) in [
+            (C::On, R::Available, Some("0.3.1"), true),
+            (C::Off, R::Unconfirmed, None, true),
+            (C::On, R::Available, None, false),
+            (C::On, R::UpToDate, Some("0.3.1"), false),
+            (C::Off, R::Available, Some("0.3.1"), false),
+            (C::Off, R::UpToDate, None, false),
+        ] {
+            let u = UpdateStatus::new(c, r, v.map(str::to_owned), None).unwrap();
+            let got = update_status(&update_response(&s, Some(u)));
+            assert_eq!(got.is_some(), good, "{c:?} {r:?} {v:?}");
+        }
+    }
+
     #[test]
     fn report_info_rejects_inconsistent_answers() {
         let snap = "11111111-1111-4111-8111-111111111111";
@@ -1252,6 +1362,7 @@ mod tests {
                 Some(state),
                 report,
                 progress,
+                None,
                 None,
                 None,
                 None,
@@ -1299,6 +1410,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&status).is_none());
@@ -1318,6 +1430,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(report_info(&action).is_none());
@@ -1329,6 +1442,7 @@ mod tests {
             None,
             None,
             Some(IpcError::BadToken),
+            None,
             None,
             None,
             None,
@@ -1601,6 +1715,7 @@ mod tests {
             | IpcCommand::ExportHistory
             | IpcCommand::ForgetDevice
             | IpcCommand::ThreatData
+            | IpcCommand::UpdateStatus
             | IpcCommand::Notifications => false,
         };
         for name in [
@@ -1686,6 +1801,7 @@ mod tests {
                 total,
                 next,
                 cloud,
+                None,
                 None,
                 None,
             )

@@ -176,8 +176,8 @@ export interface AiReport {
   advice: ModelAdvice[];
 }
 
-/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение); notifications — какие уведомления выключены у учётной записи клиента (только чтение); set_notifications — выключить или включить их (T-0196), единственная команда, которая меняет настройку: объект — поле notifications. */
-export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device" | "threat_data" | "notifications" | "set_notifications";
+/** Закрытый перечень команд IPC от десктопа к службе. Новая команда — новое значение здесь и пересмотр модели угроз (граница Г2). Параметров у команд нет (кроме номера страницы offset у export_history): объекты команд — ссылки на наблюдённое службой, а не строки от клиента. cancel_scan просит остановить идущую проверку (между этапами); службе её можно отклонить — см. ReportState. action_log — последние записи журнала действий (журнал пишет помощник исправлений guardian-fix.exe, служба только читает). history — история находок за срок хранения, которую служба строит по своим отчётам. Удаление истории и согласие на загрузку не команды IPC: их делает помощник guardian-fix.exe после окна UAC. update_status — состояние обновлений программы, только чтение: разрешить или запретить проверку обновлений по IPC нельзя, это делает помощник guardian-fix.exe после окна UAC. Команды установки обновления нет: её запускает только пользователь через окно UAC. Исправлений служба не выполняет: она работает без прав администратора и только читает систему. export_history — страница отчётов истории для выгрузки на экране «Приватность» (T-0044); forget_device — удалить учётные данные облака с этого устройства (только локально, без сети); threat_data — дано ли согласие на загрузку данных об уязвимостях (только чтение); notifications — какие уведомления выключены у учётной записи клиента (только чтение); set_notifications — выключить или включить их (T-0196), единственная команда, которая меняет настройку: объект — поле notifications. */
+export type IpcCommand = "service_status" | "latest_report" | "rescan" | "cancel_scan" | "action_log" | "history" | "export_history" | "forget_device" | "threat_data" | "update_status" | "notifications" | "set_notifications";
 
 /** Отказ службы: только фиксированный код, без входных данных. not_saved — запись в журнал или настройка не сохранились, ничего не изменено; too_often — слишком частое выключение уведомлений, ничего не изменено (оба — только у set_notifications). */
 export type IpcError = "bad_request" | "bad_token" | "stale_snapshot" | "not_saved" | "too_often";
@@ -203,8 +203,8 @@ export interface NotificationOff {
 /** Ответ на forget_device: forgotten — учётные данные облака удалены с устройства; none — их не было (устройство в облаке не регистрировалось); failed — удалить не удалось. */
 export type CloudDevice = "forgotten" | "none" | "failed";
 
-/** Действие в журнале: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв) — пишет помощник; notifications_on и notifications_off (уведомления включены или выключены, T-0196) — пишет служба. Последние пять не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя. */
-export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history" | "threat_data_on" | "threat_data_off" | "notifications_on" | "notifications_off";
+/** Действие в журнале: действия из ActionId, clear_history (удаление истории по запросу пользователя), threat_data_on и threat_data_off (согласие на загрузку данных об уязвимостях и его отзыв), update_checks_on и update_checks_off (согласие на проверку обновлений программы и его отзыв) — пишет помощник; notifications_on и notifications_off (уведомления включены или выключены, T-0196) — пишет служба. Кроме первых, они не входят в ActionId: правило движка и ответ модели не могут их рекомендовать — это решения пользователя. */
+export type RecordedAction = "enable_defender_realtime" | "update_defender_signatures" | "enable_firewall" | "clear_history" | "threat_data_on" | "threat_data_off" | "update_checks_on" | "update_checks_off" | "notifications_on" | "notifications_off";
 
 /** Одна находка в истории: она же во всех отчётах, где повторялась. finding и event — из последнего отчёта с ней. gone_at — время отчёта, в котором она последний раз пропала при полностью проверенном компоненте и неурезанном отчёте; меньше last_seen — после этого появилась снова. */
 export interface HistoryItem {
@@ -223,8 +223,8 @@ export interface History {
   other_account_data?: boolean;
 }
 
-/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего. notify_* — какие уведомления включены или выключены (NotificationChoice); чьи — в записи не сказано. */
-export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public" | "history" | "threat_data" | "notify_all" | "notify_defender" | "notify_firewall" | "notify_smartscreen" | "notify_windows_update" | "notify_autostart" | "notify_programs";
+/** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок, загрузка данных об уязвимостях или проверка обновлений программы), а не строка от вызывающего. notify_* — какие уведомления включены или выключены (NotificationChoice); чьи — в записи не сказано. */
+export type ActionTarget = "firewall_domain" | "firewall_private" | "firewall_public" | "history" | "threat_data" | "updates" | "notify_all" | "notify_defender" | "notify_firewall" | "notify_smartscreen" | "notify_windows_update" | "notify_autostart" | "notify_programs";
 
 /** Итог действия помощника исправлений (guardian-fix.exe; у каждого — свой код выхода процесса, см. крейт ipc, модуль fix). done — изменено, результат проверен тем же чтением, что у проверки. already_done — уже в нужном состоянии, ничего не менялось. not_applicable — по свежему чтению системы действие не нужно (нет выключенного профиля, для которого правила рекомендуют это действие, или работает сторонний брандмауэр). managed_by_policy — настройкой управляет групповая политика, её не меняем. not_effective — изменение сделано, но не подействовало (проверка показала прежнее состояние); прежнее значение возвращено. rolled_back — сбой или превышение времени при изменении или проверке; прежнее значение возвращено. no_permission — нет прав, ничего не изменено. too_often — прошлое действие было меньше минуты назад, ничего не делали. failed — не удалось, и вернуть прежнее значение тоже не удалось или результат неизвестен. */
 export type ActionOutcome = "done" | "already_done" | "not_applicable" | "managed_by_policy" | "not_effective" | "rolled_back" | "no_permission" | "too_often" | "failed";
@@ -235,6 +235,20 @@ export interface ActionRecord {
   target: ActionTarget;
   at: string;
   outcome: ActionOutcome;
+}
+
+/** Разрешил ли пользователь проверку обновлений. off — не разрешал или отозвал разрешение: запросов нет. */
+export type UpdateChecks = "on" | "off";
+
+/** Что известно о новой версии. unconfirmed — не удаётся подтвердить, что версия последняя (проверки выключены, ещё не было удачной, манифест истёк или пакет не скачан). up_to_date — действующий манифест не предлагает версии новее. available — новая версия скачана и совпала с подписанным манифестом; ставится только по решению пользователя. */
+export type UpdateResult = "unconfirmed" | "up_to_date" | "available";
+
+/** Состояние обновлений программы у службы. version — только при available. confirmed_at — время последней удачной проверки. */
+export interface UpdateStatus {
+  checks: UpdateChecks;
+  result: UpdateResult;
+  version?: string;
+  confirmed_at?: string;
 }
 
 export type ServiceState = "running";
@@ -259,7 +273,7 @@ export interface IpcRequest {
   notifications?: NotificationChange;
 }
 
-/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data или notifications_off) либо код отказа (error). */
+/** Ответ службы: результат команды (service_state, report_state, action_log, history, export_reports, cloud_device, threat_data, update_status или notifications_off) либо код отказа (error). */
 export interface IpcResponse {
   schema_version: SchemaVersion;
   snapshot_id: string;
@@ -275,5 +289,6 @@ export interface IpcResponse {
   export_next?: number;
   cloud_device?: CloudDevice;
   threat_data?: boolean;
+  update_status?: UpdateStatus;
   notifications_off?: NotificationOff[];
 }
