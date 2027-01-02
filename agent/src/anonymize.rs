@@ -4,15 +4,13 @@
 //! пути, а чужой документ — через [`reanonymize`] (входящему флагу `anonymized` не доверяем). Схема shared-types
 //! ловит лишь очевидно необезличенный путь; гарантия — здесь.
 
+use guardian_shared_types::path::{key, parse, Parsed, Root};
 use guardian_shared_types::{
     Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
 };
 
 /// Метка вместо пути, который не удалось разобрать или обезличить: сырой путь не уходит никогда.
 pub const UNPARSED: &str = "<UNPARSED>";
-
-/// Больше не бывает и у длинных путей Windows (32767 UTF-16); защита от раздувания до разбора.
-const MAX_INPUT_BYTES: usize = 32 * 1024;
 
 /// Каталоги профилей: следующий за ними сегмент — имя пользователя. `docume~1` — короткое имя 8.3.
 const PROFILE_DIRS: [&str; 3] = ["users", "documents and settings", "docume~1"];
@@ -48,20 +46,6 @@ pub struct RawSubject {
     pub publisher: Option<String>,
     pub path: Option<String>,
 }
-
-enum Root {
-    Drive(char),
-    DriveRelative(char),
-    Rooted,
-    /// Локальный том в пространстве имён NT: `Device\HarddiskVolumeN`.
-    Device(String),
-    Unc,
-    Relative,
-}
-
-/// Псевдонимы пространства имён Win32/NT (`\\?\`, `\??\`, `\GLOBAL??\`, `\DosDevices\`, `\\?\GLOBALROOT\`): смысла
-/// пути не меняют. `\\.\` сюда не входит — сегмент «.» отбрасывается ещё при разбиении.
-const NT_ALIASES: [&str; 5] = ["?", "??", "global??", "dosdevices", "globalroot"];
 
 /// Канонический обезличенный путь или `None`, если путь не разобран (тогда он не отправляется).
 /// Результат всегда проходит проверку `Subject.path` из shared-types.
@@ -211,92 +195,6 @@ fn root_eq(a: &Root, b: &Root) -> bool {
     }
 }
 
-/// Канонический разбор без обезличивания: корень, хост UNC (отдельно — он не уходит никогда), сегменты.
-struct Parsed {
-    root: Root,
-    host: Option<String>,
-    segs: Vec<String>,
-}
-
-fn parse(raw: &str, system_drive: char) -> Option<Parsed> {
-    if raw.len() > MAX_INPUT_BYTES {
-        return None;
-    }
-    let s = expand_vars(&raw.replace('/', "\\"), system_drive)?;
-    let (mut root, rest) = if let Some(r) = s.strip_prefix(r"\\") {
-        (Root::Unc, r)
-    } else if let Some(r) = s.strip_prefix('\\') {
-        (Root::Rooted, r)
-    } else {
-        drive(&s)
-    };
-    // Корень определяем по сегментам после сжатия разделителей, а не по сырой строке: `\??\\Device\Mup\…` и
-    // `\GLOBAL??\\UNC\…` разбираются так же, как без лишнего `\`. Win32 отбрасывает точки и пробелы в конце
-    // сегмента: «.», «...» и « » — пустые сегменты.
-    let parts: Vec<&str> = rest
-        .split('\\')
-        .filter(|p| *p == ".." || !key(p).is_empty())
-        .collect();
-    let k = |j: usize| parts.get(j).map(|p| key(p)).unwrap_or_default();
-    let mut i = 0;
-    let mut nt = false;
-    if matches!(root, Root::Unc | Root::Rooted) {
-        while NT_ALIASES.contains(&k(i).as_str()) {
-            i += 1;
-            nt = true;
-        }
-        // `UNC` и `Device` в начале — формы NT при любом префиксе, включая `\\.\` (его «.» отброшена фильтром).
-        // Настоящий хост с таким именем тоже уйдёт в метку: лишняя метка безопаснее утечки хоста.
-        if let Some(d) = parts.get(i).and_then(|p| drive_letter(p)) {
-            root = Root::Drive(d);
-            i += 1;
-        } else if k(i) == "unc" {
-            root = Root::Unc;
-            i += 1;
-        } else if k(i) == "device" {
-            // Сетевые редиректоры — это UNC (дальше идёт хост), том — локальный путь, прочее не разбираем.
-            nt = true;
-            match k(i + 1).as_str() {
-                "mup" | "lanmanredirector" => root = Root::Unc,
-                v if v.starts_with("harddiskvolume") => {
-                    root = Root::Device(format!(r"{}\{}", parts[i], parts[i + 1]))
-                }
-                _ => return None,
-            }
-            i += 2;
-        } else if nt {
-            root = Root::Rooted;
-        }
-    }
-    let mut host = None;
-    if let Root::Unc = root {
-        // `\Device\Mup\;LanmanRedirector\;Z:0000…\host\share` — служебные сегменты редиректора перед хостом.
-        while parts.get(i).is_some_and(|p| p.starts_with(';')) {
-            i += 1;
-        }
-        // Имя хоста (NetBIOS, DNS или IP) не отправляем никогда: вместо него метка <COMPUTER>.
-        host = Some(parts.get(i)?.to_string());
-        i += 1;
-    }
-
-    // `..` не выталкивает корень (у UNC — и общий ресурс); в путях NT `..` не разрешается вовсе — не разбираем.
-    let floor = usize::from(matches!(root, Root::Unc));
-    let mut segs: Vec<String> = vec![];
-    for p in &parts[i..] {
-        match *p {
-            ".." if nt => return None,
-            ".." if segs.len() > floor && segs.last().is_some_and(|l| l != "..") => {
-                segs.pop();
-            }
-            ".." if matches!(root, Root::Relative) => segs.push("..".into()),
-            ".." => {}
-            p => segs.push(p.into()),
-        }
-    }
-
-    Some(Parsed { root, host, segs })
-}
-
 /// Событие с обезличенным путём, именем и издателем; `anonymized: true` выставляется только здесь.
 pub fn event(
     event_id: String,
@@ -392,13 +290,6 @@ fn seg_eq(a: &str, b: &str) -> bool {
         && clean(lext).starts_with(ext)
 }
 
-/// Ключ сравнения: без учёта регистра, без потока NTFS (`Users::$INDEX_ALLOCATION` — тот же каталог `Users`) и без
-/// точек/пробелов в конце (как сравнивает Win32).
-fn key(s: &str) -> String {
-    let s = s.split(':').next().unwrap_or_default();
-    s.trim_end_matches(['.', ' ']).to_lowercase()
-}
-
 /// Заменяет метками фактические значения из системы в любой строке (путь, имя, издатель): SID учётных записей
 /// людей (`S-1-5-21-…`, Entra ID `S-1-12-1-…`) — по шаблону, имена пользователей, компьютера и домена — по `Identity`.
 pub fn redact(text: &str, id: &Identity) -> String {
@@ -465,79 +356,6 @@ fn replace_word(text: &str, needle: &str, label: &str) -> String {
         }
     }
     out
-}
-
-/// `C:` как отдельный сегмент (после `\\?\`, `\\.\`, `\??\`).
-fn drive_letter(p: &str) -> Option<char> {
-    let b = p.as_bytes();
-    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-        .then(|| b[0].to_ascii_uppercase() as char)
-}
-
-fn drive(s: &str) -> (Root, &str) {
-    let b = s.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        let d = b[0].to_ascii_uppercase() as char;
-        return match s[2..].strip_prefix('\\') {
-            Some(r) => (Root::Drive(d), r),
-            None => (Root::DriveRelative(d), &s[2..]),
-        };
-    }
-    (Root::Relative, s)
-}
-
-/// Раскрывает `%VAR%` по стандартной раскладке Windows. Неизвестная переменная — путь не разобран: за ней может
-/// стоять что угодно. `%` без пары или с недопустимым именем — обычный символ имени файла.
-fn expand_vars(s: &str, sd: char) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('%') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        match after.find('%') {
-            Some(j)
-                if j > 0
-                    && after[..j]
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_()".contains(c)) =>
-            {
-                out.push_str(&var(&after[..j], sd)?);
-                rest = &after[j + 1..];
-            }
-            _ => {
-                out.push('%');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    Some(out)
-}
-
-fn var(name: &str, sd: char) -> Option<String> {
-    // Имя в профиле не важно: дальше его всё равно заменит метка.
-    let profile = format!(r"{sd}:\Users\user");
-    Some(match name.to_ascii_lowercase().as_str() {
-        "systemdrive" | "homedrive" => format!("{sd}:"),
-        "systemroot" | "windir" => format!(r"{sd}:\Windows"),
-        "programfiles" | "programw6432" => format!(r"{sd}:\Program Files"),
-        "programfiles(x86)" => format!(r"{sd}:\Program Files (x86)"),
-        "commonprogramfiles" | "commonprogramw6432" => {
-            format!(r"{sd}:\Program Files\Common Files")
-        }
-        "commonprogramfiles(x86)" => format!(r"{sd}:\Program Files (x86)\Common Files"),
-        "programdata" | "allusersprofile" => format!(r"{sd}:\ProgramData"),
-        "public" => format!(r"{sd}:\Users\Public"),
-        "userprofile" => profile,
-        "homepath" => r"\Users\user".into(),
-        "appdata" => profile + r"\AppData\Roaming",
-        "localappdata" => profile + r"\AppData\Local",
-        "temp" | "tmp" => profile + r"\AppData\Local\Temp",
-        "username" => "<USER>".into(),
-        "computername" => "<COMPUTER>".into(),
-        "userdomain" | "userdnsdomain" => "<DOMAIN>".into(),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -862,7 +680,7 @@ mod tests {
             "",
             ".",
             format!(r"C:\{}", "a".repeat(600)).as_str(),
-            format!(r"C:\{}", "a".repeat(MAX_INPUT_BYTES)).as_str(),
+            format!(r"C:\{}", "a".repeat(32 * 1024)).as_str(),
         ] {
             assert_eq!(normalize_path(raw, &id()), None, "{raw}");
         }

@@ -7,6 +7,8 @@
 - TypeScript — `src/generated.ts`;
 - Rust (serde, `deny_unknown_fields`) — `rust/src/generated.rs`, крейт `guardian-shared-types`.
 
+Там же, `rust/src/path.rs`, — общий разбор путей Windows для обезличивания в агенте и ключа объекта в движке правил.
+
 Менять схему: правка JSON → `node packages/shared-types/gen.mjs` → коммит схемы и сгенерированных файлов. CI (`bash init.sh`)
 запускает `gen.mjs --check` и падает, если сгенерированное устарело.
 
