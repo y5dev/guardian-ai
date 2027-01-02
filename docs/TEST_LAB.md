@@ -915,7 +915,7 @@ WebView2 Runtime в госте.
 7. Заодно (под обычным пользователем и под LocalService): читается ли
    `HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules` — иначе проверка
    правил брандмауэра даст `check_failed`; добавить правило `Block / Out / Svc=wuauserv` и запись `0.0.0.0
-   download.windowsupdate.com` в `hosts` — ожидается находка WU-011 и ничего лишнего с посторонними правилами и записями.
+   download.windowsupdate.com` в `hosts` — ожидаются две находки WU-011 (по одной на способ) и ничего лишнего с посторонними правилами и записями.
 
 ### S5. Подкоманда `update`: враждебные HKCU, корень пользователя, подложенные DLL, ВМ L01 (T-0115, #228)
 
