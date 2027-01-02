@@ -685,7 +685,8 @@ impl ReportBackend for Scanner {
     fn history(&self, client_sid: &str) -> History {
         match self.0.history.get() {
             Some(h) => h.history(client_sid),
-            None => History::new(Vec::new(), Vec::new(), false, None).expect("пустая история"),
+            None => History::new(Vec::new(), Vec::new(), false, None, None, None)
+                .expect("пустая история"),
         }
     }
 

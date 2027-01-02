@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AiReportPage, type AiLoad } from "./ai";
-import { AI_REPLY, aiSample, historyOf, report, vulnerabilitiesOf } from "./fixtures";
+import { AI_REPLY, aiSample, historyOf, recentHistoryOf, report, vulnerabilitiesOf } from "./fixtures";
 import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
 import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
@@ -150,6 +150,11 @@ const DASH_LOG: Partial<Record<Id, LogLoad>> = {
   foreign: { kind: "foreign" },
   error: { kind: "unavailable" },
 };
+// История в карточке «Что изменилось»: служба недоступна или с изменениями.
+const dashHistory = (id: Id): HistoryLoad => {
+  const kind = DASH_LOG[id]?.kind;
+  return kind && kind !== "log" ? { kind } : { kind: "history", history: recentHistoryOf() };
+};
 const isId = (s: string): s is Id => Object.hasOwn(STATES, s);
 
 export function Preview({ initial = "first" }: { initial?: Id }) {
@@ -202,6 +207,7 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
             scan={{ ...IDLE, ...s.scan }}
             onFix={async () => s.fix ?? "cancelled"}
             log={DASH_LOG[id] ?? STATES.logEntries.log}
+            history={dashHistory(id)}
           />
         )}
       </main>

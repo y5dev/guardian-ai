@@ -12,7 +12,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Указатель и длина значения внутри блока версии.
-fn query(block: &[u8], key: &str) -> (*const u16, usize) {
+fn query(block: &[u8], key: &str) -> Option<(*const u16, usize)> {
     let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
     // SAFETY: `block` заполнен GetFileVersionInfoW, ключ с нулём на конце.
     let ok = unsafe {
@@ -23,8 +23,7 @@ fn query(block: &[u8], key: &str) -> (*const u16, usize) {
             &mut len,
         )
     };
-    assert!(ok != 0 && len > 0, "в ресурсе нет {key}");
-    (ptr as *const u16, len as usize)
+    (ok != 0 && len > 0).then_some((ptr as *const u16, len as usize))
 }
 
 fn check(exe: &str, name: &str, description: &str) {
@@ -47,13 +46,18 @@ fn check(exe: &str, name: &str, description: &str) {
         ("OriginalFilename", &file_name),
         ("InternalName", name),
     ] {
-        let (ptr, len) = query(&block, &format!("\\StringFileInfo\\040904B0\\{key}"));
+        let (ptr, len) = query(&block, &format!("\\StringFileInfo\\040904B0\\{key}"))
+            .unwrap_or_else(|| panic!("{name}: в ресурсе нет {key}"));
         // SAFETY: длина строки — в символах вместе с нулём.
         let got = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
         assert_eq!(got.trim_end_matches('\0'), want, "{name}: {key}");
     }
+    for key in ["CompanyName", "LegalCopyright", "Comments"] {
+        let found = query(&block, &format!("\\StringFileInfo\\040904B0\\{key}"));
+        assert!(found.is_none(), "{name}: лишнее поле {key}");
+    }
     // Числовые поля — по ним Windows Installer сравнивает файлы.
-    let (ptr, _) = query(&block, "\\");
+    let (ptr, _) = query(&block, "\\").expect("VS_FIXEDFILEINFO");
     // SAFETY: корневое значение — VS_FIXEDFILEINFO.
     let f = unsafe { ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
     for (ms, ls) in [

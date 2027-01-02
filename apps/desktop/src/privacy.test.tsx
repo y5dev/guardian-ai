@@ -86,7 +86,9 @@ describe("экран «Приватность» (T-0044)", () => {
     const entry = inventory.entries.find((e) => e.id === "DI-027")!;
     expect([...group.querySelectorAll("li")].map((li) => li.textContent)).toContain(entry.title);
     expect(group.textContent).toContain("у каждого своё согласие в окне Windows");
-    expect(group.textContent).toContain("Обновления сейчас не запрашиваются: адрес сервера ещё не задан");
+    expect(group.textContent).toContain("обновления Guardian с GitHub");
+    expect(group.textContent).toContain("Обновления сейчас не запрашиваются: в этой сборке ещё нет ключей");
+    expect(group.textContent).not.toContain("адрес сервера");
   });
 
   it("экспорт — только после подтверждения с предупреждением; отмена ничего не делает", async () => {

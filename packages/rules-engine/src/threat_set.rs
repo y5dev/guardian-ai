@@ -140,6 +140,25 @@ pub fn read(r: impl BufRead) -> Result<End, String> {
     each(r, |rec| valid(&rec))
 }
 
+/// Накопленные изменения NVD: все записи нового `modified` и те прежние, которых в нём нет. Запись, вышедшая из
+/// `modified`, остаётся в последнем известном виде, в том числе отклонённая (без условий). Дата и SHA-256 — нового файла.
+/// Непрерывность покрытия (новый файл начинается раньше, чем кончился прежний) проверяет вызывающий.
+pub fn merge(new: impl BufRead, old: impl BufRead, out: &mut impl Write) -> Result<(), String> {
+    let (mut ids, mut records) = (HashSet::new(), 0);
+    let mut put = |rec| {
+        records += 1;
+        line(out, &Line::Record(rec)).is_ok()
+    };
+    let end = each(new, |rec| {
+        ids.insert(rec.cve.clone());
+        valid(&rec) && put(rec)
+    })?;
+    each(old, |rec| {
+        valid(&rec) && (ids.contains(&rec.cve) || put(rec))
+    })?;
+    finish(out, End { records, ..end })
+}
+
 /// Названия установленных программ, по которым отбираются записи.
 pub struct Wanted(HashSet<String>);
 
@@ -162,8 +181,8 @@ impl Wanted {
 /// Снимок из сохранённого набора: только условия, которые могут касаться установленных программ (весь NVD в памяти
 /// службы не нужен).
 ///
-/// `confirmed` — когда источник подтвердил (`.meta`), что файл с этим SHA-256 текущий: годовой файл NVD не меняется
-/// месяцами, и его `timestamp` не говорит, актуален ли он. Без `confirmed` дата — из самого файла.
+/// `confirmed` — по какое время известны изменения этого файла: годовой файл NVD хранится с первой загрузки, а изменения
+/// к нему приносит `modified`, поэтому его `timestamp` не говорит, актуален ли он. Без `confirmed` дата — из самого файла.
 /// `keep_ids` — оставить и записи без подходящих условий: CVE могла быть исправлена в этом файле, и тогда он отменяет
 /// более старый.
 pub fn load(

@@ -13,11 +13,16 @@ fn align(v: &mut Vec<u8>) {
     v.resize(v.len().next_multiple_of(4), 0);
 }
 
+/// Поля длин в VERSIONINFO — 16-битные; обрезанная длина дала бы испорченный ресурс, поэтому сборка падает.
+fn word(len: usize) -> u16 {
+    u16::try_from(len).expect("узел VERSIONINFO длиннее 65535")
+}
+
 /// Узел дерева VERSIONINFO: wLength, wValueLength, wType (1 — текст), ключ, значение, дочерние узлы.
 fn node(key: &str, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
     // У текста длина значения — в символах, у двоичных данных — в байтах.
     let value_len = if text { value.len() / 2 } else { value.len() };
-    let mut v = [0, value_len as u16, u16::from(text)]
+    let mut v = [0, word(value_len), u16::from(text)]
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect::<Vec<u8>>();
@@ -28,7 +33,7 @@ fn node(key: &str, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
         align(&mut v);
         v.extend_from_slice(child);
     }
-    let len = v.len() as u16;
+    let len = word(v.len());
     v[..2].copy_from_slice(&len.to_le_bytes());
     v
 }
@@ -124,5 +129,11 @@ mod tests {
         assert_eq!(r.len(), 64 + data.next_multiple_of(4));
         assert_eq!(usize::from(u16::from_le_bytes([r[64], r[65]])), data);
         assert_eq!(r, res([1, 2, 3], "x", "y"), "без времени и случайности");
+    }
+
+    #[test]
+    #[should_panic(expected = "длиннее 65535")]
+    fn res_rejects_length_over_u16() {
+        res([1, 2, 3], "x", &"y".repeat(40_000));
     }
 }

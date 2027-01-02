@@ -59,6 +59,22 @@ export const historyOf = (): History => ({
   truncated: false,
 });
 
+/** История с изменениями за последние дни относительно `now`: появилась, пропала, была с первой проверки, старая. */
+export const recentHistoryOf = (now = Date.now()): History => {
+  const ago = (days: number) => new Date(now - days * 86_400_000).toISOString();
+  return {
+    items: [
+      { finding: { rule_id: "FW-001", severity: "high", component: "firewall", points: 20 }, first_seen: ago(2), last_seen: ago(0) },
+      { finding: { rule_id: "WU-001", severity: "medium", component: "windows_update", points: 5 }, first_seen: ago(30), last_seen: ago(0) },
+      { finding: { rule_id: "DEF-001", severity: "high", component: "defender", points: 30 }, first_seen: ago(30), last_seen: ago(4), gone_at: ago(3) },
+      { finding: { rule_id: "DEF-003", severity: "medium", component: "defender", points: 5 }, first_seen: ago(20), last_seen: ago(10), gone_at: ago(9) },
+    ],
+    unread: [],
+    truncated: false,
+    earliest_report_at: ago(30),
+  };
+};
+
 const aiEvent = (event_id: string, component: Component): SecurityEvent => ({
   schema_version: "2.0",
   event_id,
