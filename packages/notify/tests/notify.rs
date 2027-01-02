@@ -762,3 +762,37 @@ fn stopped_updates_marked_normal_are_not_announced() {
         [NONE, vec!["windows_update"]]
     );
 }
+
+// Отмеченное «это нормально» не держит категорию «выключенной»: новое после него не проходит молча.
+#[test]
+fn marked_stopped_updates_do_not_hide_later_ones() {
+    let marked = Prefs {
+        normal: vec![r#"["windows_update","WU-010","medium","","",""]"#.into()],
+        ..Prefs::default()
+    };
+    let only = report(&[("WU-010", "medium")], &[], &ALL);
+    let mut only = only;
+    only["findings"][0]["component"] = json!("windows_update");
+    let with = |rule: &str, severity: &str| {
+        let mut r = only.clone();
+        r["findings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "rule_id": rule, "severity": severity, "points": 10 }));
+        r
+    };
+    let w = vec!["windows_update"];
+    assert_eq!(
+        run_with(
+            marked.clone(),
+            &[ok(), only.clone(), with("WU-011", "medium")]
+        ),
+        [NONE, NONE, w.clone()]
+    );
+    // Предупреждение, исправление (отмеченное осталось), снова отключили — снова предупреждение.
+    let high = with("WU-007", "high");
+    assert_eq!(
+        run_with(marked, &[ok(), high.clone(), only.clone(), high]),
+        [NONE, w.clone(), NONE, w]
+    );
+}

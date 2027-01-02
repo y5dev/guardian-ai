@@ -217,8 +217,10 @@ impl State {
             |keys: &Vec<String>| keys.is_empty() || !keys.iter().all(|k| prefs.normal.contains(k));
         self.entries.retain(|k| prefs.autostart && unmarked(k));
         self.programs.retain(|k| prefs.programs && unmarked(k));
+        // Всё отмечено — для уведомлений это «в порядке»: следующее неотмеченное снова будет новостью.
         if !unmarked(&self.updates) {
             self.pending.remove("windows_update");
+            self.known.insert("windows_update".into(), "ok".into());
         }
     }
 
