@@ -13,6 +13,9 @@ use guardian_shared_types::{ActionId, ActionOutcome};
 /// Имя exe помощника; лежит в каталоге установки рядом со службой и десктопом.
 pub const FIX_EXE: &str = "guardian-fix.exe";
 
+/// exe службы: его подкоманда `update` ставит обновление (T-0115), десктоп только запускает её через окно UAC.
+pub const AGENT_EXE: &str = "guardian-agent.exe";
+
 /// Код выхода: аргумент не из перечня действий помощника (или аргументов не один). Ничего не делалось.
 pub const UNKNOWN_ACTION: u32 = 50;
 
@@ -192,6 +195,16 @@ pub fn trusted_helper(
     desktop: &std::path::Path,
     install: &std::path::Path,
 ) -> Option<std::fs::File> {
+    trusted_exe(FIX_EXE, helper, desktop, install)
+}
+
+#[cfg(windows)]
+fn trusted_exe(
+    name: &str,
+    helper: &std::path::Path,
+    desktop: &std::path::Path,
+    install: &std::path::Path,
+) -> Option<std::fs::File> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
@@ -200,7 +213,7 @@ pub fn trusted_helper(
     let (_, dir) = open_final(install, any)?;
     let (_, desktop_dir) = open_final(desktop.parent()?, any)?;
     let ok = desktop_dir == dir
-        && file == format!(r"{dir}\{FIX_EXE}")
+        && file == format!(r"{dir}\{name}")
         && crate::pipe::signer(desktop)
             .is_some_and(|own| crate::pipe::signer(helper).as_deref() == Some(own.as_slice()));
     ok.then_some(held)
@@ -239,8 +252,32 @@ pub fn launch_update_checks(on: bool) -> Launch {
     })
 }
 
+/// Установить скачанное обновление: `guardian-agent.exe update` из каталога установки с той же проверкой и окном UAC,
+/// что у помощника. Без согласия в этом окне ничего не запускается; сам `update` заново проверяет выпуск и никому не
+/// верит. `Finished(Done)` — установка запущена (не «установлена»), `Finished(Failed)` — отказ `update`.
+#[cfg(windows)]
+pub fn launch_update() -> Launch {
+    match elevate(AGENT_EXE, "update") {
+        Ok(Some(0)) => Launch::Finished(ActionOutcome::Done),
+        Ok(Some(1)) => Launch::Finished(ActionOutcome::Failed),
+        Ok(_) => Launch::Unknown,
+        Err(l) => l,
+    }
+}
+
 #[cfg(windows)]
 fn launch_arg(action: &str) -> Launch {
+    match elevate(FIX_EXE, action) {
+        Ok(code) => code
+            .and_then(outcome)
+            .map_or(Launch::Unknown, Launch::Finished),
+        Err(l) => l,
+    }
+}
+
+/// `runas` exe из каталога установки и ожидание кода выхода (`None` — не дождались).
+#[cfg(windows)]
+fn elevate(exe: &str, action: &str) -> Result<Option<u32>, Launch> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0,
@@ -252,12 +289,12 @@ fn launch_arg(action: &str) -> Launch {
     };
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let (Some(me), Some(install)) = (std::env::current_exe().ok(), install_dir()) else {
-        return Launch::NotStarted;
+        return Err(Launch::NotStarted);
     };
-    let helper = install.join(FIX_EXE);
+    let helper = install.join(exe);
     // Держим до возврата ShellExecuteExW: файл не меняется между проверкой и запуском.
-    let Some(_held) = trusted_helper(&helper, &me, &install) else {
-        return Launch::NotStarted;
+    let Some(_held) = trusted_exe(exe, &helper, &me, &install) else {
+        return Err(Launch::NotStarted);
     };
     let dir = wide(install.as_os_str());
     let (file, verb, params) = (
@@ -276,14 +313,14 @@ fn launch_arg(action: &str) -> Launch {
     // SAFETY: info валидна на время вызова.
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         // SAFETY: сразу после неудачного вызова.
-        return if unsafe { GetLastError() } == ERROR_CANCELLED {
+        return Err(if unsafe { GetLastError() } == ERROR_CANCELLED {
             Launch::Cancelled
         } else {
             Launch::NotStarted
-        };
+        });
     }
     if info.hProcess.is_null() {
-        return Launch::Unknown;
+        return Ok(None);
     }
     let mut code = 0u32;
     // SAFETY: hProcess — наш дескриптор процесса (SEE_MASK_NOCLOSEPROCESS), закрываем его ровно один раз.
@@ -293,15 +330,19 @@ fn launch_arg(action: &str) -> Launch {
         CloseHandle(info.hProcess);
         done
     };
-    match (done, outcome(code)) {
-        (true, Some(o)) => Launch::Finished(o),
-        _ => Launch::Unknown,
-    }
+    Ok(done.then_some(code))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn update_is_not_started_outside_the_installation() {
+        // Тестовый exe — не десктоп из каталога установки: ни окна UAC, ни запуска `update`.
+        assert_eq!(launch_update(), Launch::NotStarted);
+    }
 
     #[test]
     fn exit_codes_are_distinct_and_round_trip() {

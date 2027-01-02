@@ -20,6 +20,7 @@ import {
   type Screen,
   type ServiceView,
 } from "./service";
+import { UpdateSettings } from "./updates";
 import {
   ACTION_NAME,
   buildTiles,
@@ -1588,6 +1589,7 @@ export function Settings() {
         {shown !== null && <p>Показано за последние 30 дней: {shown}. Число считается только на этом компьютере.</p>}
       </section>
       <ThreatData />
+      <UpdateSettings />
       <section aria-labelledby="about-h">
         <h2 id="about-h">О программе</h2>
         <p>

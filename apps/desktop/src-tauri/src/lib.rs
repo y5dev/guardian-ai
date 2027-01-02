@@ -394,6 +394,70 @@ fn set_threat_data(on: bool) -> Answer {
     }
 }
 
+/// Состояние обновлений программы, по словам службы. Без параметров.
+#[tauri::command(async)]
+fn update_status() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::update_status_answer(guardian_ipc::pipe::update_status())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+static UPDATE_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Разрешить проверку обновлений: помощник и окно UAC, как у загрузки данных об уязвимостях. Без параметров.
+#[tauri::command(async)]
+fn update_checks_on() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut UPDATE_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
+    set_update_checks(true)
+}
+
+/// Запретить проверку: без минутного ограничения, только общая пауза между окнами UAC.
+#[tauri::command(async)]
+fn update_checks_off() -> Answer {
+    set_update_checks(false)
+}
+
+fn set_update_checks(on: bool) -> Answer {
+    #[cfg(windows)]
+    {
+        answer::one_prompt(&CONSENT_PROMPT, answer::PROMPT_GAP, || {
+            answer::action_answer(guardian_ipc::fix::launch_update_checks(on))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        only("not_started")
+    }
+}
+
+/// Установить скачанное обновление: только по кнопке пользователя и через окно UAC. Без параметров: что ставить,
+/// решает сам `guardian-agent.exe update` после своих проверок.
+#[tauri::command(async)]
+fn update_install() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::one_prompt(&CONSENT_PROMPT, answer::PROMPT_GAP, || {
+            answer::action_answer(guardian_ipc::fix::launch_update())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        only("not_started")
+    }
+}
+
 /// Единственный вход. Сначала права процесса (УГ-21), и только потом окно и связь со службой: порядок проверяет
 /// tests/wiring.rs.
 #[cfg(windows)]
@@ -461,7 +525,11 @@ fn open() {
             forget_device,
             threat_data,
             threat_data_on,
-            threat_data_off
+            threat_data_off,
+            update_status,
+            update_checks_on,
+            update_checks_off,
+            update_install
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");

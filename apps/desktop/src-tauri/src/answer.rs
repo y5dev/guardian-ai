@@ -120,6 +120,22 @@ pub fn threat_data_answer(reply: guardian_ipc::pipe::ServiceReply<bool>) -> Answ
     })
 }
 
+/// Ответ UI на `update_status`: `{"state": "on" | "off", "result": код, "version"?: версия}` — `state` — разрешена ли
+/// проверка; либо `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn update_status_answer(
+    reply: guardian_ipc::pipe::ServiceReply<guardian_ipc::UpdateStatus>,
+) -> Answer {
+    service_answer(reply.map(serde_json::to_value), |v| {
+        let mut a = only(v.get("checks")?.as_str()?);
+        a["result"] = v.get("result")?.clone();
+        if let Some(version) = v.get("version") {
+            a["version"] = version.clone();
+        }
+        Some(a)
+    })
+}
+
 #[cfg(windows)]
 fn service_answer(
     reply: guardian_ipc::pipe::ServiceReply<serde_json::Result<serde_json::Value>>,

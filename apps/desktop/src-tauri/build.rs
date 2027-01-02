@@ -16,6 +16,10 @@ fn main() {
             "threat_data",
             "threat_data_on",
             "threat_data_off",
+            "update_status",
+            "update_checks_on",
+            "update_checks_off",
+            "update_install",
         ]));
     tauri_build::try_build(attrs).expect("tauri build");
 }
