@@ -35,7 +35,9 @@
 
 ## Что делает установка
 
-1. Кладёт `guardian-agent.exe` (и `guardian-desktop.exe`, если собран) и скрипты в `%ProgramFiles%\GuardianAI`.
+1. Кладёт `guardian-agent.exe` (и `guardian-desktop.exe`, если собран) и скрипты в `%ProgramFiles%\GuardianAI`. С десктопом —
+   ещё ярлык «Guardian AI» в меню «Пуск» для всех пользователей (T-0173; `build.ps1` проверяет его в готовом MSI
+   скриптом [check-shortcut.ps1](check-shortcut.ps1)).
 2. `install-service.ps1` (от SYSTEM): закрывает ACL каталога установки; регистрирует службу под
    `NT AUTHORITY\LocalService` с recovery «только перезапуск»; ставит `sidtype restricted` и **проверяет его через
    `sc qsidtype` — не `RESTRICTED` значит установка прерывается** и откатывается (служба, источник событий, файлы);
