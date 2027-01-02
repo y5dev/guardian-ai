@@ -144,6 +144,8 @@ public static class GuardianPin {
     static extern bool SetKernelObjectSecurity(SafeFileHandle h, uint info, byte[] sd);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle h, int cls, ref uint info, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle h, int cls, byte[] info, uint size);
     [StructLayout(LayoutKind.Sequential)]
     struct Info { public uint Attributes, C1, C2, A1, A2, W1, W2, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
     // READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES (без доступа к данным режим совместного доступа не действует и
@@ -180,15 +182,33 @@ public static class GuardianPin {
     // Удаляет саму запись path (ссылку, а не её цель; у жёсткой ссылки — только это имя): DELETE, без перехода по ссылке.
     // POSIX-семантика — имя исчезает сразу, даже если объект держат открытым другие (с общим доступом на удаление).
     // Удаление ставится, только если конечный путь открытого объекта — ровно path (DELETE | FILE_READ_ATTRIBUTES).
-    // Только файл: OPEN_REPARSE_POINT без BACKUP_SEMANTICS, чтобы режим совместного доступа действовал (см. Open).
-    public static void Remove(string path) {
-        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
+    // Файл — OPEN_REPARSE_POINT без BACKUP_SEMANTICS, чтобы режим совместного доступа действовал (см. Open); dir — каталог
+    // или ссылка на каталог: без BACKUP_SEMANTICS не открыть. Непустой каталог система не удаляет — исключение.
+    public static void Remove(string path, bool dir) {
+        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, dir ? 0x02200000u : 0x00200000u, IntPtr.Zero)) {
             if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), path);
             if (!PathIs(h, path)) throw new InvalidOperationException(path + ": путь ведёт в другое место, запись не удалена.");
-            uint posix = 3;  // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS (Windows 10 1709+)
+            // FileDispositionInfoEx: DELETE | POSIX_SEMANTICS (Windows 10 1709+) | IGNORE_READONLY_ATTRIBUTE (1809+). Атрибут
+            // «только чтение» у жёсткой ссылки общий с целью: снять его перед удалением — изменить цель.
+            uint posix = 0x13;
             uint plain = 1;  // FileDispositionInfo: DeleteFile
             if (!SetFileInformationByHandle(h, 21, ref posix, 4) && !SetFileInformationByHandle(h, 4, ref plain, 1))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), path);
+        }
+    }
+    // Переименовывает каталог path в to (полный путь в том же каталоге) по дескриптору, с той же сверкой конечного пути, что
+    // у Remove. Существующую запись не заменяет; содержимое и права не меняются.
+    public static void RenameDir(string path, string to) {
+        using (SafeFileHandle h = CreateFileW(path, 0x10080, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!Is(h, path, true)) throw new InvalidOperationException("путь ведёт в другое место.");
+            // FILE_RENAME_INFO: ReplaceIfExists = 0, RootDirectory = 0 (каждое — в размер указателя), длина имени, имя.
+            byte[] name = Encoding.Unicode.GetBytes(to);
+            int at = IntPtr.Size * 2 + 4;
+            byte[] info = new byte[at + name.Length + 2];
+            BitConverter.GetBytes(name.Length).CopyTo(info, at - 4);
+            name.CopyTo(info, at);
+            if (!SetFileInformationByHandle(h, 3, info, (uint)info.Length)) throw new Win32Exception(Marshal.GetLastWin32Error());
         }
     }
     // NtSetSecurityObject: только этот объект, без наследования от родителя и распространения на содержимое.
@@ -205,31 +225,60 @@ function Open-Pinned([string]$p, [switch]$Write, [switch]$File) { Initialize-Gua
 # Внутри каталога права сбрасываем только у обычных файлов с нашими именами на верхнем уровне. icacls /L не переходит
 # по ссылке лишь в последнем элементе пути, поэтому каталог и файл держим открытыми (Open-Pinned) до конца icacls: путь
 # ведёт к проверенным объектам до конца сброса.
+# Запись с нашим именем, которая не обычный файл с одной ссылкой (ссылка, жёсткая ссылка, пустой каталог), удаляется сама,
+# без изменения цели: служба такой файл не читает (agent/src/log.rs, open_checked). Непустой каталог с именем файла данных
+# не останавливает обновление: он получает имя вне наших шаблонов, а не удалось — остаётся на месте; служба работает и так.
+# Остальное, что не удалилось, — отказ и откат.
+function Remove-DataEntry($f) {
+    $p = $f.FullName
+    try {
+        [GuardianPin]::Remove($p, $f.PSIsContainer)
+        if (Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue) { throw 'запись осталась на месте' }
+    } catch {
+        if (-not $f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "${p}: удалить не удалось. $_" }
+        $new = "$p.moved-$([guid]::NewGuid().ToString('N'))"
+        try { [GuardianPin]::RenameDir($p, $new); Write-Warning "Каталог с именем файла данных переименован: $p -> $new" }
+        catch { Write-Warning "Каталог с именем файла данных остался на месте, переименовать не удалось: $p. $_" }
+    }
+}
+# Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): права файла не чиним, а удаляем его. Блоб DPAPI машинной области
+# расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами, ссылка или жёсткая ссылка недопустимы;
+# служба получит новые. Согласие на облако (T-0159) удаляется так же: пользователь даёт его заново. $d удерживает
+# вызывающий.
+function Remove-CloudDevice([string]$d) {
+    foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
+        if ($f.Name -match '^(cloud-device|cloud-consent|access-status)\.bin(\.tmp)?$') { Remove-DataEntry $f }
+    }
+}
 function Reset-DataFiles([string]$d, [string]$pattern) {
     $dh = Open-Pinned $d
     try {
         if (-not [GuardianPin]::Is($dh, $d, $true)) { throw "$d изменился во время установки." }
         foreach ($f in Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue) {
-            $fh = $null
-            if ($f.Name -match $pattern) {
-                try { $fh = Open-Pinned $f.FullName -File:(-not $f.PSIsContainer) } catch {
-                    # Наш файл не открылся (держат открытым без общего доступа на чтение или его права не дают чтения):
-                    # удаляем саму запись в удерживаемом каталоге — пропуск оставил бы ему прежние права. Данные служба
-                    # создаст заново. Не удалилась — отказ и откат.
-                    [GuardianPin]::Remove($f.FullName)
-                    if (Get-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue) { throw "$($f.FullName): не открылся и не удалён." }
-                    Write-Warning "Удалён (не открылся для сброса прав): $($f.FullName)"
-                    continue
-                }
+            if ($f.Name -notmatch $pattern) {
+                Write-Warning "Права не сброшены (не наш файл): $($f.FullName)"
+                continue
+            }
+            try { $fh = Open-Pinned $f.FullName -File:(-not $f.PSIsContainer) } catch {
+                # Наш файл не открылся (держат открытым без общего доступа на чтение или его права не дают чтения):
+                # удаляем саму запись в удерживаемом каталоге — пропуск оставил бы ему прежние права. Данные служба
+                # создаст заново. Не удалилась — отказ и откат.
+                Write-Warning "Не открылся для сброса прав: $($f.FullName)"
+                Remove-DataEntry $f
+                continue
             }
             try {
-                if ($fh -and [GuardianPin]::Is($fh, $f.FullName, $false)) {
+                $plain = [GuardianPin]::Is($fh, $f.FullName, $false)
+                if ($plain) {
                     & icacls.exe $f.FullName /reset /L | Out-Null
                     if ($LASTEXITCODE -ne 0) { throw "icacls /reset: $($f.FullName)" }
-                } else {
-                    Write-Warning "Права не сброшены (не наш обычный файл с одной ссылкой): $($f.FullName)"
                 }
-            } finally { if ($fh) { $fh.Dispose() } }
+            } finally { $fh.Dispose() }
+            # После Dispose: наш дескриптор открыт без FILE_SHARE_DELETE и не дал бы удалить запись.
+            if (-not $plain) {
+                Write-Warning "Не обычный файл с одной ссылкой: $($f.FullName)"
+                Remove-DataEntry $f
+            }
         }
     } finally { $dh.Dispose() }
 }
@@ -257,12 +306,7 @@ if ($KeepData -and (Get-Item -LiteralPath $dataDir -Force -ErrorAction SilentlyC
         # (/T заходит в junction), остальное не трогаем и предупреждаем. Скрипт идёт от SYSTEM, а ссылку создаёт любой
         # пользователь.
         foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Protect-DataDir $d }
-        # Учётные данные облака (T-0030, ADR 0004) и статус доступа (T-0160, ADR 0005): права файла не чиним, а удаляем
-        # его. Блоб DPAPI машинной области расшифрует любой, кто может прочитать файл, поэтому файл с чужими правами,
-        # ссылка или жёсткая ссылка недопустимы. Согласие на облако (T-0159) удаляется так же: без него служба в облаке не
-        # регистрируется, пользователь даёт его заново. Remove-Item удаляет саму ссылку,
-        # а не её цель.
-        Get-ChildItem -LiteralPath $dataDir -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud-device|cloud-consent|access-status)\.bin(\.tmp)?$' } | Remove-Item -Force
+        Remove-CloudDevice $dataDir
         $ours = @{ $logDir = '^(agent|actions)\.log(\.old)?$'; $reportDir = '^(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?$'; $updatesDir = $UpdatesFiles }
         foreach ($d in $logDir, $reportDir, $updatesDir) { Reset-DataFiles $d $ours[$d] }
     } finally { $dataPin.Dispose() }
