@@ -934,14 +934,14 @@ fn scan_checks() {
     // T-0155: процесс разбора в AppContainer запускается под настоящим токеном службы (LocalService, restricted, одна
     // привилегия). Согласия нет — в сеть служба не ходит, что и пишет в журнал.
     wait_log("threat data: parser sandbox ok");
-    let log = wait_log("threat data: no consent, nothing is downloaded");
-    assert!(!log.contains("threat data: update"), "{log}");
+    let journal = wait_log("threat data: no consent, nothing is downloaded");
+    assert!(!journal.contains("threat data: update"), "{journal}");
     // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
     // закрыты.
     for probe in guardian_agent::threat_sandbox::PROBES {
         assert!(
-            log.contains(&format!("{probe} (code 5)")),
-            "{probe}:\n{log}"
+            journal.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{journal}"
         );
     }
     assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
@@ -1020,6 +1020,14 @@ fn scan_checks() {
         "согласия на загрузку нет"
     );
     perf_phase(false); // T-0017: маркер «отчёт готов» для сэмплера
+
+    // УГ-13 (T-0201): сеансы процессов читаются под токеном службы (LocalService, restricted SID).
+    let text = wait_log("process: sessions read");
+    assert!(!text.contains("process: sessions not read"), "{text}");
+    for line in text.lines().filter(|l| l.contains("process: sessions")) {
+        log(&format!("журнал службы: {line}"));
+    }
+
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(

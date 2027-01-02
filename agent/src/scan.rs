@@ -785,6 +785,19 @@ mod win {
         }
     }
 
+    /// Читаются ли под токеном службы сеансы процессов (УГ-13) → журнал службы: фиксированная строка без номеров и
+    /// только при изменении.
+    fn note_sessions(read: bool) {
+        static LAST: Mutex<Option<bool>> = Mutex::new(None);
+        if lock(&LAST).replace(read) != Some(read) {
+            crate::log::Log::new(&crate::service::log_dir()).line(if read {
+                "process: sessions read"
+            } else {
+                "process: sessions not read"
+            });
+        }
+    }
+
     /// Вид полей SmartScreen → журнал службы (без значений), только когда он изменился с прошлой проверки.
     fn note_smartscreen(raw: &smartscreen::RawSmartScreen) {
         static LAST: Mutex<Option<[&str; 3]>> = Mutex::new(None);
@@ -809,9 +822,13 @@ mod win {
         let now = clock::now();
         let secs = clock::now_secs();
         let ident = Arc::new(Identity::from_system());
-        // Чей это сеанс (УГ-13): SID пользователя консоли до и после сбора.
-        let console = || guardian_ipc::pipe::console_user().ok().map(|p| p.user_sid);
+        // Чей это сеанс (УГ-13): номер и SID пользователя консоли до и после сбора.
+        let console = || {
+            let p = guardian_ipc::pipe::console_user().ok()?;
+            Some((p.session, p.user_sid))
+        };
         let before = console();
+        let session = before.as_ref().map(|(n, _)| *n);
         run_stages(run, STAGES, |st| {
             let mut parts = Parts::default();
             // У Центра безопасности нет своего компонента: не прочитан — сторонние продукты «неизвестно» (строже).
@@ -894,7 +911,11 @@ mod win {
                 },
             )?);
 
-            let (id, base, who) = (ident.clone(), baseline.clone(), before.clone());
+            let (id, base, who) = (
+                ident.clone(),
+                baseline.clone(),
+                before.clone().map(|(_, sid)| sid),
+            );
             parts.other.push(st.part(
                 Stage::Autostart,
                 Component::Autostart,
@@ -924,7 +945,12 @@ mod win {
                     r
                 },
                 move || process::collect(&id),
-                network::scan,
+                move |list, seen| {
+                    if let Some(n) = session {
+                        note_sessions(list.iter().any(|p| p.mark.is_some_and(|m| m.session == n)));
+                    }
+                    network::scan(list, seen, session)
+                },
                 &now,
                 ident.clone(),
             )?;
