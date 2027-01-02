@@ -95,6 +95,15 @@ jobs:
       # Версия и компоненты — из rust-toolchain.toml (rustup на образах GitHub есть, нужной версии — нет).
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Время сборки — время коммита (ADR 0003); значение проверяет installer/build.ps1. Пустое он принял бы за
+      # «не задано» и взял текущее время, поэтому пустое останавливает шаг здесь.
+      - name: SOURCE_DATE_EPOCH из коммита
+        shell: pwsh
+        run: |
+          $epoch = git log -1 --format=%ct
+          if (-not $epoch) { throw 'git log не вернул время коммита' }
+          Write-Host "SOURCE_DATE_EPOCH=$epoch (коммит $(git rev-parse HEAD))"
+          "SOURCE_DATE_EPOCH=$epoch" >> $env:GITHUB_ENV
       # -WithDesktop: эта сборка проверяет только упаковку; с приложением она не работает (ничего не подписано, служба
       # в релизе пускает по IPC лишь клиента с той же подписью). Ключей и режима «разрешить неподписанное» нет.
       - run: pwsh installer/build.ps1 -WithDesktop
