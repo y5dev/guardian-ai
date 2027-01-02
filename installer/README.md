@@ -235,7 +235,8 @@ MSI называется `GuardianAI-<версия>-lab-unsigned.msi`. Без `-
 `THIRD-PARTY-LICENSES.txt` — сторонние компоненты, попавшие в пакет, с текстами их лицензий. **Обновлять его руками не
 нужно:** `build.ps1` при каждой сборке строит список из `Cargo.lock` обоих workspace (`cargo metadata`, обычные зависимости
 для Windows x64) и, с `-WithDesktop`, из `apps/desktop/package-lock.json` ([third-party.mjs](third-party.mjs)). Посмотреть
-без сборки MSI (после `npm ci` в `apps/desktop`):
+без сборки MSI (после `npm ci` в `apps/desktop`; сам скрипт в сеть не ходит, крейты должны быть в кеше — их скачивает
+`cargo fetch --locked` в корне и в `apps/desktop/src-tauri`):
 
 ```powershell
 node installer\third-party.mjs list.txt --desktop

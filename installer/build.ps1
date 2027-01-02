@@ -60,6 +60,10 @@ try {
     $rustHost = (& rustc -vV | Select-String '^host: ').Line
     if ($LASTEXITCODE -ne 0 -or $rustHost -notmatch 'windows-msvc$') { throw "Нужен Rust с целью *-windows-msvc, а не '$rustHost'" }
     if ($env:CARGO_BUILD_TARGET -and $env:CARGO_BUILD_TARGET -notmatch 'windows-msvc$') { throw "CARGO_BUILD_TARGET=$env:CARGO_BUILD_TARGET — не MSVC" }
+    # Крейты для списка лицензий (third-party.mjs работает без сети, а `cargo build` не качает dev-зависимости).
+    foreach ($manifest in @('Cargo.toml') + $(if ($WithDesktop) { 'apps\desktop\src-tauri\Cargo.toml' })) {
+        Invoke-Native cargo @('fetch', '--locked', '--target', 'x86_64-pc-windows-msvc', '--manifest-path', $manifest)
+    }
     Invoke-Native cargo @('build', '--release', '--locked', '-p', 'guardian-agent')
     # Служба не должна требовать VC++ Redistributable: CRT линкуется статически (.cargo/config.toml, agent/tests/static_crt.rs).
     # Имена импортируемых DLL лежат в exe обычными ASCII-строками. Проверяются guardian-agent.exe и guardian-fix.exe: десктоп собирается

@@ -33,13 +33,16 @@ test("поле лицензии есть в каждом манифесте Rust
 test("проверка совместимости: OR — любая из разрешённых, AND — все, неизвестная — отказ", () => {
   for (const ok of ["MIT", "MIT/Apache-2.0", "(MIT OR Apache-2.0) AND Unicode-3.0", "GPL-3.0-only OR MIT"])
     assert.equal(allowed(ok), true, ok);
-  for (const bad of ["GPL-3.0-only", "MIT AND GPL-2.0-only", "SSPL-1.0", "", undefined]) assert.equal(allowed(bad), false, String(bad));
+  for (const bad of ["GPL-3.0-only", "MIT AND GPL-2.0-only", "(MIT GPL-3.0-only", "SSPL-1.0", "", undefined]) assert.equal(allowed(bad), false, String(bad));
 });
 
 // cargo в CI есть всегда (init.sh это проверяет); локально без cargo Rust-часть пропускается.
 const noCargo = !process.env.CI && spawnSync("cargo", ["--version"]).status !== 0;
 
 test("список сторонних компонентов соответствует lock-файлам, лицензии совместимы", { skip: noCargo }, () => {
+  // components() в сеть не ходит (--frozen), поэтому крейты скачиваются здесь.
+  for (const manifest of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"])
+    execFileSync("cargo", ["fetch", "--locked", "--target", "x86_64-pc-windows-msvc", "--manifest-path", manifest], { cwd: root });
   const list = components({ desktop: true }); // бросает на несовместимой лицензии
   const locked = read("Cargo.lock") + read("apps/desktop/src-tauri/Cargo.lock");
   const npmLock = JSON.parse(read("apps/desktop/package-lock.json")).packages;

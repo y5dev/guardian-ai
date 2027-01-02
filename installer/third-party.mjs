@@ -3,7 +3,7 @@
 //   node installer/third-party.mjs <выходной файл> [--desktop]
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -24,7 +24,7 @@ export function allowed(expression) {
     if (tokens[i] !== "(") return ALLOWED.has(tokens[i++]);
     i++;
     const value = or();
-    i++;
+    if (tokens[i++] !== ")") return false;
     return value;
   };
   const and = () => {
@@ -45,7 +45,8 @@ function crates(manifest, rootName) {
   const meta = JSON.parse(
     execFileSync(
       "cargo",
-      ["metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", manifest],
+      // --frozen: без сети. Крейты должны быть в кеше (cargo fetch), иначе ошибка.
+      ["metadata", "--format-version", "1", "--frozen", "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", manifest],
       { cwd: root, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 },
     ),
   );
@@ -108,15 +109,19 @@ export function components({ desktop = false } = {}) {
 
 const normalize = (text) => text.replaceAll("\r", "").trim();
 
-/** Тексты из самого пакета; если их там нет — из installer/licenses/<имя>.txt (взяты из репозитория автора). */
+/** Файлы из самого пакета; если самого текста лицензии там нет (пусто или только NOTICE/COPYRIGHT) — добавляется
+ *  installer/licenses/<имя>.txt (взят из репозитория автора). */
 function licenseTexts({ name, dir }) {
   const files = readdirSync(dir, { withFileTypes: true })
     .filter((f) => f.isFile() && /^(licen[cs]e|copying|copyright|notice|unlicense)/i.test(f.name))
     .map((f) => join(dir, f.name))
     .sort();
   const fallback = join(here, "licenses", `${name}.txt`);
-  if (!files.length && !existsSync(fallback)) throw new Error(`Нет текста лицензии: ${name} — добавьте ${fallback}`);
-  return (files.length ? files : [fallback]).map((f) => normalize(readFileSync(f, "utf8")));
+  if (!files.some((f) => /^(licen[cs]e|copying|unlicense)/i.test(basename(f)))) {
+    if (!existsSync(fallback)) throw new Error(`Нет текста лицензии: ${name} — добавьте ${fallback}`);
+    files.push(fallback);
+  }
+  return files.map((f) => normalize(readFileSync(f, "utf8")));
 }
 
 export function render(list) {
