@@ -29,7 +29,7 @@ const hist = (items: HistoryItem[], o: Partial<History> = {}): History => ({
 const got = (h: History) => recentChanges(h, NOW).list.map((c) => `${c.row.ruleId} ${c.what}`);
 const html = (load: HistoryLoad) => renderToStaticMarkup(<RecentChanges load={load} />);
 const show = (h: History) => html({ kind: "history", history: h });
-const CALM = "Новых и пропавших находок не замечено";
+const CALM = "пропавших находок не замечено";
 const PARTIAL = "Изменения известны не полностью";
 
 beforeAll(() => {
@@ -47,7 +47,8 @@ describe("что считается изменением", () => {
   it("найденное первой проверкой — не новое; появившееся после чистой первой проверки — новое", () => {
     const first = hist([item("FW-001", 1, 1), item("DEF-001", 1, 1)], { earliest_report_at: ago(1) });
     expect(got(first)).toEqual([]);
-    expect(show(first)).toContain("Сравниваем с первой сохранённой проверкой");
+    expect(show(first)).toMatch(/С первой проверки \([^<]+\) новых и пропавших находок не замечено/);
+    expect(show(first)).not.toContain("Сравниваем");
     expect(got(hist([item("FW-001", 1)], { earliest_report_at: ago(2) }))).toEqual(["FW-001 Впервые замечено"]);
   });
 
@@ -90,6 +91,12 @@ describe("«не замечено» — только когда это изве�
     }
     // Расхождение в пределах запаса — не перевод часов.
     expect(show(hist([item("FW-001", 30, -1 / 1440)]))).not.toContain(PARTIAL);
+  });
+
+  it("история строится — причина в этом, а не в отсутствии проверок", () => {
+    const h = show(hist([], { truncated: true, earliest_report_at: undefined }));
+    expect(h).toContain(`${PARTIAL}: история ещё готовится.`);
+    expect(h).not.toContain("нет сохранённой проверки");
   });
 
   it("без точки сравнения новым ничего не объявляется, пропавшее видно", () => {

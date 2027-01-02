@@ -53,12 +53,14 @@ export function recentChanges(h: History, now = Date.now()): Changes {
     h.clock_changed === true ||
     future(h.earliest_report_at) ||
     h.items.some((i) => future(i.first_seen) || future(i.last_seen) || future(i.gone_at));
+  // Служба ещё не построила историю: есть ли проверки этой учётной записи, пока неизвестно.
+  const building = h.truncated && h.items.length === 0 && Number.isNaN(base);
   const gaps = [
     clock && "часы компьютера менялись",
-    h.truncated && "история показана не вся или ещё готовится",
+    h.truncated && (building ? "история ещё готовится" : "история показана не вся или ещё готовится"),
     h.unread.length > 0 && "часть отчётов не прочитана",
     h.other_account_data === true && "часть находок относится к другой учётной записи",
-    Number.isNaN(base) && "нет сохранённой проверки вашей учётной записи, с которой можно сравнить",
+    Number.isNaN(base) && !building && "нет сохранённой проверки вашей учётной записи, с которой можно сравнить",
     returned && "находка пропадала раньше и вернулась, время возврата неизвестно",
   ].filter((x) => typeof x === "string");
   return { list, gaps, from: base > start && !clock ? h.earliest_report_at : undefined };
@@ -155,9 +157,13 @@ function List({ list, gaps, from, onAll }: Changes & { onAll?: () => void }) {
       {gaps.length > 0 ? (
         <p role="note">Изменения известны не полностью: {gaps.join("; ")}.</p>
       ) : (
-        list.length === 0 && <Plaque kind="empty">Новых и пропавших находок не замечено.</Plaque>
+        list.length === 0 && (
+          <Plaque kind="empty">
+            {from ? `С первой проверки (${formatReportTime(from)}) новых` : "Новых"} и пропавших находок не замечено.
+          </Plaque>
+        )
       )}
-      {from && <p role="note">Сравниваем с первой сохранённой проверкой: {formatReportTime(from)}.</p>}
+      {from && (list.length > 0 || gaps.length > 0) && <p role="note">Сравниваем с первой сохранённой проверкой: {formatReportTime(from)}.</p>}
     </>
   );
 }
