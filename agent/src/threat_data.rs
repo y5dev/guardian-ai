@@ -843,6 +843,33 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_scan_stage_fills_report_from_loaded_data() {
+        use crate::report_state::{LiveReport, Parts};
+        use crate::scan;
+        let (d, site) = (tmp("stage"), Site::full(NOW));
+        agree(&d);
+        assert_eq!(pass(&d, &site, NOW), Ok(true));
+        let mut parts = Parts::default();
+        let dir = d.clone();
+        let outcome = scan::run_stages(&scan::Run::default(), 1, |st| {
+            parts.vulnerabilities = scan::vulnerability_stage(st, &d, NOW, move || {
+                scan::vulnerabilities(&dir, Some(&editor("1.0")), NOW)
+            })?;
+            Ok(parts)
+        });
+        let scan::Outcome::Done(parts) = outcome else {
+            panic!("проверка не завершилась")
+        };
+        let report = LiveReport::new()
+            .complete(parts, &clock::utc(NOW), scan::new_id)
+            .unwrap();
+        let found = report.whole().vulnerabilities().expect("поле заполнено");
+        assert_eq!(found.items().len(), 4);
+        assert!(found.items().iter().all(|i| i.program() == "Editor"));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn no_consent_or_withdrawn_consent_means_no_requests_and_no_data() {
         let (d, site) = (tmp("consent"), Site::full(NOW));
         let asked = || site.asked.lock().unwrap().len();

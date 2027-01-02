@@ -213,6 +213,34 @@
     "when": { "kind": "check_failed", "component": "windows_update" }
   },
   {
+    "id": "SS-001",
+    "title": "SmartScreen выключен политикой",
+    "severity": "high",
+    "reason": "Групповая политика выключает SmartScreen для приложений и файлов для всех пользователей компьютера: Windows не предупреждает о незнакомых и опасных программах из интернета. В организациях это бывает настроено намеренно.",
+    "when": { "kind": "protection_state_changed", "component": "smartscreen", "event_severity": ["high"], "subject_name": "smartscreen_off_policy" }
+  },
+  {
+    "id": "SS-002",
+    "title": "SmartScreen выключен для всего компьютера",
+    "severity": "high",
+    "reason": "В параметрах компьютера выключена проверка приложений и файлов: Windows не предупреждает о незнакомых и опасных программах из интернета.",
+    "when": { "kind": "protection_state_changed", "component": "smartscreen", "event_severity": ["high"], "subject_name": "smartscreen_off_machine" }
+  },
+  {
+    "id": "SS-003",
+    "title": "SmartScreen в Microsoft Edge выключен политикой",
+    "severity": "medium",
+    "reason": "Задана политика, которая выключает SmartScreen в Microsoft Edge: браузер не предупреждает об опасных сайтах и загрузках. Edge учитывает эту политику не на всех компьютерах: в основном на рабочих, которыми управляет организация.",
+    "when": { "kind": "protection_state_changed", "component": "smartscreen", "event_severity": ["medium"], "subject_name": "smartscreen_edge_off_policy" }
+  },
+  {
+    "id": "CHK-005",
+    "title": "Не удалось проверить SmartScreen",
+    "severity": "medium",
+    "reason": "Настройки SmartScreen для компьютера прочитать или распознать не удалось. Это не значит, что всё в порядке: проверка не выполнена.",
+    "when": { "kind": "check_failed", "component": "smartscreen" }
+  },
+  {
     "id": "PRG-002",
     "title": "Новая программа",
     "severity": "info",
