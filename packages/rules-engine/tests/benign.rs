@@ -7,7 +7,7 @@ use guardian_shared_types::{parse_security_event, Component, ScanReport};
 use serde_json::{json, Value};
 
 /// Сколько безобидных сценариев сейчас получают «attention». Изменение — осознанное, вместе с документом.
-const ATTENTION_NOW: usize = 13;
+const ATTENTION_NOW: usize = 14;
 
 fn scenarios() -> Vec<Value> {
     serde_json::from_str(include_str!("benign/scenarios.json")).unwrap()
