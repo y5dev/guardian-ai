@@ -130,12 +130,13 @@ fn settings_are_the_core_notification_prefs_and_actual_cloud_state() {
     assert_eq!(s["notifications"], p);
     assert_eq!(s["notifications"]["quiet_from"], 22);
     assert_eq!(s["cloud_analytics"], false);
+    assert_eq!(s["cloud_connected"], false);
     assert_eq!(
-        export::settings(json!({}), Some(true))["cloud_analytics"],
+        export::settings(json!({}), Some(true))["cloud_connected"],
         true
     );
     // Узнать не удалось — не «выключено».
-    assert!(export::settings(json!({}), None)["cloud_analytics"].is_null());
+    assert!(export::settings(json!({}), None)["cloud_connected"].is_null());
 }
 
 #[test]

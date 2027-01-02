@@ -81,9 +81,10 @@ pub fn write(
 }
 
 /// Настройки для файла экспорта: настройки уведомлений, которые хранит ядро (`notify.json`; окно их не присылает), и
-/// облачная аналитика — фактическое состояние от службы (T-0159); `null` — узнать не удалось.
-pub fn settings(notifications: Value, cloud_analytics: Option<bool>) -> Value {
-    serde_json::json!({ "notifications": notifications, "cloud_analytics": cloud_analytics })
+/// облако: `cloud_connected` — фактическое состояние от службы (T-0159), `null` — узнать не удалось;
+/// `cloud_analytics` — события в облако не отправляются, такого кода в службе нет.
+pub fn settings(notifications: Value, cloud_connected: Option<bool>) -> Value {
+    serde_json::json!({ "notifications": notifications, "cloud_analytics": false, "cloud_connected": cloud_connected })
 }
 
 /// Пишет выгрузку во временный файл рядом с выбранным и только после полной записи и `sync_all` переименовывает

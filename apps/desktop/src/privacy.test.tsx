@@ -39,18 +39,18 @@ describe("экран «Приватность» (T-0044)", () => {
   it("облако выключено: ничего не уходит, переключатель выключен и недоступен", async () => {
     await open();
     expect(document.querySelector('[role="status"]')?.textContent).toBe("ничего");
-    const sw = document.querySelector<HTMLInputElement>("#cloud-analytics")!;
+    const sw = document.querySelector<HTMLInputElement>("#cloud-link")!;
     expect(sw.getAttribute("role")).toBe("switch");
     expect(sw.checked).toBe(false);
     expect(sw.disabled).toBe(true);
     expect(document.getElementById(sw.getAttribute("aria-describedby")!)?.textContent).toContain(
       "Облачная часть не подключена, данные не покидают устройство",
     );
-    expect(document.querySelector('label[for="cloud-analytics"]')?.textContent).toContain("Облачная аналитика");
+    expect(document.querySelector('label[for="cloud-link"]')?.textContent).toContain("Связь с облаком");
   });
 
   const shown = () => {
-    const sw = document.querySelector<HTMLInputElement>("#cloud-analytics")!;
+    const sw = document.querySelector<HTMLInputElement>("#cloud-link")!;
     return { sent: document.querySelector('[role="status"]')?.textContent, on: sw.checked, label: sw.parentElement?.textContent?.trim(), note: document.getElementById("cloud-note")?.textContent ?? "" };
   };
 
@@ -58,6 +58,8 @@ describe("экран «Приватность» (T-0044)", () => {
     await open(undefined, undefined, vi.fn(async (): Promise<CloudState> => "on"));
     expect(shown()).toMatchObject({ sent: "служебные данные", on: true, label: "включена" });
     expect(shown().note).toContain("версию Guardian");
+    expect(shown().note).toContain("События и результаты проверок не отправляются");
+    expect(text()).not.toContain("аналитика");
     expect(text()).not.toContain("не покидают устройство");
     expect(text()).not.toContain("выключена");
   });

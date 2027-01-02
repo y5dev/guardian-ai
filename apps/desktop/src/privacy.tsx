@@ -12,7 +12,7 @@ const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
   {
     leaves: "on_consent",
     title: "Может уйти только с вашего согласия",
-    note: "Отдельные обезличенные события об этом — только если облачная аналитика включена. Её состояние — выше.",
+    note: "Отдельные обезличенные события об этом — только с вашего согласия. Сейчас такие события не отправляются.",
   },
   {
     leaves: "credential_to_cloud",
@@ -29,34 +29,34 @@ const GROUPS: { leaves: Leaves; title: string; note: string }[] = [
 
 const titles = (l: Leaves) => inventory.entries.filter((e) => e.leaves_device === l).map((e) => e.title);
 
-const CLOUD: Record<CloudState, { sent: string; analytics: string; note: string }> = {
+const CLOUD: Record<CloudState, { sent: string; link: string; note: string }> = {
   off: {
     sent: "ничего",
-    analytics: "выключена",
+    link: "выключена",
     note: "Облачная часть не подключена, данные не покидают устройство. Проверка, оценка и рекомендации работают на этом компьютере без облака.",
   },
   no_consent: {
     sent: "ничего",
-    analytics: "выключена",
+    link: "выключена",
     note: "Вашего согласия на облако нет, поэтому служба к нему не обращается и устройство в нём не регистрирует. Проверка, оценка и рекомендации работают на этом компьютере без облака.",
   },
   on: {
     sent: "служебные данные",
-    analytics: "включена",
-    note: "С вашего согласия служба обращается к облаку: передаёт идентификатор устройства, подпись запроса и версию Guardian; облаку, как любому сайту, виден IP-адрес. Чтобы выключить, удалите устройство из облака — кнопка ниже.",
+    link: "включена",
+    note: "С вашего согласия служба обращается к облаку: передаёт идентификатор устройства, подпись запроса и версию Guardian; облаку, как любому сайту, виден IP-адрес. События и результаты проверок не отправляются. Чтобы выключить, удалите устройство из облака — кнопка ниже.",
   },
   revoke_pending: {
     sent: "только запрос на отзыв",
-    analytics: "выключена",
+    link: "выключена",
     note: "Устройство удаляется из облака: служба отправляет только запрос на отзыв учётных данных и ничего другого.",
   },
   unknown: {
     sent: "неизвестно",
-    analytics: "состояние неизвестно",
+    link: "состояние неизвестно",
     note: "Не удалось узнать у службы, обращается ли она к облаку. Возможно, служба не запущена.",
   },
 };
-const CLOUD_LOADING = { sent: "проверяем…", analytics: "проверяем…", note: "Спрашиваем у службы состояние облака." };
+const CLOUD_LOADING = { sent: "проверяем…", link: "проверяем…", note: "Спрашиваем у службы состояние облака." };
 /** Как часто перечитывать состояние, пока отзыв не завершён. */
 const PENDING_POLL_MS = 10_000;
 
@@ -180,12 +180,12 @@ export function Privacy({
             </strong>
           </li>
           <li>
-            <label htmlFor="cloud-analytics">
-              <Icon name="lock" size={20} /> Облачная аналитика
+            <label htmlFor="cloud-link">
+              <Icon name="lock" size={20} /> Связь с облаком
             </label>
             <span>
-              <input id="cloud-analytics" type="checkbox" role="switch" checked={state === "on"} disabled readOnly aria-describedby="cloud-note" />{" "}
-              {now.analytics}
+              <input id="cloud-link" type="checkbox" role="switch" checked={state === "on"} disabled readOnly aria-describedby="cloud-note" />{" "}
+              {now.link}
             </span>
           </li>
         </ul>

@@ -286,7 +286,8 @@ impl<T: Transport> Client<T> {
                 }
                 (401, Some("stale_timestamp")) => return Err(CloudError::ClockSkew),
                 (401, Some("replay")) => {} // новое одноразовое значение в следующей попытке
-                (401, _) => return Err(CloudError::Unauthorized),
+                // Только ответ самого облака: 401 без этого кода мог дать прокси, об учётных данных он не говорит.
+                (401, Some("unauthorized")) => return Err(CloudError::Unauthorized),
                 (426, _) => {
                     self.upgrade_required = true;
                     return Err(CloudError::UpgradeRequired);
@@ -317,7 +318,10 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn revoke(&mut self, c: &Credentials) -> Result<(), CloudError> {
-        self.call(REVOKE, Some(c), b"").map(drop)
+        match self.call(REVOKE, Some(c), b"")?.status {
+            204 => Ok(()),
+            s => Err(CloudError::Rejected(s)),
+        }
     }
 
     /// Учётные данные в силе: `Ok(None)` — текущие годятся; `Ok(Some)` — новые (сохранить). Пора — ротация; нет,
@@ -343,7 +347,7 @@ pub fn tick<T: Transport>(client: &mut Client<T>, device: &Device<impl Vault>) -
     let current = match device.begin() {
         Work::Idle(line) => return line,
         Work::Revoke(c) => {
-            // 401 — облако эти учётные данные уже не признаёт: отзывать больше нечего.
+            // `unauthorized` — облако эти учётные данные уже не признаёт: отзывать больше нечего.
             let r = client.revoke(&c);
             return device.revoked(matches!(r, Ok(()) | Err(CloudError::Unauthorized)));
         }
@@ -884,6 +888,32 @@ mod tests {
         assert_eq!(d.status(), CloudState::Off);
     }
 
+    /// Отзыв подтверждает только облако: 204 или 401 `unauthorized`. Чужой ответ (прокси, заглушка) очередь не снимает.
+    #[test]
+    fn foreign_answer_does_not_finish_revoke() {
+        let (d, m) = setup(Some(creds(T0 + 3600)), Consent::Given);
+        d.forget();
+        let queued = m.consent.lock().unwrap().clone();
+        for (status, body) in [
+            (401, ""),
+            (401, "<html>Proxy login</html>"),
+            (401, r#"{"error":"login_required"}"#),
+            (200, "<html>Welcome</html>"),
+            (403, r#"{"error":"unauthorized"}"#),
+        ] {
+            let f = Fake::with(vec![Ok((status, body))]);
+            let line = tick(&mut gated(&f, &d), &d);
+            assert_eq!(line, "cloud: revoke not finished, will retry", "{body}");
+            assert_eq!(d.status(), CloudState::RevokePending, "{status} {body}");
+            assert_eq!(*m.consent.lock().unwrap(), queued);
+        }
+        // И ротацию такой 401 не превращает в новую регистрацию.
+        let (d, _) = setup(Some(creds(T0 + 1000)), Consent::Given);
+        let f = Fake::with(vec![Ok((401, ""))]);
+        assert_eq!(tick(&mut gated(&f, &d), &d), "cloud: request rejected");
+        assert_eq!(paths(&f), ["/v1/devices/rotate"]);
+    }
+
     #[test]
     fn upgrade_required_stops_everything_but_revoke() {
         let (d, _) = setup(None, Consent::Given);
@@ -938,11 +968,14 @@ mod tests {
         impl Transport for Net {
             fn post(&self, p: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
                 self.0.send(p.to_owned()).unwrap();
-                let body = match p {
-                    REVOKE => vec![],
-                    _ => creds_json(KEY, SECRET, crate::clock::now_secs() + 3600),
+                let (status, body) = match p {
+                    REVOKE => (204, vec![]),
+                    _ => {
+                        let exp = crate::clock::now_secs() + 3600;
+                        (201, creds_json(KEY, SECRET, exp))
+                    }
                 };
-                Ok(Response { status: 200, body })
+                Ok(Response { status, body })
             }
         }
         let on = Config {

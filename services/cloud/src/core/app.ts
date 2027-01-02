@@ -77,7 +77,8 @@ export function createApp(deps: Deps) {
     return c.json(credentials(t));
   });
 
-  app.post("/v1/devices/revoke", limited, noQuery, version, device, async (c) => {
+  // Без проверки версии агента: старое устройство после подъёма MIN_AGENT_VERSION тоже может себя удалить (T-0159).
+  app.post("/v1/devices/revoke", limited, noQuery, device, async (c) => {
     await store.remove(c.get("tokenHash"));
     return c.body(null, 204);
   });

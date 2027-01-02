@@ -81,6 +81,18 @@ struct Inner<V> {
     busy: bool,
     /// Есть, пока поток облака работает: облако действительно включено.
     worker: Option<mpsc::Sender<Signal>>,
+    /// Согласие сняли, а файл не поддался ни записи, ни удалению: до перезапуска службы или нового согласия верим
+    /// этому флагу, а не файлу.
+    denied: bool,
+}
+
+impl<V: Vault> Inner<V> {
+    fn load_consent(&self) -> io::Result<Consent> {
+        match self.vault.load_consent()? {
+            Consent::Given if self.denied => Ok(Consent::None),
+            c => Ok(c),
+        }
+    }
 }
 
 pub struct Device<V> {
@@ -99,6 +111,7 @@ impl<V: Vault> Device<V> {
                 vault,
                 busy: false,
                 worker: None,
+                denied: false,
             }),
             now,
         }
@@ -110,7 +123,7 @@ impl<V: Vault> Device<V> {
 
     /// Согласие с диска; истёкшая очередь на отзыв удаляется вместе с секретом.
     fn consent(&self, g: &Inner<V>) -> io::Result<Consent> {
-        match g.vault.load_consent()? {
+        match g.load_consent()? {
             Consent::Revoking { until, .. } if (self.now)() >= until => {
                 g.vault.save_consent(&Consent::None)?;
                 Ok(Consent::None)
@@ -128,17 +141,18 @@ impl<V: Vault> Device<V> {
 
     /// Можно ли обращаться к облаку сейчас. Не прочиталось — нельзя.
     pub fn allowed(&self) -> bool {
-        matches!(self.lock().vault.load_consent(), Ok(Consent::Given))
+        matches!(self.lock().load_consent(), Ok(Consent::Given))
     }
 
     /// Записать согласие пользователя. `false` — прежнее удаление ещё не завершено, согласие не записано.
     /// Команды IPC для этого нет: до неё служба сама в облаке не регистрируется.
     pub fn give_consent(&self) -> io::Result<bool> {
-        let g = self.lock();
+        let mut g = self.lock();
         if g.busy || matches!(self.consent(&g)?, Consent::Revoking { .. }) {
             return Ok(false);
         }
         g.vault.save_consent(&Consent::Given)?;
+        g.denied = false;
         wake(&g);
         Ok(true)
     }
@@ -146,13 +160,13 @@ impl<V: Vault> Device<V> {
     /// Удаление устройства: снять согласие, убрать учётные данные и поставить их в очередь на отзыв. Сети не ждёт —
     /// отзыв отправляет поток облака.
     pub fn forget(&self) -> CloudDeviceState {
-        let g = self.lock();
-        let r = self.withdraw(&g);
+        let mut g = self.lock();
+        let r = self.withdraw(&mut g);
         wake(&g);
         r
     }
 
-    fn withdraw(&self, g: &Inner<V>) -> CloudDeviceState {
+    fn withdraw(&self, g: &mut Inner<V>) -> CloudDeviceState {
         let (consent, had) = match (self.consent(g), g.vault.load()) {
             // Уже в очереди: остаётся убрать файл, если прошлое удаление прервалось.
             (Ok(c @ Consent::Revoking { .. }), _) => (c, true),
@@ -163,7 +177,7 @@ impl<V: Vault> Device<V> {
         // Сначала очередь на отзыв и снятое согласие, потом файл: обрыв между ними не теряет отзыв.
         if g.vault.save_consent(&consent).is_err() {
             // Согласие снимаем в любом случае; учётные данные оставляем, чтобы отозвать их со следующей попытки.
-            let _ = g.vault.save_consent(&Consent::None);
+            g.denied = g.vault.save_consent(&Consent::None).is_err();
             return CloudDeviceState::Failed;
         }
         match g.vault.delete() {
@@ -197,7 +211,7 @@ impl<V: Vault> Device<V> {
         let mut consent = self.consent(&g);
         if matches!(consent, Ok(Consent::None)) && !matches!(g.vault.load(), Ok(None)) {
             // Согласия нет, а учётные данные остались (прерванное удаление): довести до отзыва.
-            self.withdraw(&g);
+            self.withdraw(&mut g);
             consent = self.consent(&g);
         }
         match consent {
@@ -222,7 +236,7 @@ impl<V: Vault> Device<V> {
         let mut g = self.lock();
         g.busy = false;
         let new = new?;
-        let saved = if matches!(g.vault.load_consent(), Ok(Consent::Given)) {
+        let saved = if matches!(g.load_consent(), Ok(Consent::Given)) {
             g.vault.save(new).map(|()| "cloud: credentials updated")
         } else {
             g.vault
@@ -267,12 +281,14 @@ pub(crate) mod tests {
         Credentials::from_response(json.as_bytes()).unwrap()
     }
 
-    /// Хранилище в памяти: клон видит те же данные — «перезапуск службы» в тестах. `broken` — запись не удаётся.
+    /// Хранилище в памяти: клон видит те же данные — «перезапуск службы» в тестах. `broken` — запись не удаётся,
+    /// `stuck` — файл согласия нельзя и удалить.
     #[derive(Clone)]
     pub(crate) struct Mem {
         pub creds: Arc<Mutex<Option<Credentials>>>,
         pub consent: Arc<Mutex<Consent>>,
         pub broken: Arc<Mutex<bool>>,
+        pub stuck: Arc<Mutex<bool>>,
     }
     impl Mem {
         pub(crate) fn new(creds: Option<Credentials>, consent: Consent) -> Self {
@@ -280,6 +296,7 @@ pub(crate) mod tests {
                 creds: Arc::new(Mutex::new(creds)),
                 consent: Arc::new(Mutex::new(consent)),
                 broken: Arc::default(),
+                stuck: Arc::default(),
             }
         }
     }
@@ -298,7 +315,8 @@ pub(crate) mod tests {
             Ok(self.consent.lock().unwrap().clone())
         }
         fn save_consent(&self, c: &Consent) -> io::Result<()> {
-            if *self.broken.lock().unwrap() && *c != Consent::None {
+            let broken = *self.broken.lock().unwrap() && *c != Consent::None;
+            if broken || *self.stuck.lock().unwrap() {
                 return Err(io::Error::other("диск"));
             }
             *self.consent.lock().unwrap() = c.clone();
@@ -360,6 +378,30 @@ pub(crate) mod tests {
         *m.broken.lock().unwrap() = false;
         assert!(matches!(d.begin(), Work::Revoke(c) if c == creds('a')));
         assert_eq!(*m.creds.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn consent_file_that_cannot_be_changed_is_not_trusted_after_forget() {
+        for old in [Some(creds('a')), None] {
+            let (d, m) = device(old.clone(), Consent::Given);
+            *m.stuck.lock().unwrap() = true;
+            assert_eq!(d.forget(), CloudDeviceState::Failed);
+            assert_eq!(*m.consent.lock().unwrap(), Consent::Given, "файл прежний");
+            assert!(!d.allowed());
+            assert!(matches!(d.begin(), Work::Idle(_)));
+            // Файл отпустило: поток сам доводит удаление до конца; новое согласие снова действует.
+            *m.stuck.lock().unwrap() = false;
+            match (old, d.begin()) {
+                (Some(c), Work::Revoke(got)) => {
+                    assert_eq!(got, c);
+                    d.revoked(true);
+                }
+                (None, Work::Idle(_)) => assert_eq!(d.forget(), CloudDeviceState::None),
+                _ => panic!("удаление не доведено"),
+            }
+            assert_eq!(*m.consent.lock().unwrap(), Consent::None);
+            assert!(d.give_consent().unwrap() && d.allowed());
+        }
     }
 
     #[test]
