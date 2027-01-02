@@ -36,17 +36,14 @@ const click = async (name: string) => {
 };
 
 describe("экран «Приватность» (T-0044)", () => {
-  it("сейчас ничего не уходит: облачная часть не подключена, переключатель выключен и недоступен", async () => {
+  it("сейчас ничего не уходит, статистика не собирается: переключателя аналитики нет", async () => {
     await open();
     expect(document.querySelector('[role="status"]')?.textContent).toBe("ничего");
-    const sw = document.querySelector<HTMLInputElement>("#cloud-analytics")!;
-    expect(sw.getAttribute("role")).toBe("switch");
-    expect(sw.checked).toBe(false);
-    expect(sw.disabled).toBe(true);
-    expect(document.getElementById(sw.getAttribute("aria-describedby")!)?.textContent).toContain(
-      "Облачная часть не подключена, данные не покидают устройство",
-    );
-    expect(document.querySelector('label[for="cloud-analytics"]')?.textContent).toContain("Облачная аналитика");
+    const sent = document.querySelector("#sent-h")!.parentElement!;
+    expect(sent.querySelector('[role="note"]')?.textContent).toContain("Guardian не собирает статистику использования");
+    expect(sent.querySelector('[role="note"]')?.textContent).toContain("Облачная часть не подключена, данные не покидают устройство");
+    expect(document.querySelector('input, [role="switch"]')).toBeNull();
+    expect(text()).not.toMatch(/аналитик/i);
   });
 
   it("перечень данных — из каталога: каждая запись в своей группе по leaves_device, плюс «не собирается никогда»", async () => {
