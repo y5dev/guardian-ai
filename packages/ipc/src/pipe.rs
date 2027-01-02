@@ -751,7 +751,7 @@ pub fn is_installed_desktop(client: &Path, service_exe: &Path) -> bool {
 /// с restricted SID не может открыть процесс пользователя даже на `PROCESS_QUERY_LIMITED_INFORMATION`.
 /// `SystemProcessIdInformation` (88) — класс NtQuerySystemInformation, которым пользуются Диспетчер задач и
 /// Process Explorer; прав на процесс не требует.
-fn process_image(pid: u32) -> Option<PathBuf> {
+pub(crate) fn process_image(pid: u32) -> Option<PathBuf> {
     #[repr(C)]
     struct SystemProcessIdInformation {
         process_id: usize,
