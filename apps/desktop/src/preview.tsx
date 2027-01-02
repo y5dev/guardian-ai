@@ -10,7 +10,7 @@ import "./styles.css";
 type State =
   | { title: string; load: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; fix?: FixReply }
   | { title: string; log: LogLoad }
-  | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
+  | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView; threats?: boolean | null }
   | { title: string; history: HistoryLoad }
   | { title: string; settings: true }
   | { title: string; ai: AiLoad };
@@ -96,6 +96,10 @@ export const STATES = {
   reportAll: { title: "Отчёт: все проблемы", report: show({ ...RISK, findings: MANY }) },
   reportStale: { title: "Отчёт: прежний после отмены", report: show(RISK), scan: { lastEnd: "canceled" } },
   reportVulnerable: { title: "Отчёт: уязвимые программы", report: show({ status: "attention", vulnerabilities: vulnerabilitiesOf(25, 3) }) },
+  reportNoConsent: { title: "Отчёт: сравнения нет, согласия нет", report: show(), threats: false },
+  reportOtherAccount: { title: "Отчёт: сравнения нет, другая учётная запись", report: show({ other_account_data: true }), threats: true },
+  reportNotLoaded: { title: "Отчёт: сравнения нет, данные не загружены", report: show(), threats: true },
+  reportWhyUnknown: { title: "Отчёт: сравнения нет, причина неизвестна", report: show(), threats: null },
   reportNone: { title: "Отчёт: проверки не было", report: { kind: "none" } },
   reportForeign: { title: "Отчёт: тревога связи", report: { kind: "foreign" }, service: describeService("foreign") },
   reportLoading: { title: "Отчёт: загрузка", report: { kind: "loading" } },
@@ -182,6 +186,7 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
             load={s.report}
             scan={{ ...IDLE, ...s.scan }}
             onFix={async () => "cancelled"}
+            getThreats={"threats" in s ? async () => s.threats ?? null : undefined}
           />
         ) : "history" in s ? (
           <HistoryPage key={id} load={s.history} clear={async () => "cancelled"} />

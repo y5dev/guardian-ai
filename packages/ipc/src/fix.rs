@@ -55,6 +55,10 @@ pub const CLEAR_HISTORY: &str = "clear_history";
 pub const THREAT_DATA_ON: &str = "threat_data_on";
 pub const THREAT_DATA_OFF: &str = "threat_data_off";
 
+/// Аргументы помощника: согласие на проверку обновлений программы (T-0116) и его отзыв.
+pub const UPDATE_CHECKS_ON: &str = "update_checks_on";
+pub const UPDATE_CHECKS_OFF: &str = "update_checks_off";
+
 /// Разбор аргумента помощника: только точное совпадение с кодом из перечня.
 pub fn parse_arg(s: &str) -> Option<ActionId> {
     [
@@ -222,6 +226,17 @@ pub fn launch_clear_history() -> Launch {
 #[cfg(windows)]
 pub fn launch_threat_data(on: bool) -> Launch {
     launch_arg(if on { THREAT_DATA_ON } else { THREAT_DATA_OFF })
+}
+
+/// Согласие на проверку обновлений программы или отзыв — тем же помощником и с тем же окном UAC (УГ-03: решение о том, что
+/// уходит с устройства, подтверждается вне WebView). Не действие из [`ActionId`].
+#[cfg(windows)]
+pub fn launch_update_checks(on: bool) -> Launch {
+    launch_arg(if on {
+        UPDATE_CHECKS_ON
+    } else {
+        UPDATE_CHECKS_OFF
+    })
 }
 
 #[cfg(windows)]
