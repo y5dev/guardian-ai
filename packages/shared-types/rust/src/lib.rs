@@ -34,9 +34,11 @@ pub const SUBJECT_UPDATES_PAUSED: &str = "updates_paused";
 pub const SUBJECT_UPDATES_INTERNET_BLOCKED: &str = "updates_internet_blocked";
 /// `UseWUServer = 1`, но адрес сервера обновлений не задан: Windows некуда ходить за обновлениями (T-0093).
 pub const SUBJECT_UPDATES_SERVER_MISSING: &str = "updates_server_missing";
-/// Серверы обновлений закрыты косвенно: запись в `hosts` на адрес-заглушку или активное исходящее блокирующее правило
-/// брандмауэра для службы обновлений (T-0093). Сами адреса и правила не передаются.
-pub const SUBJECT_UPDATES_SERVERS_BLOCKED: &str = "updates_servers_blocked";
+/// Серверы обновлений закрыты косвенно (T-0093): запись в `hosts` на адрес-заглушку. Сами адреса не передаются. Способ
+/// блокировки — в метке (T-0195): отметка «это нормально» об одном способе не скрывает другой.
+pub const SUBJECT_UPDATES_BLOCKED_HOSTS: &str = "updates_blocked_hosts";
+/// То же активным исходящим блокирующим правилом брандмауэра для службы обновлений. Сами правила не передаются.
+pub const SUBJECT_UPDATES_BLOCKED_FIREWALL: &str = "updates_blocked_firewall";
 /// У активного Defender выключена защита от подделки (`IsTamperProtected = false`).
 pub const SUBJECT_DEFENDER_TAMPER_OFF: &str = "defender_tamper_off";
 /// Defender пассивен или отсутствует, основной антивирус — сторонний, и его активность подтверждена (T-0070).
