@@ -712,6 +712,30 @@ fn scan_checks() {
         log(&format!("журнал службы: {line}"));
     }
 
+    // T-0199: угрозы Defender читаются под тем же токеном; пустой список сверяется с тем, что видит администратор.
+    let text = wait_log("defender: threats read");
+    assert!(!text.contains("defender: threats not read"), "{text}");
+    for line in text.lines().filter(|l| l.contains("defender: threats")) {
+        log(&format!("журнал службы: {line}"));
+    }
+    let o = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg("@(Get-CimInstance -Namespace root/Microsoft/Windows/Defender MSFT_MpThreat -ErrorAction Stop).Count")
+        .output()
+        .expect("powershell");
+    assert!(o.status.success(), "администратор не прочитал угрозы");
+    let admin: usize = String::from_utf8_lossy(&o.stdout).trim().parse().expect("число");
+    let seen = report
+        .events()
+        .iter()
+        .filter(|e| e.kind() == EventKind::ThreatDetected)
+        .count();
+    log(&format!("угрозы Defender: у администратора {admin}, в отчёте службы {seen}"));
+    assert!(
+        (admin == 0) == (seen == 0) || report.other_account_data() == Some(true),
+        "служба видит не то же, что администратор"
+    );
+
     let (checked, incomplete) = (report.checked_components(), report.incomplete_components());
     for c in checked {
         assert!(

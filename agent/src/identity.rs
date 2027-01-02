@@ -6,8 +6,8 @@
 use crate::anonymize::{redirect_target_ok, Identity};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
-use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::LookupAccountSidW;
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
+use windows_sys::Win32::Security::{LookupAccountNameW, LookupAccountSidW};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS,
     KEY_READ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -212,6 +212,52 @@ fn lookup_account(sid: &str) -> Option<(String, String)> {
     })
 }
 
+/// SID и корень профиля учётных записей людей (`ProfileList`).
+pub(crate) fn profiles() -> Vec<(String, String)> {
+    let Some(list) = Key::open(HKEY_LOCAL_MACHINE, PROFILE_LIST) else {
+        return vec![];
+    };
+    let sids = list.subkeys().into_iter();
+    sids.filter(|s| crate::owner::is_user_sid(s))
+        .filter_map(|sid| {
+            let root = Key::open(list.0, &sid)?.string("ProfileImagePath")?;
+            Some((sid, root))
+        })
+        .collect()
+}
+
+/// SID учётной записи по имени с доменом (`ПК\имя`). Имя без домена неоднозначно — `None`.
+pub(crate) fn sid_of(account: &str) -> Option<String> {
+    if !account.contains('\\') {
+        return None;
+    }
+    // Буфер SID выровнен по 4 байтам; 68 — SECURITY_MAX_SID_SIZE.
+    let (mut sid, mut domain) = ([0u32; 17], [0u16; 256]);
+    let (mut sl, mut dl, mut kind) = (68u32, 256u32, 0);
+    let ok = unsafe {
+        LookupAccountNameW(
+            null(),
+            wide(account).as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sl,
+            domain.as_mut_ptr(),
+            &mut dl,
+            &mut kind,
+        )
+    } != 0;
+    let mut text = null_mut();
+    if !ok || unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut text) } == 0 {
+        return None;
+    }
+    // SAFETY: строка с нулём в конце, выделена Windows; после копирования освобождается.
+    unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Some(s)
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -226,6 +272,17 @@ fn replace_ci(s: &str, from: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::anonymize::{normalize_path, redact, redirect_target_ok, Identity};
+
+    /// Свой SID: имя → SID → имя. Значений в выводе нет.
+    #[test]
+    fn account_name_resolves_to_its_sid() {
+        let me = guardian_ipc::pipe::current_user().unwrap().user_sid;
+        let (user, domain) = super::lookup_account(&me).unwrap();
+        assert!(super::sid_of(&format!(r"{domain}\{user}")) == Some(me.clone()));
+        assert!(super::sid_of(&user).is_none());
+        assert!(super::sid_of(r"no-such-domain\no-such-user").is_none());
+        assert!(super::profiles().iter().any(|(sid, root)| *sid == me && !root.is_empty()));
+    }
 
     #[test]
     fn redirect_to_system_location_is_rejected() {

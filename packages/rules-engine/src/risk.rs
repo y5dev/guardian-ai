@@ -356,9 +356,18 @@ pub fn assess(
     cfg: &RiskConfig,
 ) -> Assessment {
     let object = |e: &SecurityEvent| e.subject().and_then(|s| s.path()).map(object_key);
+    // Устранённая угроза — не признак (T-0199).
+    let resolved = |f: &&ReportFinding| {
+        report.events().iter().any(|e| {
+            f.event_id() == Some(e.event_id())
+                && e.kind() == EventKind::ThreatDetected
+                && !is_open_threat(e)
+        })
+    };
     let mut signals: Vec<Signal> = report
         .findings()
         .iter()
+        .filter(|f| !resolved(f))
         .map(|f| Signal {
             component: f.component(),
             rule_id: f.rule_id().to_owned(),
@@ -375,7 +384,7 @@ pub fn assess(
             .findings()
             .iter()
             .any(|f| f.event_id() == Some(e.event_id()));
-        if e.kind() == EventKind::ThreatDetected && !covered {
+        if is_open_threat(e) && !covered {
             signals.push(Signal {
                 component: Some(e.component()),
                 rule_id: "THREAT".into(),
@@ -384,10 +393,7 @@ pub fn assess(
             });
         }
     }
-    let threat_event = report
-        .events()
-        .iter()
-        .any(|e| e.kind() == EventKind::ThreatDetected);
+    let threat_event = report.events().iter().any(is_open_threat);
     let threat_reported =
         threat_event || report.infection_assessment() == InfectionAssessment::IndicatorsFound;
     // Урезание могло выбросить событие угрозы вместе с признаком: `infection_assessment` считается по всем событиям.
@@ -405,7 +411,7 @@ pub fn assess(
     // `check_failed`. Определяется по признакам, а не по тексту; признак `THREAT` появляется только вместе с угрозой.
     let only_incompleteness = !threat_reported
         && !signals.is_empty()
-        && report.findings().iter().all(|f| {
+        && report.findings().iter().filter(|f| !resolved(f)).all(|f| {
             f.rule_id() == crate::report::RULE_NOT_CHECKED
                 || f.rule_id() == crate::report::RULE_INCOMPLETE
                 || report.events().iter().any(|e| {

@@ -24,9 +24,11 @@ pub fn data_scope(e: &SecurityEvent) -> DataScope {
                 | Component::WindowsUpdate
         ),
         // Вид сам не говорит, чья это запись: нужна отметка сборщика.
-        EventKind::ProgramInstalled | EventKind::AutostartAdded | EventKind::ThreatDetected => {
+        EventKind::ProgramInstalled | EventKind::AutostartAdded => {
             e.scope() == Some(DataScope::Machine)
         }
+        // Имя и путь угрозы — данные пользователя при любой отметке. Без них (владелец не определён) событие видят все.
+        EventKind::ThreatDetected => e.subject().is_none(),
         EventKind::UnusualConnection => false,
     };
     if machine {
@@ -34,6 +36,16 @@ pub fn data_scope(e: &SecurityEvent) -> DataScope {
     } else {
         DataScope::User
     }
+}
+
+/// Угроза Defender, устранение которой не подтверждено: требует действия или состояние неизвестно (T-0199).
+pub fn is_open_threat(e: &SecurityEvent) -> bool {
+    e.kind() == EventKind::ThreatDetected && threat_state(e) != ThreatState::Resolved
+}
+
+/// Состояние угрозы; сведений нет — «неизвестно».
+pub fn threat_state(e: &SecurityEvent) -> ThreatState {
+    e.threat().map_or(ThreatState::Unknown, ThreatInfo::state)
 }
 
 // Метки `subject.name`, которые ставят только наши сборщики (не данные из системы). Единый источник: сборщики

@@ -16,7 +16,7 @@
 
 use crate::{Engine, Finding};
 use guardian_shared_types::{
-    data_scope, Component, DataScope, DefenderSummary, Error, EventKind, IncompleteGap,
+    data_scope, is_open_threat, Component, DataScope, DefenderSummary, Error, EventKind, IncompleteGap,
     IncompleteReason, InfectionAssessment, ReportFinding, ReportStatus, ScanReport, SchemaVersion,
     SecurityEvent, Severity, SubjectLabel, SUBJECT_DEFENDER_ABSENT, SUBJECT_DEFENDER_PASSIVE,
     SUBJECT_DEFENDER_TAMPER_OFF, SUBJECT_FW_PROFILE_INACTIVE, SUBJECT_FW_PUBLIC_INACTIVE,
@@ -346,7 +346,8 @@ fn assess(
     events: &[SecurityEvent],
     unverified: bool,
 ) -> (InfectionAssessment, ReportStatus) {
-    let infection = if events.iter().any(|e| e.kind() == EventKind::ThreatDetected) {
+    // Устранённая угроза (Defender подтвердил) остаётся в истории, но на итог не влияет (T-0199).
+    let infection = if events.iter().any(is_open_threat) {
         InfectionAssessment::IndicatorsFound
     } else {
         InfectionAssessment::NotAssessed

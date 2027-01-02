@@ -6,7 +6,7 @@
 
 use guardian_shared_types::path::{key, parse, Parsed, Root};
 use guardian_shared_types::{
-    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject,
+    Component, Error, EventKind, SchemaVersion, SecurityEvent, Severity, Subject, ThreatInfo,
 };
 
 /// Метка вместо пути, который не удалось разобрать или обезличить: сырой путь не уходит никогда.
@@ -224,13 +224,36 @@ pub fn event(
         subject,
         true,
         None,
+        None,
     )
+}
+
+/// Угроза Defender (T-0199) с состоянием и категорией. Без `subject` — владелец неизвестен.
+pub fn threat(
+    event_id: String,
+    occurred_at: String,
+    severity: Severity,
+    subject: Option<RawSubject>,
+    info: ThreatInfo,
+    id: &Identity,
+) -> Result<SecurityEvent, Error> {
+    let (kind, component) = (EventKind::ThreatDetected, Component::Defender);
+    let e = event(event_id, occurred_at, kind, component, severity, subject, id)?;
+    rebuilt(&e, None, Some(info))
 }
 
 /// То же событие с отметкой сборщика, чьи это данные (УГ-13).
 pub fn scoped(
     e: &SecurityEvent,
     scope: guardian_shared_types::DataScope,
+) -> Result<SecurityEvent, Error> {
+    rebuilt(e, Some(scope), e.threat().cloned())
+}
+
+fn rebuilt(
+    e: &SecurityEvent,
+    scope: Option<guardian_shared_types::DataScope>,
+    threat: Option<ThreatInfo>,
 ) -> Result<SecurityEvent, Error> {
     SecurityEvent::new(
         e.schema_version(),
@@ -241,7 +264,8 @@ pub fn scoped(
         e.severity(),
         e.subject().cloned(),
         e.anonymized(),
-        Some(scope),
+        scope,
+        threat,
     )
 }
 
@@ -252,7 +276,7 @@ pub fn reanonymize(ev: &SecurityEvent, id: &Identity) -> Result<SecurityEvent, E
         publisher: s.publisher().map(Into::into),
         path: s.path().map(Into::into),
     });
-    event(
+    let clean = event(
         ev.event_id().into(),
         ev.occurred_at().into(),
         ev.kind(),
@@ -260,7 +284,8 @@ pub fn reanonymize(ev: &SecurityEvent, id: &Identity) -> Result<SecurityEvent, E
         ev.severity(),
         subject,
         id,
-    )
+    )?;
+    rebuilt(&clean, None, ev.threat().cloned())
 }
 
 /// Сегмент пути `b` — тот же, что сегмент из системы `a`: по ключу или как короткое имя 8.3, порождённое из `a`

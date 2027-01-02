@@ -21,7 +21,7 @@
 //! Брошенные потоки не копятся без предела: у каждого этапа одно место на службу, и этап узнаётся по ключу
 //! ([`Stage`]), а не по номеру в проверке — условный этап не сдвинет чужие места. Если поток этапа от прошлой
 //! проверки ещё жив, этап сразу даёт `check_failed` своему компоненту и второй поток не запускает; остальные этапы
-//! это не задевает. Живых потоков этапов не больше, чем ключей [`Stage`] (8). Отменённая проверка отчёта не заменяет.
+//! это не задевает. Живых потоков этапов не больше, чем ключей [`Stage`] (9). Отменённая проверка отчёта не заменяет.
 //!
 //! Перепроверка брандмауэра при смене сети (T-0100, `network_watch`) делает то же тем же механизмом, но со своими
 //! местами ([`Recheck`], [`Rechecks`]): они не делятся с этапами проверки. Живых потоков перепроверки не больше
@@ -72,6 +72,7 @@ const POLL: Duration = Duration::from_millis(20);
 pub enum Stage {
     SecurityCenter,
     Defender,
+    Threats,
     Firewall,
     WindowsUpdate,
     Autostart,
@@ -713,22 +714,28 @@ mod win {
         }
     }
 
-    /// Читаются ли под токеном службы сеансы процессов (УГ-13) → журнал службы: фиксированная строка без номеров и
-    /// только при изменении.
+    /// Читается ли источник под токеном службы → журнал службы: фиксированная строка без данных и только при изменении.
+    fn note(last: &Mutex<Option<bool>>, read: bool, yes: &'static str, no: &'static str) {
+        if lock(last).replace(read) != Some(read) {
+            crate::log::Log::new(&crate::service::log_dir()).line(if read { yes } else { no });
+        }
+    }
+
+    /// Сеансы процессов (УГ-13).
     fn note_sessions(read: bool) {
         static LAST: Mutex<Option<bool>> = Mutex::new(None);
-        if lock(&LAST).replace(read) != Some(read) {
-            crate::log::Log::new(&crate::service::log_dir()).line(if read {
-                "process: sessions read"
-            } else {
-                "process: sessions not read"
-            });
-        }
+        note(&LAST, read, "process: sessions read", "process: sessions not read");
+    }
+
+    /// Угрозы Defender (T-0199).
+    fn note_threats(read: bool) {
+        static LAST: Mutex<Option<bool>> = Mutex::new(None);
+        note(&LAST, read, "defender: threats read", "defender: threats not read");
     }
 
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 8;
+    const STAGES: usize = 9;
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
@@ -770,6 +777,7 @@ mod win {
             let d = st.run(Stage::Defender, WMI_TIMEOUT, move || {
                 let d = defender::collect(com);
                 let summary = defender::summary_from_check(&d, av)?;
+                let active = d.as_ref().is_ok_and(|s| s.mode == defender::Mode::Active);
                 let checked = d.is_ok().then_some(Component::Defender);
                 let events = match d {
                     Ok(s) => s.to_events_with(av, security_center::host(), &t, new_id),
@@ -781,17 +789,45 @@ mod win {
                     checked,
                     incomplete: vec![],
                 };
-                Ok((part, summary))
+                Ok((part, summary, active))
             })?;
-            let (part, summary) = match d {
+            let (part, summary, active) = match d {
                 Some(v) => v,
                 None => (
                     part::failed(Component::Defender, &now, new_id())?,
                     defender::unknown_summary()?,
+                    false,
                 ),
             };
+            let failed = part.events.iter().any(|e| e.kind() == EventKind::CheckFailed);
             parts.other.push(part);
             parts.defender = Some(summary);
+
+            // Угрозы — только у активного Defender: при стороннем антивирусе они не собираются (об этом говорят тексты
+            // DEF-*), а непрочитанное состояние уже дало «не удалось проверить».
+            let (id, who) = (ident.clone(), before.clone().map(|(_, sid)| sid));
+            let threats = st.part(
+                Stage::Threats,
+                Component::Defender,
+                WMI_TIMEOUT,
+                &now,
+                move || {
+                    if !active {
+                        return Ok(ReportPart::default());
+                    }
+                    let found = threats::collect(com);
+                    note_threats(found.is_ok());
+                    let acc = threats::Accounts {
+                        profiles: crate::identity::profiles(),
+                        sid_of: &crate::identity::sid_of,
+                    };
+                    threats::report_part(found, who.as_deref(), &acc, secs, &id, new_id)
+                },
+            )?;
+            // Одно «не удалось проверить» на компонент.
+            if !(failed && threats.events.iter().any(|e| e.kind() == EventKind::CheckFailed)) {
+                parts.other.push(threats);
+            }
 
             let t = now.clone();
             let f = st.part(

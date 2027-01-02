@@ -11,7 +11,7 @@ use guardian_shared_types::{Component, IncompleteReason, Subject};
 use std::collections::HashMap;
 
 /// Метка вместо имени, не прошедшего проверку схемы (управляющие/невидимые символы и т. п.).
-const BAD_NAME: &str = "<invalid>";
+pub(crate) const BAD_NAME: &str = "<invalid>";
 const MAX_NAME_CHARS: usize = 256;
 
 /// Сырые данные процесса до нормализации (недоверенные).

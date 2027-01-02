@@ -51,6 +51,29 @@
     "action": "update_defender_signatures"
   },
   {
+    "id": "THR-001",
+    "title": "Defender нашёл угрозу, нужно действие",
+    "severity": "critical",
+    "severity_from_event": true,
+    "reason": "Defender сообщил об угрозе и не подтвердил, что она устранена: она найдена, разрешена вручную или действие не удалось.",
+    "when": { "kind": "threat_detected", "component": "defender", "threat_state": "active" }
+  },
+  {
+    "id": "THR-002",
+    "title": "Defender нашёл угрозу, состояние неизвестно",
+    "severity": "critical",
+    "severity_from_event": true,
+    "reason": "Defender сообщил об угрозе, но по его данным нельзя сказать, устранена ли она.",
+    "when": { "kind": "threat_detected", "component": "defender", "threat_state": "unknown" }
+  },
+  {
+    "id": "THR-003",
+    "title": "Defender нашёл и устранил угрозу",
+    "severity": "info",
+    "reason": "Defender подтвердил, что угроза устранена. На оценку она не влияет.",
+    "when": { "kind": "threat_detected", "component": "defender", "threat_state": "resolved" }
+  },
+  {
     "id": "FW-001",
     "title": "Брандмауэр выключен",
     "severity": "high",
