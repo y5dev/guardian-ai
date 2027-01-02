@@ -896,13 +896,17 @@ public static class Scm {
    <корень>`); второй корень `Guardian Lab Evil` с выданным им сертификатом с тем же именем `Guardian AI Lab`; ещё два
    сертификата `Guardian AI Lab` от `Guardian Lab Root`: один с прошедшим сроком (`-NotAfter` в прошлом), другой
    (`$revoked`) отзывается после подписи в шаге 3.
-2. В локальной копии (не коммитить): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
+2. В локальной копии (не коммитить; `agent/src/release_pins.rs` — боевой allowlist, его **не трогать**): `RELEASE_KEYS` в `agent/src/update_manifest.rs` — `name: "lab"` и вторая строка
    `lab.pub`; `PUBLISHER` в `agent/src/update.rs` — `name: "Guardian AI Lab"` и отпечаток корня:
    `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7). С ключами
    при версии крейта `0.0.0` сборка не компилируется (ADR 0003, «До вставки настоящих ключей и издателя»): перед каждой
    сборкой шага 3 `version` в `agent/Cargo.toml` — та же, что `-Version`, затем `cargo check -p guardian-agent`
-   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт).
-3. `installer\build.ps1 -Version 0.1.0` (ставится как прошлая версия) и `-Version 0.2.0` (обновление). Подписать
+   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт). Лабораторные pins компилируются только с
+   `--cfg guardian_lab` — задайте в окне сборки **до** `cargo check` (`+crt-static` обязателен: `RUSTFLAGS` заменяет
+   флаги из `.cargo/config.toml`), а после сборки уберите (`Remove-Item Env:RUSTFLAGS`):
+   `$env:RUSTFLAGS = '--cfg guardian_lab -C target-feature=+crt-static'`.
+3. `installer\build.ps1 -Lab -Version 0.1.0` (ставится как прошлая версия) и `-Lab -Version 0.2.0` (обновление); файлы —
+   `installer\out\GuardianAI-<версия>-lab-unsigned.msi`, exe печатает `<версия>-lab`. Подписать
    0.2.0 **пять раз** в отдельные файлы, каждый — `signtool sign /fd sha256 /tr <публичный TSA> /td sha256`, кроме
    оговорённого: `good` (`Guardian AI Lab` от `Guardian Lab Root`), `evil` (от `Guardian Lab Evil`), `expired`
    (просроченный сертификат, **без** `/tr`), `tampered` (копия `good` с изменённым байтом в середине), `revoked`

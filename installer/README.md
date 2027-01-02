@@ -165,7 +165,7 @@ ImagePath, учётную запись, зависимости, sidtype, пра�
 ## Сборка
 
 ```powershell
-pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат: installer\out\GuardianAI-<версия>-unsigned.msi
+pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop] [-Lab]   # результат: installer\out\GuardianAI-<версия>-unsigned.msi
 ```
 
 **Номер версии один** — `version` в `agent/Cargo.toml`. `build.ps1` берёт его из собранного `guardian-agent.exe` (exe без
@@ -183,6 +183,19 @@ pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]   # результат:
    `apps/desktop/src-tauri` — номер записан в их `package-lock.json` и `Cargo.lock`.
 
 Расхождение любого из этих номеров с `agent/Cargo.toml` ловит тест `apps/desktop/src/version.test.ts` (входит в `init.sh`).
+
+**Время сборки** задаётся переменной `SOURCE_DATE_EPOCH` (секунды Unix; ADR 0003), например временем коммита тега:
+`$env:SOURCE_DATE_EPOCH = git log -1 --format=%ct`. Из неё `build.rs` берёт нижнюю границу доверенного времени exe, а
+`build.ps1` — времена файлов в cab и «создан»/«сохранён» в сводке MSI (и сверяет их по готовому файлу). Оба обрезают
+пробелы и поднимают время раньше 2026-12-24T00:00:00Z до этой границы; `build.ps1` отказывает, если время позже
+текущего больше чем на сутки. Без переменной времена MSI — текущие. Побайтно две сборки всё равно различаются:
+
+- `ProductCode` и код пакета (сводка, свойство 9) WiX создаёт заново при каждой сборке;
+- сами exe после пересборки отличаются (метки времени компоновщика MSVC и т. п.), а с ними и cab;
+- cab хранит местное время: на машинах с разными часовыми поясами времена файлов в нём разные.
+
+**Лабораторная сборка** (`-Lab`, только стенд [S5](../docs/TEST_LAB.md)): нужен `--cfg guardian_lab` в `RUSTFLAGS`;
+MSI называется `GuardianAI-<версия>-lab-unsigned.msi`. Без `-Lab` сборка с этим cfg не проходит.
 
 Нужны Rust (MSVC) и .NET SDK 8+. Сборка в CI — отдельный job в `.github/workflows`: правки «фабрики» идут отдельным PR и
 сливаются после явного «да» владельца.

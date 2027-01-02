@@ -365,13 +365,17 @@ flowchart LR
 Открытые ключи выпуска (`RELEASE_KEYS`) и издатель (`PUBLISHER`) вшиваются, только когда выполнено всё:
 
 - У крейта настоящая версия, равная версии MSI: на ней держится защита от понижения. Сборка с непустыми `RELEASE_KEYS`
-  или `PUBLISHER` при версии `0.0.0` не компилируется (`update_manifest::pins_allowed`); это же ловит случайный коммит
-  лабораторных ключей стенда S5.
+  или `PUBLISHER` при версии `0.0.0` не компилируется (`update_manifest::pins_allowed`).
+- Ключи и издатель есть в allowlist [release_pins.rs](../../agent/src/release_pins.rs) (`PRODUCTION_KEYS`,
+  `PRODUCTION_PUBLISHER`, `PRODUCTION_ISSUERS`; заполняет только владелец, в том же PR, что и `RELEASE_KEYS` с
+  `PUBLISHER`). Иначе при настоящей версии сборка не компилируется. Лабораторная сборка S5 идёт с
+  `--cfg guardian_lab`: проверка отключена, exe печатает `<версия>-lab`, `build.ps1` собирает её только с `-Lab`.
 - Слит T-0139 (#260): `sc privs` без `SeSystemtimePrivilege`, `RollbackDisabled`, закрытый каталог `updates`, уборка
   `staging` и записи в `HKLM` при удалении.
 - Пройден прогон S5 на ВМ ([TEST_LAB](../TEST_LAB.md)).
 - Сборка выпуска задаёт `SOURCE_DATE_EPOCH`: из него `build.rs` берёт нижнюю границу доверенного времени
-  (`MIN_TRUSTED_TIME`, см. «Часы»); без переменной это дата первой сборки в каталоге `target`.
+  (`MIN_TRUSTED_TIME`, см. «Часы»); без переменной это дата первой сборки в каталоге `target`. `installer/build.ps1` берёт из неё же время MSI
+  ([installer/README](../../installer/README.md), «Сборка»).
 - Если выбран Azure Artifact Signing — `Publisher` сверяет и постоянный номер профиля (EKU), а не только имя и ключ
   выдавшего центра, как сейчас.
 
