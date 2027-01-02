@@ -731,6 +731,7 @@ struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
         remove_test_links(Path::new(r"C:\ProgramData\GuardianAI"));
+        let _ = std::fs::remove_file(ESU_OUT);
         let _ = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall-service.ps1"))
@@ -759,6 +760,72 @@ fn wait_log(line: &str) -> String {
         sleep(Duration::from_millis(300));
     }
     panic!("нет строки «{line}» в журнале службы:\n{}", agent_log());
+}
+
+/// Копия тестового exe рядом с `guardian-agent.exe` и её ответ (T-0206, [`esu_license_check`]).
+const ESU_EXE: &str = r"C:\Program Files\GuardianAI\esu-probe.exe";
+const ESU_OUT: &str = r"C:\ProgramData\GuardianAI\logs\esu-probe.txt";
+
+/// Не тест, а тело пробы: его запускает диспетчер служб под токеном службы ([`esu_license_check`]).
+#[test]
+#[ignore = "запускает esu_license_check от имени службы"]
+fn esu_probe_in_service() {
+    use windows_sys::Win32::Security::Authentication::Identity::{SLClose, SLOpen};
+    let mut h = std::ptr::null_mut();
+    // SAFETY: h — выходной параметр; закрывается сразу при успехе.
+    let hr = unsafe { SLOpen(&mut h) };
+    if hr >= 0 {
+        // SAFETY: h открыт выше.
+        unsafe { SLClose(h) };
+    }
+    let license = guardian_agent::windows_update::esu_license();
+    let text = format!(
+        "SLOpen: {hr:#010x}\nESU: {license:?}\nuser: {:?}\nrestricted: {}\nend\n",
+        guardian_ipc::pipe::current_user().map(|p| p.user_sid),
+        guardian_ipc::pipe::token_is_restricted()
+    );
+    std::fs::write(ESU_OUT, text).unwrap();
+}
+
+/// T-0206: отвечает ли служба лицензирования Windows под учётной записью службы Guardian. ImagePath на время пробы
+/// указывает на копию этого теста, поэтому токен (LocalService, restricted SID, список прав) настоящий. Диспетчеру проба
+/// не отвечает, и `sc start` заканчивается ошибкой — это ожидаемо. На раннере Windows Server проверяется только сам
+/// вызов: лицензии ESU для Windows 10 там нет. Чужие службы тест не трогает.
+fn esu_license_check() {
+    std::fs::copy(std::env::current_exe().unwrap(), ESU_EXE).unwrap();
+    log(&format!("sppsvc до пробы:\n{}", sc(&["query", "sppsvc"])));
+    let bin = format!("\"{ESU_EXE}\" esu_probe_in_service --exact --ignored --nocapture");
+    sc_ok(&["config", NAME, "binPath=", &bin]);
+    let started = sc(&["start", NAME]);
+    let end = Instant::now() + Duration::from_secs(60);
+    let text = loop {
+        let t = std::fs::read_to_string(ESU_OUT).unwrap_or_default();
+        if t.ends_with("end\n") {
+            break t;
+        }
+        assert!(
+            Instant::now() < end,
+            "проба ESU не ответила: {started}\n{}",
+            sc(&["query", NAME])
+        );
+        sleep(Duration::from_millis(300));
+    };
+    log(&format!("ESU под учётной записью службы:\n{text}"));
+    wait_state("STOPPED");
+    set_image_path("service");
+    std::fs::remove_file(ESU_OUT).unwrap();
+    std::fs::remove_file(ESU_EXE).unwrap();
+    for line in [
+        "SLOpen: 0x00000000\n",
+        "user: Some(\"S-1-5-19\")\n",
+        "restricted: true\n",
+    ] {
+        assert!(text.contains(line), "нет «{line}»:\n{text}");
+    }
+    assert!(
+        !text.contains("ESU: Unknown"),
+        "служба лицензирования не отвечает под LocalService:\n{text}"
+    );
 }
 
 fn set_image_path(args: &str) {
@@ -2057,6 +2124,7 @@ fn install_start_stop_uninstall() {
 
     ipc_checks();
     scan_checks();
+    esu_license_check();
     failed_update_returns_previous_version();
 
     // Запасной путь: каталога журналов нет → служба (write-restricted, LocalService) пишет в Event Log, Application.
