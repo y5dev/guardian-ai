@@ -870,7 +870,7 @@ mod win {
                 move || {
                     autostart::report_part(
                         &base,
-                        &autostart::collect(),
+                        &autostart::collect(id.system_drive),
                         secs,
                         who.as_deref(),
                         &id,

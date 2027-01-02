@@ -672,8 +672,10 @@ mod win {
             let known = c.process.as_ref()?.subject.path()?;
             // Сырой путь — заново и только для проверки; нормализованный полный путь обязан совпасть с путём из
             // снимка процессов (PID мог смениться между снимком и запросом).
-            let raw = process::image_path(c.pid)
-                .filter(|p| normalize_path(p, &id).as_deref() == Some(known))?;
+            let raw = process::image_path(c.pid).filter(|p| {
+                let long = crate::long_path::expand(p, id.system_drive);
+                normalize_path(&long, &id).as_deref() == Some(known)
+            })?;
             // Ключ — сырой путь, который реально проверяется (только в памяти): нормализованный путь у разных
             // профилей пользователей совпадает и дал бы чужой вердикт.
             budget.verdict(

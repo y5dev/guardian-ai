@@ -469,9 +469,10 @@ fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
         .merge_into(&mut events, &mut checked, &mut incomplete);
 
     // Первый снимок — базовая линия: «новых» записей нет, есть только «не удалось прочитать источник».
-    let snap = autostart::collect();
+    let ident = Identity::from_system();
+    let snap = autostart::collect(ident.system_drive);
     let (e, c, i) = (&mut events, &mut checked, &mut incomplete);
-    autostart::diff_events(None, &snap, now, &Identity::from_system(), uuid_v4)
+    autostart::diff_events(None, &snap, now, &ident, uuid_v4)
         .map_err(err)?
         .merge_into(e, c, i);
 
@@ -484,7 +485,6 @@ fn collect(now: &str) -> Result<(ReportInput, Vec<InstalledProgram>), String> {
         .map_err(err)?
         .merge_into(e, c, i);
     // Соединения привязываются к процессам по PID; пути процессов не видны (LocalService) → «неполно», не «чисто».
-    let ident = Identity::from_system();
     let procs = process::collect(&ident);
     let net = match &procs {
         // Сеанс не задан: CLI читает систему с правами самого пользователя и делить отчёт по учётным записям не с кем.

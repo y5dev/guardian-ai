@@ -57,15 +57,21 @@ pub(crate) fn file_name_matches(path: &str, name: &str) -> bool {
 
 /// Приводит сырые данные к `ProcessInfo`; недопустимые строки не роняют сборку, а заменяются/отбрасываются.
 pub fn normalize(raw: RawProcess, id: &Identity) -> ProcessInfo {
+    normalize_with(raw, id, str::to_owned)
+}
+
+/// [`normalize`] с раскрытием коротких имён 8.3 (`long_path::expand`): программа, запущенная по короткому пути, — тот же
+/// объект, что её запись автозапуска.
+fn normalize_with(raw: RawProcess, id: &Identity, expand: impl Fn(&str) -> String) -> ProcessInfo {
     let name: String = redact(&raw.name, id).chars().take(MAX_NAME_CHARS).collect();
     // Гонка: PID мог смениться между снимком и запросом пути — тогда путь чужого процесса. Имя файла в пути
     // обязано совпасть с `szExeFile` (без учёта регистра), иначе путь отбрасываем. Проверка — по сырому пути
-    // и сырому имени, до нормализатора.
+    // и сырому имени, до раскрытия 8.3 (в `szExeFile` имя тоже короткое) и нормализатора.
     let path = raw
         .image_path
         .as_deref()
         .filter(|p| file_name_matches(p, &raw.name))
-        .and_then(|p| normalize_path(p, id));
+        .and_then(|p| normalize_path(&expand(p), id));
     let had_path = raw.image_path.is_some();
 
     let build = |n: &str, p: Option<String>| Subject::new(n.to_owned(), None, p);
@@ -242,7 +248,7 @@ mod win {
         // SAFETY: snap валиден, e инициализирована.
         let mut more = unsafe { Process32FirstW(snap, &mut e) } != 0;
         while more {
-            let mut p = normalize(
+            let mut p = normalize_with(
                 RawProcess {
                     pid: e.th32ProcessID,
                     parent_pid: e.th32ParentProcessID,
@@ -250,6 +256,7 @@ mod win {
                     image_path: image_path(e.th32ProcessID),
                 },
                 id,
+                |p| crate::long_path::expand(p, id.system_drive),
             );
             p.mark = marks.get(&p.pid).copied();
             out.push(p);
@@ -299,6 +306,18 @@ mod tests {
     fn inaccessible_path_is_not_an_error() {
         let p = normalize(raw("System", None));
         assert_eq!(p.subject.path(), None);
+        assert!(!p.path_dropped);
+    }
+
+    /// Имя процесса короткое, как и путь: сверка идёт до раскрытия, путь не отбрасывается.
+    #[test]
+    fn short_image_path_is_expanded_after_the_name_check() {
+        let p = normalize_with(
+            raw("PROGRA~1.EXE", Some(r"C:\Tools\PROGRA~1.EXE")),
+            &id(),
+            |_| r"C:\Tools\program file.exe".into(),
+        );
+        assert_eq!(p.subject.path(), Some(r"C:\Tools\program file.exe"));
         assert!(!p.path_dropped);
     }
 
