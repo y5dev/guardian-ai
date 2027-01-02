@@ -182,11 +182,13 @@ function routeGuard(path, source) {
     from: strings.get(m.index + m[0].length),
   }));
   const mount = /\.\s*mount\s*(?:<[^()]*>)?\(/.test(code);
+  // Под другим именем `new H` проверки не увидят — ни здесь, ни в app.ts.
+  const renamed =
+    imports.some((i) => /\bHono\s+as\s+(?!Hono\b)\w/.test(i.names) || (i.from === "hono" && i.names.includes("*"))) &&
+    "Hono импортирован под другим именем — проверка маршрутов его не увидит";
   const found =
     path === APP
       ? [
-          imports.some((i) => /\bHono\s+as\s+(?!Hono\b)\w/.test(i.names) || (i.from === "hono" && i.names.includes("*"))) &&
-            "Hono импортирован под другим именем — проверка маршрутов его не увидит",
           mount && "mount: маршруты под префиксом не видны – опишите их в AUDIT.md и подключите через route",
         ]
       : [
@@ -196,7 +198,7 @@ function routeGuard(path, source) {
           mount && ".mount(",
           /\.\s*route\s*(?:<[^()]*>)?\(/.test(code) && ".route(",
         ].map((what) => what && `${what}: маршруты облака объявляются только в ${APP}`);
-  return found.filter(Boolean).map((e) => `${path}: ${e}`);
+  return [renamed, ...found].filter(Boolean).map((e) => `${path}: ${e}`);
 }
 
 test("маршруты облака объявлены только в app.ts", () => {
@@ -217,6 +219,9 @@ test("маршрут мимо app.ts — ошибка гейта с именем
     [`import * as f from "hono/factory";`, "createApp"],
     [`app.mount("/x", handler);`, ".mount("],
     [`app.route("/x", sub);`, ".route("],
+    [`import { Hono as H } from "hono";\nexport const api = new H();`, "под другим именем"],
+    [`import * as h from "hono";\nconst api = new h.Hono();`, "под другим именем"],
+    [`export { Hono as H } from "hono";`, "под другим именем"],
   ]) {
     const got = routeGuard(other, source);
     assert.equal(got.length, 1, source);
