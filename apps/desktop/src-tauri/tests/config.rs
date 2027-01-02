@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const PERMISSIONS: [&str; 11] = [
+const PERMISSIONS: [&str; 12] = [
     "allow-service-status",
     "allow-latest-report",
     "allow-rescan",
