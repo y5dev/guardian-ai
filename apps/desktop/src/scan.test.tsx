@@ -326,7 +326,7 @@ describe("прежний отчёт не выглядит текущим", () =>
   });
 
   it("«Срочных действий нет» — только для текущего неурезанного отчёта", () => {
-    const all = ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const;
+    const all = ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "process", "network"] as const;
     const text = (o: Partial<ScanReport>, stale = false) => buildView(report({ checked_components: [...all], ...o }), stale).next.text;
     expect(text({})).toContain("В проверенном срочных действий не найдено");
     expect(text({})).toContain("программы, процессы и автозагрузка из профиля пользователя");
@@ -338,7 +338,7 @@ describe("прежний отчёт не выглядит текущим", () =>
   });
 
   it("старой фразы «Срочных действий нет» в интерфейсе нет", () => {
-    const all = ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const;
+    const all = ["defender", "firewall", "smartscreen", "windows_update", "autostart", "program", "process", "network"] as const;
     const h = view({ ...idleWithOld, load: { kind: "report", report: report({ checked_components: [...all] }) } });
     expect(h).toContain("В проверенном срочных действий не найдено");
     expect(h).not.toContain("Срочных действий нет");

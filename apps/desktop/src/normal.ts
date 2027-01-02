@@ -19,7 +19,7 @@ const COMPONENTS: readonly string[] = [
   "network",
 ] satisfies Component[];
 const MARKABLE = ["info", "low", "medium"];
-const unmarkableRule = (id: string) => id.startsWith("CHK-") || id.startsWith("FW-");
+const unmarkableRule = (id: string) => id.startsWith("CHK-") || id.startsWith("FW-") || id.startsWith("SS-");
 
 /** `at` — когда отмечено (по нему история службы снимает отметку с пропадавшей находки). */
 export type Mark = { key: string; title: string; object?: string; at?: string };
@@ -31,6 +31,7 @@ export const eventOf = (r: ScanReport, f: ReportFinding): SecurityEvent | undefi
  * Ключ отметки или `null`, если отмечать нельзя: важное (high/critical), непроверенное, угроза, брандмауэр (одна
  * находка `FW-*` значит и «профиль выключен», и «входящие разрешены» — отметка скрыла бы худшее), а также то, про что
  * неизвестно, к чему оно относится. Серьёзность в ключе: ставшее серьёзнее появится снова.
+ * SmartScreen (`SS-*`) отметить тоже нельзя: «проверен» он не бывает, и [`expire`] не снял бы отметку никогда.
  * Запись автозапуска и программа отмечаются по `event_id`: служба держит его, пока запись новая, а смена команды или
  * повторное появление дают новый — имя и путь (общий интерпретатор) для этого мало.
  * Компонент в ключе нужен, чтобы [`expire`] знал, чей отчёт должен подтвердить, что находка пропала.
