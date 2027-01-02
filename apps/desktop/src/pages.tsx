@@ -49,7 +49,6 @@ import {
   type Incident,
   type Problem,
   type Tile,
-  type Verdict,
 } from "./report";
 
 // Недоверенные строки (имена программ, текст модели) выводятся только как текст JSX — без вставки HTML.

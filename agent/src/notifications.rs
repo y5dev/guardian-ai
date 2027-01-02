@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 pub const FILE_NAME: &str = "notifications.json";
 
 /// Не больше стольких выключений за [`WINDOW`] у одной учётной записи: иначе повторами можно вытеснить из журнала
-/// прежние записи. Включение не ограничено — выключить снова без него нельзя.
-pub const MAX_OFF: usize = 10;
+/// прежние записи. Включение не ограничено: `journal::Reader` жертвует им первым, а выключений за час меньше, чем
+/// записей об уведомлениях в ответе (`MAX_LOG / 2`).
+pub const MAX_OFF: usize = 5;
 pub const WINDOW: Duration = Duration::from_secs(60 * 60);
 
 const ALL: [NotificationCategory; 6] = [
@@ -387,6 +388,41 @@ mod tests {
         s.set(B, &off(NotificationChoice::All), AT, t).unwrap();
         s.set(A, &off(NotificationChoice::All), AT, t + WINDOW)
             .unwrap();
+    }
+
+    /// Включения по одной категории и новые выключения до предела не прячут прежнее «выключено всё».
+    #[test]
+    fn toggling_does_not_push_an_earlier_switch_off_out_of_the_answer() {
+        use NotificationChoice::*;
+        let d = Dir::new("evict");
+        let (s, t) = (d.store(), Instant::now());
+        s.set(A, &off(All), AT, t).unwrap();
+        let mut offs = 1;
+        loop {
+            for c in [
+                Defender,
+                Firewall,
+                Smartscreen,
+                WindowsUpdate,
+                Autostart,
+                Programs,
+            ] {
+                s.set(A, &on(c), LATER, t).unwrap();
+            }
+            if s.set(A, &off(All), LATER, t).is_err() {
+                break;
+            }
+            offs += 1;
+        }
+        assert_eq!(offs, MAX_OFF);
+        let log = d.log();
+        assert_eq!(log.len(), MAX_LOG / 2);
+        let first = format!("{AT} notifications_off notify_all done");
+        assert_eq!(log[0], first);
+        let seen = log.iter().filter(|l| l.contains("notifications_off"));
+        assert_eq!(seen.count(), MAX_OFF);
+        // Последняя запись видна: сейчас включено.
+        assert!(log.last().unwrap().contains("notifications_on"));
     }
 
     /// Записи об уведомлениях не вытесняют из ответа записи помощника, и наоборот.

@@ -12,7 +12,7 @@
 
 use crate::log::{is_safe, open_checked, open_shared, SHARE_ALL};
 use guardian_ipc::MAX_LOG;
-use guardian_shared_types::ActionRecord;
+use guardian_shared_types::{ActionRecord, RecordedAction};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -63,9 +63,12 @@ pub fn parse(line: &str) -> Option<ActionRecord> {
 
 /// Последние записи (не больше `MAX_LOG`), от старых к новым. Нет файла или он небезопасен — пусто.
 pub fn read(dir: &Path) -> Vec<ActionRecord> {
-    tail(&path(dir))
+    let mut out = tail(&path(dir));
+    out.drain(..out.len().saturating_sub(MAX_LOG));
+    out
 }
 
+/// Записи из последних `TAIL` байт файла.
 fn tail(path: &Path) -> Vec<ActionRecord> {
     // Общий доступ на запись: помощник держит журнал открытым всё действие, и чтение не должно мешать ни ему, ни себе.
     let Some(mut f) = open_shared(path, false, SHARE_ALL) else {
@@ -80,9 +83,7 @@ fn tail(path: &Path) -> Vec<ActionRecord> {
     let text = String::from_utf8_lossy(&buf);
     // С середины файла первая строка может быть обрезана — её не берём.
     let lines = text.lines().skip(usize::from(from > 0));
-    let mut out: Vec<ActionRecord> = lines.filter_map(parse).collect();
-    out.drain(..out.len().saturating_sub(MAX_LOG));
-    out
+    lines.filter_map(parse).collect()
 }
 
 /// Последняя запись была меньше `MIN_GAP` назад. Время в будущем (часы перевели) — не «недавно».
@@ -234,9 +235,16 @@ pub struct Reader(pub PathBuf);
 
 impl guardian_ipc::ActionJournal for Reader {
     /// Оба журнала по времени. Записей об уведомлениях — не больше половины: повторами их не вытеснить записи помощника.
+    /// Лишние убираются со старых включений: ими нельзя спрятать выключение (предел — `notifications::MAX_OFF`).
+    /// Самая новая запись остаётся всегда.
     fn log(&self) -> Vec<ActionRecord> {
         let mut own = tail(&self.0.join(NOTIFICATIONS));
-        own.drain(..own.len().saturating_sub(MAX_LOG / 2));
+        while own.len() > MAX_LOG / 2 {
+            let old = &own[..own.len() - 1];
+            let on = |r: &ActionRecord| r.action_id() == RecordedAction::NotificationsOn;
+            let extra = old.iter().position(on).unwrap_or(0);
+            own.remove(extra);
+        }
         let mut all = read(&self.0);
         all.drain(..(all.len() + own.len()).saturating_sub(MAX_LOG));
         all.append(&mut own);
