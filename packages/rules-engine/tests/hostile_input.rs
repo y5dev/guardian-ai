@@ -152,7 +152,7 @@ fn groups() -> Vec<Group> {
                 ),
                 ("threat_detected", "defender", "info", named("Test.Threat")),
             ],
-            rules: &["THREAT"],
+            rules: &["THR-002"],
         },
         // Один объект в трёх компонентах: связь по пути сохраняется и с враждебным путём.
         Group {
@@ -177,7 +177,7 @@ fn groups() -> Vec<Group> {
                     at("Test.Threat", r"C:\Tools\x.exe"),
                 ),
             ],
-            rules: &["AUT-002", "NET-001", "THREAT"],
+            rules: &["AUT-002", "NET-001", "THR-002"],
         },
     ]
 }

@@ -15,9 +15,11 @@ use guardian_shared_types::path::object_key;
 use guardian_shared_types::{
     Component, Error, IncompleteReason, Severity, ThreatCategory, ThreatInfo, ThreatState,
 };
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-/// Событий от модуля: сначала неустранённые, затем новые. Отброшена неустранённая — «неполно».
+/// Событий от модуля. Поток записей не вытесняет важное: сначала неустранённые, среди них — свои и ничьи раньше чужих,
+/// затем более серьёзные, требующие действия и новые. Отброшена неустранённая — «неполно».
 pub const MAX_THREATS: usize = 100;
 /// Имя длиннее обрезается (предел схемы — 256, запас — на метки обезличивания).
 const MAX_NAME: usize = 200;
@@ -108,13 +110,22 @@ fn file_path(resources: &[String]) -> Option<&str> {
     let r = resources
         .iter()
         .find_map(|r| r.strip_prefix("file:_"))
-        .or_else(|| resources.iter().find_map(|r| r.strip_prefix("containerfile:_")))?;
+        .or_else(|| {
+            resources
+                .iter()
+                .find_map(|r| r.strip_prefix("containerfile:_"))
+        })?;
     Some(r.split("->").next().unwrap_or(r)).filter(|p| !p.is_empty())
 }
 
 /// Чья угроза — по данным Defender, а не по тому, кто за компьютером: владелец профиля, где лежит файл, иначе
 /// пользователь из записи. Системная учётная запись, профиль без владельца или расхождение двух признаков — `None`.
-fn owner(path: Option<&str>, user: Option<String>, acc: &Accounts, id: &Identity) -> Option<String> {
+fn owner(
+    path: Option<&str>,
+    user: Option<String>,
+    acc: &Accounts,
+    id: &Identity,
+) -> Option<String> {
     let user = user.filter(|s| is_user_sid(s));
     let in_profile = path
         .and_then(|p| normalize_path(p, id))
@@ -128,10 +139,36 @@ fn owner(path: Option<&str>, user: Option<String>, acc: &Accounts, id: &Identity
         .iter()
         .map(|(sid, root)| (sid, object_key(root)))
         .filter(|(sid, root)| {
-            is_user_sid(sid) && file.strip_prefix(root.as_str()).is_some_and(|r| r.starts_with('\\'))
+            is_user_sid(sid)
+                && file
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|r| r.starts_with('\\'))
         })
         .max_by_key(|(_, root)| root.len())?;
     user.is_none_or(|u| u == *sid).then(|| sid.clone())
+}
+
+struct Row<'a> {
+    state: ThreatState,
+    severity: Severity,
+    category: ThreatCategory,
+    /// Владелец определён, и это не пользователь консоли.
+    foreign: bool,
+    /// Владелец определён: имя и путь есть в событии.
+    named: bool,
+    name: &'a str,
+    path: Option<&'a str>,
+    at: u64,
+}
+
+fn rank(s: Severity) -> u8 {
+    match s {
+        Severity::Info => 0,
+        Severity::Low => 1,
+        Severity::Medium => 2,
+        Severity::High => 3,
+        Severity::Critical => 4,
+    }
 }
 
 /// Вклад угроз в отчёт. `Err` сборщика — `check_failed`, а не «угроз нет». `session` — SID пользователя консоли: угрозы
@@ -152,11 +189,11 @@ pub fn report_part<E>(
     detections.sort_by_key(|d| std::cmp::Reverse(d.at));
     // Тот же файл найден снова: прежнее состояние заменено новым.
     let mut seen = HashSet::new();
-    detections.retain(|d| {
-        d.resources.is_empty() || seen.insert((d.threat_id, &d.user, &d.resources))
-    });
+    detections
+        .retain(|d| d.resources.is_empty() || seen.insert((d.threat_id, &d.user, &d.resources)));
     let known: HashSet<i64> = detections.iter().map(|d| d.threat_id).collect();
-    let mut rows: Vec<(ThreatState, Option<&RawThreat>, Option<&RawDetection>)> = detections
+    let mut sids: HashMap<&str, Option<String>> = HashMap::new();
+    let mut rows: Vec<Row> = detections
         .into_iter()
         .map(|d| (threats.get(&d.threat_id).copied(), Some(d)))
         // Угроза без записи об обнаружении: что с ней стало, Defender не сказал.
@@ -167,46 +204,68 @@ pub fn report_part<E>(
                 .filter(|t| !known.contains(&t.id))
                 .map(|t| (Some(t), None)),
         )
-        .map(|(t, d)| (state(d, t.and_then(|t| t.active)), t, d))
+        .map(|(t, d)| {
+            let path = d.and_then(|d| file_path(&d.resources));
+            let user = d
+                .and_then(|d| d.user.as_deref())
+                .and_then(|u| sids.entry(u).or_insert_with(|| (acc.sid_of)(u)).clone());
+            let owner = owner(path, user, acc, id);
+            Row {
+                state: state(d, t.and_then(|t| t.active)),
+                severity: severity(t.and_then(|t| t.severity)),
+                category: category(t.and_then(|t| t.category)),
+                foreign: owner.is_some() && owner.as_deref() != session,
+                named: owner.is_some(),
+                name: t.and_then(|t| t.name.as_deref()).unwrap_or_default(),
+                path,
+                at: d.and_then(|d| d.at).filter(|a| *a <= now).unwrap_or(now),
+            }
+        })
         .collect();
-    rows.sort_by_key(|(s, ..)| *s == ThreatState::Resolved);
+    // Сортировка стабильна: при равной важности новые — раньше.
+    rows.sort_by_key(|r| {
+        (
+            r.state == ThreatState::Resolved,
+            r.foreign,
+            Reverse(rank(r.severity)),
+            r.state != ThreatState::Active,
+        )
+    });
     let over = rows
-        .get(MAX_THREATS)
-        .is_some_and(|(s, ..)| *s != ThreatState::Resolved);
+        .get(MAX_THREATS..)
+        .is_some_and(|cut| cut.iter().any(|r| r.state != ThreatState::Resolved));
     rows.truncate(MAX_THREATS);
 
-    let mut sids: HashMap<&str, Option<String>> = HashMap::new();
     let mut part = ReportPart::default();
-    for (state, t, d) in rows {
-        let path = d.and_then(|d| file_path(&d.resources));
-        let user = d.and_then(|d| d.user.as_deref()).and_then(|u| {
-            sids.entry(u).or_insert_with(|| (acc.sid_of)(u)).clone()
-        });
-        let owner = owner(path, user, acc, id);
-        let info = ThreatInfo::new(state, category(t.and_then(|t| t.category)))?;
-        let sev = severity(t.and_then(|t| t.severity));
-        let at = clock::utc(d.and_then(|d| d.at).filter(|a| *a <= now).unwrap_or(now));
+    for r in rows {
+        let info = ThreatInfo::new(r.state, r.category)?;
+        let at = clock::utc(r.at);
         let event_id = new_id();
         let event = |subject| {
-            anonymize::threat(event_id.clone(), at.clone(), sev, subject, info.clone(), id)
+            anonymize::threat(
+                event_id.clone(),
+                at.clone(),
+                r.severity,
+                subject,
+                info.clone(),
+                id,
+            )
         };
         let named = |name: String| {
             event(Some(RawSubject {
                 name,
                 publisher: None,
-                path: path.map(str::to_owned),
+                path: r.path.map(str::to_owned),
             }))
         };
-        part.events.push(match &owner {
-            None => event(None)?,
-            Some(_) => {
-                let name = t.and_then(|t| t.name.as_deref()).unwrap_or_default();
-                // Имя не прошло схему (управляющие символы, пусто) — метка: угроза не теряется.
-                named(name.chars().take(MAX_NAME).collect())
-                    .or_else(|_| named(BAD_NAME.to_owned()))?
-            }
+        part.events.push(if r.named {
+            // Имя не прошло схему (управляющие символы, пусто) — метка: угроза не теряется.
+            named(r.name.chars().take(MAX_NAME).collect())
+                .or_else(|_| named(BAD_NAME.to_owned()))?
+        } else {
+            event(None)?
         });
-        if owner.is_some() && owner.as_deref() != session {
+        if r.foreign {
             part.foreign.push(event_id);
         }
     }
@@ -222,7 +281,9 @@ pub fn report_part<E>(
 fn cim_time(s: &str) -> Option<u64> {
     let n = |r: std::ops::Range<usize>| -> Option<i64> {
         let d = s.get(r)?;
-        d.bytes().all(|b| b.is_ascii_digit()).then(|| d.parse().ok())?
+        d.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| d.parse().ok())?
     };
     let (y, m, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
     let (hh, mm, ss) = (n(8..10)?, n(10..12)?, n(12..14)?);
@@ -383,7 +444,12 @@ mod tests {
     fn unknown_or_new_level_is_critical() {
         assert_eq!(
             [1, 2, 4, 5].map(|n| severity(Some(n))),
-            [Severity::Low, Severity::Medium, Severity::High, Severity::Critical]
+            [
+                Severity::Low,
+                Severity::Medium,
+                Severity::High,
+                Severity::Critical
+            ]
         );
         for n in [None, Some(0), Some(3), Some(6), Some(255)] {
             assert_eq!(severity(n), Severity::Critical, "{n:?}");
@@ -434,7 +500,15 @@ mod tests {
             sid_of: &sid_of,
         };
         let id = || "00000000-0000-4000-8000-000000000001".to_owned();
-        let p = report_part(Err("нет доступа"), None, &acc, NOW, &Identity::default(), id).unwrap();
+        let p = report_part(
+            Err("нет доступа"),
+            None,
+            &acc,
+            NOW,
+            &Identity::default(),
+            id,
+        )
+        .unwrap();
         assert_eq!(p.events.len(), 1);
         assert_eq!(p.events[0].kind(), EventKind::CheckFailed);
         assert_eq!(p.events[0].component(), Component::Defender);
@@ -475,7 +549,7 @@ mod tests {
         ];
         for name in evil {
             let mut t = threat(1, 5);
-            t.name = Some(name.to_owned());
+            (t.name, t.active) = (Some(name.to_owned()), Some(true));
             let d = detection(1, 1, r"PC\a", &format!(r"D:\{name}\x.exe"));
             let p = part(vec![t], vec![d]);
             let e = &p.events[0];
@@ -484,7 +558,10 @@ mod tests {
             let s = e.subject().unwrap();
             assert!(!s.name().is_empty() && s.name().chars().count() <= 256);
             let text = serde_json::to_string(e).unwrap();
-            assert!(!text.contains("S-1-5-21") && !text.contains('\u{202e}'), "{text}");
+            assert!(
+                !text.contains("S-1-5-21") && !text.contains('\u{202e}'),
+                "{text}"
+            );
         }
     }
 
@@ -516,6 +593,37 @@ mod tests {
                 vec![(Component::Defender, IncompleteReason::LimitReached)]
             )
         );
+    }
+
+    /// Поток новых записей не вытесняет старую критическую; чужие — своих.
+    #[test]
+    fn flood_does_not_hide_a_critical_threat() {
+        for (user, dir) in [(r"PC\a", "D:"), (r"PC\b", r"C:\Users\b")] {
+            let ids = 2..2 + MAX_THREATS as i64 * 2;
+            let mut threats: Vec<_> = ids.clone().map(|i| threat(i, 1)).collect();
+            threats.push(threat(1, 5));
+            let mut all: Vec<_> = ids
+                .map(|i| detection(i, 106, user, &format!(r"{dir}\{i}.exe")))
+                .collect();
+            let mut old = detection(1, 102, r"PC\a", r"D:\old.exe");
+            old.at = Some(NOW - 1_000_000);
+            all.push(old);
+            let p = part(threats, all);
+            assert_eq!(p.events[0].severity(), Severity::Critical);
+            assert_eq!(p.incomplete.len(), 1);
+            assert!(!p.foreign.contains(&p.events[0].event_id().to_owned()));
+        }
+        // Чужие критические не вытесняют свою низкую.
+        let ids = 2..2 + MAX_THREATS as i64 * 2;
+        let mut threats: Vec<_> = ids.clone().map(|i| threat(i, 5)).collect();
+        threats.push(threat(1, 1));
+        let mut all: Vec<_> = ids
+            .map(|i| detection(i, 1, r"PC\b", &format!(r"D:\{i}.exe")))
+            .collect();
+        all.push(detection(1, 106, r"PC\a", r"D:\mine.exe"));
+        let p = part(threats, all);
+        assert_eq!(p.events[0].severity(), Severity::Low);
+        assert_eq!((p.foreign.len(), p.incomplete.len()), (MAX_THREATS - 1, 1));
     }
 
     #[test]
@@ -551,7 +659,13 @@ mod tests {
             at("20240229235959.000000-060").as_deref(),
             Some("2024-03-01T00:59:59Z")
         );
-        for bad in ["", "2026", "20261301000000.000000+000", "20260101000000.000000?000", "я".repeat(25).as_str()] {
+        for bad in [
+            "",
+            "2026",
+            "20261301000000.000000+000",
+            "20260101000000.000000?000",
+            "я".repeat(25).as_str(),
+        ] {
             assert_eq!(cim_time(bad), None, "{bad}");
         }
     }
@@ -566,7 +680,10 @@ mod tests {
             return;
         }
         let f = collect(com).expect("чтение угроз Defender");
-        assert!(f.detections.iter().all(|d| d.at.is_some() && d.status.is_some()));
+        assert!(f
+            .detections
+            .iter()
+            .all(|d| d.at.is_some() && d.status.is_some()));
         eprintln!("угрозы Defender прочитаны");
     }
 }

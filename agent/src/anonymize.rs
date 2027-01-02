@@ -238,7 +238,15 @@ pub fn threat(
     id: &Identity,
 ) -> Result<SecurityEvent, Error> {
     let (kind, component) = (EventKind::ThreatDetected, Component::Defender);
-    let e = event(event_id, occurred_at, kind, component, severity, subject, id)?;
+    let e = event(
+        event_id,
+        occurred_at,
+        kind,
+        component,
+        severity,
+        subject,
+        id,
+    )?;
     rebuilt(&e, None, Some(info))
 }
 

@@ -15,11 +15,12 @@ use guardian_agent::report_journal::Journal;
 use guardian_agent::report_state::{LiveReport, Parts};
 use guardian_agent::report_store::{read_report, ReportStore};
 use guardian_agent::scan::{Outcome, Scanner};
+use guardian_agent::threats::{self, Accounts, Found, RawDetection, RawThreat};
 use guardian_ipc::{CloudDeviceState, HistoryPage, LocalData, NoJournal, ReportBackend, Session};
 use guardian_shared_types::{
     parse_ipc_response, Component, DataScope, EventKind, InfectionAssessment, IpcError,
-    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity,
-    SUBJECT_LISTENS_ALL_INTERFACES,
+    IpcResponse, ReportState, ReportStatus, ScanReport, SecurityEvent, Severity, ThreatCategory,
+    ThreatInfo, ThreatState, SUBJECT_LISTENS_ALL_INTERFACES,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -79,6 +80,23 @@ fn event(
     }
 }
 
+/// Угроза Defender: с именем и путём (владелец известен) или без них.
+fn threat(name: Option<&str>, state: ThreatState) -> SecurityEvent {
+    anonymize::threat(
+        id(),
+        "2026-12-20T10:00:00Z".into(),
+        Severity::High,
+        name.map(|n| RawSubject {
+            name: n.into(),
+            publisher: None,
+            path: Some(format!(r"D:\{n}.exe")),
+        }),
+        ThreatInfo::new(state, ThreatCategory::Trojan).unwrap(),
+        &Identity::default(),
+    )
+    .unwrap()
+}
+
 /// События проверки: первые три — данные компьютера, остальные — данные пользователя.
 fn events() -> Vec<SecurityEvent> {
     use DataScope::{Machine, User};
@@ -128,13 +146,7 @@ fn events() -> Vec<SecurityEvent> {
             Some(USER[2]),
             None,
         ),
-        event(
-            ThreatDetected,
-            Component::Defender,
-            high,
-            Some(USER[3]),
-            None,
-        ),
+        threat(Some(USER[3]), ThreatState::Active),
     ]
 }
 
@@ -277,11 +289,6 @@ fn assert_sees(r: &IpcResponse, names: &[&str], not: &[&str], what: &str) {
     }
 }
 
-/// Что из [`USER`] видит владелец: история состоит из находок, а по угрозе Defender правила (и находки) нет.
-fn shown(command: &str) -> &'static [&'static str] {
-    &USER[..if command == "history" { 3 } else { 4 }]
-}
-
 #[test]
 fn user_data_goes_only_to_its_account_in_every_command() {
     let s = Service::new();
@@ -289,7 +296,7 @@ fn user_data_goes_only_to_its_account_in_every_command() {
     for c in COMMANDS {
         let own = s.ask(A, c, "");
         assert_sees(&own, &MACHINE, &[], c);
-        assert_sees(&own, shown(c), &[], c);
+        assert_sees(&own, &USER, &[], c);
         assert!(!says_hidden(&own), "{c}");
         // Другая учётная запись и неизвестная.
         for other in [B, ""] {
@@ -451,7 +458,7 @@ fn history_is_built_for_each_account() {
     let s = Service::new();
     s.scan(parts(events(), Some(A)));
     for _ in 0..2 {
-        assert_sees(&s.ask(A, "history", ""), shown("history"), &[], "A");
+        assert_sees(&s.ask(A, "history", ""), &USER, &[], "A");
         assert_sees(&s.ask(B, "history", ""), &MACHINE, &USER, "B");
     }
     s.scan(parts(vec![], Some(B)));
@@ -758,4 +765,127 @@ fn hidden_connections_do_not_change_the_result_silently() {
     let r = s.ask(A, "latest_report", "").report().unwrap().clone();
     assert_eq!((r.events().len(), r.findings().len()), (1, 1));
     assert_eq!(r.other_account_data(), Some(true));
+}
+
+/// Вклад угроз тем же путём, что у службы: (имя, пользователь по Defender, состояние `ThreatStatusID`). Уровень — high.
+fn defender(list: &[(&str, &str, u8)], console: &str) -> ReportPart {
+    let found = Found {
+        threats: (1..)
+            .zip(list)
+            .map(|(id, (name, ..))| RawThreat {
+                id,
+                name: Some((*name).into()),
+                severity: Some(4),
+                category: Some(8),
+                active: None,
+            })
+            .collect(),
+        detections: (1..)
+            .zip(list)
+            .map(|(threat_id, (name, user, status))| RawDetection {
+                threat_id,
+                status: Some(*status),
+                success: Some(true),
+                user: Some((*user).into()),
+                resources: vec![format!(r"file:_D:\{name}.exe")],
+                at: Some(1),
+            })
+            .collect(),
+    };
+    let accounts = Accounts {
+        profiles: vec![],
+        sid_of: &|u| match u {
+            r"PC\a" => Some(A.into()),
+            r"PC\b" => Some(B.into()),
+            _ => None,
+        },
+    };
+    let now = 1_790_000_000;
+    threats::report_part::<()>(
+        Ok(found),
+        Some(console),
+        &accounts,
+        now,
+        &Identity::default(),
+        id,
+    )
+    .unwrap()
+}
+
+fn scan_threats(s: &Service, part: ReportPart, owner: &str) {
+    let mut p = parts(vec![], None);
+    p.owner = Owner::new(Some(owner.into()), part.foreign.clone());
+    p.other.push(part);
+    s.scan(p);
+}
+
+/// Имя и путь угрозы видит только её владелец, кто бы ни был за консолью; владелец не определён — их не видит никто, а
+/// что угроза есть, её уровень и состояние видят оба.
+#[test]
+fn threat_name_is_seen_only_by_its_owner() {
+    let s = Service::new();
+    let all = [
+        ("ThreatOfA", r"PC\a", 1),
+        ("ThreatOfB", r"PC\b", 1),
+        ("ThreatOfSystem", r"NT AUTHORITY\SYSTEM", 1),
+    ];
+    for (sid, own, other) in [(A, "ThreatOfA", "ThreatOfB"), (B, "ThreatOfB", "ThreatOfA")] {
+        scan_threats(&s, defender(&all, sid), sid);
+        for c in COMMANDS {
+            let r = s.ask(sid, c, "");
+            assert_sees(&r, &[own, "THR-001"], &[other, "ThreatOfSystem"], c);
+            assert!(says_hidden(&r), "{c}");
+        }
+    }
+    // Последний отчёт собран в сеансе B: A видит в нём только угрозу без владельца.
+    for sid in [A, ""] {
+        let r = s.ask(sid, "latest_report", "").report().unwrap().clone();
+        let [e] = r.events() else { panic!("{sid}") };
+        assert!(e.subject().is_none());
+        assert_eq!(e.severity(), Severity::High);
+        assert_eq!(e.threat().unwrap().state(), ThreatState::Active);
+        assert_eq!(r.findings()[0].severity(), Severity::High);
+        assert_eq!(
+            r.infection_assessment(),
+            InfectionAssessment::IndicatorsFound
+        );
+    }
+    assert!(s.log.lock().unwrap().is_empty());
+}
+
+/// Угроза появляется в «Истории» и остаётся там после устранения; устранённая на итог не влияет.
+#[test]
+fn threat_stays_in_history_after_it_is_resolved() {
+    let s = Service::new();
+    let found = |status| defender(&[("Threat", r"PC\a", status)], A);
+    let rules = |s: &Service| -> Vec<(String, bool)> {
+        let h = s.ask(A, "history", "");
+        let mut v: Vec<_> = h
+            .history()
+            .unwrap()
+            .items()
+            .iter()
+            .map(|i| (i.finding().rule_id().to_owned(), i.gone_at().is_some()))
+            .collect();
+        v.sort();
+        v
+    };
+    scan_threats(&s, found(1), A);
+    assert_eq!(rules(&s), [("THR-001".to_owned(), false)]);
+    let r = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert_eq!(r.status(), ReportStatus::Attention);
+    scan_threats(&s, found(3), A);
+    let r = s.ask(A, "latest_report", "").report().unwrap().clone();
+    assert_eq!(
+        (r.status(), r.score(), r.infection_assessment()),
+        (ReportStatus::Ok, 100, InfectionAssessment::NotAssessed)
+    );
+    assert_eq!(rules(&s).len(), 2);
+    // Defender забыл об угрозе — история помнит.
+    scan_threats(&s, defender(&[], A), A);
+    let h = rules(&s);
+    assert_eq!(
+        h.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+        ["THR-001", "THR-003"]
+    );
 }

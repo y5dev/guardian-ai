@@ -700,8 +700,8 @@ mod win {
     use crate::com::ComSecurity;
     use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
-    use crate::{autostart, defender, firewall, windows_update};
-    use guardian_shared_types::IncompleteReason;
+    use crate::{autostart, defender, firewall, threats, windows_update};
+    use guardian_shared_types::EventKind;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
     /// изменился с прошлой проверки (журнал не растёт от повторов).
@@ -724,13 +724,23 @@ mod win {
     /// Сеансы процессов (УГ-13).
     fn note_sessions(read: bool) {
         static LAST: Mutex<Option<bool>> = Mutex::new(None);
-        note(&LAST, read, "process: sessions read", "process: sessions not read");
+        note(
+            &LAST,
+            read,
+            "process: sessions read",
+            "process: sessions not read",
+        );
     }
 
     /// Угрозы Defender (T-0199).
     fn note_threats(read: bool) {
         static LAST: Mutex<Option<bool>> = Mutex::new(None);
-        note(&LAST, read, "defender: threats read", "defender: threats not read");
+        note(
+            &LAST,
+            read,
+            "defender: threats read",
+            "defender: threats not read",
+        );
     }
 
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
@@ -799,7 +809,10 @@ mod win {
                     false,
                 ),
             };
-            let failed = part.events.iter().any(|e| e.kind() == EventKind::CheckFailed);
+            let failed = part
+                .events
+                .iter()
+                .any(|e| e.kind() == EventKind::CheckFailed);
             parts.other.push(part);
             parts.defender = Some(summary);
 
@@ -825,7 +838,12 @@ mod win {
                 },
             )?;
             // Одно «не удалось проверить» на компонент.
-            if !(failed && threats.events.iter().any(|e| e.kind() == EventKind::CheckFailed)) {
+            if !(failed
+                && threats
+                    .events
+                    .iter()
+                    .any(|e| e.kind() == EventKind::CheckFailed))
+            {
                 parts.other.push(threats);
             }
 

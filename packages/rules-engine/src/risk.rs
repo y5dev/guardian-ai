@@ -40,7 +40,8 @@
 use crate::report::Weights;
 use guardian_shared_types::path::object_key;
 use guardian_shared_types::{
-    Component, EventKind, InfectionAssessment, ScanReport, SecurityEvent, Severity,
+    is_open_threat, Component, EventKind, InfectionAssessment, ReportFinding, ScanReport,
+    SecurityEvent, Severity,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -655,6 +656,66 @@ mod tests {
             assert!(c.text_ru().contains("не доказательство"));
             assert!(!c.text_ru().contains("несколько"));
         }
+    }
+
+    /// T-0199: состояние угрозы решает, какое правило сработает и влияет ли она на итог; важность — уровень Defender.
+    #[test]
+    fn resolved_threat_does_not_affect_the_result() {
+        use crate::report::{build_report, ReportInput};
+        use guardian_shared_types::{parse_security_event, ReportStatus};
+        let run = |state: &str, sev: &str| {
+            let w = Weights::builtin();
+            let ev = parse_security_event(&format!(
+                r#"{{"schema_version":"2.0","event_id":"00000000-0000-4000-8000-000000000000","occurred_at":"2026-12-20T10:00:00Z","kind":"threat_detected","component":"defender","severity":"{sev}","anonymized":true,"threat":{{"state":"{state}","category":"trojan"}}}}"#
+            ))
+            .unwrap();
+            let input = ReportInput {
+                report_id: "44444444-4444-4444-8444-444444444444".into(),
+                generated_at: "2026-12-20T10:05:00Z".into(),
+                events: vec![ev],
+                checked: w.required_components.clone(),
+                incomplete: vec![],
+                defender_summary: None,
+            };
+            let r = build_report(&crate::Engine::builtin(), &w, input).unwrap();
+            let a = assess(&r, &[], &w, &RiskConfig::builtin());
+            let f = &r.findings()[0];
+            assert_eq!((r.findings().len(), f.points()), (1, 0));
+            let (rule, sev) = (f.rule_id().to_owned(), f.severity());
+            (rule, sev, r.status(), a.threat_reported, a.overall)
+        };
+        for (state, rule) in [("active", "THR-001"), ("unknown", "THR-002")] {
+            assert_eq!(
+                run(state, "critical"),
+                (
+                    rule.into(),
+                    Severity::Critical,
+                    ReportStatus::Attention,
+                    true,
+                    Category::Critical
+                )
+            );
+            assert_eq!(
+                run(state, "low"),
+                (
+                    rule.into(),
+                    Severity::Low,
+                    ReportStatus::Attention,
+                    true,
+                    Category::Medium
+                )
+            );
+        }
+        assert_eq!(
+            run("resolved", "critical"),
+            (
+                "THR-003".into(),
+                Severity::Info,
+                ReportStatus::Ok,
+                false,
+                Category::Low
+            )
+        );
     }
 
     /// T-0094, обход: правило info/low покрывает событие угрозы, признак THREAT не добавляется, остаётся низкая

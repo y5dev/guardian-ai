@@ -39,10 +39,10 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod threats;
 #[cfg(windows)]
 mod trust_ffi;
 #[cfg(windows)]
-pub mod threats;
 pub mod update;
 pub mod update_manifest;
 pub mod windows_update;

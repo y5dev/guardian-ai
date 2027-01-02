@@ -64,6 +64,30 @@ describe("отметки «это нормально» по истории", () 
   });
 });
 
+describe("угроза Defender", () => {
+  const threat = (state: "active" | "resolved", rule: string, level: "high" | "info", subject = true): HistoryItem => ({
+    ...item,
+    finding: { rule_id: rule, severity: level, component: "defender", event_id: event.event_id, points: 0 },
+    event: {
+      ...event,
+      kind: "threat_detected",
+      component: "defender",
+      severity: "high",
+      subject: subject ? { name: "Trojan:Win32/Test", path: "D:\\x.exe" } : undefined,
+      threat: { state, category: "trojan" },
+    },
+  });
+
+  it("видны состояние, категория и уровень — и у устранённой, и у угрозы без владельца", () => {
+    const open = toRow(threat("active", "THR-001", "high"), 0);
+    expect(open).toMatchObject({ level: "high", label: "троян, уровень угрозы: высокая", object: "Trojan:Win32/Test", normalKey: null });
+    expect(open.title).toContain("не подтвердил, что она устранена");
+    const done = toRow(threat("resolved", "THR-003", "info"), 0);
+    expect(done).toMatchObject({ level: "info", label: "троян, уровень угрозы: высокая" });
+    expect(toRow(threat("active", "THR-001", "high", false), 0)).toMatchObject({ object: undefined, path: undefined, label: open.label });
+  });
+});
+
 describe("экран истории", () => {
   it("непрочитанный файл показан, а не пропадает", () => {
     const h = renderToStaticMarkup(<HistoryPage load={{ kind: "history", history: historyOf() }} />);

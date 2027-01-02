@@ -23,6 +23,14 @@
   ],
   "incomplete_components": [],
   "incomplete_reasons": [],
-  "findings": [],
+  "findings": [
+    {
+      "rule_id": "THR-002",
+      "severity": "critical",
+      "component": "defender",
+      "event_id": "00000000-0000-4000-8000-000000000009",
+      "points": 0
+    }
+  ],
   "infection_assessment": "indicators_found"
 }

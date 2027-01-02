@@ -281,7 +281,9 @@ mod tests {
         assert!(super::sid_of(&format!(r"{domain}\{user}")) == Some(me.clone()));
         assert!(super::sid_of(&user).is_none());
         assert!(super::sid_of(r"no-such-domain\no-such-user").is_none());
-        assert!(super::profiles().iter().any(|(sid, root)| *sid == me && !root.is_empty()));
+        assert!(super::profiles()
+            .iter()
+            .any(|(sid, root)| *sid == me && !root.is_empty()));
     }
 
     #[test]

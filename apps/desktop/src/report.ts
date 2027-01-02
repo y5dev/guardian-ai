@@ -7,7 +7,9 @@ import type {
   ReportStatus,
   ScanReport,
   Severity,
+  SecurityEvent,
   SubjectLabel,
+  ThreatCategory,
 } from "../../../packages/shared-types/src/generated";
 import { eventOf, isMarked, normalKey } from "./normal";
 import type { ServiceView } from "./service";
@@ -100,6 +102,24 @@ const LABEL_TEXT: Record<SubjectLabel, string> = {
   listens_all_interfaces: "принимает подключения из сети",
   unsigned_unusual_outbound: "программа без подтверждённой подписи с необычным исходящим соединением",
 };
+
+const THREAT_TEXT: Record<ThreatCategory, string> = {
+  adware: "рекламная программа",
+  spyware: "шпионская программа",
+  trojan: "троян",
+  worm: "червь",
+  backdoor: "скрытый удалённый доступ",
+  virus: "вирус",
+  exploit: "использование уязвимости",
+  ransomware: "программа-вымогатель",
+  unwanted: "нежелательная программа",
+  tool: "инструмент, опасный в чужих руках",
+  behavior: "подозрительное поведение",
+  other: "категория не указана",
+};
+/** Угроза Defender: категория и уровень (у устранённой важность находки — «к сведению», уровень виден только здесь). */
+const threatLabel = (e?: SecurityEvent): string | undefined =>
+  e?.threat && `${THREAT_TEXT[e.threat.category]}, уровень угрозы: ${SEVERITY_TEXT[e.severity]}`;
 
 const CHK_NOT_CHECKED = "CHK-100";
 const CHK_INCOMPLETE = "CHK-101";
@@ -269,9 +289,10 @@ export function describeItem(r: ScanReport, f: ReportFinding, i: number): Proble
   let title = t.what;
   if (f.rule_id === CHK_NOT_CHECKED) title = `Не проверено: ${compName(f.component)}`;
   if (f.rule_id === CHK_INCOMPLETE) title = `Проверено не полностью: ${compName(f.component)}`;
-  const label = f.subject_label ? LABEL_TEXT[f.subject_label] : undefined;
+  const event = eventOf(r, f);
+  const label = f.subject_label ? LABEL_TEXT[f.subject_label] : threatLabel(event);
   // Имя объекта — данные из системы; нашу метку (subject.name) за объект не выдаём.
-  const name = f.subject_label ? undefined : eventOf(r, f)?.subject?.name;
+  const name = f.subject_label ? undefined : event?.subject?.name;
   const object = name ? safeText(name) : undefined;
   const action = RULE_ACTION.get(f.rule_id);
   return {

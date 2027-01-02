@@ -158,6 +158,8 @@ powershell -ExecutionPolicy Bypass -File tools\make-lab-iso.ps1 [-Exe <путь\
 - Совместимость со сторонним АВ: Guardian не конфликтует и показывает, кто защищает (L05).
 - Реакция на «защита выключена» (L06) — только совет пользователю, без самостоятельного включения.
 - По необходимости — EICAR по правилу 3 политики (строку набирают вручную в ВМ с GuardianLab): Guardian не мешает реакции антивируса.
+  После проверки в отчёте и в «Истории» есть находка `THR-*`, её состояние совпадает с «Журналом защиты» Windows; имя и
+  путь видит только учётная запись, в чьём профиле лежал файл (T-0199).
 
 ## Прогон матрицы (T-0047, #52)
 
@@ -352,8 +354,8 @@ GitHub-hosted раннер); в ВМ его подтверждают один р
    "checked: $($j.checked_components -join ', ')"
    "incomplete: $(($j.incomplete_reasons | ConvertTo-Json -Compress))"
    $j.findings | ForEach-Object { "$($_.rule_id) $($_.component) $($_.subject_label)" }
-   # УГ-13: сеансы процессов под токеном службы (в журнале — только факт, без номеров)
-   Select-String -Path C:\ProgramData\GuardianAI\logs\*.log -Pattern 'process: sessions' | ForEach-Object Line
+   # УГ-13: сеансы процессов и угрозы Defender под токеном службы (в журнале — только факт, без данных)
+   Select-String -Path C:\ProgramData\GuardianAI\logs\*.log -Pattern 'process: sessions', 'defender: threats' | ForEach-Object Line
 }
 ```
 ```powershell
@@ -366,7 +368,8 @@ Get-Content C:\ProgramData\GuardianAI\reports\*.json
 `CHK-001`/`CHK-002` нет; процессы — в `incomplete` (пути чужого сеанса и части системных процессов службе не видны);
 `CHK-003` по автозагрузке **возможна** — это `System32\Tasks` (часть Б покажет, отказ ли это). Последняя строка журнала о
 сеансах — `process: sessions read`: служба определяет сеанс каждого процесса, хотя пути не видит. Строка
-`process: sessions not read` — расхождение: владелец соединений неизвестен, их не увидит никто (УГ-13).
+`process: sessions not read` — расхождение: владелец соединений неизвестен, их не увидит никто (УГ-13). Об угрозах —
+`defender: threats read`; `not read` — расхождение, и тогда в отчёте есть «не удалось проверить» Defender (T-0199).
 
 #### Б. Пробник под тем же токеном: что именно отказано
 

@@ -180,7 +180,6 @@ mod tests {
         for (k, c) in [
             ("program_installed", "program"),
             ("autostart_added", "autostart"),
-            ("threat_detected", "defender"),
         ] {
             assert_eq!(scope(k, c, ""), DataScope::User, "{k}");
             assert_eq!(scope(k, c, user), DataScope::User, "{k}");
@@ -197,6 +196,13 @@ mod tests {
         }
         let named = r#""subject":{"name":"x"},"#;
         assert_eq!(scope("check_failed", "program", named), DataScope::User);
+        // Угроза с именем — данные пользователя даже с отметкой machine; без имени и пути — её видят все.
+        for extra in [named.to_owned(), format!("{named}{machine}")] {
+            let got = scope("threat_detected", "defender", &extra);
+            assert_eq!(got, DataScope::User, "{extra}");
+        }
+        assert_eq!(scope("threat_detected", "defender", ""), DataScope::Machine);
+        assert_eq!(scope("threat_detected", "defender", user), DataScope::User);
         assert_eq!(
             scope("unusual_connection", "network", machine),
             DataScope::User

@@ -724,13 +724,18 @@ fn scan_checks() {
         .output()
         .expect("powershell");
     assert!(o.status.success(), "администратор не прочитал угрозы");
-    let admin: usize = String::from_utf8_lossy(&o.stdout).trim().parse().expect("число");
+    let admin: usize = String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .parse()
+        .expect("число");
     let seen = report
         .events()
         .iter()
         .filter(|e| e.kind() == EventKind::ThreatDetected)
         .count();
-    log(&format!("угрозы Defender: у администратора {admin}, в отчёте службы {seen}"));
+    log(&format!(
+        "угрозы Defender: у администратора {admin}, в отчёте службы {seen}"
+    ));
     assert!(
         (admin == 0) == (seen == 0) || report.other_account_data() == Some(true),
         "служба видит не то же, что администратор"
