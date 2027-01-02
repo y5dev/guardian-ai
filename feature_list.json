@@ -234,8 +234,27 @@
       ],
       "depends_on": ["F013"],
       "status": "passing",
-      "evidence": "2027-01-02, Windows 10 22H2, локально: команды init.sh с GUARDIAN_DESKTOP_RUST=1 — зелёные; pwsh installer/build.ps1 — MSI собран. Настоящие файлы KEV и NVD (один проход Updater вне службы): 54 запроса, 265,5 МБ, 84,9 с, память стороны службы до 11,1 МБ, процесса разбора до 8,1 МБ. Под службой проверяет CI: agent/tests/service_lifecycle.rs (контейнер под токеном службы, права каталога threats) — без загрузки с настоящих сайтов. T-0156 (#320, локально на Windows): раздел «Уязвимые программы» различает «нет данных», «данные устарели» и «совпадений нет», показывает дату данных, low — «не подтверждено» (apps/desktop/src/reportpage.test.tsx); этап проверки заполняет отчёт из загруженных данных, а его сбой не мешает остальным (agent: ordinary_scan_stage_fills_report_from_loaded_data, failed_matching_spoils_only_its_own_section); cargo test --workspace — 719 pass.",
+      "evidence": "2027-01-02, Windows 10 22H2, локально: команды init.sh с GUARDIAN_DESKTOP_RUST=1 — зелёные; pwsh installer/build.ps1 — MSI собран. Настоящие файлы KEV и NVD (один проход Updater вне службы): 54 запроса, 265,5 МБ, 84,9 с, память стороны службы до 11,1 МБ, процесса разбора до 8,1 МБ. Под службой проверяет CI: agent/tests/service_lifecycle.rs (контейнер под токеном службы, права каталога threats) — без загрузки с настоящих сайтов. T-0156 (#320, локально на Windows): раздел «Уязвимые программы» различает «нет данных», «данные устарели» и «совпадений нет», показывает дату данных, low — «не подтверждено» (apps/desktop/src/reportpage.test.tsx); этап проверки заполняет отчёт из загруженных данных, а его сбой не мешает остальным (agent: ordinary_scan_stage_fills_report_from_loaded_data, failed_matching_spoils_only_its_own_section); cargo test --workspace — 719 pass. T-0221 (#458): без поля совпадений раздел начинает с «В этом отчёте сравнения нет» и называет только известную причину, совет на главной говорит, что сравнения не было (apps/desktop/src/reportpage.test.tsx); full_scan с согласием и заготовленным набором — agent/tests/full_scan_vulns.rs; прогон — CI PR.",
       "notes": "Тесты к настоящим сайтам не обращаются; загрузка настоящих файлов проверена вручную (замер в docs/THREAT_SOURCES.md). Лимитные подключения не учитываются."
+    },
+    {
+      "id": "F016",
+      "priority": 16,
+      "area": "core",
+      "title": "Служба скачивает обновления с разрешения пользователя и ничего не ставит сама",
+      "behavior": "Без согласия служба не обращается за обновлениями; отзыв останавливает загрузку и удаляет скачанное. Согласие даёт и отзывает только guardian-fix.exe после окна UAC, команды IPC для этого нет. Раз в сутки — подписанный манифест и MSI общим HTTPS-клиентом; пакет с другим размером или SHA-256 удаляется. Установку запускает только пользователь (guardian-agent.exe update, окно UAC). Сорванное обновление возвращает прежнюю версию.",
+      "source": "Issue #229 (T-0116), docs/adr/0003-signed-updates.md.",
+      "verification": [
+        "bash init.sh",
+        "cargo test -p guardian-agent --lib update_download::",
+        "agent/tests/service_lifecycle.rs: failed_update_returns_previous_version (только CI на windows-latest)"
+      ],
+      "depends_on": [
+        "F009"
+      ],
+      "status": "not_started",
+      "evidence": "Частично (статус не меняется). 2027-01-02, после слияния с #353 (поверх c5ba07f), локально на Windows 10: все шаги init.sh с Rust десктопа — exit 0; тесты update_download:: и actions::tests::consent_is_* — pass.",
+      "notes": "passing — после S3 на ВМ (#170, откат настоящего MSI) и вставки ключей выпуска, издателя и адреса владельцем: сейчас это заглушки, и запросов нет даже с согласием. Вопрос в приложении — T-0117 (#230)."
     }
   ]
 }

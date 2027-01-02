@@ -27,10 +27,10 @@ const many = report({ score: 20, status: "risk", findings });
 const EXPECTED = ["R-6", "R-12", "R-5", "R-2", "R-10", "R-11", "R-4", "R-7", "R-8", "R-1", "R-3", "R-9"];
 const order = (root: ParentNode) => [...root.querySelectorAll(".problems > li")].map((li) => li.textContent!.match(/\((R-\d+)\)/)![1]);
 
-async function open(load: ReportLoad) {
+async function open(load: ReportLoad, getThreats?: () => Promise<boolean | null>) {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
-  await act(async () => root.render(<Report service={svc} load={load} onFix={async () => "cancelled"} />));
+  await act(async () => root.render(<Report service={svc} load={load} onFix={async () => "cancelled"} getThreats={getThreats} />));
   return {
     host,
     close: () => {
@@ -83,13 +83,62 @@ describe("экран «Отчёт»", () => {
     ],
   });
 
-  it("без согласия на загрузку (поля нет) раздел говорит, что данных нет, и не показывает «в порядке»", () => {
-    const text = section({});
+  // Поля совпадений нет: причину окно узнаёт из согласия и пометки отчёта.
+  const why = async (allowed: boolean | null, o: Parameters<typeof report>[0] = {}) => {
+    const { host, close } = await open({ kind: "report", report: report(o) }, async () => allowed);
+    const text = host.querySelector('[aria-labelledby="vuln-h"]')!.textContent!;
+    close();
     expect(text).toContain("нет данных");
-    expect(text).toContain("Настройки");
+    expect(text).toContain("В этом отчёте сравнения нет");
     expect(text).not.toMatch(/в порядке|Совпадений не найдено/);
-    // Чужие данные служба из отчёта убирает: причина может быть и в этом.
-    expect(section({ other_account_data: true })).toContain("другой учётной записи");
+    return text;
+  };
+  const OTHER = "другой учётной записи";
+
+  it("согласия нет — только эта причина и совет разрешить", async () => {
+    for (const o of [{}, { other_account_data: true }]) {
+      const text = await why(false, o);
+      expect(text).toContain("не разрешена");
+      expect(text).toContain("Настройки");
+      expect(text).not.toContain(OTHER);
+      expect(text).not.toContain("не загружены");
+    }
+  });
+
+  it("другая учётная запись — только эта причина, без совета разрешить", async () => {
+    for (const allowed of [true, null]) {
+      const text = await why(allowed, { other_account_data: true });
+      expect(text).toContain(OTHER);
+      expect(text).not.toMatch(/не разрешена|не загружены|Настройки/);
+    }
+  });
+
+  it("загрузка уже разрешена — совета разрешить нет", async () => {
+    const text = await why(true);
+    expect(text).toContain("не были загружены");
+    expect(text).not.toMatch(/не разрешена|разрешите|Настройки/);
+  });
+
+  it("причина неизвестна — перечислены возможные, без совета разрешить", async () => {
+    const text = await why(null);
+    expect(text).toContain("Возможные причины");
+    for (const reason of ["не разрешена", OTHER, "не загружены"]) expect(text).toContain(reason);
+    expect(text).not.toMatch(/разрешите|Настройки/);
+  });
+
+  it("совет на главной говорит, что сравнения не было, только если его не было; итог и оценка те же", () => {
+    const NOT = "не сравнивались";
+    const view = (o: Parameters<typeof report>[0]) => buildView(report(o));
+    // Чистый итог и неполный (как под службой: список программ без профиля) — приписка в обоих.
+    const full = { checked_components: ["defender", "firewall", "windows_update", "autostart", "program", "process", "network"] as const };
+    const missing = [{}, { vulnerabilities: sources("unavailable", "unavailable") }, { vulnerabilities: sources("expired", "unavailable") }];
+    const done = [{ vulnerabilities: sources("fresh", "fresh") }, { vulnerabilities: sources("partial", "unavailable") }];
+    for (const base of [{}, { checked_components: [...full.checked_components] }]) {
+      for (const o of missing) expect(view({ ...base, ...o }).next.text).toContain(NOT);
+      for (const o of done) expect(view({ ...base, ...o }).next.text).not.toContain(NOT);
+    }
+    const outcome = (o: Parameters<typeof report>[0]) => [view(o).score, view(o).verdict];
+    for (const o of [...missing, ...done]) expect(outcome(o)).toEqual(outcome({}));
   });
 
   it("нет данных, данные устарели и совпадений нет — три разных состояния; дата данных показана", () => {

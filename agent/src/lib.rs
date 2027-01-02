@@ -49,7 +49,10 @@ pub mod threat_sandbox;
 mod trust_ffi;
 #[cfg(windows)]
 pub mod update;
+pub mod update_download;
 pub mod update_manifest;
+#[cfg(test)]
+mod version_resource;
 pub mod windows_update;
 #[cfg(windows)]
 pub mod winhttp;
