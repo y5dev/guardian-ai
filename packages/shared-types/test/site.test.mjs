@@ -11,8 +11,9 @@ const css = readFileSync(new URL('style.css', site), 'utf8');
 
 test('нет внешних адресов, скриптов, форм и ссылок на скачивание', () => {
   for (const text of [html, css]) assert.doesNotMatch(text, /https?:|["'(]\/\/|@import/i);
-  assert.doesNotMatch(html, /<(script|form|input|button|iframe|object|embed)\b|\son\w+=|\bdownload\b|\.msi\b/i);
-  assert.match(html, /default-src 'none'; img-src 'self'; style-src 'self'/);
+  assert.doesNotMatch(html, /<(script|form|input|button|iframe|object|embed|base)\b|http-equiv=["']?refresh|\btarget\s*=|\son\w+=|\bdownload\b|\.msi\b/i);
+  const csp = html.match(/http-equiv="Content-Security-Policy" content="([^"]*)"/)?.[1];
+  assert.equal(csp, "default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'");
 });
 
 test('локальные ссылки и якоря существуют', () => {

@@ -1,4 +1,4 @@
-/* Цвета проверяет tools/site.test.mjs: контраст в обеих темах. */
+/* Цвета проверяет packages/shared-types/test/site.test.mjs: контраст в обеих темах. */
 :root {
   color-scheme: light dark;
   --bg: #f7f9fc;
