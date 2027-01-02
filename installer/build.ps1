@@ -17,6 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $WixVersion = '4.0.6'
 $root = Split-Path $PSScriptRoot
+. (Join-Path $PSScriptRoot 'version-info.ps1')
 $out = Join-Path $PSScriptRoot 'out'
 $tools = Join-Path $out 'wix'
 New-Item -ItemType Directory -Force $out | Out-Null
@@ -112,14 +113,12 @@ try {
         }
         $defs += "-dDesktopExe=$desktopExe"
     }
-    # Сведения о версии всех exe, идущих в MSI (T-0218): по ним «Свойства», диагностика и сравнение файлов Windows Installer.
-    foreach ($def in $defs -match 'Exe=') {
+    # Сведения о версии всех exe, идущих в MSI (T-0218, T-0231) — version-info.ps1.
+    $exes = foreach ($def in $defs -match 'Exe=') {
         $path = ($def -split '=', 2)[1]
-        $info = (Get-Item -LiteralPath $path).VersionInfo
-        if ($info.FileVersion -ne $Version -or $info.ProductVersion -ne $Version -or -not $info.ProductName -or -not $info.FileDescription -or $info.CompanyName -notin $null, '', 'Guardian AI') {
-            throw "Сведения о версии $(Split-Path $path -Leaf) неполны или не равны $Version`: FileVersion='$($info.FileVersion)', ProductVersion='$($info.ProductVersion)', ProductName='$($info.ProductName)', FileDescription='$($info.FileDescription)', CompanyName='$($info.CompanyName)' (пусто или Guardian AI: имён людей в ресурсе нет)."
-        }
+        [pscustomobject]@{ Name = Split-Path $path -Leaf; Info = (Get-Item -LiteralPath $path).VersionInfo }
     }
+    Assert-VersionInfo -Exes $exes -Version $Version -WithDesktop $WithDesktop
 
     # Лицензии (T-0212). Список сторонних компонентов строится из lock-файлов при каждой сборке; после npm ci десктопа.
     $thirdParty = Join-Path $out 'THIRD-PARTY-LICENSES.txt'
