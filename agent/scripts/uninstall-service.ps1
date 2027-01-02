@@ -52,6 +52,11 @@ function Remove-NoFollow([IO.FileSystemInfo]$item) {
         [IO.File]::Delete($item.FullName)
     }
 }
+# Временный каталог Add-Type: не удалился (файл в нём держит, например, антивирус) — предупреждение с путём, не ошибка.
+function Remove-TempDir([string]$p) {
+    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $p) { Write-Warning "Временный каталог не удалён: $p" }
+}
 # Уборка каталога данных по дескрипторам, без перехода по ссылкам. Каждая запись открывается сама (OPEN_REPARSE_POINT),
 # конечный путь открытого объекта сверяется, и удаляется именно он; родительский каталог всё это время открыт без общего
 # доступа на удаление, то есть его не переименовать и не подменить. Remove-Item -Recurse в Windows PowerShell 5.1 этого не
@@ -85,10 +90,29 @@ public static class GuardianPurge {
     struct Entry { public string Name; public uint Attributes; }
     // Пределы для содержимого одной записи верхнего уровня; сверх них каталог остаётся с предупреждением.
     public static int MaxDepth = 64, MaxEntries = 100000;
+    // Общий предел на всю очистку (все вызовы Clean после Start): сверх него она останавливается, удаление программы идёт
+    // дальше. Время проверяется между записями.
+    public static int MaxTotal = 250000, MaxSeconds = 60;
+    public static bool Stopped;
+    static int used;
+    static System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     const uint Directory = 0x10, Reparse = 0x400;  // FILE_ATTRIBUTE_*
     const uint List = 0x1, ReadAttributes = 0x80, Delete = 0x10000;
 
     static Exception Fail(string path) { return new InvalidOperationException(path + ": " + new Win32Exception(Marshal.GetLastWin32Error()).Message); }
+    public static void Start() { Stopped = false; used = 0; clock = System.Diagnostics.Stopwatch.StartNew(); }
+    static void Spend(string path, int entries) {
+        used += entries;
+        if (used <= MaxTotal && clock.Elapsed.TotalSeconds <= MaxSeconds) return;
+        Stopped = true;
+        throw new InvalidOperationException(path + ": очистка остановлена, превышен общий предел (записей: " + MaxTotal + ", секунд: " + MaxSeconds + ").");
+    }
+    // Имя целиком подходит под шаблон. Только ASCII: без учёта регистра .NET может приравнять к k и i похожие символы Юникода
+    // (знак кельвина U+212A, İ U+0130), а файловая система — нет.
+    static bool Named(string name, string pattern) {
+        foreach (char c in name) if (c > 127) return false;
+        return Regex.IsMatch(name, @"\A(?:" + pattern + @")\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    }
     // OPEN_EXISTING, OPEN_REPARSE_POINT; каталог и ссылка на каталог — ещё BACKUP_SEMANTICS (без него не открыть).
     static SafeFileHandle Open(string path, uint access, uint share, bool dir) {
         SafeFileHandle h = CreateFileW(@"\\?\" + path, access | ReadAttributes, share, IntPtr.Zero, 3, dir ? 0x02200000u : 0x00200000u, IntPtr.Zero);
@@ -130,6 +154,7 @@ public static class GuardianPurge {
                 e.Attributes = BitConverter.ToUInt32(buf, at + 56);
                 e.Name = Encoding.Unicode.GetString(buf, at + 68, BitConverter.ToInt32(buf, at + 60));
                 if (e.Name == "." || e.Name == "..") continue;
+                Spend(path, 1);
                 if (--left < 0) throw new InvalidOperationException(path + ": превышен предел числа записей.");
                 found.Add(e);
             }
@@ -138,7 +163,9 @@ public static class GuardianPurge {
         return found;
     }
     static void RemoveEntry(string path, uint seen, int depth, ref int left, List<string> errors) {
+        if (Stopped) return;
         try {
+            Spend(path, 0);
             // Ссылка и файл: удаляется сама запись, содержимое и права цели не читаются и не меняются.
             if ((seen & Directory) == 0 || (seen & Reparse) != 0) {
                 using (SafeFileHandle h = Open(path, Delete, 7, (seen & Directory) != 0)) Remove(h, path);
@@ -158,19 +185,18 @@ public static class GuardianPurge {
         } catch (Exception e) { errors.Add(e.Message); }
     }
     // Убирает из каталога dir записи любого вида с именами names и каталоги `<имя>.moved-<guid>` (их оставляет
-    // install-service.ps1 при обновлении), затем сам каталог, если он опустел. Возвращает, что убрать не удалось.
-    public static string[] Clean(string dir, string names) {
+    // install-service.ps1 при обновлении), затем, если self, сам каталог (он должен опустеть). Возвращает, что убрать не удалось.
+    public static string[] Clean(string dir, string names, bool self) {
         List<string> errors = new List<string>();
         try {
-            using (SafeFileHandle h = OpenDir(dir, Delete | List)) {
+            using (SafeFileHandle h = OpenDir(dir, self ? Delete | List : List)) {
                 int all = int.MaxValue;
                 foreach (Entry e in Read(h, dir, ref all)) {
-                    bool ours = Regex.IsMatch(e.Name, @"\A(?:" + names + @")\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
-                        || ((e.Attributes & Directory) != 0 && Regex.IsMatch(e.Name, @"\A(?:" + names + @")\.moved-[0-9a-f]{32}\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+                    bool ours = Named(e.Name, names) || ((e.Attributes & Directory) != 0 && Named(e.Name, "(?:" + names + @")\.moved-[0-9a-f]{32}"));
                     int left = MaxEntries;
                     if (ours) RemoveEntry(dir + "\\" + e.Name, e.Attributes, 1, ref left, errors);
                 }
-                try { Remove(h, dir); } catch (Exception e) { errors.Add(dir + " не удалён: " + e.Message); }
+                if (self && !Stopped) try { Remove(h, dir); } catch (Exception e) { errors.Add(dir + " не удалён: " + e.Message); }
             }
         } catch (Exception e) { errors.Add(dir + " не удалён: " + e.Message); }
         return errors.ToArray();
@@ -188,17 +214,23 @@ function Clear-DataDir([string]$d) {
         reports = '(report-[0-9a-f-]{36}|baseline)\.json(\.tmp)?'
         updates = '(release-v1\.json(\.[a-z0-9]{1,16}\.minisig)?|GuardianAI-[0-9]+\.[0-9]+\.[0-9]+\.msi)(\.tmp)?'
     }
+    [GuardianPurge]::Start()
     $pin = [GuardianPurge]::Pin($d)
     try {
+        # Первыми — учётные данные и статус доступа: общий предел, исчерпанный на остальном, их не оставит.
+        [GuardianPurge]::Clean($d, '(cloud-device|access-status)\.bin(\.tmp)?', $false) | ForEach-Object { Write-Warning $_ }
         foreach ($n in $names.Keys) {
+            if ([GuardianPurge]::Stopped) { return }
             $dir = Join-Path $d $n
             $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
             # Ссылка на месте нашего каталога остаётся: об оставшемся каталоге данных предупредит проверка итога.
             if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-            [GuardianPurge]::Clean($dir, $names[$n]) | ForEach-Object { Write-Warning $_ }
+            [GuardianPurge]::Clean($dir, $names[$n], $true) | ForEach-Object { Write-Warning $_ }
         }
     } finally { $pin.Dispose() }
-    [GuardianPurge]::Clean($d, '(cloud-device|access-status)\.bin(\.tmp)?') | ForEach-Object { Write-Warning $_ }
+    if ([GuardianPurge]::Stopped) { return }
+    # Сам каталог — когда $pin его уже не держит; '(?!)' не подходит ни под одно имя.
+    [GuardianPurge]::Clean($d, '(?!)', $true) | ForEach-Object { Write-Warning $_ }
 }
 # Убирается при полном удалении и до удаления каталога установки (Remove-Item -Recurse ниже ссылки не различает).
 $progDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GuardianAI'
@@ -245,7 +277,7 @@ if ($PurgeLogs) {
             Initialize-GuardianPurge $tmp
             Clear-DataDir $d
         } catch { Write-Warning "$d не очищен: $($_.Exception.Message)" } finally {
-            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-TempDir $tmp
             if ($madeProg) { try { [IO.Directory]::Delete($progDir, $false) } catch { Write-Warning "$progDir не удалён: $($_.Exception.Message)" } }
         }
     }
