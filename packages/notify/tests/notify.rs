@@ -306,6 +306,7 @@ fn several_changes_are_grouped_into_one_toast_without_system_names() {
         assert!(t.body.contains(part), "{part}: {}", t.body);
     }
     assert!(!format!("{} {}", t.title, t.body).contains("evil"));
+    asks_nothing(t.title, &t.body);
     s.shown(&t, T0);
     assert_eq!(s.due(T0 + DAY, NOON), None);
 }
@@ -433,6 +434,34 @@ fn prefs_from_the_window_are_strict() {
     let p: Prefs = serde_json::from_value(json!({ "firewall": false })).unwrap();
     assert!(!p.firewall && p.defender && !p.quiet);
     assert!(serde_json::from_value::<Prefs>(json!({ "title": "x" })).is_err());
+}
+
+// УГ-17: настоящее уведомление не даёт ссылок и не просит ничего скачать или запустить — это признак подделки.
+fn asks_nothing(title: &str, body: &str) {
+    let all = format!("{title} {body}").to_lowercase();
+    for bad in [
+        "://",
+        "www.",
+        "http",
+        ".exe",
+        "ссылк",
+        "скача",
+        "загрузи",
+        "запусти",
+        "установи",
+    ] {
+        assert!(!all.contains(bad), "{bad}: {all}");
+    }
+}
+
+#[test]
+fn texts_have_no_links_and_ask_to_download_or_run_nothing() {
+    for c in CATEGORIES {
+        for warning in [false, true] {
+            let (title, body) = guardian_notify::text(c, warning).expect(c);
+            asks_nothing(title, body);
+        }
+    }
 }
 
 #[test]

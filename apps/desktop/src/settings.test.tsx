@@ -13,6 +13,10 @@ beforeAll(() => {
 beforeEach(() => localStorage.clear());
 afterEach(() => clearMocks());
 
+const PHRASE =
+  "Guardian не просит скачать или запустить файл по ссылке, с сайта или из уведомления: такое сообщение поддельное. " +
+  "Исправления запускаются только из окна Guardian.";
+
 async function open() {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
@@ -62,6 +66,12 @@ it("тихие часы и частота сохраняются и уходят
   const chosen = { quiet: true, quiet_from: 23, quiet_to: 7, gap_minutes: 1440 };
   expect(loadSettings()).toMatchObject(chosen);
   expect(sent.at(-1)).toMatchObject(chosen);
+  close();
+});
+
+it("рядом с уведомлениями сказано, что сообщение с просьбой скачать — поддельное (УГ-17)", async () => {
+  const { host, close } = await open();
+  expect(host.querySelector('section[aria-labelledby="notify-h"]')!.textContent).toContain(PHRASE);
   close();
 });
 
