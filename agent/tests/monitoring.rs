@@ -53,7 +53,7 @@ fn inv(names: &[&str], missing: Vec<MissingSource>) -> Inventory {
 }
 
 fn autostart_at(b: &Baseline, s: &Snapshot, at: u64) -> Vec<SecurityEvent> {
-    autostart::report_part(b, s, at, &Identity::default(), ids())
+    autostart::report_part(b, s, at, None, &Identity::default(), ids())
         .unwrap()
         .events
 }
@@ -716,6 +716,7 @@ fn delivering_the_report_starts_the_day() {
                 &job,
                 &snap(&["a", "new"], vec![]),
                 found,
+                None,
                 &Identity::default(),
                 ids(),
             )

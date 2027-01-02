@@ -784,6 +784,10 @@ fn scan_checks() {
         .join(format!("report-{}.json", report.report_id()));
     let saved = guardian_agent::report_store::read_report(&path).expect("файл отчёта разбирается");
     assert_eq!(saved.report_id(), report.report_id());
+    // УГ-13: владелец данных пользователя — учётная запись этого сеанса; в ответе службы SID нет.
+    let me = guardian_ipc::pipe::current_user().unwrap().user_sid;
+    assert!(saved.owner().is(&me), "владелец отчёта не определён");
+    assert!(!serde_json::to_string(&report).unwrap().contains(&me));
     assert_eq!(
         saved.incomplete_components(),
         incomplete,

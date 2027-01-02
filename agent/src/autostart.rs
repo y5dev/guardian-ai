@@ -15,6 +15,7 @@ use crate::anonymize::scoped;
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::baseline::Baseline;
 use crate::clock;
+use crate::owner::is_user_sid;
 use crate::part::ReportPart;
 use guardian_shared_types::{
     Component, DataScope, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
@@ -87,8 +88,10 @@ pub struct Entry {
     key: String,
     name: String,
     path: Option<String>,
-    /// Чья запись (УГ-13): HKLM и общая папка — компьютера; задача — по [`task_is_shared`].
+    /// Чья запись (УГ-13): HKLM и общая папка — компьютера; задача — по [`task_owner`].
     scope: DataScope,
+    /// SID владельца задачи пользователя; `None` — неизвестен.
+    account: Option<String>,
 }
 
 impl Entry {
@@ -161,10 +164,9 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
             BAD_NAME.to_owned()
         };
         let path = r.command.as_deref().and_then(exe_of).map(clip);
-        let scope = if r.source != Source::Tasks || task_is_shared(content) {
-            DataScope::Machine
-        } else {
-            DataScope::User
+        let (scope, account) = match r.source {
+            Source::Tasks => task_owner(content),
+            _ => (DataScope::Machine, None),
         };
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
             entries.push(Entry {
@@ -173,6 +175,7 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
                 name,
                 path,
                 scope,
+                account,
             });
         }
     }
@@ -225,11 +228,13 @@ pub fn diff_events(
 
 /// Вклад автозагрузки относительно сохранённой базы (фоновый мониторинг, T-0037): события о записях, ещё новых
 /// по базе ([`crate::baseline`]), в том числе появившихся, пока служба не работала. Остальные правила — как у
-/// [`diff_events`]; событие о той же записи повторяется с тем же id и временем.
+/// [`diff_events`]; событие о той же записи повторяется с тем же id и временем. `session` — SID пользователя консоли:
+/// задачи других учётных записей попадают в [`ReportPart::foreign`].
 pub fn report_part(
     baseline: &Baseline,
     cur: &Snapshot,
     now: u64,
+    session: Option<&str>,
     ident: &Identity,
     mut new_id: impl FnMut() -> String,
 ) -> Result<ReportPart, Error> {
@@ -254,7 +259,16 @@ pub fn report_part(
             .find(|(s, k, _)| *s == e.source && *k == e.key)
             .map(|(_, _, seen)| Some(seen.clone()))
     };
-    Ok(part_of(emit(cur, added, &clock::utc(now), ident, new_id)?))
+    let mut part = part_of(emit(cur, added, &clock::utc(now), ident, new_id)?);
+    part.foreign = cur
+        .entries
+        .iter()
+        .filter(|e| {
+            e.scope == DataScope::User && (e.account.is_none() || e.account.as_deref() != session)
+        })
+        .filter_map(|e| added(e).flatten().map(|(_, id)| id))
+        .collect();
+    Ok(part)
 }
 
 fn part_of((events, over): (Vec<SecurityEvent>, bool)) -> ReportPart {
@@ -267,6 +281,7 @@ fn part_of((events, over): (Vec<SecurityEvent>, bool)) -> ReportPart {
             .chain(incomplete())
             .map(|r| (Component::Autostart, r))
             .collect(),
+        ..ReportPart::default()
     }
 }
 
@@ -405,24 +420,36 @@ pub fn task_actions(xml: &str) -> Option<String> {
     )
 }
 
-/// Задача общая для компьютера: выполняется от системной учётной записи или от имени группы, и учётной записи
-/// пользователя нет ни в `<Principals>`, ни в триггерах. Не разобрано или непонятно — нет (данные пользователя, УГ-13).
-fn task_is_shared(xml: &str) -> bool {
+/// Чья задача (УГ-13) — по учётной записи, от которой она выполняется (`<Principals>`), а не по сеансу проверки.
+/// Системная учётная запись — компьютера. Группа — тоже, если пользователя нет ни в одном `<UserId>` (триггеры).
+/// Остальное — данные пользователя: вторым значением SID владельца; `None` — не разобрано или задано именем.
+fn task_owner(xml: &str) -> (DataScope, Option<String>) {
     const SYSTEM: [&str; 4] = ["S-1-5-18", "S-1-5-19", "S-1-5-20", "SYSTEM"];
+    let unknown = (DataScope::User, None);
     let Some(s) = structural(xml) else {
-        return false;
+        return unknown;
+    };
+    // `None` в списке — `<UserId>` с атрибутом или без конца.
+    let users = |block: &str| -> Vec<Option<String>> {
+        let ids = block.split("<UserId").skip(1);
+        ids.map(|r| {
+            let (id, _) = r.strip_prefix('>')?.split_once("</UserId>")?;
+            Some(id.trim().to_owned())
+        })
+        .collect()
     };
     let principals = s
         .split_once("<Principals>")
         .and_then(|(_, r)| r.split_once("</Principals>"))
         .map_or("", |(block, _)| block);
-    let named = principals.contains("<UserId>") || principals.contains("<GroupId>");
-    named
-        && s.split("<UserId").skip(1).all(|r| {
-            r.strip_prefix('>')
-                .and_then(|r| r.split_once("</UserId>"))
-                .is_some_and(|(id, _)| SYSTEM.contains(&id.trim()))
-        })
+    match users(principals).as_slice() {
+        [Some(id)] if SYSTEM.contains(&id.as_str()) => (DataScope::Machine, None),
+        [Some(id)] if is_user_sid(id) => (DataScope::User, Some(id.clone())),
+        [] if principals.contains("<GroupId>") && users(&s).is_empty() => {
+            (DataScope::Machine, None)
+        }
+        _ => unknown,
+    }
 }
 
 /// Текст файла задачи: UTF-16LE с BOM (как пишет планировщик) или UTF-8.
@@ -687,19 +714,29 @@ mod tests {
             format!("<Task><Triggers>{trigger}</Triggers><Principals><Principal id=\"A\">{who}</Principal></Principals><Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions></Task>")
         };
         let uid = |v: &str| format!("<UserId>{v}</UserId>");
+        const ME: &str = "S-1-5-21-1-2-3-1001";
+        let group = "<GroupId>S-1-5-32-545</GroupId>";
         for (xml, shared) in [
             (task(&uid("S-1-5-18"), ""), true),
             (task(&uid("SYSTEM"), ""), true),
-            (task("<GroupId>S-1-5-32-545</GroupId>", ""), true),
-            (task(&uid("S-1-5-21-1-2-3-1001"), ""), false),
+            (task(&uid("S-1-5-18"), &uid("PC\\user")), true),
+            (task(group, ""), true),
+            (task(group, &uid("PC\\user")), false),
+            (task(&uid(ME), ""), false),
             (task(&uid("PC\\user"), ""), false),
-            (task(&uid("S-1-5-18"), &uid("PC\\user")), false),
+            (task(&(uid("S-1-5-18") + &uid(ME)), ""), false),
             (task("<UserId x=\"1\">S-1-5-18</UserId>", ""), false),
             (task("", ""), false),
             (task("<!--<GroupId>S-1-5-32-545</GroupId>-->", ""), false),
             ("".into(), false),
             (format!("<!--{}", task(&uid("S-1-5-18"), "")), false),
         ] {
+            // Владелец — только один SID в `<Principals>`; имя в триггере его не меняет.
+            assert_eq!(
+                task_owner(&xml).1.is_some(),
+                xml == task(&uid(ME), ""),
+                "{xml}"
+            );
             let entry = RawEntry {
                 content: Some(xml.clone()),
                 ..raw(Source::Tasks, "t", None)
@@ -712,6 +749,8 @@ mod tests {
             };
             assert_eq!(ev[0].scope(), Some(want), "{xml}");
         }
+        let own = task_owner(&task(&uid(ME), &uid("PC\\user")));
+        assert_eq!(own, (DataScope::User, Some(ME.into())));
         let machine = snap(vec![raw(Source::RunHklm, "r", Some("a.exe"))]);
         let ev = run(Some(&snap(vec![])), &machine);
         assert_eq!(ev[0].scope(), Some(DataScope::Machine));

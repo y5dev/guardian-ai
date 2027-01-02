@@ -450,6 +450,7 @@ pub fn firewall_part(
     new_id: impl FnMut() -> String,
 ) -> Result<ReportPart, Error> {
     Ok(ReportPart {
+        foreign: vec![],
         events: status.to_events_with(third_party, now, new_id)?,
         checked: Some(Component::Firewall),
         incomplete: vec![],
@@ -758,6 +759,7 @@ mod win {
                     Err(e) => defender::events_from_check(Err(e), &t, new_id),
                 }?;
                 let part = ReportPart {
+                    foreign: vec![],
                     events,
                     checked,
                     incomplete: vec![],
@@ -800,13 +802,22 @@ mod win {
                 },
             )?);
 
-            let (id, base) = (ident.clone(), baseline.clone());
+            let (id, base, who) = (ident.clone(), baseline.clone(), before.clone());
             parts.other.push(st.part(
                 Stage::Autostart,
                 Component::Autostart,
                 STAGE_TIMEOUT,
                 &now,
-                move || autostart::report_part(&base, &autostart::collect(), secs, &id, new_id),
+                move || {
+                    autostart::report_part(
+                        &base,
+                        &autostart::collect(),
+                        secs,
+                        who.as_deref(),
+                        &id,
+                        new_id,
+                    )
+                },
             )?);
 
             // Перечень нужен и после этапа — для событий о новом ПО. Этап не уложился в предел — событий нет.
@@ -835,11 +846,8 @@ mod win {
             }
             parts.other.extend(inventory);
             parts.other.push(baseline.reset_part());
-            if let Some(sid) = Owner::of_session(before, console()) {
-                let events = parts.other.iter().flat_map(|p| &p.events);
-                let foreign = baseline.claim(events, &sid);
-                parts.owner = Owner::new(Some(sid), foreign);
-            }
+            let foreign = parts.other.iter().flat_map(|p| p.foreign.clone()).collect();
+            parts.owner = Owner::new(Owner::of_session(before, console()), foreign);
             Ok(parts)
         })
     }

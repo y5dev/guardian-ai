@@ -3,6 +3,7 @@
 //! IPC), кроме самого канала, который берёт SID из токена клиента (`guardian_ipc::pipe`).
 
 use guardian_agent::anonymize::{self, scoped, Identity, RawSubject};
+use guardian_agent::autostart::{self, RawEntry, Snapshot, Source};
 use guardian_agent::baseline::Baseline;
 use guardian_agent::cloud_events;
 use guardian_agent::history::Reader;
@@ -467,7 +468,7 @@ fn history_is_built_for_each_account() {
     assert!(find(MACHINE[0]).gone_at().is_some());
 }
 
-/// SID лежит только в файле службы, рядом с отчётом: ни в самом отчёте, ни в пакетах облака, ни в журнале его нет
+/// SID лежит только в файле отчёта службы, рядом с отчётом: ни в самом отчёте, ни в пакетах облака, ни в журнале его нет
 /// (ответы всех команд, в том числе выгрузки, проверяет `Service::ask`).
 #[test]
 fn sid_stays_in_the_service_file() {
@@ -490,55 +491,73 @@ fn sid_stays_in_the_service_file() {
     assert_eq!(*other.log.lock().unwrap(), ["report: not saved"]);
 }
 
-/// Событие о новой записи повторяется в каждой проверке: после смены пользователя консоли оно остаётся за той учётной
-/// записью, в сеансе которой замечено впервые, — и после перезапуска службы.
+/// Задача принадлежит учётной записи, от которой выполняется, а не сеансу, в котором замечена: в сеансе другой её не
+/// видно, и проверка с неизвестным сеансом или перезапуск службы этого не меняют.
 #[test]
-fn repeated_user_event_stays_with_the_first_account() {
+fn task_is_seen_only_by_the_account_it_runs_as() {
     let s = Service::new();
     let path = s.dir.join("baseline.json");
-    let task = |base: &Baseline| {
-        let added = base.observe("autostart:Tasks", &["task".into()], true, 2, id);
-        let e = event(
-            EventKind::AutostartAdded,
-            Component::Autostart,
-            Severity::Info,
-            Some(USER[0]),
-            Some(DataScope::User),
-        );
-        SecurityEvent::new(
-            e.schema_version(),
-            added[0].clone().unwrap().event_id,
-            e.occurred_at().into(),
-            e.kind(),
-            e.component(),
-            e.severity(),
-            e.subject().cloned(),
-            true,
-            e.scope(),
-        )
-        .unwrap()
+    let task = |name: &str, user: &str| RawEntry {
+        source: Source::Tasks,
+        name: name.into(),
+        command: Some(r"C:\Apps\a.exe".into()),
+        content: Some(format!(
+            "<Task><Principals><Principal><UserId>{user}</UserId></Principal></Principals></Task>"
+        )),
     };
-    let base = Baseline::load(&path);
-    base.observe("autostart:Tasks", &[], true, 1, id);
-    let first = task(&base);
-    assert!(base.claim([&first], A).is_empty());
-    assert!(base.claim([&first], A).is_empty());
-    assert!(!fs::read_to_string(&path).unwrap().contains(A));
-
-    let base = Baseline::load(&path);
-    let again = task(&base);
-    assert_eq!(again.event_id(), first.event_id());
-    let foreign = base.claim([&again], B);
-    assert_eq!(foreign, [first.event_id()]);
-
-    let mut p = parts(vec![again], None);
-    p.owner = Owner::new(Some(B.into()), foreign);
-    s.scan(p);
-    for c in COMMANDS {
-        for sid in [A, B] {
-            let r = s.ask(sid, c, "");
-            assert_sees(&r, &[], &USER, c);
-            assert!(says_hidden(&r), "{c}");
+    let tasks = autostart::normalize(
+        vec![
+            task("TaskOfA", A),
+            task("TaskOfB", B),
+            task("TaskOfNobody", r"PC\user"),
+            task("TaskOfSystem", "S-1-5-18"),
+        ],
+        vec![],
+    );
+    let scan = |now: u64, session: Option<&str>| {
+        let base = Baseline::load(&path);
+        let who = Identity::default();
+        let part = autostart::report_part(&base, &tasks, now, session, &who, id).unwrap();
+        let mut p = parts(vec![], None);
+        p.owner = Owner::new(session.map(str::to_owned), part.foreign.clone());
+        p.other.push(part);
+        s.scan(p);
+        assert!(!fs::read_to_string(&path).unwrap().contains("S-1-"));
+    };
+    let first = Baseline::load(&path);
+    let empty = Snapshot::default();
+    autostart::report_part(&first, &empty, 1, None, &Identity::default(), id).unwrap();
+    // Кто видит: [A, B] после проверки в сеансе `session`.
+    for (now, session, seen) in [
+        (2, None, [&[][..], &[]]),
+        (3, Some(B), [&[], &["TaskOfB"]]),
+        (4, Some(A), [&["TaskOfA"], &[]]),
+    ] {
+        scan(now, session);
+        for (sid, own) in [A, B].into_iter().zip(seen) {
+            let r = s.ask(sid, "latest_report", "");
+            let hidden: Vec<&str> = ["TaskOfA", "TaskOfB", "TaskOfNobody"]
+                .into_iter()
+                .filter(|n| !own.contains(n))
+                .collect();
+            assert_sees(&r, &["TaskOfSystem"], &hidden, "latest_report");
+            assert_sees(&r, own, &[], "latest_report");
+            assert!(says_hidden(&r));
         }
+    }
+    // В истории и выгрузке у каждой — своё из отчёта её сеанса.
+    for c in ["history", "export_history"] {
+        assert_sees(
+            &s.ask(A, c, ""),
+            &["TaskOfA"],
+            &["TaskOfB", "TaskOfNobody"],
+            c,
+        );
+        assert_sees(
+            &s.ask(B, c, ""),
+            &["TaskOfB"],
+            &["TaskOfA", "TaskOfNobody"],
+            c,
+        );
     }
 }
