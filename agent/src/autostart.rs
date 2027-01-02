@@ -168,11 +168,10 @@ fn normalize_with(
             BAD_NAME.to_owned()
         };
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
-            let path = r
-                .command
-                .as_deref()
-                .and_then(exe_of)
-                .map(|p| clip(&expand(p.trim())));
+            let path = r.command.as_deref().and_then(exe_of).map(|p| {
+                let p = expand(p.trim());
+                p.chars().take(crate::long_path::MAX_PATH_CHARS).collect()
+            });
             entries.push(Entry {
                 source: r.source,
                 key,
@@ -862,6 +861,32 @@ mod tests {
         }
         // Без раскрытия это два объекта — то, что исправляет T-0200.
         assert_eq!(incidents(&str::to_owned, &[SHORT, LONG]).len(), 2);
+    }
+
+    /// Длинный путь не обрезается короче, чем у процесса: иначе у одного файла два ключа инцидента.
+    #[test]
+    fn long_path_is_the_same_as_in_process_collector() {
+        let dir = "d".repeat(200);
+        let long = format!(r"C:\{dir}\{dir}\e.exe");
+        let process = crate::process::normalize(
+            crate::process::RawProcess {
+                pid: 8,
+                parent_pid: 1,
+                name: "e.exe".into(),
+                image_path: Some(long.clone()),
+            },
+            &ident(),
+        );
+        for cmd in [r"C:\LONGNA~1\LONGNA~1\e.exe", long.as_str()] {
+            let raws = vec![raw(Source::RunHklm, "A", Some(cmd))];
+            let cur = normalize_with(raws, vec![], |p| {
+                crate::long_path::expand_with(p, 'C', |_| true, |_| Some(long.clone()))
+            });
+            let ev = run(Some(&snap(vec![])), &cur);
+            let path = ev[0].subject().unwrap().path();
+            assert_eq!(path, Some(long.as_str()), "{cmd}");
+            assert_eq!(path, process.subject.path());
+        }
     }
 
     /// Раскрытие идёт до обезличивания: имя пользователя и организация из длинного пути не уходят.

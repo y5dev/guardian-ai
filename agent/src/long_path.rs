@@ -2,11 +2,24 @@
 //! один файл — один ключ инцидента (T-0200). Путь — недоверенная строка (реестр, файл задачи), поэтому к диску
 //! обращаемся, только если это `X:\…` на локальном фиксированном диске: сеть, `\\?\`, `\\.\` и съёмные диски не трогаем.
 //! Любая неудача (файла нет, нет доступа, ссылка в пути, длинный ответ) оставляет путь прежним.
+// data-inventory: DI-005, DI-016 (docs/DATA_INVENTORY.md)
 
 use guardian_shared_types::path::{parse, Root};
 
-/// Предел `Subject.path` в схеме: путь длиннее нормализатор всё равно отбросит, короткая запись полезнее.
-const MAX_PATH_CHARS: usize = 512;
+/// Предел `Subject.path` в схеме: путь длиннее нормализатор всё равно отбросит, короткая запись полезнее. Тем же пределом
+/// автозапуск обрезает путь: меньший дал бы другой ключ, чем у процесса с тем же файлом.
+pub(crate) const MAX_PATH_CHARS: usize = 512;
+
+/// Переменные профиля: чей это профиль, неизвестно, а разбор подставляет условный `C:\Users\user` — чужой файл.
+const PROFILE_VARS: [&str; 7] = [
+    "%userprofile%",
+    "%homepath%",
+    "%appdata%",
+    "%localappdata%",
+    "%temp%",
+    "%tmp%",
+    "%username%",
+];
 
 /// Раскрывает путь на этой машине. `system_drive` — для `%SystemRoot%` и других стандартных переменных.
 #[cfg(windows)]
@@ -40,6 +53,10 @@ fn short_local(raw: &str, system_drive: char) -> Option<String> {
     if !raw.contains('~') || raw.starts_with(['\\', '/']) {
         return None;
     }
+    let lower = raw.to_ascii_lowercase();
+    if PROFILE_VARS.iter().any(|v| lower.contains(v)) {
+        return None;
+    }
     let p = parse(raw, system_drive)?;
     let Root::Drive(d) = p.root else {
         return None;
@@ -57,29 +74,51 @@ fn short_local(raw: &str, system_drive: char) -> Option<String> {
 
 #[cfg(windows)]
 mod win {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, FILE_ATTRIBUTE_REPARSE_POINT};
+    use crate::trust_ffi::fixed_volume;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetLongPathNameW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+
+    /// Открывает каждый сегмент пути от корня, не переходя по ссылкам. Символическая ссылка может вести на
+    /// `\\server\share`, и `GetLongPathNameW` пошла бы по ней в сеть, поэтому любая точка повторной обработки (и облачная
+    /// папка) — отказ. Пока дескрипторы открыты, сегмент нельзя удалить или переименовать, то есть подменить ссылкой.
+    pub(super) fn hold(verbatim: &str) -> Option<Vec<File>> {
+        verbatim
+            .match_indices('\\')
+            .map(|(i, _)| i)
+            .skip(4) // `\\?\` и `X:\`
+            .chain([verbatim.len()])
+            .map(|end| {
+                let f = OpenOptions::new()
+                    // Доступ только к атрибутам в проверке общего доступа не участвует, и запрет удаления не действовал
+                    // бы. `FILE_TRAVERSE` (у файла — `FILE_EXECUTE`) участвует; содержимое не читается.
+                    .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(
+                        FILE_FLAG_OPEN_REPARSE_POINT
+                            | FILE_FLAG_BACKUP_SEMANTICS
+                            | FILE_FLAG_OPEN_NO_RECALL,
+                    )
+                    .open(&verbatim[..end])
+                    .ok()?;
+                let attrs = f.metadata().ok()?.file_attributes();
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(f)
+            })
+            .collect()
+    }
 
     /// Длинное имя существующего файла. `path` — канонический `X:\…` на фиксированном диске.
     pub(super) fn long_name(path: &str) -> Option<String> {
         // `\\?\` добавляем сами: без него сегмент `COM1` или `CON` открыл бы устройство.
         let verbatim = format!(r"\\?\{path}");
-        // Символическая ссылка может вести на `\\server\share`, и `GetLongPathNameW` пошла бы по ней в сеть. Поэтому
-        // идём от корня, не открывая цель ссылок; любая точка повторной обработки (и облачная папка) — отказ.
-        // ponytail: между проверкой и вызовом папку можно подменить ссылкой; если это станет угрозой — обход по
-        // дескрипторам. Пути через ссылки остаются короткими.
-        let ends = verbatim
-            .match_indices('\\')
-            .map(|(i, _)| i)
-            .skip(4) // `\\?\` и `X:\`
-            .chain([verbatim.len()]);
-        for end in ends {
-            let attrs = std::fs::symlink_metadata(&verbatim[..end])
-                .ok()?
-                .file_attributes();
-            if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return None;
-            }
+        // Дескрипторы живут до конца функции — дольше вызова `GetLongPathNameW`.
+        let held = hold(&verbatim)?;
+        if !fixed_volume(held.last()?) {
+            return None;
         }
         let w: Vec<u16> = verbatim.encode_utf16().chain([0]).collect();
         let mut buf = [0u16; 1024];
@@ -149,6 +188,13 @@ mod tests {
             r"C:LONGNA~1\e.exe",
             r"LONGNA~1\e.exe",
             r"%HOMEPATH%\LONGNA~1\e.exe",
+            r"C:%HomePath%\LONGNA~1\e.exe",
+            r"%UserProfile%\LONGNA~1\e.exe",
+            r"%APPDATA%\LONGNA~1\e.exe",
+            r"%LocalAppData%\LONGNA~1\e.exe",
+            r"%TEMP%\LONGNA~1\e.exe",
+            r"%tmp%\LONGNA~1\e.exe",
+            r"C:\Users\%USERNAME%\LONGNA~1\e.exe",
             r"%FOO%\LONGNA~1\e.exe",
             r"C:\LongName\e.exe",
             r"C:\LONGNA~1\..\e.exe",
@@ -230,6 +276,29 @@ mod tests {
                 let p = p.to_str().unwrap();
                 assert_eq!(expand(p, 'C'), p);
             }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Пока путь удерживается, ни папку, ни файл нельзя убрать и поставить на их место ссылку.
+        #[test]
+        fn held_path_cannot_be_replaced() {
+            let d = tmp("held");
+            let (dir, file) = (d.join("dir"), d.join("dir").join("e.exe"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(&file, b"x").unwrap();
+            let verbatim = |p: &Path| format!(r"\\?\{}", p.to_str().unwrap());
+
+            let held = super::super::win::hold(&verbatim(&file)).unwrap();
+            assert!(std::fs::remove_file(&file).is_err());
+            assert!(std::fs::rename(&file, d.join("f2")).is_err());
+            assert!(std::fs::rename(&dir, d.join("d2")).is_err());
+            drop(held);
+            std::fs::remove_file(&file).unwrap();
+
+            let held = super::super::win::hold(&verbatim(&dir)).unwrap();
+            assert!(std::fs::remove_dir(&dir).is_err());
+            assert!(std::fs::rename(&dir, d.join("d2")).is_err());
+            drop(held);
             let _ = std::fs::remove_dir_all(&d);
         }
 
