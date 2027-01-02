@@ -22,7 +22,7 @@ function New-Symlink([string]$p, [string]$to, [switch]$Dir) {
     if ($Dir) { cmd.exe /c mklink /D $p $to 2>&1 | Out-Null } else { cmd.exe /c mklink $p $to 2>&1 | Out-Null }
     if ($LASTEXITCODE -ne 0) { $script:symlinks = $false }
 }
-function New-Data([string]$p) { foreach ($s in 'logs', 'reports', 'updates') { New-Dir (Join-Path $p $s) } }
+function New-Data([string]$p) { foreach ($s in 'logs', 'reports', 'updates', 'threats') { New-Dir (Join-Path $p $s) } }
 
 Initialize-GuardianPurge
 if (Exists $Work) { cmd.exe /c rmdir /s /q "$Work" }
@@ -52,11 +52,13 @@ New-Item -ItemType HardLink -Path (Join-Path $data "reports\report-$([guid]::New
 New-File (Join-Path $data "reports\report-$([guid]::NewGuid()).json.tmp\x.txt")
 New-Junction (Join-Path $data 'updates\release-v1.json') $outer
 New-File (Join-Path $data 'updates\GuardianAI-0.2.0.msi\x.txt')
+foreach ($f in 'index.json', 'index.tmp', 'download.tmp', 'parsed.tmp', "kev-$('a' * 64).jsonl", "modified-$('b' * 64).jsonl", "2026-$('c' * 64).jsonl") { New-File (Join-Path $data "threats\$f") }
+New-Junction (Join-Path $data 'threats\consent') $outer
 New-Junction (Join-Path $data 'cloud-device.bin') $outer
 New-File (Join-Path $data 'cloud-device.bin.tmp\x.txt')
 New-Dir (Join-Path $data 'access-status.bin')
 New-Symlink (Join-Path $data 'access-status.bin.tmp') $target
-foreach ($m in "cloud-device.bin.moved-$guid", "logs\agent.log.moved-$guid", "reports\baseline.json.moved-$guid", "updates\GuardianAI-0.2.0.msi.moved-$guid") {
+foreach ($m in "cloud-device.bin.moved-$guid", "logs\agent.log.moved-$guid", "reports\baseline.json.moved-$guid", "updates\GuardianAI-0.2.0.msi.moved-$guid", "threats\index.json.moved-$guid") {
     $m = Join-Path $data $m
     New-File (Join-Path $m 'a\b\c.txt')
     (Get-Item -LiteralPath (Join-Path $m 'a\b\c.txt')).IsReadOnly = $true
@@ -98,6 +100,8 @@ $keep = @(
     "agent.log.moved-$guid\x.txt"
     "logs\agent.log.moved-$guid.bak\x.txt"
     "logs\actions.log.moved-$guid"
+    "threats\kev-$('a' * 63).jsonl"
+    "threats\consent.txt"
     # Похожие символы Юникода: знак кельвина (U+212A) вместо k, İ (U+0130) вместо i.
     "updates\release-v1.json.$([char]0x212A)ey.minisig"
     "cloud-dev$([char]0x0130)ce.bin"

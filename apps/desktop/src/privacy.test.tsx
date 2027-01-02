@@ -36,17 +36,14 @@ const click = async (name: string) => {
 };
 
 describe("экран «Приватность» (T-0044)", () => {
-  it("сейчас ничего не уходит: облачная часть не подключена, переключатель выключен и недоступен", async () => {
+  it("сейчас ничего не уходит, статистика не собирается: переключателя аналитики нет", async () => {
     await open();
     expect(document.querySelector('[role="status"]')?.textContent).toBe("ничего");
-    const sw = document.querySelector<HTMLInputElement>("#cloud-analytics")!;
-    expect(sw.getAttribute("role")).toBe("switch");
-    expect(sw.checked).toBe(false);
-    expect(sw.disabled).toBe(true);
-    expect(document.getElementById(sw.getAttribute("aria-describedby")!)?.textContent).toContain(
-      "Облачная часть не подключена, данные не покидают устройство",
-    );
-    expect(document.querySelector('label[for="cloud-analytics"]')?.textContent).toContain("Облачная аналитика");
+    const sent = document.querySelector("#sent-h")!.parentElement!;
+    expect(sent.querySelector('[role="note"]')?.textContent).toContain("Guardian не собирает статистику использования");
+    expect(sent.querySelector('[role="note"]')?.textContent).toContain("Облачная часть не подключена, данные не покидают устройство");
+    expect(document.querySelector('input, [role="switch"]')).toBeNull();
+    expect(text()).not.toMatch(/аналитик/i);
   });
 
   it("перечень данных — из каталога: каждая запись в своей группе по leaves_device, плюс «не собирается никогда»", async () => {
@@ -56,13 +53,31 @@ describe("экран «Приватность» (T-0044)", () => {
       "Может уйти только с вашего согласия",
       "Учётные данные для облака",
       "Только проверка подписи при установке обновления",
+      "Загружается с вашего согласия (CISA, NVD)",
       "Не покидает этот компьютер",
     ]);
     const shown = groups.map((g) => [...g.querySelectorAll("li")].map((li) => li.textContent));
-    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "revocation_on_consent", "never"].entries())
+    for (const [i, leaves] of ["on_consent", "credential_to_cloud", "revocation_on_consent", "download_on_consent", "never"].entries())
       expect(shown[i]).toEqual(inventory.entries.filter((e) => e.leaves_device === leaves).map((e) => e.title));
     expect(shown.flat()).toHaveLength(inventory.entries.length);
     for (const t of inventory.not_collected) expect(text()).toContain(t);
+  });
+
+  it("загрузка CISA и NVD: что видят сайты и состояние согласия; без ответа службы — «неизвестно»", async () => {
+    for (const [state, expected] of [
+      ["on", "Сейчас загрузка разрешена"],
+      ["off", "Сейчас загрузка выключена: запросов нет"],
+      ["unavailable", "разрешена ли загрузка, неизвестно"],
+    ]) {
+      mockIPC((cmd) => (cmd === "threat_data" ? { state } : null));
+      await open();
+      const group = [...document.querySelectorAll("#catalog-h ~ div")].find((g) => g.textContent!.includes("CISA"))!;
+      expect(group.textContent).toContain("сайты источников видят IP-адрес, время и имя программы в запросе файлов");
+      expect(group.querySelector('[role="status"]')?.textContent).toContain(expected);
+      act(() => root.unmount());
+      document.body.replaceChildren();
+    }
+    await open();
   });
 
   it("экспорт — только после подтверждения с предупреждением; отмена ничего не делает", async () => {

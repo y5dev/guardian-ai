@@ -31,6 +31,7 @@ describe("неподдерживаемая Windows — режим диагнос
   it("предупреждение есть, исправлений нет", () => {
     const h = dash(old());
     expect(h).toContain("режиме диагностики");
+    expect(h).not.toContain("ESU");
     expect(h).not.toContain("Исправить:");
     expect(buildView(old()).problems[0].fix).toBeUndefined();
   });

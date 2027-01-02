@@ -37,6 +37,7 @@ describe("стенд состояний (только dev)", () => {
       defNone: "Служба Guardian",
       reportAll: "Все проблемы: 7",
       reportStale: "Ниже прежний отчёт",
+      reportVulnerable: "Уязвимые программы: 28",
       reportNone: "Проверка ещё не выполнялась",
       reportForeign: "связь со службой заблокирована",
       reportLoading: 'class="skeleton"',
