@@ -40,7 +40,7 @@ const DAY: u64 = 86_400;
 const OFF_RULES: [(&str, &[&str]); 3] = [
     ("defender", &["DEF-001"]),
     ("firewall", &["FW-001", "FW-002"]),
-    ("windows_update", &["WU-001"]),
+    ("windows_update", &["WU-001", "WU-007", "WU-010", "WU-011"]),
 ];
 
 /// Настройки окна. `normal` — ключи отметок «это нормально» (`apps/desktop/src/normal.ts`).
@@ -130,6 +130,8 @@ pub struct State {
     entries: Vec<Vec<String>>,
     /// То же для новых программ.
     programs: Vec<Vec<String>>,
+    /// Ключи находок «обновления остановлены» из последней полной проверки (WU-010/011 можно отметить «это нормально»).
+    updates: Vec<String>,
     /// В последнем отчёте был сброс базы: пока он повторяется, это тот же сброс.
     reset: bool,
     /// Когда категорию показывали в последний раз (unix, секунды).
@@ -175,13 +177,18 @@ fn mark_key(finding: &Value, event: &Value) -> String {
         .as_str()
         .unwrap_or_else(|| str_of(event, "component"));
     let path = str_of(&event["subject"], "path").to_lowercase();
+    // Как в normalKey: event_id различает только записи автозагрузки и программы.
+    let once = match str_of(event, "kind") {
+        "autostart_added" | "program_installed" => str_of(event, "event_id"),
+        _ => "",
+    };
     serde_json::json!([
         component,
         str_of(finding, "rule_id"),
         str_of(finding, "severity"),
         str_of(&event["subject"], "name"),
         path,
-        str_of(event, "event_id"),
+        once,
     ])
     .to_string()
 }
@@ -210,6 +217,9 @@ impl State {
             |keys: &Vec<String>| keys.is_empty() || !keys.iter().all(|k| prefs.normal.contains(k));
         self.entries.retain(|k| prefs.autostart && unmarked(k));
         self.programs.retain(|k| prefs.programs && unmarked(k));
+        if !unmarked(&self.updates) {
+            self.pending.remove("windows_update");
+        }
     }
 
     /// Учесть отчёт службы (уже проверенный по схеме).
@@ -221,27 +231,47 @@ impl State {
             if !checked.iter().any(|c| c.as_str() == Some(category)) {
                 continue;
             }
-            let now = if rules.iter().any(|r| has(r)) {
+            let off = rules.iter().any(|r| has(r));
+            let warning = findings.iter().any(|f| {
+                rules.contains(&str_of(f, "rule_id"))
+                    && matches!(str_of(f, "severity"), "high" | "critical")
+            });
+            let before = self.known.get(category).map(String::as_str);
+            // T-0187: об обновлениях после рекомендации возможно предупреждение. «off_low» — предупреждения ещё не
+            // было; «off» держится до восстановления, чтобы не предупреждать повторно.
+            let low = category == "windows_update"
+                && !warning
+                && (before != Some("off") || self.pending.get(category) == Some(&true));
+            let now = if off && low {
+                "off_low"
+            } else if off {
                 "off"
             } else if category == "defender" && has("DEF-007") {
                 "partial"
             } else {
                 "ok"
             };
-            let before = self.known.get(category).map(String::as_str);
             let changed = self.started && before != Some(now);
             // T-0154: и после «выключено» тоже — частичное подтверждение можно подделать.
             let partial = changed && now == "partial";
-            let warning = findings.iter().any(|f| {
-                rules.contains(&str_of(f, "rule_id"))
-                    && matches!(str_of(f, "severity"), "high" | "critical")
-            });
-            if now == "off" {
+            if off {
                 if changed || self.pending.contains_key(category) {
                     self.pending.insert(category.into(), warning);
                 }
             } else {
                 self.pending.remove(category);
+            }
+            if category == "windows_update" {
+                let events = list(report, "events");
+                self.updates = findings
+                    .iter()
+                    .filter(|f| rules.contains(&str_of(f, "rule_id")))
+                    .map(|f| {
+                        let id = str_of(f, "event_id");
+                        let event = events.iter().find(|e| str_of(e, "event_id") == id);
+                        mark_key(f, event.unwrap_or(&Value::Null))
+                    })
+                    .collect();
             }
             if category == "defender" {
                 if partial {
@@ -416,7 +446,7 @@ pub fn text(category: &str, warning: bool) -> Option<(&'static str, &'static str
     let body = match category {
         "defender" => body!("Похоже, защита Defender выключена."),
         "firewall" => body!("Похоже, брандмауэр выключен или ослаблен."),
-        "windows_update" => body!("Похоже, автоматические обновления Windows выключены."),
+        "windows_update" => body!("Похоже, автоматические обновления Windows выключены или не работают."),
         "autostart" => body!("В автозагрузке появилась новая запись."),
         "programs" => body!("В списке установленных программ появилось новое."),
         "baseline_reset" => body!("Список изменений начат заново: прежние изменения неизвестны."),

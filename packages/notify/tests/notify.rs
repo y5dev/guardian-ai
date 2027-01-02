@@ -633,3 +633,132 @@ fn old_files_without_the_new_setting_count_it_as_on() {
     let mut s = old;
     assert_eq!(step(&mut s, &installed(&["a"]), T0), ["programs"]);
 }
+
+// T-0187: обновления остановлены не выключением, а службой, политикой без адреса или блокировкой серверов.
+fn found(rule: &str, severity: &str) -> Value {
+    report(&[(rule, severity)], &[], &ALL)
+}
+fn quiet_prefs() -> Prefs {
+    Prefs {
+        quiet: true,
+        ..Prefs::default()
+    }
+}
+
+#[test]
+fn disabled_update_service_warns_once_even_in_quiet_hours() {
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    s.observe(&ok());
+    s.observe(&bad("WU-007"));
+    let t = s.due(T0, NIGHT).unwrap();
+    assert!(t.warning);
+    assert_eq!(t.notices, ["windows_update"]);
+    s.shown(&t, T0);
+    s.observe(&bad("WU-007"));
+    assert_eq!(deliver(&mut s, T0 + DAY, NOON), NONE);
+}
+
+#[test]
+fn missing_server_and_blocked_servers_are_recommendations() {
+    for rule in ["WU-010", "WU-011"] {
+        let mut s = State::default();
+        s.set_prefs(quiet_prefs());
+        s.observe(&ok());
+        s.observe(&found(rule, "medium"));
+        assert_eq!(deliver(&mut s, T0, NIGHT), NONE, "{rule}");
+        let t = s.due(T0, NOON).unwrap();
+        assert!(!t.warning, "{rule}");
+        assert_eq!(t.notices, ["windows_update"]);
+        s.shown(&t, T0);
+        s.observe(&found(rule, "medium"));
+        assert_eq!(deliver(&mut s, T0 + DAY, NOON), NONE, "{rule}");
+    }
+}
+
+#[test]
+fn warning_follows_a_shown_recommendation_once() {
+    let rec = found("WU-011", "medium");
+    let both = report(&[("WU-011", "medium"), ("WU-007", "high")], &[], &ALL);
+    let mut s = State::default();
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &rec, T0), ["windows_update"]);
+    s.observe(&both);
+    let t = s.due(T0 + MIN_GAP, NOON).unwrap();
+    assert!(t.warning);
+    s.shown(&t, T0 + MIN_GAP);
+    // Повтор, уход high и его возвращение без восстановления — то же самое «остановлено».
+    for (i, r) in [&both, &both, &rec, &both].into_iter().enumerate() {
+        assert_eq!(step(&mut s, r, T0 + (i as u64 + 1) * DAY), NONE, "{i}");
+    }
+    // Предупреждение, не успевшее показаться и сменившееся рекомендацией, не считается присланным.
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&both);
+    s.observe(&rec);
+    assert!(!s.due(T0, NOON).unwrap().warning);
+    s.observe(&both);
+    assert!(s.due(T0, NOON).unwrap().warning);
+}
+
+#[test]
+fn incomplete_update_check_keeps_the_state() {
+    let partial = report(&[], &[], &["defender", "firewall", "autostart"]);
+    let off = found("WU-010", "medium");
+    assert_eq!(
+        run(&[ok(), off.clone(), partial, off]),
+        [NONE, vec!["windows_update"], NONE, NONE]
+    );
+}
+
+#[test]
+fn disabled_update_category_is_silent_for_stopped_updates() {
+    let off = Prefs {
+        windows_update: false,
+        ..Prefs::default()
+    };
+    for (rule, severity) in [
+        ("WU-007", "high"),
+        ("WU-010", "medium"),
+        ("WU-011", "medium"),
+    ] {
+        assert_eq!(
+            run_with(off.clone(), &[ok(), found(rule, severity)]),
+            [NONE, NONE]
+        );
+    }
+}
+
+#[test]
+fn stopped_updates_marked_normal_are_not_announced() {
+    let mut r = found("WU-011", "medium");
+    r["findings"][0]["component"] = json!("windows_update");
+    r["findings"][0]["event_id"] = json!("w");
+    r["events"] = json!([{
+        "event_id": "w", "kind": "protection_state_changed", "component": "windows_update",
+        "severity": "medium", "subject": { "name": "updates_servers_blocked" }
+    }]);
+    let marked = Prefs {
+        normal: vec![
+            r#"["windows_update","WU-011","medium","updates_servers_blocked","",""]"#.into(),
+        ],
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(marked.clone(), &[ok(), r.clone()]), [NONE, NONE]);
+    // Отметили, пока рекомендация ждала, — не показываем.
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&r);
+    s.set_prefs(marked.clone());
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+    // Неотмеченное рядом отметка не глушит.
+    let mut two = r;
+    two["findings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "rule_id": "WU-007", "severity": "high", "points": 10 }));
+    assert_eq!(
+        run_with(marked, &[ok(), two]),
+        [NONE, vec!["windows_update"]]
+    );
+}

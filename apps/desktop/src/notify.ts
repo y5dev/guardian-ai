@@ -11,7 +11,7 @@ export type Category = (typeof CATEGORIES)[number];
 export const CATEGORY_LABEL: Record<Category, string> = {
   defender: "Защита Defender выключена",
   firewall: "Брандмауэр выключен или ослаблен",
-  windows_update: "Автоматические обновления Windows выключены",
+  windows_update: "Обновления Windows выключены или не работают",
   autostart: "Появилась новая запись в автозагрузке",
   programs: "Установлена новая программа",
 };
