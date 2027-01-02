@@ -1105,6 +1105,11 @@ pub fn threat_data() -> ServiceReply<bool> {
     service_request(IpcCommand::ThreatData, None, crate::threat_data)
 }
 
+/// Состояние обновлений программы (`update_status`).
+pub fn update_status() -> ServiceReply<crate::UpdateStatus> {
+    service_request(IpcCommand::UpdateStatus, None, crate::update_status)
+}
+
 /// Этот процесс — в активной консольной сессии (только её пользователя пускает DACL службы).
 fn in_console_session() -> bool {
     let mut s = u32::MAX;

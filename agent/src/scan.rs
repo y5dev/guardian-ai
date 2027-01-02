@@ -42,11 +42,12 @@ use crate::programs::{self, Inventory};
 use crate::report_state::{LiveReport, Parts};
 use crate::security_center::ThirdParty;
 use crate::threat_data;
+use crate::update_download::Updates;
 use guardian_ipc::{ReportAnswer, ReportBackend};
 use guardian_rules_engine::vulns;
 use guardian_shared_types::{
     Component, Error, History, IncompleteGap, IncompleteReason, InstalledProgram, ReportState,
-    ScanReport, VulnerabilityCheck,
+    ScanReport, UpdateStatus, VulnerabilityCheck,
 };
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -576,6 +577,8 @@ struct Shared {
     history: OnceLock<history::Reader>,
     /// Каталог данных об уязвимостях: по нему отвечает команда `threat_data`.
     threats: OnceLock<PathBuf>,
+    /// Обновления программы (команда `update_status`).
+    updates: OnceLock<Arc<Updates>>,
 }
 
 /// Ответы службы на команды отчёта. Дёшево клонируется (общее состояние).
@@ -604,6 +607,7 @@ impl Scanner {
             baseline: OnceLock::new(),
             history: OnceLock::new(),
             threats: OnceLock::new(),
+            updates: OnceLock::new(),
         }))
     }
 
@@ -620,6 +624,11 @@ impl Scanner {
     /// Повторный вызов ничего не меняет.
     pub fn watch_threats(&self, dir: PathBuf) {
         let _ = self.0.threats.set(dir);
+    }
+
+    /// Повторный вызов ничего не меняет.
+    pub fn watch_updates(&self, updates: Arc<Updates>) {
+        let _ = self.0.updates.set(updates);
     }
 
     pub fn live(&self) -> &Arc<LiveReport> {
@@ -680,6 +689,10 @@ impl ReportBackend for Scanner {
                 History::new(Vec::new(), Vec::new(), false, None, None).expect("пустая история")
             }
         }
+    }
+
+    fn updates(&self) -> Option<UpdateStatus> {
+        self.0.updates.get().map(|u| u.status())
     }
 
     fn threat_data(&self) -> bool {

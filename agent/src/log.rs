@@ -65,7 +65,7 @@ pub(crate) fn is_plain_file(f: &File) -> bool {
 }
 
 #[cfg(unix)]
-fn is_plain_file(f: &File) -> bool {
+pub(crate) fn is_plain_file(f: &File) -> bool {
     use std::os::unix::fs::MetadataExt;
     f.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1)
 }
