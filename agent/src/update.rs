@@ -253,7 +253,7 @@ pub(crate) fn windows_dir() -> Option<PathBuf> {
 /// Возвращает переменным `SystemRoot` и `SystemDrive` этого процесса системные значения. По ним Windows раскрывает и путь
 /// известных папок: ProgramData записана в реестре как `%SystemDrive%\ProgramData`. Каталог Windows узнать не удалось —
 /// переменные удаляются, и такая папка не найдётся. Вызывать до запуска потоков.
-pub(crate) fn restore_system_env() {
+pub fn restore_system_env() {
     let dir = windows_dir();
     let drive = dir.as_ref().and_then(|d| d.to_str()?.get(..2));
     for (name, value) in [

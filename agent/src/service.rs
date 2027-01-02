@@ -34,8 +34,6 @@ define_windows_service!(ffi_service_main, service_main);
 
 /// Точка входа процесса в режиме службы (блокируется до остановки).
 pub fn run() -> windows_service::Result<()> {
-    // Переменные среды службы задаются в её разделе реестра: системным каталогам по ним не верим.
-    crate::update::restore_system_env();
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
@@ -487,7 +485,7 @@ mod tests {
         if expected.is_ok() {
             assert_eq!(std::env::var("ProgramData").as_deref(), Ok(FAKE));
             assert_eq!(std::env::var("SystemDrive").as_deref(), Ok("Q:"));
-            crate::update::restore_system_env(); // как в `run`
+            crate::update::restore_system_env(); // как в `main`
         }
         let dirs = format!(
             "{}|{}",
