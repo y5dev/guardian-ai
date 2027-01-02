@@ -714,6 +714,16 @@ mod win {
         }
     }
 
+    /// Вид полей SmartScreen → журнал службы (без значений), только когда он изменился с прошлой проверки.
+    fn note_smartscreen(raw: &smartscreen::RawSmartScreen) {
+        static LAST: Mutex<Option<[&str; 3]>> = Mutex::new(None);
+        let lines = smartscreen::journal_lines(raw);
+        if lock(&LAST).replace(lines) != Some(lines) {
+            let log = crate::log::Log::new(&crate::service::log_dir());
+            lines.into_iter().for_each(|l| log.line(l));
+        }
+    }
+
     /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
     /// порядка не зависят — они у каждого этапа по его ключу.
     const STAGES: usize = 9;
@@ -793,7 +803,11 @@ mod win {
                 Component::Smartscreen,
                 STAGE_TIMEOUT,
                 &now,
-                move || smartscreen::report_part(&smartscreen::collect(), &t, new_id),
+                move || {
+                    let raw = smartscreen::collect();
+                    note_smartscreen(&raw);
+                    smartscreen::report_part(&raw, &t, new_id)
+                },
             )?);
 
             let t = now.clone();

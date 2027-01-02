@@ -761,15 +761,27 @@ fn scan_checks() {
         .filter(|e| e.component() == Component::Smartscreen)
         .map(|e| format!("{:?}/{}", e.kind(), e.subject().map_or("-", |s| s.name())))
         .collect();
+    // Вид полей служба пишет в журнал сама: этот тест работает под другой учётной записью.
+    let journal = agent_log();
+    let kinds: Vec<&str> = journal
+        .lines()
+        .filter_map(|l| l.split_once(" smartscreen: ").map(|(_, kind)| kind))
+        .collect();
     log(&format!(
-        "scan_checks: SmartScreen под LocalService: incomplete={}, checked={}, события: {ss:?}",
+        "scan_checks: SmartScreen под LocalService: {kinds:?}, incomplete={}, checked={}, события: {ss:?}",
         incomplete.contains(&Component::Smartscreen),
         checked.contains(&Component::Smartscreen)
     ));
     assert!(
         !ss.iter().any(|e| e.starts_with("CheckFailed")),
-        "SmartScreen под LocalService не читается: {ss:?}"
+        "SmartScreen под LocalService не читается: {kinds:?}, {ss:?}"
     );
+    for field in ["apps_policy", "apps_machine", "edge_policy"] {
+        assert!(
+            kinds.iter().any(|k| k.starts_with(field)),
+            "нет вида поля {field} в журнале службы:\n{journal}"
+        );
+    }
     assert!(
         incomplete.contains(&Component::Smartscreen) && !checked.contains(&Component::Smartscreen),
         "Smartscreen: в incomplete, не в checked: {incomplete:?} / {checked:?}"

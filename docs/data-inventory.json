@@ -32,8 +32,8 @@
     {
       "id": "DI-003",
       "title": "Состояние SmartScreen",
-      "collected": "Реализовано (agent/src/smartscreen.rs, T-0197), только настройки для всего компьютера: выключен ли SmartScreen для приложений и файлов групповой политикой или параметром компьютера и выключен ли он обязательной политикой в Microsoft Edge. Не собирается: личные настройки пользователя (#120), в том числе для Microsoft Store — для Store Microsoft описывает только параметр в разделе пользователя; рекомендуемая политика Edge (пользователь может её изменить).",
-      "source": "Реестр HKLM, три значения: EnableSmartScreen в SOFTWARE\\Policies\\Microsoft\\Windows\\System, SmartScreenEnabled в SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer, SmartScreenEnabled в SOFTWARE\\Policies\\Microsoft\\Edge. Только чтение, под LocalService; раздел пользователя (HKCU) и профили браузеров не читаются.",
+      "collected": "Реализовано (agent/src/smartscreen.rs, T-0197), только настройки для всего компьютера: выключен ли SmartScreen для приложений и файлов групповой политикой или параметром компьютера и выключен ли он обязательной политикой в Microsoft Edge. Не собирается: личные настройки пользователя (#120), в том числе для Microsoft Store — для Store Microsoft описывает только параметр в разделе пользователя; рекомендуемая политика Edge (пользователь может её изменить); настройки, заданные через управление устройством (MDM, PolicyManager).",
+      "source": "Реестр HKLM, три значения: EnableSmartScreen в SOFTWARE\\Policies\\Microsoft\\Windows\\System, SmartScreenEnabled в SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer, SmartScreenEnabled в SOFTWARE\\Policies\\Microsoft\\Edge. Только чтение: служба — под LocalService, CLI читает те же значения от имени пользователя, который её запустил. Раздел пользователя (HKCU) и профили браузеров не читаются.",
       "purpose": "Ответ «не отключена ли важная защита» (F003).",
       "storage": "В снимке состояния в хранилище службы.",
       "retention": "В составе истории снимков (90 дней).",
@@ -200,7 +200,7 @@
     {
       "id": "DI-015",
       "title": "Журнал службы и диагностика",
-      "collected": "Время и фиксированные сообщения жизненного цикла службы (запуск, остановка, сон и пробуждение); при фатальной ошибке запуска — фиксированный текст и код ошибки, без текста ошибки ОС.",
+      "collected": "Время и фиксированные сообщения жизненного цикла службы (запуск, остановка, сон и пробуждение); при фатальной ошибке запуска — фиксированный текст и код ошибки, без текста ошибки ОС; для трёх полей SmartScreen (DI-003) — вид: задано, не задано или неизвестно, без значения.",
       "source": "Сама служба (agent/src/log.rs).",
       "purpose": "Диагностика сбоев.",
       "storage": "Файл %ProgramData%\\GuardianAI\\logs\\agent.log; если каталога нет — журнал событий Windows (Application, источник GuardianAI).",

@@ -96,6 +96,20 @@ pub fn report_part(
     Ok(out)
 }
 
+/// Строки для журнала службы: вид каждого поля (`Unset`, `Set`, `Unknown`) без значения.
+pub fn journal_lines(raw: &RawSmartScreen) -> [&'static str; 3] {
+    macro_rules! line {
+        ($field:ident) => {
+            match raw.$field {
+                Val::Unknown => concat!("smartscreen: ", stringify!($field), " Unknown"),
+                Val::Unset => concat!("smartscreen: ", stringify!($field), " Unset"),
+                Val::Set(_) => concat!("smartscreen: ", stringify!($field), " Set"),
+            }
+        };
+    }
+    [line!(apps_policy), line!(apps_machine), line!(edge_policy)]
+}
+
 /// Читает политики и параметр компьютера. Любой сбой (нет доступа, другой тип) — `Unknown` в своём поле.
 #[cfg(windows)]
 pub fn collect() -> RawSmartScreen {
@@ -249,6 +263,33 @@ mod tests {
         }
         for v in ["", "Off ", "0", "disabled"] {
             assert_eq!(machine_value(v), Val::Unknown, "{v}");
+        }
+    }
+
+    #[test]
+    fn journal_names_the_kind_but_not_the_value() {
+        assert_eq!(
+            journal_lines(&raw(Val::Set(0), Val::Unset, Val::Unknown)),
+            [
+                "smartscreen: apps_policy Set",
+                "smartscreen: apps_machine Unset",
+                "smartscreen: edge_policy Unknown"
+            ]
+        );
+    }
+
+    /// Личные настройки не читаются (#120): модуль не открывает реестр сам, а только через чтение HKLM из `windows_update`.
+    #[test]
+    fn user_registry_is_never_read() {
+        let src = include_str!("smartscreen.rs");
+        let code = src.split("\nmod tests {").next().unwrap();
+        for bad in [
+            "HKEY_CURRENT_USER",
+            "HKEY_USERS",
+            "RegOpenCurrentUser",
+            "RegOpenKeyExW",
+        ] {
+            assert!(!code.contains(bad), "{bad}");
         }
     }
 

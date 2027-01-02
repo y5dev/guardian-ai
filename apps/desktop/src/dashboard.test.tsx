@@ -79,6 +79,7 @@ describe("отчёт", () => {
     const c = v.components.find((x) => x.id === "smartscreen")!;
     expect(c.text).toBe("проверено не полностью");
     expect(c.note).toContain("личные настройки SmartScreen");
+    expect(c.note).toContain("через управление устройством (MDM), Guardian не проверяет");
     expect(v.problems[0].title).toBe("Проверено не полностью: SmartScreen");
     expect(v.problems[0].todo).toContain("личные настройки SmartScreen пока не проверяются");
     expect(v.problems[0].todo).not.toContain("Автозагрузка");

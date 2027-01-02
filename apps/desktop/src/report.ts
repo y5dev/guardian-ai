@@ -51,7 +51,7 @@ const NETWORK_NOTE =
 
 /** Служба читает только параметры компьютера: «включён» про SmartScreen было бы неправдой. */
 const SMARTSCREEN_NOTE =
-  "проверены только настройки для всего компьютера; ваши личные настройки SmartScreen, в том числе в Edge и Microsoft Store, Guardian не видит";
+  "проверены только настройки для всего компьютера; ваши личные настройки SmartScreen, в том числе в Edge и Microsoft Store, и настройки, заданные через управление устройством (MDM), Guardian не проверяет";
 
 export function componentState(r: ScanReport, c: Component): ComponentState {
   if (r.checked_components.includes(c)) return LIST_ONLY.includes(c) ? "list_only" : "checked";

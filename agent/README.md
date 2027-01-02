@@ -138,7 +138,8 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
   и `agent/scripts/uninstall-service.ps1 [-PurgeLogs]`. Тип запуска — автоматический. Обновление службу не удаляет, а
   настраивает заново; служба, помеченная к удалению, — [installer/README.md](../installer/README.md).
 - **Журнал:** `%ProgramData%\GuardianAI\logs\agent.log` (+ один `agent.log.old`, ротация при 1 МБ). Пишутся только
-  фиксированные сообщения жизненного цикла: без путей, имён пользователей, содержимого файлов и данных о системе.
+  фиксированные сообщения жизненного цикла: без путей, имён пользователей, содержимого файлов и значений настроек. О проверках —
+  только имена непрочитанных полей Windows Update и вид полей SmartScreen (`Unset`, `Set`, `Unknown`).
 - **Каталог данных** — по известной папке Windows (`SHGetKnownFolderPath`), а не по переменной `ProgramData`. Её путь Windows
   раскрывает через `SystemDrive`, поэтому при старте служба, `update` и `guardian-fix.exe` возвращают `SystemDrive` и `SystemRoot` системные значения. Запасного пути
   нет: папку узнать не удалось — служба пишет «fatal: data folder unknown» в журнал событий Windows и останавливается.
