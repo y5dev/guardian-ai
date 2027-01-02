@@ -40,9 +40,9 @@ test("проверка совместимости: OR — любая из раз
 const noCargo = !process.env.CI && spawnSync("cargo", ["--version"]).status !== 0;
 
 test("список сторонних компонентов соответствует lock-файлам, лицензии совместимы", { skip: noCargo }, () => {
-  // components() в сеть не ходит (--frozen), поэтому крейты скачиваются здесь.
+  // components() в сеть не ходит (--frozen), поэтому крейты скачиваются здесь — без --target: на Linux нужны и крейты хоста.
   for (const manifest of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"])
-    execFileSync("cargo", ["fetch", "--locked", "--target", "x86_64-pc-windows-msvc", "--manifest-path", manifest], { cwd: root });
+    execFileSync("cargo", ["fetch", "--locked", "--manifest-path", manifest], { cwd: root });
   const list = components({ desktop: true }); // бросает на несовместимой лицензии
   const locked = read("Cargo.lock") + read("apps/desktop/src-tauri/Cargo.lock");
   const npmLock = JSON.parse(read("apps/desktop/package-lock.json")).packages;
