@@ -269,10 +269,14 @@ impl Vault for cloud_auth::store::CredentialStore {
     }
 }
 
+/// ВРЕМЕННО (T-0237).
+pub static CLOUD_BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Один круг потока: строка журнала и продолжать ли. Только фиксированный текст.
 pub fn tick<T: Transport>(client: &mut Client<T>, vault: &impl Vault) -> (&'static str, bool) {
     // Испорченный файл — как «нет данных»: регистрируемся заново, новый файл его заменит.
     let current = vault.load().unwrap_or_default();
+    let _busy = CLOUD_BUSY.lock().unwrap_or_else(|e| e.into_inner());
     match client.ensure(current.as_ref()) {
         Ok(None) => ("cloud: credentials valid", true),
         Ok(Some(c)) => match vault.save(&c) {

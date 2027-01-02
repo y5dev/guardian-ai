@@ -638,6 +638,11 @@ impl Scanner {
     /// Тело потока проверки. Что бы ни случилось (в том числе паника), проверка помечается оконченной.
     fn execute(&self, run: Run) {
         let sh = &self.0;
+        drop(
+            crate::cloud_client::CLOUD_BUSY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let last = catch_unwind(AssertUnwindSafe(|| match (sh.job)(&run) {
             Outcome::Canceled => Last::Canceled,
             Outcome::Failed => Last::Failed,

@@ -623,6 +623,140 @@ fn cloud_network_failure_does_not_affect_local_scan() {
     drop(hang); // отпустить «сеть»
 }
 
+/// T-0146: облако — отдельный поток со своим транспортом; сеть, которая висит и падает, не задерживает локальную
+/// проверку и не меняет её итог.
+#[test]
+fn t0237_repro_old() {
+    use guardian_agent::cloud_auth::Credentials;
+    use guardian_agent::cloud_client::{
+        self, Config, Endpoint, NetError, Response, Transport, Vault,
+    };
+
+    // Сообщает о попытке и «висит», пока тест не бросит отправителя `hang`, затем обрыв.
+    struct Down(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Transport for Down {
+        fn post(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
+            let _ = self.0.send(());
+            let _ = self.1.recv();
+            Err(NetError::Network)
+        }
+    }
+    struct NoVault;
+    impl Vault for NoVault {
+        fn load(&self) -> io::Result<Option<Credentials>> {
+            Ok(None)
+        }
+        fn save(&self, _: &Credentials) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let summary = |r: &ScanReport| {
+        (
+            r.score(),
+            r.status(),
+            r.checked_components().to_vec(),
+            r.incomplete_components().to_vec(),
+            r.incomplete_reasons().to_vec(),
+            r.findings().len(),
+        )
+    };
+    let collect = || scanner(|| Ok(inventory(true)), || Ok(proc_list(3, 0)));
+    let offline = summary(&scan_once(&collect()));
+
+    let (called, calls) = mpsc::channel();
+    let (hang, hung) = mpsc::channel::<()>();
+    let on = Config {
+        enabled: true,
+        url: "https://cloud.guardian.invalid",
+    };
+    let transport = move |_: &Endpoint| {
+        std::thread::sleep(Duration::from_secs(2));
+        Some(Down(called, hung))
+    };
+    let worker =
+        cloud_client::start(&on, transport, NoVault, |_| {}).expect("поток облака запущен");
+    // Сначала попытка, потом проверка: иначе под нагрузкой проверка кончается раньше, чем поток облака начал.
+    let t = std::time::Instant::now();
+    let with_cloud_down = summary(&scan_once(&collect()));
+    assert!(t.elapsed() < WAIT);
+    assert_eq!(
+        with_cloud_down, offline,
+        "итог проверки не зависит от облака"
+    );
+    assert!(calls.try_recv().is_ok(), "старая проверка: сразу после");
+    drop(worker);
+    drop(hang); // отпустить «сеть»
+}
+
+/// T-0146: облако — отдельный поток со своим транспортом; сеть, которая висит и падает, не задерживает локальную
+/// проверку и не меняет её итог.
+#[test]
+fn t0237_never_called() {
+    use guardian_agent::cloud_auth::Credentials;
+    use guardian_agent::cloud_client::{
+        self, Config, Endpoint, NetError, Response, Transport, Vault,
+    };
+
+    // Сообщает о попытке и «висит», пока тест не бросит отправителя `hang`, затем обрыв.
+    struct Down(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Transport for Down {
+        fn post(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
+            let _ = self.0.send(());
+            let _ = self.1.recv();
+            Err(NetError::Network)
+        }
+    }
+    struct NoVault;
+    impl Vault for NoVault {
+        fn load(&self) -> io::Result<Option<Credentials>> {
+            Ok(None)
+        }
+        fn save(&self, _: &Credentials) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let summary = |r: &ScanReport| {
+        (
+            r.score(),
+            r.status(),
+            r.checked_components().to_vec(),
+            r.incomplete_components().to_vec(),
+            r.incomplete_reasons().to_vec(),
+            r.findings().len(),
+        )
+    };
+    let collect = || scanner(|| Ok(inventory(true)), || Ok(proc_list(3, 0)));
+    let offline = summary(&scan_once(&collect()));
+
+    let (called, calls) = mpsc::channel();
+    let (hang, hung) = mpsc::channel::<()>();
+    let on = Config {
+        enabled: true,
+        url: "https://cloud.guardian.invalid",
+    };
+    let transport = move |_: &Endpoint| {
+        drop(Down(called, hung));
+        None::<Down>
+    };
+    let worker =
+        cloud_client::start(&on, transport, NoVault, |_| {}).expect("поток облака запущен");
+    // Сначала попытка, потом проверка: иначе под нагрузкой проверка кончается раньше, чем поток облака начал.
+    calls
+        .recv_timeout(WAIT)
+        .expect("облако действительно пыталось");
+    let t = std::time::Instant::now();
+    let with_cloud_down = summary(&scan_once(&collect()));
+    assert!(t.elapsed() < WAIT);
+    assert_eq!(
+        with_cloud_down, offline,
+        "итог проверки не зависит от облака"
+    );
+    drop(worker);
+    drop(hang); // отпустить «сеть»
+}
+
 /// Сбой сборщика SmartScreen (ошибка, паника, зависание): `check_failed` только у него, остальные проверки идут.
 #[test]
 fn broken_smartscreen_stage_does_not_stop_the_scan() {
