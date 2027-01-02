@@ -839,7 +839,11 @@ pub(crate) mod tests {
     #[test]
     fn any_other_redirect_is_refused_before_the_second_request() {
         let (cdn, seen) = server(Some(Cert::Good), Some(http("200 OK", "", b"data")));
+        let twice = ASSET.repeat(2);
+        let other = format!("{ASSET}location: https://example.com/f\r\n");
         for (code, header) in [
+            ("302 Found", twice.as_str()),
+            ("302 Found", other.as_str()),
             ("302 Found", ""),
             ("302 Found", "location: \r\n"),
             ("302 Found", "location: /f\r\n"),
@@ -852,7 +856,9 @@ pub(crate) mod tests {
                 "location: https://release-assets.githubusercontent.com.example/f\r\n",
             ),
             ("301 Moved Permanently", ASSET),
+            ("303 See Other", ASSET),
             ("307 Temporary Redirect", ASSET),
+            ("308 Permanent Redirect", ASSET),
         ] {
             let (ep, _) = server(Some(Cert::Good), Some(http(code, header, b"")));
             let got = follow(&ep, &cdn, 9, TIMEOUT);
@@ -862,6 +868,21 @@ pub(crate) mod tests {
         let long = format!("{}{}\r\n", ASSET.trim_end(), "x".repeat(9000));
         let (ep, _) = server(Some(Cert::Good), Some(http("302 Found", &long, b"")));
         assert_eq!(follow(&ep, &cdn, 9, TIMEOUT), Err(NetError::Redirect));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// `Location` в ответе не из 3xx — не перенаправление: второго запроса нет.
+    #[test]
+    fn location_outside_3xx_is_ignored() {
+        let (cdn, seen) = server(Some(Cert::Good), Some(http("200 OK", "", b"other")));
+        for (code, want) in [
+            ("200 OK", (200, b"data".to_vec())),
+            ("201 Created", (201, vec![])),
+            ("404 Not Found", (404, vec![])),
+        ] {
+            let (ep, _) = server(Some(Cert::Good), Some(http(code, ASSET, b"data")));
+            assert_eq!(follow(&ep, &cdn, 9, TIMEOUT), Ok(want), "{code}");
+        }
         assert!(seen.lock().unwrap().is_empty());
     }
 
