@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { ReportFinding, Severity } from "../../../packages/shared-types/src/generated";
+import type { ReportFinding, Severity, ThreatSourceState } from "../../../packages/shared-types/src/generated";
 import { report, vulnerabilitiesOf } from "./fixtures";
 import { loadNormal, NORMAL_CHANGED, saveNormal } from "./normal";
 import { IDLE, Report } from "./pages";
@@ -64,14 +64,60 @@ describe("экран «Отчёт»", () => {
     await act(() => userEvent.setup().click(more));
     expect(rows()).toBe(25);
     close();
-    // Совет на главной ведёт к обновлению; без согласия (поля нет) раздела нет, пустой список — не «уязвимостей нет».
+    // Совет на главной ведёт к обновлению.
     expect(buildView(r).next.text).toContain("Обновите программы");
     // Скрытые данные другой учётной записи совет не заслоняют: о них говорит отдельная заметка.
     expect(buildView({ ...r, other_account_data: true }).next.text).toContain("Обновите программы");
-    const html = (o: Parameters<typeof report>[0]) =>
-      renderToStaticMarkup(<Report service={svc} load={{ kind: "report", report: report(o) }} />);
-    expect(html({})).not.toContain("Уязвимые программы");
-    expect(html({ vulnerabilities: vulnerabilitiesOf(0) })).toContain("Это не значит, что уязвимостей нет");
+  });
+
+  // Только раздел уязвимостей: остальной экран к этим проверкам не относится.
+  const section = (o: Parameters<typeof report>[0]) => {
+    const html = renderToStaticMarkup(<Report service={svc} load={{ kind: "report", report: report(o) }} />);
+    return new DOMParser().parseFromString(html, "text/html").querySelector('[aria-labelledby="vuln-h"]')!.textContent!;
+  };
+  const sources = (kev: ThreatSourceState, nvd: ThreatSourceState) => ({
+    ...vulnerabilitiesOf(0),
+    sources: [
+      { source: "cisa_kev" as const, state: kev, ...(kev === "unavailable" ? {} : { as_of: "2026-11-02T12:00:00Z" }) },
+      { source: "nvd" as const, state: nvd, ...(nvd === "unavailable" ? {} : { as_of: "2026-11-03T12:00:00Z" }) },
+    ],
+  });
+
+  it("без согласия на загрузку (поля нет) раздел говорит, что данных нет, и не показывает «в порядке»", () => {
+    const text = section({});
+    expect(text).toContain("нет данных");
+    expect(text).toContain("Настройки");
+    expect(text).not.toMatch(/в порядке|Совпадений не найдено/);
+    // Чужие данные служба из отчёта убирает: причина может быть и в этом.
+    expect(section({ other_account_data: true })).toContain("другой учётной записи");
+  });
+
+  it("нет данных, данные устарели и совпадений нет — три разных состояния; дата данных показана", () => {
+    const none = section({ vulnerabilities: sources("unavailable", "unavailable") });
+    expect(none).toContain("Уязвимые программы: нет данных");
+    const stale = section({ vulnerabilities: sources("expired", "unavailable") });
+    expect(stale).toContain("Уязвимые программы: данные устарели");
+    expect(stale).toContain("02.11.2026");
+    for (const t of [none, stale]) expect(t).not.toContain("Совпадений не найдено");
+    const clean = section({ vulnerabilities: sources("fresh", "fresh") });
+    expect(clean).toContain("Уязвимые программы: 0");
+    expect(clean).toContain("Это не значит, что уязвимостей нет");
+    expect(clean).toContain("03.11.2026");
+    expect(clean).not.toContain("не всё проверено");
+    expect(section({ vulnerabilities: sources("fresh", "unavailable") })).toContain("не всё проверено");
+  });
+
+  it("совпадение с достоверностью low не выглядит подтверждённой уязвимостью", () => {
+    const vulnerabilities = vulnerabilitiesOf(1);
+    vulnerabilities.items[0] = { ...vulnerabilities.items[0], source: "cisa_kev", confidence: "low" };
+    const text = section({ vulnerabilities });
+    expect(text).toContain("Возможные совпадения: 1");
+    expect(text).toContain("Не подтверждено: Example Editor");
+    expect(text).not.toContain("Уязвимые программы");
+    expect(text).not.toContain("уже используется в атаках");
+    const next = buildView(report({ status: "attention", vulnerabilities })).next.text;
+    expect(next).toContain("Возможные совпадения");
+    expect(next).not.toContain("Обновите программы");
   });
 
   it("при 12 находках показывает все 12 по порядку; фильтр по важности оставляет только нужные", async () => {

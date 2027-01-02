@@ -77,6 +77,7 @@ pub enum Stage {
     SecurityCenter,
     Defender,
     Firewall,
+    Smartscreen,
     WindowsUpdate,
     Autostart,
     Programs,
@@ -84,6 +85,10 @@ pub enum Stage {
     Network,
     Vulnerabilities,
 }
+
+/// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
+/// порядка не зависят — они у каждого этапа по его ключу.
+pub const STAGES: usize = 10;
 
 /// Ключи мест перепроверки при смене сети — отдельный набор, не пересекающийся с [`Stage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -541,6 +546,22 @@ pub fn vulnerabilities(
         .transpose()
 }
 
+/// Этап «Уязвимости» полной проверки. Сбой `matching` (ошибка, паника, предел времени) портит только этот раздел:
+/// при согласии источники «недоступны», без него поля нет. Отмена останавливает всю проверку, как на любом этапе.
+pub fn vulnerability_stage(
+    st: &mut Steps<'_>,
+    dir: &Path,
+    now: u64,
+    matching: impl FnOnce() -> Result<Option<VulnerabilityCheck>, Error> + Send + 'static,
+) -> Result<Option<VulnerabilityCheck>, Stop> {
+    Ok(
+        match st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, matching)? {
+            Some(v) => v,
+            None => vulnerabilities(dir, None, now)?,
+        },
+    )
+}
+
 type Job = dyn Fn(&Run) -> Outcome + Send + Sync;
 type OnReport = dyn Fn(&OwnedReport) + Send + Sync;
 
@@ -737,7 +758,7 @@ mod win {
     use crate::com::ComSecurity;
     use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
-    use crate::{autostart, defender, firewall, windows_update};
+    use crate::{autostart, defender, firewall, smartscreen, windows_update};
     use guardian_shared_types::IncompleteReason;
 
     /// Причины `check_failed` Windows Update → журнал службы: только фиксированные имена полей, и только когда набор
@@ -764,9 +785,15 @@ mod win {
         }
     }
 
-    /// Сколько этапов в проверке (для прогресса): ключи [`Stage`], все безусловные. Места потоков от этого числа и
-    /// порядка не зависят — они у каждого этапа по его ключу.
-    const STAGES: usize = 9;
+    /// Вид полей SmartScreen → журнал службы (без значений), только когда он изменился с прошлой проверки.
+    fn note_smartscreen(raw: &smartscreen::RawSmartScreen) {
+        static LAST: Mutex<Option<[&str; 3]>> = Mutex::new(None);
+        let lines = smartscreen::journal_lines(raw);
+        if lock(&LAST).replace(lines) != Some(lines) {
+            let log = crate::log::Log::new(&crate::service::log_dir());
+            lines.into_iter().for_each(|l| log.line(l));
+        }
+    }
 
     /// Полная проверка: те же сборщики и тот же порядок, что у CLI, но результат — вклады для `LiveReport`.
     /// Под службой HKCU не собирается (T-0080): пользовательская автозагрузка и программы — «не проверено».
@@ -843,6 +870,19 @@ mod win {
 
             let t = now.clone();
             parts.other.push(st.part(
+                Stage::Smartscreen,
+                Component::Smartscreen,
+                STAGE_TIMEOUT,
+                &now,
+                move || {
+                    let raw = smartscreen::collect();
+                    note_smartscreen(&raw);
+                    smartscreen::report_part(&raw, &t, new_id)
+                },
+            )?);
+
+            let t = now.clone();
+            parts.other.push(st.part(
                 Stage::WindowsUpdate,
                 Component::WindowsUpdate,
                 STAGE_TIMEOUT,
@@ -915,13 +955,9 @@ mod win {
             let clean = listed.map(|i| programs::redacted(&i.programs, &ident));
             if let Some(dir) = threat_data::default_dir() {
                 let threats = dir.clone();
-                let found = st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, move || {
+                parts.vulnerabilities = vulnerability_stage(st, &dir, secs, move || {
                     vulnerabilities(&threats, clean.as_deref(), secs)
                 })?;
-                parts.vulnerabilities = match found {
-                    Some(v) => v,
-                    None => vulnerabilities(&dir, None, secs)?,
-                };
             }
             let foreign = parts.other.iter().flat_map(|p| p.foreign.clone()).collect();
             parts.owner = Owner::new(Owner::of_session(before, console()), foreign);
@@ -937,6 +973,39 @@ mod tests {
 
     fn t0() -> Instant {
         Instant::now()
+    }
+
+    /// Два PR, добавившие по этапу, сливаются без конфликта: число должно совпадать с перечнем, иначе прогресс врёт.
+    #[test]
+    fn stages_counts_every_stage() {
+        let src = include_str!("scan.rs");
+        let body = src.split("pub enum Stage {").nth(1).unwrap();
+        let body = body.split('}').next().unwrap();
+        let variants = body.lines().filter(|l| l.trim().ends_with(',')).count();
+        assert_eq!(variants, STAGES, "{body}");
+    }
+
+    #[test]
+    fn failed_matching_spoils_only_its_own_section() {
+        let dir = std::env::temp_dir().join(format!("guardian-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(threat_data::CONSENT), threat_data::CONSENT_TEXT).unwrap();
+        let mut found = None;
+        let mut next = None;
+        let outcome = run_stages(&Run::default(), 2, |st| {
+            found = vulnerability_stage(st, &dir, 0, || panic!("сбой сопоставления"))?;
+            next = st.run(Stage::Network, STAGE_TIMEOUT, || Ok(1))?;
+            Ok(Parts::default())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(outcome, Outcome::Done(_)));
+        assert_eq!(next, Some(1));
+        let found = found.expect("раздел есть: согласие дано");
+        assert!(found.items().is_empty());
+        assert!(found
+            .sources()
+            .iter()
+            .all(|s| s.state() == guardian_shared_types::ThreatSourceState::Unavailable));
     }
 
     #[test]
