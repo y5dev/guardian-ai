@@ -137,3 +137,43 @@ fn required_check_failures_advise_full_scan_on_repeat() {
         );
     }
 }
+
+/// Решение владельца: про ESU сообщаем, до какого дня она действует, но не предлагаем купить, продлить или подключить.
+#[test]
+fn esu_texts_are_neutral_and_name_the_end_date() {
+    let ru: serde_json::Value =
+        serde_json::from_str(include_str!("../explanations/ru.json")).unwrap();
+    let rules: serde_json::Value = serde_json::from_str(include_str!("../rules/v0.json")).unwrap();
+    for (id, until) in [
+        ("WU-004", None),
+        ("WU-012", Some("12 октября 2027 года")),
+        ("WU-013", Some("10 октября 2028 года")),
+        ("WU-014", None),
+    ] {
+        let rule = rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        let (todo, reason) = (
+            ru[id]["todo"].as_str().unwrap(),
+            rule["reason"].as_str().unwrap(),
+        );
+        if let Some(d) = until {
+            let want = format!("Поддержка ESU действует до {d}.");
+            assert!(todo.contains(&want) && reason.contains(&want), "{id}");
+        }
+        let all = format!("{} {rule}", ru[id]).to_lowercase();
+        for bad in [
+            "подключите",
+            "подключить",
+            "продл",
+            "куп",
+            "приобр",
+            "следующий год",
+        ] {
+            assert!(!all.contains(bad), "{id}: {bad:?}");
+        }
+    }
+}
