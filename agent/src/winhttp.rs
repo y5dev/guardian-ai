@@ -4,7 +4,8 @@
 //!
 //! Флагов «игнорировать ошибку сертификата» в рабочем коде нет: они ставятся только в тестах (`ignore`), чтобы
 //! локальный тестовый сервер с самоподписанным сертификатом проверялся по остальным признакам (срок, имя).
-//! Перенаправления выключены, ответ 3xx — отказ; cookies выключены; тело ответа ограничено.
+//! Перенаправления выключены, ответ 3xx — отказ; cookies выключены; тело ответа ограничено. Единственное исключение —
+//! [`WinHttp::get_via_redirect`] для обновлений программы (T-0210): один 302 на адрес, который разрешил вызывающий.
 
 use crate::cloud_client::{
     read_limited, Endpoint, NetError, Response, Transport, MAX_RESPONSE_BYTES,
@@ -71,6 +72,9 @@ fn set_u32(h: &Handle, option: u32, value: u32) -> bool {
     // SAFETY: буфер — u32 на стеке, длина его.
     unsafe { WinHttpSetOption(h.0, option, (&value as *const u32).cast(), 4) != 0 }
 }
+
+/// Какой `Location` разрешён: узел и путь второго запроса; `None` — отказ.
+pub type Allow<'a> = &'a dyn Fn(&str) -> Option<(Endpoint, String)>;
 
 pub struct WinHttp {
     _session: Handle,
@@ -171,6 +175,21 @@ impl WinHttp {
         headers: &str,
         body: &[u8],
     ) -> Result<(Handle, u16), NetError> {
+        let (req, status) = self.send(verb, path, headers, body)?;
+        if (300..400).contains(&status) {
+            return Err(NetError::Redirect);
+        }
+        Ok((req, status))
+    }
+
+    /// Как [`Self::request`], но 3xx — просто код ответа: сам WinHTTP по нему не идёт.
+    fn send(
+        &self,
+        verb: &str,
+        path: &str,
+        headers: &str,
+        body: &[u8],
+    ) -> Result<(Handle, u16), NetError> {
         let (verb, object) = (wide(verb), wide(path));
         // SAFETY: строки живут до конца вызова; типы ответа — по умолчанию (null); только HTTPS.
         let req = open(unsafe {
@@ -233,9 +252,6 @@ impl WinHttp {
         }
         let status = query_number(&req, WINHTTP_QUERY_STATUS_CODE).ok_or_else(last_error)?;
         let status = u16::try_from(status).map_err(|_| NetError::Network)?;
-        if (300..400).contains(&status) {
-            return Err(NetError::Redirect);
-        }
         Ok((req, status))
     }
 
@@ -249,30 +265,92 @@ impl WinHttp {
         sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>,
     ) -> Result<u16, NetError> {
         let (req, status) = self.request("GET", path, "", &[])?;
-        if status != 200 {
-            return Ok(status);
+        receive(&req, status, limit, sink)
+    }
+
+    /// Как [`Self::get`], но принимает ровно одно перенаправление: код 302 и `Location`, который разрешил `allow`. Только
+    /// для обновлений программы (T-0210). Второй запрос идёт новой сессией и тоже без своих заголовков и cookies; любой
+    /// 3xx в ответ на него — отказ. Тело первого ответа не читается. Перед вторым запросом `sink` получает пустую часть:
+    /// вызывающий так же, как на частях тела, проверяет согласие и общий срок. `Location` никуда, кроме `allow`, не уходит.
+    pub fn get_via_redirect(
+        &self,
+        path: &str,
+        limit: u64,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>,
+        allow: Allow,
+    ) -> Result<u16, NetError> {
+        let (req, status) = self.send("GET", path, "", &[])?;
+        if !(300..400).contains(&status) {
+            return receive(&req, status, limit, sink);
         }
-        let declared = query_number(&req, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
-        if declared.is_some_and(|n| n > limit) {
+        let target = (status == 302).then(|| location(&req)).flatten();
+        let (ep, path) = target
+            .as_deref()
+            .and_then(allow)
+            .ok_or(NetError::Redirect)?;
+        drop(req);
+        sink(&[])?;
+        let next = Self::new(&ep).ok_or(NetError::Network)?;
+        #[cfg(test)]
+        let next = Self {
+            ignore: self.ignore,
+            ..next
+        };
+        next.get(&path, limit, sink)
+    }
+}
+
+/// Тело ответа 200 — частями в `sink` (правила — у [`WinHttp::get`]); другой код возвращается без тела.
+fn receive(
+    req: &Handle,
+    status: u16,
+    limit: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>,
+) -> Result<u16, NetError> {
+    if status != 200 {
+        return Ok(status);
+    }
+    let declared = query_number(req, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
+    if declared.is_some_and(|n| n > limit) {
+        return Err(NetError::TooLarge);
+    }
+    let (mut buf, mut total) = (vec![0u8; 1 << 16], 0u64);
+    loop {
+        let n = read(req, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > limit {
             return Err(NetError::TooLarge);
         }
-        let (mut buf, mut total) = (vec![0u8; 1 << 16], 0u64);
-        loop {
-            let n = read(&req, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            if total > limit {
-                return Err(NetError::TooLarge);
-            }
-            sink(&buf[..n])?;
-        }
-        if declared.is_some_and(|n| n != total) {
-            return Err(NetError::Network);
-        }
-        Ok(status)
+        sink(&buf[..n])?;
     }
+    if declared.is_some_and(|n| n != total) {
+        return Err(NetError::Network);
+    }
+    Ok(status)
+}
+
+/// Заголовок `Location`; нет его или длиннее 8191 знака — `None`.
+fn location(req: &Handle) -> Option<String> {
+    let mut buf = vec![0u16; 8192];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: буфер и его длина в байтах; имя заголовка — по индексу (null).
+    let got = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_LOCATION,
+            std::ptr::null(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    // При успехе `size` — длина строки в байтах без завершающего нуля.
+    (got != 0)
+        .then(|| String::from_utf16(buf.get(..size as usize / 2)?).ok())
+        .flatten()
 }
 
 /// Числовой заголовок ответа; нет его или не число — `None`.
@@ -324,7 +402,7 @@ impl Transport for WinHttp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Локальный тестовый TLS-сервер (rustls) на 127.0.0.1 с сертификатом, созданным в тесте (rcgen). Наружу —
     //! ни одного запроса. Сертификат самоподписанный, поэтому для проверки срока и имени тесты разрешают только
     //! «неизвестный корень» (и тогда не включают проверку отзыва); без этого тот же сертификат отвергается.
@@ -336,10 +414,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    const TEST_CA: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+    pub(crate) const TEST_CA: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
 
     #[derive(Clone, Copy)]
-    enum Cert {
+    pub(crate) enum Cert {
         Good,
         Expired,
         OtherName,
@@ -373,7 +451,7 @@ mod tests {
     }
 
     /// Что сервер получил: число запросов (дошедших до HTTP) и их сырые байты.
-    type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
+    pub(crate) type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
 
     fn read_request(s: &mut (impl Read + ?Sized)) -> Option<Vec<u8>> {
         let mut data = vec![];
@@ -397,6 +475,15 @@ mod tests {
 
     /// Сервер: `tls` — None означает обычный HTTP без TLS; `reply` — ответ целиком (None — молчать).
     fn server(tls: Option<Cert>, reply: Option<Vec<u8>>) -> (Endpoint, Seen) {
+        serve(tls, move |_| reply.clone())
+    }
+
+    /// То же, но ответ зависит от пути запроса.
+    pub(crate) fn serve(
+        tls: Option<Cert>,
+        reply: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> (Endpoint, Seen) {
+        let reply = Arc::new(reply);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen: Seen = Arc::default();
@@ -409,10 +496,11 @@ mod tests {
                     let mut tcp = tcp;
                     let serve = |s: &mut dyn ReadWrite| {
                         if let Some(req) = read_request(s) {
+                            let line = String::from_utf8_lossy(&req).into_owned();
                             seen.lock().unwrap().push(req);
-                            match &reply {
+                            match reply(line.split(' ').nth(1).unwrap_or_default()) {
                                 Some(r) => {
-                                    let _ = s.write_all(r);
+                                    let _ = s.write_all(&r);
                                     let _ = s.flush();
                                 }
                                 None => thread::sleep(Duration::from_secs(10)),
@@ -444,7 +532,7 @@ mod tests {
     trait ReadWrite: Read + Write {}
     impl<T: Read + Write> ReadWrite for T {}
 
-    fn http(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+    pub(crate) fn http(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
         let mut r = format!(
             "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n{extra}\r\n",
             body.len()
@@ -454,7 +542,7 @@ mod tests {
         r
     }
 
-    fn client(ep: &Endpoint, ignore: u32, timeout: Duration) -> WinHttp {
+    pub(crate) fn client(ep: &Endpoint, ignore: u32, timeout: Duration) -> WinHttp {
         let mut c = WinHttp::open(ep, timeout).unwrap();
         c.ignore = ignore;
         c
@@ -691,6 +779,127 @@ mod tests {
         assert!(other_seen.lock().unwrap().is_empty());
     }
 
+    /// Идёт за перенаправлением по рабочему правилу `redirect_target`; разрешённый узел подменяется локальным `cdn`.
+    fn follow(
+        ep: &Endpoint,
+        cdn: &Endpoint,
+        limit: u64,
+        deadline: Duration,
+    ) -> Result<(u16, Vec<u8>), NetError> {
+        let (end, mut out) = (std::time::Instant::now() + deadline, vec![]);
+        let status = client(ep, TEST_CA, TIMEOUT).get_via_redirect(
+            "/rel/file",
+            limit,
+            &mut |b| {
+                out.extend_from_slice(b);
+                if std::time::Instant::now() > end {
+                    return Err(NetError::Timeout);
+                }
+                Ok(())
+            },
+            &|l| crate::update_download::redirect_target(l).map(|(_, path)| (cdn.clone(), path)),
+        )?;
+        Ok((status, out))
+    }
+
+    const ASSET: &str = "location: https://release-assets.githubusercontent.com/f?sig=a%2Fb\r\n";
+
+    /// T-0210: одно разрешённое перенаправление. Второй запрос несёт только строку запроса, имя программы и узел.
+    #[test]
+    fn one_allowed_redirect_is_followed_without_credentials() {
+        let (cdn, seen) = server(Some(Cert::Good), Some(http("200 OK", "", b"data")));
+        let extra = format!("{ASSET}set-cookie: id=1; path=/\r\n");
+        let (ep, first) = server(Some(Cert::Good), Some(http("302 Found", &extra, b"")));
+        assert_eq!(follow(&ep, &cdn, 4, TIMEOUT), Ok((200, b"data".to_vec())));
+        assert_eq!(first.lock().unwrap().len(), 1);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&seen[0]),
+            format!(
+                "GET /f?sig=a%2Fb HTTP/1.1\r\nConnection: Keep-Alive\r\nUser-Agent: GuardianAI\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                cdn.port
+            )
+        );
+        drop(seen);
+        // Без перенаправления — обычный ответ: нет подписи — 404.
+        let (ep, _) = server(Some(Cert::Good), Some(http("404 Not Found", "", b"")));
+        assert_eq!(follow(&ep, &cdn, 4, TIMEOUT), Ok((404, vec![])));
+    }
+
+    #[test]
+    fn any_other_redirect_is_refused_before_the_second_request() {
+        let (cdn, seen) = server(Some(Cert::Good), Some(http("200 OK", "", b"data")));
+        for (code, header) in [
+            ("302 Found", ""),
+            ("302 Found", "location: \r\n"),
+            ("302 Found", "location: /f\r\n"),
+            (
+                "302 Found",
+                "location: http://release-assets.githubusercontent.com/f\r\n",
+            ),
+            (
+                "302 Found",
+                "location: https://release-assets.githubusercontent.com.example/f\r\n",
+            ),
+            ("301 Moved Permanently", ASSET),
+            ("307 Temporary Redirect", ASSET),
+        ] {
+            let (ep, _) = server(Some(Cert::Good), Some(http(code, header, b"")));
+            let got = follow(&ep, &cdn, 9, TIMEOUT);
+            assert_eq!(got, Err(NetError::Redirect), "{code} {header}");
+        }
+        // Адрес длиннее предела не обрезается, а отвергается.
+        let long = format!("{}{}\r\n", ASSET.trim_end(), "x".repeat(9000));
+        let (ep, _) = server(Some(Cert::Good), Some(http("302 Found", &long, b"")));
+        assert_eq!(follow(&ep, &cdn, 9, TIMEOUT), Err(NetError::Redirect));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// Второе перенаправление — отказ, даже на разрешённый узел.
+    #[test]
+    fn second_redirect_is_refused() {
+        let hop = || Some(http("302 Found", ASSET, b""));
+        let ((cdn, seen), (ep, _)) = (
+            server(Some(Cert::Good), hop()),
+            server(Some(Cert::Good), hop()),
+        );
+        assert_eq!(follow(&ep, &cdn, 9, TIMEOUT), Err(NetError::Redirect));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Предел размера и срок — одни на оба запроса: второй их не обнуляет, а после срока не начинается.
+    #[test]
+    fn limits_cover_both_requests() {
+        let (cdn, seen) = server(Some(Cert::Good), Some(http("200 OK", "", b"data")));
+        let (ep, _) = server(Some(Cert::Good), Some(http("302 Found", ASSET, b"")));
+        assert_eq!(follow(&ep, &cdn, 3, TIMEOUT), Err(NetError::TooLarge));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let (slow, _) = serve(Some(Cert::Good), |_| {
+            thread::sleep(Duration::from_millis(300));
+            Some(http("302 Found", ASSET, b""))
+        });
+        let got = follow(&slow, &cdn, 9, Duration::from_millis(200));
+        assert_eq!(got, Err(NetError::Timeout));
+        assert_eq!(seen.lock().unwrap().len(), 1, "второго запроса не было");
+    }
+
+    /// Облако, CISA и NVD перенаправления по-прежнему отвергают — и на узел, разрешённый обновлениям.
+    #[test]
+    fn redirect_is_allowed_only_for_updates() {
+        let (ep, seen) = server(Some(Cert::Good), Some(http("302 Found", ASSET, b"")));
+        let c = client(&ep, TEST_CA, TIMEOUT);
+        assert_eq!(get(&c, 9), Err(NetError::Redirect));
+        assert_eq!(post(&c).err(), Some(NetError::Redirect));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        for src in [
+            include_str!("cloud_client.rs"),
+            include_str!("threat_data.rs"),
+        ] {
+            assert!(src.contains("winhttp::WinHttp") && !src.contains("via_redirect"));
+        }
+    }
+
     #[test]
     fn get_rejects_truncated_and_too_large_body() {
         let run = |reply: Vec<u8>, limit| {
@@ -731,7 +940,9 @@ mod tests {
         );
         // Флаги SECURITY_FLAG_IGNORE_* упоминаются только в тестовом модуле этого файла.
         let src = include_str!("winhttp.rs");
-        let (code, tests) = src.split_once("#[cfg(test)]\nmod tests").unwrap();
+        let (code, tests) = src
+            .split_once("#[cfg(test)]\npub(crate) mod tests")
+            .unwrap();
         assert!(
             !code.contains("SECURITY_FLAG_IGNORE"),
             "исключения проверки — только в тестах"
