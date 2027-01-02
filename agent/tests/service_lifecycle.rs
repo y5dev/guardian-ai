@@ -394,6 +394,110 @@ fn msi_update_actions_are_as_tested() {
     }
 }
 
+/// T-0241: ремонт MSI службу не меняет, а кнопок «Восстановить» и «Изменить» в списке приложений нет. Готовый MSI сверяет
+/// installer/build.ps1.
+#[test]
+fn msi_repair_leaves_service_alone() {
+    let wxs = package_wxs();
+    for id in ["ARPNOREPAIR", "ARPNOMODIFY"] {
+        assert!(
+            wxs.contains(&format!(r#"<Property Id="{id}" Value="1" />"#)),
+            "{id}"
+        );
+    }
+    // При ремонте Installed истинно, а REMOVE пусто: ни одно действие не выполняется.
+    let mut actions = 0;
+    for tag in wxs.split("<Custom ").skip(1) {
+        let tag = tag.split("/>").next().unwrap();
+        let condition = tag.split("Condition=\"").nth(1).expect("условие действия");
+        assert!(
+            condition.starts_with("NOT Installed AND ")
+                || condition.starts_with("REMOVE=&quot;ALL&quot; AND "),
+            "{tag}"
+        );
+        assert!(!condition.contains(" OR "), "{tag}");
+        actions += 1;
+    }
+    assert_eq!(actions, wxs.matches("<CustomAction ").count());
+}
+
+/// Команда для администратора из раздела «Если служба не работает».
+fn documented_command(doc: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(doc);
+    let text = std::fs::read_to_string(path).unwrap().replace('\r', "");
+    let section = text
+        .split("# Если служба не работает\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{doc}: нет раздела"));
+    let block = section.split("```powershell\n").nth(1).expect(doc);
+    block.split("```").next().unwrap().to_owned()
+}
+
+/// T-0241: команда из документов вместо «Восстановить». Остановленная и отключённая служба с чужими параметрами снова
+/// работает с настройками установщика, исправной службе команда не вредит, сбой — ошибка; отчёты на месте.
+fn documented_command_restores_service() {
+    let command = documented_command("installer/README.md");
+    assert_eq!(command, documented_command("docs/user/GUIDE.md"));
+    let prog = Path::new(r"C:\Program Files\GuardianAI");
+    let scripts = prog.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for name in ["install-service.ps1", "uninstall-service.ps1"] {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+        std::fs::copy(from.join(name), scripts.join(name)).unwrap();
+    }
+    let run = || {
+        let o = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+            // От pwsh 7 (шаг CI) достаётся его путь модулей, а в окне администратора он обычный.
+            .env_remove("PSModulePath")
+            .output()
+            .expect("powershell");
+        let text =
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        (o.status.success(), text)
+    };
+    let marker = Path::new(
+        r"C:\ProgramData\GuardianAI\reports\report-22222222-2222-4222-8222-222222222222.json",
+    );
+    std::fs::write(marker, "{}").unwrap();
+    let clean = service_config();
+
+    wait_state("STOPPED");
+    set_image_path("service --it");
+    sc_ok(&["config", NAME, "start=", "disabled", "depend=", "EventLog"]);
+    sc_ok(&["sidtype", NAME, "none"]);
+    assert_ne!(service_config(), clean);
+    // Второй раз — на исправной работающей службе.
+    for step in ["испорченная служба", "исправная служба"] {
+        let (ok, text) = run();
+        assert!(ok, "{step}:\n{text}");
+        wait_state("RUNNING");
+        assert_eq!(service_config(), clean, "{step}");
+        assert!(marker.exists(), "{step}: отчёты");
+    }
+
+    // Сбой: исполняемого файла нет. Команда завершается ошибкой, служба остановлена и отключена; файл вернулся — чинит.
+    let (exe, away) = (prog.join("guardian-agent.exe"), prog.join("agent.it"));
+    sc_ok(&["stop", NAME]);
+    wait_state("STOPPED");
+    std::fs::rename(&exe, &away).unwrap();
+    let (ok, text) = run();
+    std::fs::rename(&away, &exe).unwrap();
+    assert!(!ok, "{text}");
+    wait_state("STOPPED");
+    start_type("DISABLED");
+    assert!(marker.exists(), "сбой: отчёты");
+    let (ok, text) = run();
+    assert!(ok, "{text}");
+    wait_state("RUNNING");
+    assert_eq!(service_config(), clean);
+
+    sc_ok(&["stop", NAME]);
+    wait_state("STOPPED");
+    std::fs::remove_file(marker).unwrap();
+    std::fs::remove_dir_all(&scripts).unwrap();
+}
+
 /// T-0116: неудачное обновление возвращает прежнюю версию. Действия MSI при обновлении (ключи — из Package.wxs) на
 /// настоящей службе: новая версия не запускается, после действий отката снова работает прежняя, её данные и ответ
 /// пользователя целы. Не вернулась (RestoreService не смог) — служба остаётся остановленной и отключённой, данные целы, а
@@ -2135,6 +2239,7 @@ fn install_start_stop_uninstall() {
     scan_checks();
     esu_license_check();
     failed_update_returns_previous_version();
+    documented_command_restores_service();
 
     // Запасной путь: каталога журналов нет → служба (write-restricted, LocalService) пишет в Event Log, Application.
     // Каталог — собственный, созданный установщиком; удаляем только известные файлы и пустой каталог.

@@ -805,7 +805,8 @@ WebView2 Runtime в госте.
    от администратора. Запишите в результаты, появился ли запрос UAC. Ожидание: `msiexec` 0 в обоих прогонах, в журналах нет
    запуска действий службы (`InstallService`, `RemoveService`, `UpgradeService`, `RemoveServiceKeepData`, `RestoreService`,
    `RollbackInstall`, `RollbackUpgrade`; строк «запущено» — 0), служба `Running`. Другой код выхода — ремонт не выполнялся,
-   шаг не пройден.
+   шаг не пройден. Последняя строка — `NoRepair: 1; NoModify: 1`, и кнопок «Восстановить» и «Изменить» у Guardian AI нет ни в
+   «Параметрах», ни в «Программах и компонентах» (T-0241).
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
@@ -820,6 +821,8 @@ WebView2 Runtime в госте.
          Select-String -Path $log -Pattern "Skipping action: ($actions) " | ForEach-Object { $_.Line }
       }
       (Get-Service GuardianAI).Status
+      $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Guardian AI'
+      "NoRepair: $($arp.NoRepair); NoModify: $($arp.NoModify)"
    }
    ```
 6. **Удаление** (после шага 5, без отката). Перед удалением блок кладёт в `staging` junction на каталог с файлом и файлы в `updates`. Ожидание: `msiexec` 0, службы нет, каталогов `%ProgramFiles%\GuardianAI` (вместе со `staging`) и `%ProgramData%\GuardianAI` (вместе с `updates`), `HKLM\SOFTWARE\GuardianAI`, ключа источника событий и значений `GuardianAI` в `Run` нет; у той же учётной записи, что ставила (блок выполняется под ней), `HKCU:\SOFTWARE\GuardianAI` нет (`False`); файл `C:\guardian-outside\keep.txt` цел (уборка не прошла по ссылке). Затем сохранение журналов и вывода и откат на `golden`.

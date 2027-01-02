@@ -30,6 +30,11 @@
          удаление уже установленного продукта не блокируются; новая и обновляющая версия (продукт ещё не установлен) — да. -->
     <Launch Condition="Installed OR NOT RollbackDisabled"
             Message="В Windows выключен откат установки (политика DisableRollback): при сбое компьютер может остаться без службы Guardian AI. Установка не начата, установленная версия не изменена. Включите откат в политиках Windows Installer и повторите." />
+    <!-- Кнопок «Восстановить» и «Изменить» в списке приложений нет (T-0241): службу они не настраивают, а завершились бы
+         успешно. Службу возвращает команда администратора (README, «Если служба не работает»). Действия со службой ниже в
+         ремонте не участвуют: у каждого условие NOT Installed или REMOVE="ALL". Сверка готового MSI: build.ps1. -->
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
