@@ -137,7 +137,6 @@ Get-ChildItem -LiteralPath $k.PSPath -Recurse | Where-Object ValueCount | ForEac
         "qsidtype",
         "qprivs",
         "qtriggerinfo",
-        "qpreshutdown",
         "sdshow",
     ]
     .iter()
@@ -885,13 +884,16 @@ fn held_handle_checks() {
             "delayed-auto",
         ],
         &["triggerinfo", NAME, "start/networkon"],
-        &["preshutdown", NAME, "5000"],
     ] {
         sc_ok(args);
     }
     let params = format!(r"{key}\Parameters\x");
-    for (k, v) in [(&key, "Foreign"), (&params, "y")] {
-        assert!(reg_ok(&["add", k, "/v", v, "/d", "1", "/f"]));
+    for (k, v, t, d) in [
+        (&key, "Foreign", "REG_SZ", "1"),
+        (&params, "y", "REG_SZ", "1"),
+        (&key, "PreshutdownTimeout", "REG_DWORD", "5000"),
+    ] {
+        assert!(reg_ok(&["add", k, "/v", v, "/t", t, "/d", d, "/f"]));
     }
     // Ссылка реестра — последней: цель, запись о манифестах, должна уцелеть.
     assert!(reg_ok(&["add", UPDATE_KEY, "/v", "it", "/d", "1", "/f"]));
