@@ -159,8 +159,8 @@ public static class GuardianKey {
 }
 # Раздел службы — как у новой: наследуемые от Services права и только те значения, что бывают после чистой установки
 # (их ниже задаёт или сбрасывает sc.exe). Подразделы удаляются все: Security заново создаст `sc sdset`. Сначала и ещё раз
-# после смены прав: прежние могли пускать посторонних. Дескриптор, открытый ими раньше, прав не теряет — это проверка не
-# ловит.
+# после смены прав: прежние могли пускать посторонних. Дескриптор, открытый ими раньше, прав не теряет:
+# изменения через него до запуска ловит повторная Assert-ServiceConfig, после неё — ничто (docs/THREAT_MODEL.md, УГ-12).
 $KeyValues = 'Type', 'Start', 'ErrorControl', 'ImagePath', 'DisplayName', 'Description', 'ObjectName', 'DependOnService',
     'DependOnGroup', 'Group', 'DelayedAutostart', 'ServiceSidType', 'RequiredPrivileges', 'FailureActions',
     'FailureActionsOnNonCrashFailures', 'FailureCommand', 'RebootMessage'
@@ -179,9 +179,16 @@ function Reset-ServiceKey {
         foreach ($v in $k.GetValueNames()) { if ($KeyValues -notcontains $v) { $k.DeleteValue($v) } }
     } finally { $k.Close() }
 }
-# Сверка настроенной службы. Реестр и SDDL, а не текст `sc qc`: он зависит от языка Windows.
+# Сверка настроенной службы: после настройки и ещё раз перед запуском. Реестр и SDDL, а не текст `sc qc`: он зависит от
+# языка Windows.
 function Assert-ServiceConfig {
     $k = Get-Item -LiteralPath $svcKey
+    # Подразделы — до обхода их прав: обход пошёл бы и по ссылке реестра. Security создаёт `sc sdset`.
+    $extra = @($k.GetValueNames() | Where-Object { $KeyValues -notcontains $_ }) + @($k.GetSubKeyNames() | Where-Object { $_ -ne 'Security' })
+    if ($extra.Count) { throw "В разделе службы лишнее: $($extra -join ', ')" }
+    # Как записано, без подстановки переменных.
+    $path = $k.GetValue('ImagePath', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ([string]$path -cne $imagePath) { throw "ImagePath службы не тот: $path" }
     foreach ($key in @($k) + @(Get-ChildItem -LiteralPath $svcKey -Recurse)) { Assert-KeySecurity $key.Name $key.GetAccessControl() }
     $account = $k.GetValue('ObjectName')
     # По SID, а не по имени; имя, которое не разрешилось (LocalSystem), — тоже не та запись.
@@ -193,6 +200,9 @@ function Assert-ServiceConfig {
     if ($LASTEXITCODE -ne 0) { throw 'sc sdshow' }
     if ((Get-DaclContent $sddl) -cne (Get-DaclContent $ServiceSddl)) { throw "DACL службы не тот: $sddl" }
 }
+# DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
+# (без запуска, остановки и смены конфигурации).
+$ServiceSddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)'
 $about = @{ DisplayName = 'Guardian AI'; Description = 'Фоновая служба Guardian AI: состояние защиты Windows (только чтение, без сетевых функций).' }
 if ($svc) {
     # Обновление: всё, что задаёт New-Service, задаём заново — прежним настройкам не доверяем. Триггеры
@@ -203,12 +213,15 @@ if ($svc) {
         if ($LASTEXITCODE -ne 0) { throw 'sc triggerinfo' }
     }
     Reset-ServiceKey
-    # В binPath есть кавычки, поэтому сверяем результат.
-    Invoke-Sc ('config {0} type= own start= disabled error= normal depend= / group= "" binPath= "\"{1}\" service"' -f $name, $dest) 'sc config binPath'
-    if ([Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name", 'ImagePath', '') -cne $imagePath) { throw 'ImagePath службы не тот' }
-    Set-Service -Name $name @about
 } else {
     New-Service -Name $name -BinaryPathName $imagePath -StartupType Disabled @about | Out-Null
+}
+# Сразу после Reset-ServiceKey: он удалил подраздел Security, и до sdset прав службы в реестре нет.
+& sc.exe sdset $name $ServiceSddl | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
+if ($svc) {
+    Invoke-Sc ('config {0} type= own start= disabled error= normal depend= / group= "" binPath= "\"{1}\" service"' -f $name, $dest) 'sc config binPath'
+    Set-Service -Name $name @about
 }
 
 # Учётная запись: встроенная LocalService (минимум привилегий). Итоговая модель привилегий — открытый вопрос (docs/ARCHITECTURE.md).
@@ -232,11 +245,6 @@ if (($privs -join '/') -cne $ServicePrivileges) { throw "Права службы
 Invoke-Sc "failure $name reset= 86400 reboot= `"`" command= `"`" actions= restart/60000/restart/60000/restart/60000" 'sc failure'
 & sc.exe failureflag $name 0 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc failureflag' }
-# DACL объекта службы: SYSTEM и администраторы — полный доступ; остальные — только чтение состояния
-# (без запуска, остановки и смены конфигурации).
-$ServiceSddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)'
-& sc.exe sdset $name $ServiceSddl | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'sc sdset' }
 Assert-ServiceConfig
 
 # Каталог журналов: создаётся сразу с защищённым ACL (без окна, когда он доступен обычным пользователям): SYSTEM и
@@ -484,6 +492,8 @@ foreach ($d in $dataDir, $logDir, $reportDir, $updatesDir) { Assert-Trusted $d }
 & sc.exe config $name start= auto | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'sc config start' }
 if ((Get-Item -LiteralPath $svcKey).GetValue('DelayedAutostart') -eq 1) { throw 'Отложенный автозапуск службы не сброшен' }
+# Ещё раз, последним перед запуском: раздел мог изменить тот, кто открыл его до сброса прав.
+Assert-ServiceConfig
 if ($Start) { Start-Service -Name $name }
 } catch {
     # Откат тем же uninstall-service.ps1: служба, источник событий, каталог установки; каталог данных — только если его
