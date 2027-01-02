@@ -27,6 +27,9 @@ export function d1Store(db: D1Database): TokenStore {
     async purgeExpired(now) {
       await db.prepare(PURGE_TOKENS).bind(now).run();
     },
+    async purgeNonces(oldest) {
+      await db.prepare(PURGE_NONCES).bind(oldest).run();
+    },
     async useNonce(nonce, ts, oldest) {
       const [, ins] = await db.batch([
         db.prepare(PURGE_NONCES).bind(oldest),
