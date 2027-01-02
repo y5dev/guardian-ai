@@ -9,7 +9,8 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
     Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_ESU_2027,
-    SUBJECT_OS_ESU_2028, SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
+    SUBJECT_OS_ESU_2028, SUBJECT_OS_ESU_2028_01, SUBJECT_OS_ESU_2029, SUBJECT_OS_ESU_2029_01,
+    SUBJECT_OS_ESU_2030_01, SUBJECT_OS_ESU_UNKNOWN, SUBJECT_OS_UNSUPPORTED, SUBJECT_REBOOT_PENDING,
     SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
     SUBJECT_UPDATES_BLOCKED_HOSTS, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
     SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVER_MISSING,
@@ -87,11 +88,11 @@ struct EsuYear {
 }
 
 struct Esu {
-    /// Ревизия (UBR) первого обновления, вышедшего только по ESU. Ревизия ниже — после окончания поддержки ни одного
+    /// Ревизия (UBR) первого обновления, вышедшего только по ESU (для LTSC 2021 — нижняя граница). Ревизия ниже — после окончания поддержки ни одного
     /// исправления безопасности не установлено.
     first_ubr: u32,
-    /// Последний день домашней программы: для редакции Home другой программы нет.
-    home_end: i64,
+    /// Последний день домашней программы: для редакции Home другой программы нет. `None` — домашней программы нет.
+    home_end: Option<i64>,
     /// Корпоративная программа, год 1, 2, 3.
     years: [EsuYear; 3],
 }
@@ -116,7 +117,7 @@ const fn s(build: u32, home_pro: i64, enterprise: i64, ltsc: Option<i64>) -> Sup
 ///   (KB5068781, 2025-11-11) — первое обновление ESU.
 const ESU_22H2: Esu = Esu {
     first_ubr: 6575,
-    home_end: ymd(2027, 10, 12),
+    home_end: Some(ymd(2027, 10, 12)),
     years: [
         EsuYear {
             end: ymd(2026, 10, 13),
@@ -136,6 +137,61 @@ const ESU_22H2: Esu = Esu {
     ],
 };
 
+/// ESU для Enterprise LTSB 2016 и LTSC 2021 — только для этих редакций ([`esu_for`]). Сверено 2027-01-02:
+/// - даты — [LTSB16] и [LTSC21] (ниже), таблицы Extended Security Update;
+/// - [ESU-LTSC] learn.microsoft.com/windows/whats-new/ltsc/enable-extended-security-updates-windows-10-ltsb-2016:
+///   Activation ID. Год 2 для LTSC 2021 записан там двумя способами: `daf5daa7f-…` и `af5daa7f-…`. Верен второй: в
+///   первой группе GUID восемь знаков, и под этим ID лицензию «Client-LTSC-ESU-Year2» знает сама Windows 10 22H2;
+/// - [W10-RI]: октябрь 2026 (14393.9612) — последнее обновление безопасности для всех; 14393.9615 (KB5134123, вне
+///   графика) — без исправлений безопасности и без условия ESU; 14393.9688 (KB5131291, 2026-11-10) — первое по ESU.
+const ESU_LTSB_2016: Esu = Esu {
+    first_ubr: 9688,
+    home_end: None,
+    years: [
+        EsuYear {
+            end: ymd(2027, 10, 12),
+            sku: 0x1b7dbf52_c417_4134_8d68_259906682e61,
+            label: Some(SUBJECT_OS_ESU_2027),
+        },
+        EsuYear {
+            end: ymd(2028, 10, 10),
+            sku: 0xdeb6f308_6dff_4148_9d6f_eb2bd2fee619,
+            label: Some(SUBJECT_OS_ESU_2028),
+        },
+        EsuYear {
+            end: ymd(2029, 10, 9),
+            sku: 0xf2571710_2c24_4677_8fb5_a07d41d3c1aa,
+            label: Some(SUBJECT_OS_ESU_2029),
+        },
+    ],
+};
+
+/// См. [`ESU_LTSB_2016`]. Первое обновление только по ESU ещё не вышло (ожидается после 2027-01-12), его номер не
+/// угадываем: 7944 — нижняя граница, всё опубликованное до 2027-01-02 (последнее — 19044.7943) вышло для всех. Когда
+/// номер появится в [W10-RI], подставить его: до этого лицензия с бесплатным январским обновлением считается
+/// подтверждением ESU, а без лицензии результат — «не удалось определить».
+const ESU_LTSC_2021: Esu = Esu {
+    first_ubr: 7944,
+    home_end: None,
+    years: [
+        EsuYear {
+            end: ymd(2028, 1, 11),
+            sku: 0x61bb581b_6025_4115_9fa6_58dd2c494622,
+            label: Some(SUBJECT_OS_ESU_2028_01),
+        },
+        EsuYear {
+            end: ymd(2029, 1, 9),
+            sku: 0xaf5daa7f_d111_43a5_b374_9fe573bffbd8,
+            label: Some(SUBJECT_OS_ESU_2029_01),
+        },
+        EsuYear {
+            end: ymd(2030, 1, 8),
+            sku: 0xaacc1401_305e_4ba2_8110_5aae1894c880,
+            label: Some(SUBJECT_OS_ESU_2030_01),
+        },
+    ],
+};
+
 /// Окончание обычной поддержки по номеру сборки: **последний день**, когда выходят обновления безопасности
 /// (вторник обновлений); со следующего дня сборка не поддерживается. Сверено 2026-12-20 с официальными страницами:
 /// - Home/Pro (и Pro Education, Pro for Workstations): [W10-HP] learn.microsoft.com/lifecycle/products/windows-10-home-and-pro,
@@ -150,7 +206,7 @@ const ESU_22H2: Esu = Esu {
 ///
 /// Страницы Lifecycle отдают конец суток как «следующий день 06:59:59 UTC» (полночь по тихоокеанскому времени), поэтому
 /// в таблице стоит предыдущая календарная дата. Столбцы: Home/Pro, Enterprise/Education, LTSC/LTSB. Расширенные
-/// обновления (ESU) — отдельно, [`ESU_22H2`]. Сборки вне таблицы не считаются ни
+/// обновления (ESU) — отдельно: [`ESU_22H2`], [`ESU_LTSB_2016`], [`ESU_LTSC_2021`]. Сборки вне таблицы не считаются ни
 /// поддерживаемыми, ни нет — вердикт «срок неизвестен» (`check_failed`); новую сборку добавляют только вместе со
 /// ссылкой на первоисточник.
 const SUPPORT: &[Support] = &[
@@ -164,12 +220,15 @@ const SUPPORT: &[Support] = &[
     // 1511: W10-HP 2017-10-10, W10-EE 2017-10-10.
     s(10586, ymd(2017, 10, 10), ymd(2017, 10, 10), None),
     // 1607: W10-HP 2018-04-10, W10-EE 2019-04-09, LTSB16 2026-10-13.
-    s(
-        14393,
-        ymd(2018, 4, 10),
-        ymd(2019, 4, 9),
-        Some(ymd(2026, 10, 13)),
-    ),
+    Support {
+        esu: Some(ESU_LTSB_2016),
+        ..s(
+            14393,
+            ymd(2018, 4, 10),
+            ymd(2019, 4, 9),
+            Some(ymd(2026, 10, 13)),
+        )
+    },
     // 1703: W10-HP 2018-10-09, W10-EE 2019-10-08.
     s(15063, ymd(2018, 10, 9), ymd(2019, 10, 8), None),
     // 1709: W10-HP 2019-04-09, W10-EE 2020-10-13.
@@ -194,12 +253,15 @@ const SUPPORT: &[Support] = &[
     // 21H1: W10-HP 2022-12-13, W10-EE 2022-12-13.
     s(19043, ymd(2022, 12, 13), ymd(2022, 12, 13), None),
     // 21H2: W10-HP 2023-06-13, W10-EE 2024-06-11, LTSC21 2027-01-12.
-    s(
-        19044,
-        ymd(2023, 6, 13),
-        ymd(2024, 6, 11),
-        Some(ymd(2027, 1, 12)),
-    ),
+    Support {
+        esu: Some(ESU_LTSC_2021),
+        ..s(
+            19044,
+            ymd(2023, 6, 13),
+            ymd(2024, 6, 11),
+            Some(ymd(2027, 1, 12)),
+        )
+    },
     // 22H2: W10-HP 2025-10-14, W10-EE 2025-10-14.
     Support {
         esu: Some(ESU_22H2),
@@ -650,6 +712,17 @@ enum OsSupport {
     Unknown,
 }
 
+/// Программа ESU для сборки и редакции. У сборок с линейкой LTSB/LTSC она только для этой линейки: обычным редакциям
+/// ничего не даёт. Нераспознанная редакция может быть LTSB/LTSC, поэтому ей программа не закрыта.
+fn esu_for(build: u32, edition: Option<&str>) -> Option<&'static Esu> {
+    let row = SUPPORT.iter().find(|r| r.build == build)?;
+    let ltsc_only = row.ltsc.is_some();
+    match edition_from_id(edition) {
+        Edition::HomePro | Edition::Enterprise | Edition::NoTerm if ltsc_only => None,
+        _ => row.esu.as_ref(),
+    }
+}
+
 fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
     let (Some(major), Some(build)) = (raw.major, raw.build) else {
         return OsSupport::Unknown;
@@ -670,8 +743,7 @@ fn os_support(raw: &RawUpdate, today: i64) -> OsSupport {
     if today <= end {
         return OsSupport::Supported;
     }
-    row.esu
-        .as_ref()
+    esu_for(build, raw.edition.as_deref())
         .map_or(OsSupport::Unsupported, |e| esu_support(raw, e, today))
 }
 
@@ -692,8 +764,7 @@ fn esu_support(raw: &RawUpdate, esu: &Esu, today: i64) -> OsSupport {
     // Последний день: по лицензии последнего оплаченного года, без неё — последней возможной программы.
     let end = match year {
         Some(y) => y.end,
-        None if home => esu.home_end,
-        None => esu.years[2].end,
+        None => esu.home_end.filter(|_| home).unwrap_or(esu.years[2].end),
     };
     if today > end {
         return OsSupport::Unsupported;
@@ -1635,14 +1706,15 @@ mod win {
         ];
         let no_auto = policy_dword("NoAutoUpdate");
         let au_options = policy_dword("AUOptions");
+        let esu_year = version
+            .and_then(|v| esu_for(v.1, edition.as_deref()))
+            .map_or(Val::Unset, esu_year);
         Ok(RawUpdate {
             major: version.map(|v| v.0),
             build: version.map(|v| v.1),
             edition,
             ubr: read_dword(NT_CURRENT, "UBR"),
-            esu_year: version
-                .and_then(|v| SUPPORT.iter().find(|r| r.build == v.1)?.esu.as_ref())
-                .map_or(Val::Unset, esu_year),
+            esu_year,
             policy_no_auto_update: no_auto.unwrap_or(None),
             policy_au_options: au_options.unwrap_or(None),
             policy_unknown: no_auto.is_err() || au_options.is_err(),
@@ -2678,6 +2750,117 @@ mod tests {
         }
     }
 
+    /// Сборка LTSB/LTSC с ESU, первая ревизия, с которой обновления могут быть только по ESU, конец обычной поддержки и
+    /// годы 1, 2, 3.
+    type LtscEsu = (u32, u32, i64, [(i64, &'static str); 3]);
+    const LTSC_ESU: [LtscEsu; 2] = [
+        (
+            14393,
+            9688,
+            ymd(2026, 10, 13),
+            [
+                (ymd(2027, 10, 12), SUBJECT_OS_ESU_2027),
+                (ymd(2028, 10, 10), SUBJECT_OS_ESU_2028),
+                (ymd(2029, 10, 9), SUBJECT_OS_ESU_2029),
+            ],
+        ),
+        (
+            19044,
+            7944,
+            ymd(2027, 1, 12),
+            [
+                (ymd(2028, 1, 11), SUBJECT_OS_ESU_2028_01),
+                (ymd(2029, 1, 9), SUBJECT_OS_ESU_2029_01),
+                (ymd(2030, 1, 8), SUBJECT_OS_ESU_2030_01),
+            ],
+        ),
+    ];
+
+    fn ltsc(build: u32, edition: &str, ubr: Val<u32>, esu_year: Val<u32>) -> RawUpdate {
+        RawUpdate {
+            build: Some(build),
+            ..win10(edition, ubr, esu_year)
+        }
+    }
+
+    #[test]
+    fn ltsc_esu_license_is_confirmed_until_its_last_day() {
+        for (build, first, free, years) in LTSC_ESU {
+            for edition in ["EnterpriseS", "EnterpriseSN"] {
+                for (n, (end, label)) in (1..).zip(years) {
+                    let lic = Val::Set(n);
+                    let r = ltsc(build, edition, Val::Set(first), lic);
+                    assert_eq!(os_support(&r, free), OsSupport::Supported);
+                    assert_eq!(os_support(&r, free + 1), OsSupport::Esu(label));
+                    assert_eq!(os_support(&r, end), OsSupport::Esu(label));
+                    assert_eq!(os_support(&r, end + 1), OsSupport::Unsupported);
+                    // Лицензия есть, обновлений ESU нет; ревизия не прочиталась.
+                    let r = ltsc(build, edition, Val::Set(first - 1), lic);
+                    assert_eq!(os_support(&r, free + 1), OsSupport::Unsupported);
+                    let r = ltsc(build, edition, Val::Unknown, lic);
+                    assert_eq!(os_support(&r, end), OsSupport::EsuUnknown);
+                }
+            }
+        }
+    }
+
+    /// Лицензии нет или служба лицензирования не ответила: ESU не подтверждается, срок — до конца третьего года.
+    /// Домашней программы у LTSB/LTSC нет, её срок (2027-10-12) не применяется.
+    #[test]
+    fn ltsc_esu_without_license_is_unknown_until_the_program_ends() {
+        for (build, first, free, years) in LTSC_ESU {
+            for lic in [Val::Unset, Val::Unknown] {
+                let r = ltsc(build, "EnterpriseS", Val::Set(first), lic);
+                for day in [free + 1, years[2].0] {
+                    assert_eq!(os_support(&r, day), OsSupport::EsuUnknown, "{build}");
+                }
+                assert_eq!(os_support(&r, years[2].0 + 1), OsSupport::Unsupported);
+                let r = ltsc(build, "EnterpriseS", Val::Set(first - 1), lic);
+                assert_eq!(os_support(&r, free), OsSupport::Supported);
+                assert_eq!(os_support(&r, free + 1), OsSupport::Unsupported);
+            }
+        }
+    }
+
+    /// ESU этих сборок — только для LTSB/LTSC: остальным редакциям ни лицензия, ни обновления ничего не дают.
+    #[test]
+    fn ltsc_esu_does_not_apply_to_other_editions() {
+        for (build, ..) in LTSC_ESU {
+            for edition in [
+                "Core",
+                "Professional",
+                "Enterprise",
+                "Education",
+                "ServerRdsh",
+            ] {
+                for lic in [Val::Set(1), Val::Set(3), Val::Unset, Val::Unknown] {
+                    let r = ltsc(build, edition, Val::Set(60_000), lic);
+                    assert_eq!(subjects(&r), [SUBJECT_OS_UNSUPPORTED], "{build} {edition}");
+                }
+            }
+            // IoT Enterprise LTSC: срок по-прежнему неизвестен.
+            let r = ltsc(build, "IoTEnterpriseS", Val::Set(60_000), Val::Set(3));
+            assert_eq!(subjects(&r), [CHECK_FAILED]);
+        }
+    }
+
+    #[test]
+    fn ltsc_esu_does_not_hide_other_findings() {
+        for (build, first, free, years) in LTSC_ESU {
+            let mut r = ltsc(build, "EnterpriseS", Val::Set(first), Val::Set(3));
+            r.service_start = Some(4);
+            r.last_install_day = Some(free - STALE_UPDATE_DAYS);
+            let id = || "00000000-0000-4000-8000-000000000001".to_owned();
+            let ev = r.to_events("2027-01-13T10:00:00Z", id).unwrap();
+            assert!(ev.iter().any(|e| e.kind() == EventKind::UpdateMissing));
+            let names: Vec<_> = ev
+                .iter()
+                .filter_map(|e| Some(e.subject()?.name()))
+                .collect();
+            assert_eq!(names, [years[2].1, SUBJECT_UPDATES_DISABLED], "{build}");
+        }
+    }
+
     /// Сбой службы лицензирования и домашняя ESU дают одну находку, но сбой виден как «неполно» и в журнале.
     #[test]
     fn licensing_failure_is_incomplete_and_journaled() {
@@ -2739,6 +2922,46 @@ mod tests {
         }
         assert_eq!(win::licensed(&[item(1, 1)], sku), None);
         assert_eq!(win::licensed(&[], sku), None);
+    }
+
+    /// Лицензии каждой программы свои: лицензия ESU другой сборки не подходит ни к одному году.
+    #[test]
+    fn esu_license_of_another_build_is_not_accepted() {
+        let programs = [
+            esu_for(19045, Some("Enterprise")),
+            esu_for(14393, Some("EnterpriseS")),
+            esu_for(19044, Some("EnterpriseS")),
+        ]
+        .map(Option::unwrap);
+        let skus: Vec<u128> = programs
+            .iter()
+            .flat_map(|p| p.years.iter().map(|y| y.sku))
+            .collect();
+        let mut unique = skus.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 9);
+        // Запрос идёт только по своей программе, у остальных редакций этих сборок его нет вовсе.
+        for build in [14393, 19044] {
+            for e in ["Core", "Professional", "Enterprise", "IoTEnterpriseS"] {
+                assert!(esu_for(build, Some(e)).is_none(), "{build} {e}");
+            }
+        }
+        #[cfg(windows)]
+        for own in &skus {
+            use windows_sys::core::GUID;
+            use windows_sys::Win32::Security::Authentication::Identity::SL_LICENSING_STATUS;
+            let others: Vec<_> = skus
+                .iter()
+                .filter(|s| *s != own)
+                .map(|s| SL_LICENSING_STATUS {
+                    SkuId: GUID::from_u128(*s),
+                    eStatus: 1,
+                    ..Default::default()
+                })
+                .collect();
+            assert_eq!(win::licensed(&others, *own), None);
+        }
     }
 
     /// Следы домашней ESU в профиле пользователя меняет сам пользователь. Модуль читает реестр одной функцией `open` и

@@ -587,6 +587,14 @@ pub enum SubjectLabel {
     OsEsu2027,
     #[serde(rename = "os_esu_2028")]
     OsEsu2028,
+    #[serde(rename = "os_esu_2028_01")]
+    OsEsu202801,
+    #[serde(rename = "os_esu_2029_01")]
+    OsEsu202901,
+    #[serde(rename = "os_esu_2029")]
+    OsEsu2029,
+    #[serde(rename = "os_esu_2030_01")]
+    OsEsu203001,
     #[serde(rename = "os_esu_unknown")]
     OsEsuUnknown,
     #[serde(rename = "updates_redirected")]
