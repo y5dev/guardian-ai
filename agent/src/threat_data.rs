@@ -580,7 +580,12 @@ impl Updater<'_> {
     }
 }
 
-/// Лимитное ли подключение к интернету сейчас (`INetworkCostManager`, только чтение). Ошибка — код HRESULT.
+/// `E_NOINTERFACE`: в серверных Windows `INetworkCostManager` нет (документация Microsoft: «None supported»).
+#[cfg(windows)]
+pub const NO_COST_MANAGER: i32 = 0x8000_4002_u32 as i32;
+
+/// Лимитное ли подключение к интернету сейчас (`INetworkCostManager`, только чтение). Windows ещё определяет это
+/// (`E_PENDING`) — считаем лимитным: годовые файлы подождут следующей попытки. Другая ошибка — код HRESULT.
 #[cfg(windows)]
 fn metered() -> Result<bool, i32> {
     use windows::Win32::Networking::NetworkListManager::{
@@ -591,18 +596,22 @@ fn metered() -> Result<bool, i32> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
     };
+    const PENDING: i32 = 0x8000_000A_u32 as i32;
     crate::com::init().map_err(|_| -1)?;
     let mut cost = 0u32;
     // SAFETY: COM уже инициализирован (MTA, `com::init`); `cost` живёт весь вызов, адрес назначения не задан.
-    unsafe {
+    let got = unsafe {
         CoCreateInstance(
             &NetworkListManager,
             None,
             CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
         )
         .and_then(|m: INetworkCostManager| m.GetCost(&mut cost, std::ptr::null()))
+    };
+    match got.map_err(|e| e.code().0) {
+        Err(PENDING) => return Ok(true),
+        r => r?,
     }
-    .map_err(|e| e.code().0)?;
     let limited = [
         NLM_CONNECTION_COST_FIXED,
         NLM_CONNECTION_COST_VARIABLE,
@@ -1426,11 +1435,17 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
-    /// Настоящий запрос к Windows: ответ есть, какой — зависит от сети.
+    /// Настоящий запрос к Windows: ответ есть, какой — зависит от сети. В серверной Windows (раннер CI) интерфейса нет,
+    /// без сети ответа тоже нет; любая другая ошибка — сбой.
     #[cfg(windows)]
     #[test]
     fn connection_cost_is_readable() {
-        assert_eq!(metered().err(), None);
+        const NO_NETWORK: i32 = 0x8007_04C6_u32 as i32;
+        let err = metered().err();
+        assert!(
+            matches!(err, None | Some(NO_COST_MANAGER | NO_NETWORK)),
+            "{err:?}"
+        );
     }
 
     /// Часы отстают: новый `modified` не начинается там, где кончился прежний, — к накопленным он не добавляется.
