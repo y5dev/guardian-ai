@@ -343,6 +343,57 @@ fn clear_history() -> Answer {
     }
 }
 
+/// Согласие на загрузку данных об уязвимостях с CISA и NVD (T-0155), по словам службы: `on`, `off`, `unavailable`,
+/// `foreign`. Без параметров.
+#[tauri::command(async)]
+fn threat_data() -> Answer {
+    #[cfg(windows)]
+    {
+        answer::threat_data_answer(guardian_ipc::pipe::threat_data())
+    }
+    #[cfg(not(windows))]
+    {
+        only("unavailable")
+    }
+}
+
+static CONSENT_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Дать согласие: помощник `guardian-fix.exe` и окно UAC (УГ-03: подтверждение вне WebView), без параметров.
+#[tauri::command(async)]
+fn threat_data_on() -> Answer {
+    let allowed = answer::fix_allowed(
+        &mut CONSENT_LAST.lock().unwrap_or_else(|e| e.into_inner()),
+        std::time::Instant::now(),
+    );
+    if !allowed {
+        return only("too_often");
+    }
+    set_threat_data(true)
+}
+
+/// Отозвать согласие: тем же путём, но без минутного ограничения — только общая для обеих команд пауза между окнами UAC.
+#[tauri::command(async)]
+fn threat_data_off() -> Answer {
+    set_threat_data(false)
+}
+
+static CONSENT_PROMPT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn set_threat_data(on: bool) -> Answer {
+    #[cfg(windows)]
+    {
+        answer::one_prompt(&CONSENT_PROMPT, answer::PROMPT_GAP, || {
+            answer::action_answer(guardian_ipc::fix::launch_threat_data(on))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        only("not_started")
+    }
+}
+
 /// Единственный вход. Сначала права процесса (УГ-21), и только потом окно и связь со службой: порядок проверяет
 /// tests/wiring.rs.
 #[cfg(windows)]
@@ -407,7 +458,10 @@ fn open() {
             history,
             clear_history,
             export_data,
-            forget_device
+            forget_device,
+            threat_data,
+            threat_data_on,
+            threat_data_off
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Guardian AI");
