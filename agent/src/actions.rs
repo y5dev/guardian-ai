@@ -484,6 +484,14 @@ mod win {
             return fix::exit_code(ActionOutcome::Failed);
         }
         crate::update::restore_system_env();
+        // Помощник работает, только если запущен из каталога установки службы (SCM, сверка по дескрипторам).
+        let installed = std::env::current_exe()
+            .ok()
+            .zip(fix::install_dir())
+            .is_some_and(|(me, dir)| fix::is_installed_helper(&me, &dir));
+        if !installed {
+            return UNKNOWN_ACTION;
+        }
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         // Удаление истории — не действие над системой: COM и брандмауэр не нужны.
         if matches!(args.as_slice(), [a] if a == fix::CLEAR_HISTORY) {
