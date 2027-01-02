@@ -35,8 +35,31 @@ if ($env:SOURCE_DATE_EPOCH) {
 
 function Invoke-Native([string]$exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "$exe $($a -join ' ') — код $LASTEXITCODE" } }
 
+# DependentLoadFlags из load config образа PE32+ (IMAGE_LOAD_CONFIG_DIRECTORY64, +0x4E); нет каталога или поля — $null.
+function Get-DependentLoadFlags([byte[]]$b) {
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550 -or [BitConverter]::ToUInt16($b, $pe + 24) -ne 0x20B) { return $null }
+    $sections = [BitConverter]::ToUInt16($b, $pe + 6)
+    $opt = $pe + 24
+    $rva = [BitConverter]::ToUInt32($b, $opt + 112 + 10 * 8)
+    for ($i = 0; $i -lt $sections; $i++) {
+        $s = $opt + [BitConverter]::ToUInt16($b, $pe + 20) + $i * 40
+        $va = [BitConverter]::ToUInt32($b, $s + 12)
+        if ($rva -ge $va -and $rva -lt $va + [BitConverter]::ToUInt32($b, $s + 16)) {
+            $off = $rva - $va + [BitConverter]::ToUInt32($b, $s + 20)
+            if ([BitConverter]::ToUInt32($b, $off) -lt 0x50) { return $null }
+            return [BitConverter]::ToUInt16($b, $off + 0x4E)
+        }
+    }
+    return $null
+}
+
 Push-Location $root
 try {
+    # Только MSVC: манифесты и /DEPENDENTLOADFLAG ставит agent/build.rs лишь под линковщиком MSVC (под GNU exe без них).
+    $rustHost = (& rustc -vV | Select-String '^host: ').Line
+    if ($LASTEXITCODE -ne 0 -or $rustHost -notmatch 'windows-msvc$') { throw "Нужен Rust с целью *-windows-msvc, а не '$rustHost'" }
+    if ($env:CARGO_BUILD_TARGET -and $env:CARGO_BUILD_TARGET -notmatch 'windows-msvc$') { throw "CARGO_BUILD_TARGET=$env:CARGO_BUILD_TARGET — не MSVC" }
     Invoke-Native cargo @('build', '--release', '--locked', '-p', 'guardian-agent')
     # Служба не должна требовать VC++ Redistributable: CRT линкуется статически (.cargo/config.toml, agent/tests/static_crt.rs).
     # Имена импортируемых DLL лежат в exe обычными ASCII-строками. Проверяются guardian-agent.exe и guardian-fix.exe: десктоп собирается
@@ -44,7 +67,11 @@ try {
     # guardian-fix.exe (помощник исправлений, T-0033) собирается тем же пакетом и проверяется так же.
     foreach ($name in 'guardian-agent.exe', 'guardian-fix.exe') {
         $exe = Join-Path $root "target\release\$name"
-        $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+        $bytes = [IO.File]::ReadAllBytes($exe)
+        # Зависимые DLL — только из System32 (LOAD_LIBRARY_SEARCH_SYSTEM32): без флага DLL рядом с exe грузилась бы раньше main.
+        $flags = Get-DependentLoadFlags $bytes
+        if ($flags -ne 0x800) { throw "$name`: DependentLoadFlags = $flags, нужно 0x800 (/DEPENDENTLOADFLAG в agent/build.rs)" }
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
         foreach ($dll in 'vcruntime', 'msvcp', 'api-ms-win-crt', 'ucrtbase') {
             if ($text.IndexOf($dll, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 throw "$name импортирует $dll*.dll: потребуется VC++ Redistributable. Проверьте .cargo/config.toml (+crt-static)."

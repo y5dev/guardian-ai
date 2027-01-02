@@ -6,7 +6,7 @@ export const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
  * начала: имя теста в комментарии или внутри строки за тест не считается.
  * ponytail: лексер упрощённый (регулярные выражения JS — по символу перед `/`); ошибётся — тест «не найден», а не пропущен.
  */
-function mask(src, rust) {
+export function mask(src, rust) {
   const out = src.split("");
   const strings = new Map();
   const blank = (from, to) => {
@@ -72,7 +72,7 @@ function mask(src, rust) {
 }
 
 /** Место парной закрывающей скобки для открывающей в `open`. */
-function closing(code, open) {
+export function closing(code, open) {
   let depth = 0;
   for (let i = open; i < code.length; i++) {
     if ("([{".includes(code[i])) depth++;
@@ -143,8 +143,11 @@ function rustTest(file, source, name, readFile) {
   return found.includes(null) ? null : (found[0] ?? null);
 }
 
-/** Объявлен ли тест JavaScript и не выключен ли он сам или любой его `describe`. */
-function jsTest(source, name) {
+/**
+ * Объявлен ли тест JavaScript и не выключен ли он сам или любой его `describe`. С `blocks` засчитывается и имя
+ * `describe` — если внутри есть хотя бы один работающий тест.
+ */
+function jsTest(source, name, blocks) {
   const { code, strings } = mask(source, false);
   // Один `.only` выключает остальные тесты файла.
   if (/\b(?:it|test|describe|suite)(?:\.\w+)*\.only\b/.test(code)) return null;
@@ -163,8 +166,10 @@ function jsTest(source, name) {
     const off = !["", ".each"].includes(m[2]) || /\b(?:skip|todo|only)\s*[:,}]|\.(?:skip|todo)\s*\(/.test(own);
     return { block, off, from: open, to, name: strings.get(open + 1 + args.slice(1).search(/\S/)) };
   });
-  const found = calls.filter((c) => !c.block && c.name === name);
-  const live = found.filter((c) => !c.off && !calls.some((d) => d.block && d.off && d.from < c.from && c.from < d.to));
+  const inside = (c, d) => d.from < c.from && c.from < d.to;
+  const alive = (c) => !c.off && !calls.some((d) => d.block && d.off && inside(c, d));
+  const found = calls.filter((c) => (blocks || !c.block) && c.name === name);
+  const live = found.filter((c) => alive(c) && (!c.block || calls.some((t) => !t.block && inside(t, c) && alive(t))));
   return found.length > 0 && live.length === found.length ? "all" : null;
 }
 
@@ -173,8 +178,8 @@ function jsTest(source, name) {
  * ponytail: это поиск по тексту, а не разбор. Тесты из макросов (и отключающие их макросы), условную регистрацию в JS
  * и TS (`if (x) it(…)`, `const t = x ? it : it.skip`) и `ctx.skip()` он надёжно не ловит — такие правки видит ревью.
  */
-export function runs(file, source, name, readFile) {
-  if (!file.endsWith(".rs")) return jsTest(source, name);
+export function runs(file, source, name, readFile, blocks = false) {
+  if (!file.endsWith(".rs")) return jsTest(source, name, blocks);
   const where = rustTest(file, source, name, readFile);
   // Crate Tauri собирается и тестируется только на Windows (init.sh), условий в самих файлах нет.
   return where && file.startsWith("apps/desktop/src-tauri/") ? "windows" : where;
