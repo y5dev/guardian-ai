@@ -145,6 +145,8 @@ pub struct State {
     /// Ключи находок «обновления остановлены» из последней учтённой проверки: полной или неполной с находкой high
     /// (WU-010/011 можно отметить «это нормально»).
     updates: Vec<String>,
+    /// То же для находок «SmartScreen выключен» (отметить можно только SS-003).
+    smartscreen: Vec<String>,
     /// В последнем отчёте был сброс базы: пока он повторяется, это тот же сброс.
     reset: bool,
     /// Когда категорию показывали в последний раз (unix, секунды).
@@ -181,7 +183,7 @@ fn markable(key: &str) -> bool {
     .contains(&component.as_str())
         && !rule.starts_with("CHK-")
         && !rule.starts_with("FW-")
-        && !rule.starts_with("SS-")
+        && (!rule.starts_with("SS-") || rule == "SS-003")
         && ["info", "low", "medium"].contains(&severity.as_str())
 }
 
@@ -232,9 +234,14 @@ impl State {
         self.entries.retain(|k| prefs.autostart && unmarked(k));
         self.programs.retain(|k| prefs.programs && unmarked(k));
         // Всё отмечено — для уведомлений это «в порядке»: следующее неотмеченное снова будет новостью.
-        if !unmarked(&self.updates) {
-            self.pending.remove("windows_update");
-            self.known.insert("windows_update".into(), "ok".into());
+        for (category, keys) in [
+            ("windows_update", &self.updates),
+            ("smartscreen", &self.smartscreen),
+        ] {
+            if !unmarked(keys) {
+                self.pending.remove(category);
+                self.known.insert(category.into(), "ok".into());
+            }
         }
     }
 
@@ -287,9 +294,9 @@ impl State {
             } else {
                 self.pending.remove(category);
             }
-            if category == "windows_update" {
+            if matches!(category, "windows_update" | "smartscreen") {
                 let events = list(report, "events");
-                self.updates = findings
+                let keys = findings
                     .iter()
                     .filter(|f| rules.contains(&str_of(f, "rule_id")))
                     .map(|f| {
@@ -298,6 +305,11 @@ impl State {
                         mark_key(f, event.unwrap_or(&Value::Null))
                     })
                     .collect();
+                if category == "smartscreen" {
+                    self.smartscreen = keys;
+                } else {
+                    self.updates = keys;
+                }
             }
             if category == "defender" {
                 if partial {
