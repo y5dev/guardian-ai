@@ -1007,6 +1007,11 @@ fn scan_checks() {
         "threat data: connection cost unknown, treated as unmetered (code {})",
         guardian_agent::threat_data::NO_COST_MANAGER
     );
+    // Вывод проверки — в лог прогона (мимо перехвата вывода тестов).
+    for line in journal.lines().filter(|l| l.contains("connection cost")) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "тип подключения под службой: {line}");
+    }
     assert!(
         journal.contains("threat data: connection cost readable") || journal.contains(&no_manager),
         "{journal}"
