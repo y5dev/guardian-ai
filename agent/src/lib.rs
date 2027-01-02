@@ -40,6 +40,7 @@ pub mod security_center;
 #[cfg(windows)]
 pub mod service;
 pub mod signature;
+pub mod smartscreen;
 pub mod threat_data;
 pub mod threat_parse;
 #[cfg(windows)]
@@ -49,6 +50,8 @@ mod trust_ffi;
 #[cfg(windows)]
 pub mod update;
 pub mod update_manifest;
+#[cfg(test)]
+mod version_resource;
 pub mod windows_update;
 #[cfg(windows)]
 pub mod winhttp;
