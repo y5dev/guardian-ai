@@ -100,6 +100,7 @@
       "source": "Issue #43 (T-0038), docs/RISK_ENGINE.md.",
       "verification": [
         "cargo test -p guardian-rules-engine --test risk",
+        "cargo test -p guardian-rules-engine --test benign",
         "cd apps/desktop && npm test",
         "bash init.sh"
       ],
@@ -107,7 +108,7 @@
         "F007"
       ],
       "status": "passing",
-      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass.",
+      "evidence": "2026-12-24, локально на Windows: cargo test -p guardian-rules-engine — все pass (13 безобидных сценариев: критических 0, предупреждений 0, рекомендаций 2); apps/desktop — typecheck, lint, 191 тест pass. T-0189: локально на Windows cargo test -p guardian-rules-engine — pass; на 17 безобидных конфигурациях отчёта нет «risk» и находок high/critical, «attention» — 13.",
       "notes": "Набор синтетический, на реальных устройствах доля ложных срабатываний не измерялась."
     },
     {
