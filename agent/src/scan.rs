@@ -869,13 +869,16 @@ mod win {
             parts.other.push(baseline.reset_part());
 
             let clean = listed.map(|i| programs::redacted(&i.programs, &ident));
-            let found = st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, move || {
-                vulnerabilities(&threat_data::default_dir(), clean.as_deref(), secs)
-            })?;
-            parts.vulnerabilities = match found {
-                Some(v) => v,
-                None => vulnerabilities(&threat_data::default_dir(), None, secs)?,
-            };
+            if let Some(dir) = threat_data::default_dir() {
+                let threats = dir.clone();
+                let found = st.run(Stage::Vulnerabilities, STAGE_TIMEOUT, move || {
+                    vulnerabilities(&threats, clean.as_deref(), secs)
+                })?;
+                parts.vulnerabilities = match found {
+                    Some(v) => v,
+                    None => vulnerabilities(&dir, None, secs)?,
+                };
+            }
             Ok(parts)
         })
     }

@@ -47,8 +47,22 @@ const KEV: &[u8] = br#"{"dateReleased":"2027-01-01T00:00:00Z","vulnerabilities":
 #[test]
 fn real_parser_works_inside_the_container() {
     let d = tmp("ok");
-    let out = collect(Kind::Kev, &file(&d, KEV)).expect("разбор в контейнере");
+    let input = file(&d, KEV);
+    let out = collect(Kind::Kev, &input).expect("разбор в контейнере");
     assert_eq!(read(&out[..]).unwrap().records, 1);
+    // Входной файл наследуем только на время запуска: другой процесс службы его не получит.
+    let mut flags = 0;
+    // SAFETY: дескриптор файла открыт.
+    unsafe {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        assert_ne!(GetHandleInformation(input.as_raw_handle(), &mut flags), 0);
+        assert_eq!(
+            flags & HANDLE_FLAG_INHERIT,
+            0,
+            "дескриптор остался наследуемым"
+        );
+    }
     let nvd = br#"{"timestamp":"2027-01-01T00:00:00","vulnerabilities":[{"cve":{"id":"CVE-2026-0001"}}]}"#;
     let out = collect(Kind::Nvd, &file(&d, &gz([nvd.to_vec()].into_iter()))).expect("разбор NVD");
     assert_eq!(read(&out[..]).unwrap().records, 1);
@@ -178,7 +192,10 @@ fn probe_memory() {
 #[ignore = "запускается внутри контейнера тестом container_has_no_network_and_no_rights"]
 fn probe_inside_container() {
     use windows_sys::Win32::Security::*;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessMitigationPolicy, OpenProcessToken, ProcessChildProcessPolicy,
+        ProcessDynamicCodePolicy, ProcessImageLoadPolicy, ProcessSystemCallDisablePolicy,
+    };
     let mut given = String::new();
     io::stdin().read_line(&mut given).unwrap();
     let (port, secret) = given.trim().split_once('|').unwrap();
@@ -219,6 +236,19 @@ fn probe_inside_container() {
             |()| "ok".into(),
         )
     };
+    let policy = |p| {
+        let mut flags = 0u32;
+        // SAFETY: все эти политики — u32 флагов; размер передан.
+        let ok = unsafe {
+            GetProcessMitigationPolicy(GetCurrentProcess(), p, (&mut flags as *mut u32).cast(), 4)
+        };
+        assert_ne!(ok, 0, "политика {p}");
+        flags & 3
+    };
+    println!("probe no_win32k={}", policy(ProcessSystemCallDisablePolicy));
+    println!("probe no_dynamic_code={}", policy(ProcessDynamicCodePolicy));
+    println!("probe image_load={}", policy(ProcessImageLoadPolicy)); // 1 — не с сети, 2 — не с низкой целостностью
+    println!("probe no_children={}", policy(ProcessChildProcessPolicy));
     let second = Duration::from_secs(3);
     let tcp = |a: &str| code(TcpStream::connect_timeout(&a.parse().unwrap(), second).map(drop));
     println!("probe tcp_internet={}", tcp("192.0.2.1:443"));
@@ -287,6 +317,10 @@ fn container_has_no_network_and_no_rights() {
     };
     assert_eq!((get("appcontainer"), get("capabilities")), ("1", "0"));
     assert_eq!(get("integrity"), "0x1000", "низкая целостность");
+    for k in ["no_win32k", "no_dynamic_code", "no_children"] {
+        assert_eq!(get(k), "1", "{k}");
+    }
+    assert_eq!(get("image_load"), "3");
     // 10013 — WSAEACCES: запрещено Windows, а не «не ответил».
     assert_eq!(get("tcp_internet"), "10013");
     assert_ne!(get("tcp_this_computer"), "ok");

@@ -1393,7 +1393,10 @@ function ThreatData() {
           </button>
         )}
       </p>
-      <p className="muted">Windows спросит разрешение администратора: настройка действует для всего компьютера.</p>
+      <p className="muted">
+        Windows спросит разрешение администратора: настройка действует для всего компьютера. Отозвать согласие тоже
+        может только администратор компьютера.
+      </p>
       {step !== "idle" && (
         <p role="status" aria-live="polite">
           {step === "running" ? "Ждём ответа в окне Windows…" : step}

@@ -145,11 +145,11 @@ struct Index {
     files: BTreeMap<String, Entry>,
 }
 
-/// Каталог данных по умолчанию: `%ProgramData%\GuardianAI\threats`. Создаёт установщик с тем же ACL, что у отчётов.
-pub fn default_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
-        .join("GuardianAI")
-        .join("threats")
+/// `%ProgramData%\GuardianAI\threats` по известной папке Windows, как у помощника и `cloud_auth`, а не по переменной
+/// окружения. Создаёт установщик с тем же ACL, что у отчётов. `None` — папку узнать не удалось: согласия и загрузки нет.
+#[cfg(windows)]
+pub fn default_dir() -> Option<PathBuf> {
+    Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("threats"))
 }
 
 fn is_dir(dir: &Path) -> bool {
@@ -254,7 +254,7 @@ pub enum Fail {
     Network,
     /// Ответ не 200.
     Status,
-    /// `.meta` без SHA-256, SHA-256 не сошёлся, файл не разобран или старше имеющегося.
+    /// `.meta` без SHA-256 или размера, они не сошлись, файл не разобран или старше имеющегося.
     Data,
     Disk,
 }
@@ -275,11 +275,21 @@ fn disk(_: io::Error) -> Fail {
     Fail::Disk
 }
 
-/// SHA-256 распакованного файла из `.meta` (`sha256:<HEX>`).
-fn meta_sha(meta: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(meta).ok()?;
-    let sha = text.lines().find_map(|l| l.strip_prefix("sha256:"))?;
-    Some(sha.trim().to_ascii_lowercase()).filter(|s| is_sha256(s))
+/// Из `.meta`: SHA-256 распакованного файла (`sha256:<HEX>`) и размер `.json.gz` в байтах (`gzSize:<N>`).
+struct Meta {
+    sha256: String,
+    gz_size: u64,
+}
+
+impl Meta {
+    fn read(meta: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(meta).ok()?;
+        let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(str::trim);
+        Some(Self {
+            sha256: Some(field("sha256:")?.to_ascii_lowercase()).filter(|s| is_sha256(s))?,
+            gz_size: field("gzSize:")?.parse().ok()?,
+        })
+    }
 }
 
 fn year(now: u64) -> u16 {
@@ -328,8 +338,8 @@ impl Updater<'_> {
         got.map_err(|_| why)
     }
 
-    /// Скачивает, разбирает и проверяет один файл; в индекс вносит вызывающий. `expected` — SHA-256 из `.meta`.
-    fn download(&self, s: Source, expected: Option<&str>, now: u64) -> Result<Entry, Fail> {
+    /// Скачивает, разбирает и проверяет один файл; в индекс вносит вызывающий. `expected` — `.meta`.
+    fn download(&self, s: Source, expected: Option<&Meta>, now: u64) -> Result<Entry, Fail> {
         // Версии этого файла от неудачных попыток не копятся: остаётся только действующая.
         remove_except(self.dir, &index(self.dir), &format!("{}-", s.name())).map_err(disk)?;
         let mut raw = BufWriter::new(self.tmp(DOWNLOAD_TMP)?);
@@ -340,6 +350,11 @@ impl Updater<'_> {
             return Err(Fail::Status);
         }
         let input = File::open(self.dir.join(DOWNLOAD_TMP)).map_err(disk)?;
+        // SHA-256 считает процесс разбора, а размер служба проверяет сама — до его запуска.
+        let size = input.metadata().map_err(disk)?.len();
+        if expected.is_some_and(|m| m.gz_size != size) {
+            return Err(Fail::Data);
+        }
         let mut set = BufWriter::new(self.tmp(PARSED_TMP)?);
         (self.parse)(s.kind(), &input, &|| self.go(), &mut |b| set.write_all(b)).map_err(|_| {
             if self.go() {
@@ -352,7 +367,7 @@ impl Updater<'_> {
         set.sync_all().map_err(disk)?;
         drop((set, input));
         let entry = self.entry(&self.dir.join(PARSED_TMP), now)?;
-        if expected.is_some_and(|sha| sha != entry.sha256) {
+        if expected.is_some_and(|m| m.sha256 != entry.sha256) {
             return Err(Fail::Data);
         }
         let to = self.dir.join(set_name(&s.name(), &entry.sha256));
@@ -391,15 +406,16 @@ impl Updater<'_> {
                 404 if s == Source::Year(year(now)) => return Ok(None),
                 _ => return Err(Fail::Status),
             }
-            let sha = meta_sha(&meta).ok_or(Fail::Data)?;
+            let meta = Meta::read(&meta).ok_or(Fail::Data)?;
             // Файл с этим SHA-256 уже есть: действующий или скачанный до сбоя прошлой попытки.
-            let set = self.dir.join(set_name(&s.name(), &sha));
-            have = self.entry(&set, now).ok().filter(|e| e.sha256 == sha);
-            expected = Some(sha);
+            let set = self.dir.join(set_name(&s.name(), &meta.sha256));
+            have = self.entry(&set, now).ok();
+            have = have.filter(|e| e.sha256 == meta.sha256);
+            expected = Some(meta);
         }
         let new = match have {
             Some(e) => e,
-            None => self.download(s, expected.as_deref(), now)?,
+            None => self.download(s, expected.as_ref(), now)?,
         };
         // Дата «из будущего» в списке — не точка отсчёта: иначе настоящий файл не приняли бы до этой даты.
         if old.is_some_and(|o| new.content < o.content && o.content <= now + FUTURE_SLACK_SECS) {
@@ -526,8 +542,8 @@ pub fn start(log: crate::log::Log) -> Updates {
     let (wake, sleep) = mpsc::channel::<()>();
     let flag = stopped.clone();
     std::thread::spawn(move || {
-        let Ok(exe) = std::env::current_exe() else {
-            return log.line("threat data: no executable path, nothing is downloaded");
+        let (Ok(exe), Some(dir)) = (std::env::current_exe(), default_dir()) else {
+            return log.line("threat data: no executable or data path, nothing is downloaded");
         };
         let ready = || match check_parser(&exe) {
             Ok(()) => {
@@ -548,11 +564,22 @@ pub fn start(log: crate::log::Log) -> Updates {
         #[cfg(debug_assertions)]
         if std::env::args().any(|a| a == "--dev-check-threat-parser") {
             ready();
+            use crate::threat_sandbox::{run_probe, PROBES};
+            match run_probe(&exe) {
+                Ok(codes) => PROBES
+                    .iter()
+                    .zip(codes)
+                    .for_each(|(m, c)| log.line_code(m, c)),
+                Err(e) => log.line_code(
+                    "threat data: parser probe failed",
+                    e.raw_os_error().unwrap_or(-1),
+                ),
+            }
         }
         let parse: &Parse =
             &|kind, input, go, sink| crate::threat_sandbox::parse(&exe, kind, input, go, sink);
         let updater = Updater {
-            dir: &default_dir(),
+            dir: &dir,
             get: &web,
             parse,
             running: &|| !flag.load(Ordering::Relaxed),
@@ -669,8 +696,9 @@ mod tests {
             let mut f = self.files.lock().unwrap();
             if let Some(meta) = s.meta_path() {
                 let text = format!(
-                    "lastModifiedDate:x\r\nsize:{}\r\nsha256:{}\r\n",
+                    "lastModifiedDate:x\r\nsize:{}\r\nzipSize:1\r\ngzSize:{}\r\nsha256:{}\r\n",
                     json.len(),
+                    gz(json).len(),
                     hex(json).to_uppercase()
                 );
                 f.insert(meta, (200, text.into_bytes()));
@@ -923,13 +951,16 @@ mod tests {
         let set =
             |path: &str, v: (u16, Vec<u8>)| site.files.lock().unwrap().insert(path.to_owned(), v);
         let good_gz = gz(&fresh);
-        let wrong_sha = format!("sha256:{}\n", "AB".repeat(32)).into_bytes();
-        let good_sha = format!("sha256:{}\n", hex(&fresh)).into_bytes();
+        let meta_of =
+            |sha: &str, size: usize| format!("gzSize:{size}\nsha256:{sha}\n").into_bytes();
+        let wrong_sha = meta_of(&"AB".repeat(32), good_gz.len());
+        let good_sha = meta_of(&hex(&fresh), good_gz.len());
+        let html_size = meta_of(&hex(&fresh), b"<html>".len());
         let big = vec![b'x'; MAX_META as usize + 1];
         let old = nvd(NOW - 9 * DAY, "CVE-2003-0003", "9.0");
-        let old_sha = format!("sha256:{}", hex(&old)).into_bytes();
+        let old_sha = meta_of(&hex(&old), gz(&old).len());
         let ahead = nvd(later + 2 * DAY, "CVE-2003-0003", "9.0");
-        let ahead_sha = format!("sha256:{}", hex(&ahead)).into_bytes();
+        let ahead_sha = meta_of(&hex(&ahead), gz(&ahead).len());
         for (what, m, f, why) in [
             (
                 "sha256",
@@ -945,13 +976,19 @@ mod tests {
             ),
             (
                 "не gzip",
-                (200, good_sha.clone()),
+                (200, html_size),
                 (200, b"<html>".to_vec()),
                 Fail::Data,
             ),
             (
                 "нет sha в meta",
-                (200, b"size:1\n".to_vec()),
+                (200, format!("gzSize:{}\n", good_gz.len()).into_bytes()),
+                (200, good_gz.clone()),
+                Fail::Data,
+            ),
+            (
+                "нет размера в meta",
+                (200, format!("sha256:{}\n", hex(&fresh)).into_bytes()),
                 (200, good_gz.clone()),
                 Fail::Data,
             ),
@@ -1006,6 +1043,78 @@ mod tests {
         let after = files(&d);
         assert_eq!(after.len(), before.len(), "{after:?}");
         let _ = fs::remove_dir_all(d);
+    }
+
+    /// Размер скачанного файла сверяет сама служба (`gzSize` из `.meta`) — до запуска процесса разбора.
+    #[test]
+    fn wrong_gz_size_is_rejected_before_parsing() {
+        let (d, site) = (tmp("gzsize"), Site::full(NOW));
+        agree(&d);
+        pass(&d, &site, NOW).unwrap();
+        let fresh = nvd(NOW + DAY - 60, "CVE-2003-0003", "9.0");
+        let get = |h: &str, p: &str, l: u64, s: Chunk| site.get(h, p, l, s);
+        let parsed = Cell::new(0);
+        let parsed = Mutex::new(parsed);
+        let count: &Parse = &|kind, input, go, sink| {
+            if kind == Kind::Nvd {
+                let n = parsed.lock().unwrap();
+                n.set(n.get() + 1);
+            }
+            parse(kind, input, go, sink)
+        };
+        let run = |off: isize| {
+            site.put(Source::Modified, &fresh);
+            let size = gz(&fresh).len().checked_add_signed(off).unwrap();
+            let meta = format!("gzSize:{size}\nsha256:{}\n", hex(&fresh)).into_bytes();
+            let path = Source::Modified.meta_path().unwrap();
+            site.files.lock().unwrap().insert(path, (200, meta));
+            Updater {
+                dir: &d,
+                get: &get,
+                parse: count,
+                running: &|| true,
+            }
+            .pass(NOW + DAY)
+        };
+        for off in [-1, 1] {
+            assert_eq!(run(off), Err(Fail::Data), "{off}");
+        }
+        assert_eq!(parsed.lock().unwrap().get(), 0, "до разбора не дошло");
+        assert_eq!(run(0), Ok(true));
+        assert_eq!(parsed.lock().unwrap().get(), 1);
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// 7 дней годового файла идут от последнего ответа `.meta` с прежним SHA-256. Сбой `.meta` и новый SHA-256 с
+    /// неудачной загрузкой срок не продлевают; следующий успешный ответ — продлевает.
+    #[test]
+    fn failed_meta_does_not_extend_yearly_files() {
+        let has = |d: &Path, now| cves(d, now).contains(&"CVE-2002-0001".to_owned());
+        let meta = Source::Year(2002).meta_path().unwrap();
+        let other = format!("gzSize:9\nsha256:{}\n", "ab".repeat(32)).into_bytes();
+        for (n, bad) in [(503, vec![]), (200, b"<html>".to_vec()), (200, other)]
+            .into_iter()
+            .enumerate()
+        {
+            let (d, site) = (tmp(&format!("meta{n}")), Site::full(NOW));
+            agree(&d);
+            pass(&d, &site, NOW).unwrap();
+            let good = site.files.lock().unwrap().insert(meta.clone(), bad);
+            for day in 5..=7 {
+                assert!(pass(&d, &site, NOW + day * DAY).is_err(), "{n}: день {day}");
+                assert_eq!(index(&d).files["2002"].confirmed, NOW, "{n}");
+            }
+            assert!(has(&d, NOW + 7 * DAY), "{n}: срок ещё идёт");
+            assert!(!has(&d, NOW + 7 * DAY + 1), "{n}: срок вышел");
+            site.files
+                .lock()
+                .unwrap()
+                .insert(meta.clone(), good.unwrap());
+            let day8 = NOW + 8 * DAY;
+            assert_eq!(pass(&d, &site, day8), Ok(true));
+            assert!(has(&d, day8 + 7 * DAY) && !has(&d, day8 + 7 * DAY + 1));
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     /// Дата «из будущего» в действующем списке (испорчен или записан при неверных часах) не мешает настоящему файлу.

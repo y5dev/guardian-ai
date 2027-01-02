@@ -57,6 +57,13 @@ pub fn parse(kind: Kind, input: impl Read, out: impl Write) -> Result<(), String
 /// Точка входа процесса; возвращает код выхода.
 pub fn main() -> i32 {
     let args: Vec<_> = std::env::args().skip(2).collect();
+    #[cfg(all(windows, debug_assertions))]
+    if args == ["probe"] {
+        for c in crate::threat_sandbox::probe() {
+            println!("{c}");
+        }
+        return 0;
+    }
     let Some(kind) = [Kind::Kev, Kind::Nvd]
         .into_iter()
         .find(|k| args == [kind_arg(*k)])

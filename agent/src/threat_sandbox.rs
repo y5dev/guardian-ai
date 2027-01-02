@@ -32,10 +32,19 @@ use windows_sys::Win32::Security::{
     FreeSid, PSID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::SystemServices::JOB_OBJECT_UILIMIT_ALL;
 use windows_sys::Win32::System::Threading::*;
 
 /// Имя контейнера. Права этому SID нигде не выдаются.
 const CONTAINER: &str = "GuardianAI.ThreatDataParser";
+
+/// Политики смягчения из winbase.h (`PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON`; в windows-sys их нет).
+const MITIGATIONS: u64 = 1 << 28 // WIN32K_SYSTEM_CALL_DISABLE: без системных вызовов окон и графики
+    | 1 << 36 // PROHIBIT_DYNAMIC_CODE: без создания исполняемой памяти
+    | 1 << 52 // IMAGE_LOAD_NO_REMOTE: без DLL с сетевых путей
+    | 1 << 56; // IMAGE_LOAD_NO_LOW_LABEL: без DLL с низкой целостностью
+/// `PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`: второй рубеж к `ActiveProcessLimit`.
+const NO_CHILDREN: u32 = 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -155,6 +164,22 @@ fn job(limits: Limits) -> io::Result<OwnedHandle> {
             size_of_val(&i) as u32,
         )
     })?;
+    let ui = |limits| {
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: limits,
+        };
+        // SAFETY: структура и её размер соответствуют классу.
+        check(unsafe {
+            SetInformationJobObject(
+                h,
+                JobObjectBasicUIRestrictions,
+                (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                size_of_val(&ui) as u32,
+            )
+        })
+    };
+    // Бит IME (0x100) Windows 10 не знает и отвергает всё значение: там — остальные восемь.
+    ui(JOB_OBJECT_UILIMIT_ALL).or_else(|_| ui(0xFF))?;
     Ok(job)
 }
 
@@ -200,6 +225,29 @@ impl Drop for Attributes {
     }
 }
 
+/// Дескрипторы наследуемы, пока значение живо.
+struct Inherit([HANDLE; 2]);
+
+impl Inherit {
+    fn new(handles: [HANDLE; 2]) -> io::Result<Self> {
+        let s = Self(handles);
+        for h in handles {
+            // SAFETY: дескрипторы открыты вызывающим.
+            check(unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+        }
+        Ok(s)
+    }
+}
+
+impl Drop for Inherit {
+    fn drop(&mut self) {
+        for h in self.0 {
+            // SAFETY: дескрипторы переживают это значение (ссылки у `spawn`).
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
 /// Запускает `exe args` в контейнере внутри `job`: stdin — `input`, stdout — `output`. Других дескрипторов и
 /// консоли у процесса нет, в окружении — только `SystemRoot`, текущий каталог — System32.
 fn spawn(
@@ -211,12 +259,12 @@ fn spawn(
 ) -> io::Result<OwnedHandle> {
     let token = container_token()?;
     let handles: [HANDLE; 2] = [input.as_raw_handle(), output.as_raw_handle()];
-    for h in handles {
-        // SAFETY: дескрипторы открыты вызывающим.
-        check(unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
-    }
+    // Наследуемы только на время запуска: иначе файл достался бы и другому процессу, который запустит служба.
+    let _inherit = Inherit::new(handles)?;
     let jobs: [HANDLE; 1] = [job.as_raw_handle()];
-    let mut attrs = Attributes::new(2)?;
+    let mut attrs = Attributes::new(4)?;
+    attrs.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &MITIGATIONS)?;
+    attrs.set(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &NO_CHILDREN)?;
     attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
 
@@ -334,4 +382,79 @@ pub fn parse(
         crate::threat_parse::kind_arg(kind),
     ];
     run(exe, &args, input, LIMITS, go, sink)
+}
+
+/// Что процесс разбора пробует открыть под токеном службы (`--dev-check-threat-parser`, tests/service_lifecycle.rs).
+/// Строка журнала и код Windows: 5 — отказ в доступе, 0 — открылось, 2 — объекта нет.
+#[cfg(debug_assertions)]
+pub const PROBES: [&str; 9] = [
+    "threat data: parser probe list data",
+    "threat data: parser probe read log",
+    "threat data: parser probe write log",
+    "threat data: parser probe create in data",
+    "threat data: parser probe create in threats",
+    "threat data: parser probe read key",
+    "threat data: parser probe read update key",
+    "threat data: parser probe write key",
+    "threat data: parser probe open pipe",
+];
+
+/// Подкоманда `parse-threat-data probe` (только debug): код Windows на каждую строку [`PROBES`].
+#[cfg(debug_assertions)]
+pub fn probe() -> Vec<i32> {
+    use std::fs::OpenOptions;
+    use windows_sys::Win32::System::Registry::*;
+    let code = |r: io::Result<()>| r.map_or_else(|e| e.raw_os_error().unwrap_or(-1), |()| 0);
+    let data = Path::new(r"C:\ProgramData\GuardianAI");
+    let log = data.join("logs").join("agent.log");
+    let create = |p: std::path::PathBuf| code(File::create(p).map(drop));
+    let key = |name: &str, access| {
+        let (k, mut h) = (wide(name.as_ref()), null_mut());
+        // SAFETY: строка с нулём; открытый ключ закроется с концом процесса.
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, k.as_ptr(), 0, access, &mut h) as i32 }
+    };
+    // Канала может ещё не быть (служба стартует) или все экземпляры заняты (231): ждём определённого ответа.
+    let end = Instant::now() + Duration::from_secs(8);
+    let pipe = loop {
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(guardian_ipc::PIPE_NAME);
+        let c = code(open.map(drop));
+        if ![2, 231].contains(&c) || Instant::now() > end {
+            break c;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    vec![
+        code(std::fs::read_dir(data).map(drop)),
+        code(File::open(&log).map(drop)),
+        code(OpenOptions::new().append(true).open(&log).map(drop)),
+        create(data.join("probe.tmp")),
+        create(data.join("threats").join("probe.tmp")),
+        key(r"SOFTWARE\GuardianAI", KEY_READ | KEY_WOW64_64KEY),
+        key(r"SOFTWARE\GuardianAI\Update", KEY_READ | KEY_WOW64_64KEY),
+        key(r"SOFTWARE\GuardianAI", KEY_SET_VALUE | KEY_WOW64_64KEY),
+        pipe,
+    ]
+}
+
+/// Запускает [`probe`] в контейнере с рабочими пределами и отдаёт её коды.
+#[cfg(debug_assertions)]
+pub fn run_probe(exe: &Path) -> io::Result<Vec<i32>> {
+    let mut out = Vec::new();
+    let args = [crate::threat_parse::ARG, "probe"];
+    run(
+        exe,
+        &args,
+        &File::open("NUL")?,
+        LIMITS,
+        &|| true,
+        &mut |b| {
+            out.extend_from_slice(b);
+            Ok(())
+        },
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    Ok(text.lines().filter_map(|l| l.parse().ok()).collect())
 }

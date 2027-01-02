@@ -348,6 +348,8 @@ fn scan_checks() {
     use guardian_rules_engine::report::Weights;
     use guardian_shared_types::{Component, EventKind, ReportState};
 
+    // Ключ записи обновлений — с теми же правами, что создаёт `update`: процесс разбора не должен его прочитать.
+    assert!(guardian_agent::update::create_record_key(), "ключ записи");
     set_image_path("service --dev-any-client --dev-check-threat-parser");
     assert!(Command::new("sc.exe")
         .args(["start", NAME])
@@ -361,6 +363,15 @@ fn scan_checks() {
     wait_log("threat data: parser sandbox ok");
     let log = wait_log("threat data: no consent, nothing is downloaded");
     assert!(!log.contains("threat data: update"), "{log}");
+    // Изнутри контейнера под этим токеном: каталог данных, ключ и канал IPC существуют (иначе код был бы 2 или 3), но
+    // закрыты.
+    for probe in guardian_agent::threat_sandbox::PROBES {
+        assert!(
+            log.contains(&format!("{probe} (code 5)")),
+            "{probe}:\n{log}"
+        );
+    }
+    assert!(reg_ok(&["delete", r"HKLM\SOFTWARE\GuardianAI", "/f"]));
     let end = Instant::now() + Duration::from_secs(15);
     while Conn::open(PIPE_NAME, guardian_ipc::pipe::is_guardian_service).is_err() {
         assert!(Instant::now() < end, "канал службы не появился");
