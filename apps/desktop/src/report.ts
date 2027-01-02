@@ -390,6 +390,7 @@ const NEXT_POSSIBLE =
   "Загляните в раздел «Возможные совпадения» в отчёте: это не подтверждённые уязвимости, но такие программы стоит обновить.";
 const NEXT_CLEAN =
   "В проверенном срочных действий не найдено. Не анализировались: программы, процессы и автозагрузка из профиля пользователя. Отсутствие находок не доказывает, что всё в порядке, а любой признак — лишь повод обратить внимание. Проверяйте компьютер время от времени; программа ничего не меняет сама: советует, а исправления из короткого списка выполняет только после вашего подтверждения в окне Windows.";
+const NOT_COMPARED = "Установленные программы со списками уязвимостей не сравнивались.";
 
 /**
  * Windows без поддержки — режим диагностики: предупреждаем и не предлагаем изменений. WU-004 — на случай урезанного
@@ -492,6 +493,9 @@ export function buildView(
     ...describeItem(r, head.f, head.i),
     related: rest.map(({ f, i }) => describeItem(r, f, i)),
   }));
+  // «Срочного нет»: под службой список программ всегда неполный, поэтому приписка нужна не только чистому итогу.
+  const calm = gaps ? NEXT_PARTIAL : r.truncated === true ? NEXT_TRUNCATED : NEXT_CLEAN;
+  const compared = r.vulnerabilities?.sources.some((s) => s.state === "fresh" || s.state === "partial") ?? false;
   const next = infected
     ? { text: "Запустите полную проверку Microsoft Defender («Безопасность Windows» → «Защита от вирусов и угроз»).", from: "признаки заражения" }
     : problems.length > 0
@@ -507,11 +511,9 @@ export function buildView(
                 : NEXT_VULNERABLE
               : otherAccount
                 ? NEXT_OTHER_ACCOUNT
-                : gaps
-                  ? NEXT_PARTIAL
-                  : r.truncated === true
-                    ? NEXT_TRUNCATED
-                    : NEXT_CLEAN,
+                : compared
+                  ? calm
+                  : `${calm} ${NOT_COMPARED}`,
         };
   return {
     score: Math.max(0, Math.min(100, Math.round(r.score))),
