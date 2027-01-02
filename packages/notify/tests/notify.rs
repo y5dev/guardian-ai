@@ -1015,3 +1015,84 @@ fn failed_smartscreen_check_keeps_the_state() {
     };
     assert_eq!(run_with(prefs, &[smartscreen(&[]), off]), [NONE, NONE]);
 }
+
+/// Отчёт, где брандмауэр проверен не полностью.
+fn fw_partly(findings: &[(&str, &str)]) -> Value {
+    report(findings, &[], &["defender", "windows_update", "autostart"])
+}
+
+#[test]
+fn incomplete_firewall_check_with_high_warns_once_even_in_quiet_hours() {
+    let off = fw_partly(&[("FW-001", "high")]);
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    step(&mut s, &ok(), T0);
+    s.observe(&off);
+    let t = s.due(T0, NIGHT).unwrap();
+    assert!(t.warning);
+    assert_eq!(t.notices, ["firewall"]);
+    s.shown(&t, T0);
+    // Повторы и полная проверка с тем же его не повторяют.
+    for (i, r) in [&off, &off, &bad("FW-001")].into_iter().enumerate() {
+        assert_eq!(step(&mut s, r, T0 + (i as u64 + 1) * DAY), NONE, "{i}");
+    }
+}
+
+#[test]
+fn incomplete_firewall_check_warns_after_a_weakened_recommendation() {
+    let off = fw_partly(&[("FW-001", "high")]);
+    assert_eq!(
+        run(&[ok(), found("FW-002", "medium"), off.clone(), off.clone()]),
+        [NONE, vec!["firewall"], vec!["firewall"], NONE]
+    );
+    // Сразу после показанной рекомендации предупреждение ждёт предела частоты.
+    let mut s = State::default();
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &found("FW-002", "medium"), T0), ["firewall"]);
+    s.observe(&off);
+    assert_eq!(s.due(T0 + 1, NOON), None);
+    assert!(s.due(T0 + MIN_GAP, NOON).unwrap().warning);
+}
+
+#[test]
+fn incomplete_firewall_check_without_high_keeps_the_state() {
+    let off = bad("FW-001");
+    for quiet in [fw_partly(&[]), fw_partly(&[("FW-002", "medium")])] {
+        // «В порядке» не забывается, рекомендации по неполной проверке нет.
+        assert_eq!(
+            run(&[ok(), quiet.clone(), off.clone()]),
+            [NONE, NONE, vec!["firewall"]]
+        );
+        // «Выключен» не забывается.
+        assert_eq!(
+            run(&[ok(), off.clone(), quiet, off.clone()]),
+            [NONE, vec!["firewall"], NONE, NONE]
+        );
+    }
+}
+
+#[test]
+fn only_a_full_check_confirms_firewall_recovery() {
+    let off = fw_partly(&[("FW-001", "high")]);
+    let w = vec!["firewall"];
+    assert_eq!(
+        run(&[ok(), off.clone(), fw_partly(&[]), off.clone()]),
+        [NONE, w.clone(), NONE, NONE]
+    );
+    assert_eq!(
+        run(&[ok(), off.clone(), ok(), off]),
+        [NONE, w.clone(), NONE, w]
+    );
+}
+
+#[test]
+fn disabled_firewall_category_is_silent_for_an_incomplete_check() {
+    let prefs = Prefs {
+        firewall: false,
+        ..Prefs::default()
+    };
+    assert_eq!(
+        run_with(prefs, &[ok(), fw_partly(&[("FW-001", "high")])]),
+        [NONE, NONE]
+    );
+}

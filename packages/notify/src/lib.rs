@@ -4,7 +4,8 @@
 //!
 //! - Уведомление — по СМЕНЕ состояния, а не по каждому отчёту. «Неизвестно» (компонент не проверен) не меняет
 //!   запомненное и никогда не читается как «снова включено». Исключение — находка high при неполной проверке
-//!   обновлений (T-0195): она предупреждает, но «в порядке» по такой проверке не выставляется.
+//!   обновлений (T-0195), брандмауэра (T-0204) или SmartScreen (T-0197): она предупреждает, но «в порядке» по такой
+//!   проверке не выставляется.
 //! - Приоритет — по серьёзности находки: high/critical — предупреждение (приходит и в тихие часы), остальное —
 //!   рекомендация (ждёт конца тихих часов и соблюдает выбранную частоту).
 //! - Всё готовое к показу объединяется в одно уведомление. Неотправленное ждёт, пока состояние не восстановилось.
@@ -45,6 +46,11 @@ const OFF_RULES: [(&str, &[&str]); 4] = [
     ("smartscreen", &["SS-001", "SS-002", "SS-003"]),
     ("windows_update", &["WU-001", "WU-007", "WU-010", "WU-011"]),
 ];
+
+/// Категории, по которым неполная проверка может только повышать состояние (находка high).
+fn raises_when_incomplete(category: &str) -> bool {
+    matches!(category, "firewall" | "smartscreen" | "windows_update")
+}
 
 /// Настройки окна. `normal` — ключи отметок «это нормально» (`apps/desktop/src/normal.ts`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -243,8 +249,8 @@ impl State {
                 rules.contains(&str_of(f, "rule_id"))
                     && matches!(str_of(f, "severity"), "high" | "critical")
             });
-            // T-0195: неполная проверка обновлений (и SmartScreen) доказывает только худшее — найденное high; остальное —
-            // «неизвестно».
+            // T-0195, T-0204: неполная проверка обновлений, брандмауэра и SmartScreen доказывает только худшее — найденное
+            // high; остальное — «неизвестно».
             // SmartScreen «проверен» не бывает (личные настройки не читаются): хватает того, что HKLM прочитан целиком.
             let machine_read = category == "smartscreen"
                 && list(report, "incomplete_reasons").iter().any(|g| {
@@ -253,7 +259,7 @@ impl State {
                 });
             if !checked.iter().any(|c| c.as_str() == Some(category))
                 && !machine_read
-                && !(matches!(category, "windows_update" | "smartscreen") && warning)
+                && !(warning && raises_when_incomplete(category))
             {
                 continue;
             }

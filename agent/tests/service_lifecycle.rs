@@ -791,7 +791,7 @@ fn scan_checks() {
         .lines()
         .filter_map(|l| l.split_once(" smartscreen: ").map(|(_, kind)| kind))
         .collect();
-    log(&format!(
+    self::log(&format!(
         "scan_checks: SmartScreen под LocalService: {kinds:?}, incomplete={}, checked={}, события: {ss:?}",
         incomplete.contains(&Component::Smartscreen),
         checked.contains(&Component::Smartscreen)
