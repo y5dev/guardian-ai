@@ -118,7 +118,7 @@ fn scanner(
 fn scan_once(s: &Scanner) -> ScanReport {
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
     assert!(s.wait_idle(WAIT), "проверка не закончилась");
-    let a = s.latest_report();
+    let a = s.latest_report("");
     assert_eq!(a.state, ReportState::Report, "{a:?}");
     a.report.expect("отчёт приложен")
 }
@@ -192,16 +192,20 @@ fn unusual_connection_stays_in_every_report() {
             .count()
     };
     for round in 1..=3 {
-        let Outcome::Done(parts) = run_stages(&Default::default(), 3, |st| {
+        let Outcome::Done(mut parts) = run_stages(&Default::default(), 3, |st| {
             inventory_steps(st, || Ok(inventory(true)), || Ok(proc_list(3, 0)), scan)
         }) else {
             panic!("проверка не завершилась")
         };
+        // Соединения — данные пользователя (УГ-13): их видит владелец.
+        const ME: &str = "S-1-5-21-1-2-3-1001";
+        parts.owner = guardian_agent::owner::Owner::new(Some(ME.into()), vec![]);
         let r = live
             .complete(parts, NOW, || {
                 format!("00000000-0000-4000-8000-{round:012}")
             })
-            .unwrap();
+            .unwrap()
+            .for_viewer(ME);
         assert_eq!(unusual(&r), 1, "проверка {round}");
     }
 }
@@ -222,7 +226,7 @@ fn firewall_recheck_updates_the_report_served_over_ipc() {
         .publish_firewall(at, failed, || "00000000-0000-4000-8000-0000000000bb".into())
         .unwrap()
         .expect("отчёт перестроен");
-    let r = s.latest_report().report.unwrap();
+    let r = s.latest_report("").report.unwrap();
     assert!(!checked(&r, Component::Firewall));
 }
 
@@ -351,7 +355,7 @@ fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
     assert_eq!(s.cancel_scan().state, ReportState::ScanCanceled);
     // Отмена не ждёт, пока этап 0 доработает.
     assert!(s.wait_idle(WAIT));
-    let a = s.latest_report();
+    let a = s.latest_report("");
     assert_eq!(a.state, ReportState::ScanCanceled, "{a:?}");
     assert_eq!(
         a.report.as_ref(),
@@ -372,7 +376,7 @@ fn canceled_scan_keeps_previous_report_and_stops_between_stages() {
     assert_eq!(s.cancel_scan().state, ReportState::ScanRunning);
     release.send(()).unwrap();
     assert!(s.wait_idle(WAIT));
-    let b = s.latest_report();
+    let b = s.latest_report("");
     assert_eq!(b.state, ReportState::Report, "{b:?}");
     assert_ne!(b.report.unwrap().report_id(), first.report_id());
 }
@@ -386,7 +390,7 @@ fn failed_scan_is_failed_not_clean() {
     );
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
     assert!(s.wait_idle(WAIT));
-    let a = s.latest_report();
+    let a = s.latest_report("");
     assert_eq!((a.state, a.report), (ReportState::ScanFailed, None));
 }
 
@@ -399,7 +403,7 @@ fn panic_in_collector_does_not_wedge_the_service() {
     );
     assert_eq!(s.rescan().state, ReportState::ScanStarted);
     assert!(s.wait_idle(WAIT), "проверка помечена оконченной");
-    assert_eq!(s.latest_report().state, ReportState::ScanFailed);
+    assert_eq!(s.latest_report("").state, ReportState::ScanFailed);
 }
 
 /// Путь службы при сбое и зависании этапа: ошибка схемы, паника и зависание дают `check_failed` только своему
@@ -499,7 +503,7 @@ fn broken_or_hung_stage_fails_only_its_component_and_next_scan_runs() {
     started.recv_timeout(WAIT).expect("брандмауэр начался");
     assert_eq!(s.cancel_scan().state, ReportState::ScanCanceled);
     assert!(s.wait_idle(WAIT), "отмена не ждала зависший этап");
-    assert_eq!(s.latest_report().state, ReportState::ScanCanceled);
+    assert_eq!(s.latest_report("").state, ReportState::ScanCanceled);
 
     // Следующая проверка — без перезапуска службы, хотя поток брандмауэра от отменённой ещё висит: брандмауэр
     // сразу «не удалось проверить» (второй поток не запускается), остальные этапы проходят.

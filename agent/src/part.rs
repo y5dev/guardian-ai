@@ -13,6 +13,8 @@ pub struct ReportPart {
     pub checked: Option<Component>,
     /// Сборщик вернул неполный результат; причин у компонента может быть несколько (каждая — своя пара).
     pub incomplete: Vec<(Component, IncompleteReason)>,
+    /// id событий о записях другой учётной записи (УГ-13): владельцу сеанса не показываются.
+    pub foreign: Vec<String>,
 }
 
 /// `Err` сборщика → одно событие `check_failed` (текст ошибки в событие не попадает) и без отметки «проверен».

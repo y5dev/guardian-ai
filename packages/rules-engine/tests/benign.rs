@@ -7,7 +7,7 @@ use guardian_shared_types::{parse_security_event, Component, ScanReport};
 use serde_json::{json, Value};
 
 /// Сколько безобидных сценариев сейчас получают «attention». Изменение — осознанное, вместе с документом.
-const ATTENTION_NOW: usize = 13;
+const ATTENTION_NOW: usize = 14;
 
 fn scenarios() -> Vec<Value> {
     serde_json::from_str(include_str!("benign/scenarios.json")).unwrap()
@@ -59,6 +59,11 @@ fn report(s: &Value) -> ScanReport {
     .unwrap()
 }
 
+/// Контрольный сценарий (`"control": true`) — рядом с безобидным, но тревога в нём верна.
+fn is_control(s: &Value) -> bool {
+    s["control"] == true
+}
+
 /// Порог: на безобидном нет статуса «risk» и находок high/critical.
 fn breaks_threshold(r: &ScanReport) -> bool {
     let v = serde_json::to_value(r).unwrap();
@@ -93,7 +98,12 @@ fn benign_scenarios_give_recorded_status_score_and_rules() {
 #[test]
 fn benign_scenarios_stay_below_threshold() {
     let all = scenarios();
+    let (control, all): (Vec<_>, Vec<_>) = all.into_iter().partition(is_control);
     assert!(all.len() >= 12);
+    // Контрольные обязаны нарушать порог: пометкой нельзя спрятать безобидный сценарий.
+    for s in &control {
+        assert!(breaks_threshold(&report(s)), "{}", s["name"]);
+    }
     let mut attention = 0;
     for s in &all {
         let r = report(s);
