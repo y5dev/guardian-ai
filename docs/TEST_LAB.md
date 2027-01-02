@@ -901,7 +901,8 @@ public static class Scm {
    `[Security.Cryptography.SHA256]::HashData($root.PublicKey.ExportSubjectPublicKeyInfo())` (PowerShell 7). С ключами
    при версии крейта `0.0.0` сборка не компилируется (ADR 0003, «До вставки настоящих ключей и издателя»): перед каждой
    сборкой шага 3 `version` в `agent/Cargo.toml` — та же, что `-Version`, затем `cargo check -p guardian-agent`
-   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт). Лабораторные pins компилируются только с
+   (обновит `Cargo.lock`, иначе `build.ps1` с `--locked` упадёт). Лабораторные pins (и ключ статуса доступа
+   `STATUS_KEYS` в `agent/src/access.rs`, если он нужен стенду; для S5 не нужен) компилируются только с
    `--cfg guardian_lab` — задайте в окне сборки **до** `cargo check` (`+crt-static` обязателен: `RUSTFLAGS` заменяет
    флаги из `.cargo/config.toml`), а после сборки уберите (`Remove-Item Env:RUSTFLAGS`):
    `$env:RUSTFLAGS = '--cfg guardian_lab -C target-feature=+crt-static'`.
