@@ -192,7 +192,7 @@ function routeGuard(path, source) {
   const mentioned = !renamed && !newHono && /\bHono\b/.test(code.replace(/\bimport\s+type\s+[\w$\s{},*]*?\bfrom\b/g, ""));
   // ponytail: путь модуля — только литералом; `import(name)` и склейку строк ловит ревью.
   const modules = [...code.matchAll(/\b(from|import|require)\b\s*(\()?\s*(?=["'`])/g)].map((m) => ({
-    dynamic: m[1] === "import" && m[2] === "(",
+    dynamic: m[1] !== "from" && m[2] === "(",
     from: strings.get(m.index + m[0].length) ?? "",
   }));
   const found =
@@ -204,7 +204,7 @@ function routeGuard(path, source) {
           newHono && "new Hono",
           mentioned && "Hono",
           modules.some((i) => /^hono\/(tiny|quick)$/.test(i.from)) && "импорт из hono/tiny или hono/quick",
-          modules.some((i) => i.dynamic && /^hono(\/|$)/.test(i.from)) && "динамический импорт hono",
+          modules.some((i) => i.dynamic && /^hono(\/|$)/.test(i.from)) && "динамический импорт или require hono",
           (/\bcreateFactory\b/.test(code) || imports.some((i) => i.from === "hono/factory" && /\bcreateApp\b|\*/.test(i.names))) &&
             "createFactory или createApp из hono/factory",
           mount && ".mount(",
@@ -242,15 +242,20 @@ test("маршрут мимо app.ts — ошибка гейта с именем
     [`const h = await import("hono");`, "динамический импорт"],
     [`const h = await import('hono/tiny-x');`, "динамический импорт"],
     ["const h = await import(`hono/factory`);", "динамический импорт"],
+    [`const h = require("hono");`, "require hono"],
+    [`const t = require('hono/tiny-x');`, "require hono"],
+    [`import h = require("hono");`, "require hono"],
   ]) {
     const got = routeGuard(other, source);
     assert.equal(got.length, 1, source);
     assert.ok(got[0].startsWith(`${other}: `) && got[0].includes(what), got[0]);
   }
+  assert.match(routeGuard(other, `require('hono/tiny');`).join("\n"), /require hono/);
   assert.deepEqual(routeGuard(other, `import { createApp } from "../core/app";\nimport { createMiddleware } from "hono/factory";\ncreateApp(deps); // new Hono, app.route("/x")\nconst s = ".mount(";`), []);
   // Только тип, а также имя и импорты в комментарии или строке — не ошибка.
   assert.deepEqual(routeGuard(other, `import type { Hono } from "hono";`), []);
   assert.deepEqual(routeGuard(other, `// const H = Hono; import("hono")\n/* class X extends Hono */\nconst s = 'Hono import("hono") from "hono/tiny"';`), []);
+  assert.deepEqual(routeGuard(other, `// require("hono")\n/* require('hono/tiny') */\nconst s = 'require("hono")';\nconst t = "require('hono/tiny')";`), []);
 
   for (const [source, what] of [
     [`import { Hono as H } from "hono";`, "под другим именем"],

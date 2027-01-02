@@ -18,6 +18,8 @@ pub mod elevation;
 pub mod fix;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(windows)]
+pub mod single_instance;
 
 /// Типы действий — для клиентов канала (десктоп), без отдельной зависимости.
 pub use guardian_shared_types::{
