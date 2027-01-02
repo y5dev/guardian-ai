@@ -1,6 +1,9 @@
 //! Фикстуры состояния Windows Update → `RawUpdate::to_events` → встроенные правила → ожидаемые находки.
-use guardian_agent::windows_update::{events_from_check, RawUpdate, Val};
+use guardian_agent::windows_update::{events_from_check, report_part, RawUpdate, Val};
+use guardian_notify::{State, Toast};
+use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
+use guardian_shared_types::{Component, IncompleteReason, ReportStatus, ScanReport};
 
 const NOW: &str = "2026-12-20T10:00:00Z";
 /// 2026-12-20 в днях с 1970-01-01.
@@ -181,4 +184,140 @@ fn indirect_update_blocking_fixtures_give_expected_findings() {
     let mut r = healthy();
     r.firewall_blocks_updates = Val::Unknown;
     assert!(ids(&r).is_empty() && r.is_incomplete());
+}
+
+/// Как в службе: вклад сборщика обновлений + остальные обязательные компоненты без находок.
+fn report(r: RawUpdate) -> ScanReport {
+    let mut n = 0u32;
+    let part = report_part::<()>(Ok(r), NOW, || {
+        n += 1;
+        format!("00000000-0000-4000-8000-{n:012}")
+    })
+    .unwrap();
+    let mut checked = vec![
+        Component::Defender,
+        Component::Firewall,
+        Component::Autostart,
+    ];
+    let (mut events, mut incomplete) = (vec![], vec![]);
+    part.merge_into(&mut events, &mut checked, &mut incomplete);
+    build_report(
+        &Engine::builtin(),
+        &Weights::builtin(),
+        ReportInput {
+            report_id: "22222222-2222-4222-8222-222222222222".into(),
+            generated_at: NOW.into(),
+            events,
+            checked,
+            incomplete,
+            defender_summary: None,
+        },
+    )
+    .unwrap()
+}
+
+fn rules(r: &ScanReport) -> Vec<&str> {
+    r.findings().iter().map(|f| f.rule_id()).collect()
+}
+
+/// Windows 10 22H2 с обновлениями ESU, служба лицензирования не ответила (T-0206).
+fn licensing_failed() -> RawUpdate {
+    let mut r = healthy();
+    r.build = Some(19045);
+    r.ubr = Val::Set(7943);
+    r.esu_year = Val::Unknown;
+    r
+}
+
+#[test]
+fn licensing_failure_keeps_the_component_checked() {
+    let r = report(licensing_failed());
+    assert!(r.checked_components().contains(&Component::WindowsUpdate));
+    assert!(r.incomplete_reasons().is_empty());
+    assert_eq!(rules(&r), ["WU-014"]);
+    assert_eq!(r.status(), ReportStatus::Attention);
+}
+
+/// Служба лицензирования не ответила, и одновременно не прочиталось другое: проверка по-прежнему неполная.
+#[test]
+fn other_read_failures_stay_incomplete_with_licensing_failure() {
+    let mut raw = licensing_failed();
+    raw.firewall_blocks_updates = Val::Unknown;
+    let r = report(raw);
+    assert!(!r.checked_components().contains(&Component::WindowsUpdate));
+    let gaps = r.incomplete_reasons();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].component(), Component::WindowsUpdate);
+    assert_eq!(gaps[0].reason(), IncompleteReason::SourceUnread);
+    assert!(rules(&r).contains(&"CHK-101") && rules(&r).contains(&"WU-014"));
+    // Нечитаемое поле: CHK-004 снимает «проверено» в build_report.
+    let mut raw = licensing_failed();
+    raw.hosts_blocks_updates = Val::Unknown;
+    let r = report(raw);
+    assert!(!r.checked_components().contains(&Component::WindowsUpdate));
+    assert!(rules(&r).contains(&"CHK-004") && rules(&r).contains(&"WU-014"));
+}
+
+#[test]
+fn licensing_failure_never_confirms_esu() {
+    for edition in ["Core", "Professional", "Enterprise", "Education"] {
+        for ubr in [
+            Val::Set(6456),
+            Val::Set(6575),
+            Val::Set(7943),
+            Val::Unset,
+            Val::Unknown,
+        ] {
+            let mut raw = licensing_failed();
+            raw.edition = Some(edition.into());
+            raw.ubr = ubr;
+            let r = report(raw);
+            let got = rules(&r);
+            assert!(
+                got.contains(&"WU-004") || got.contains(&"WU-014"),
+                "{edition} {ubr:?}: {got:?}"
+            );
+            assert!(
+                !got.contains(&"WU-012") && !got.contains(&"WU-013"),
+                "{edition} {ubr:?}: {got:?}"
+            );
+            assert_ne!(r.status(), ReportStatus::Ok, "{edition} {ubr:?}");
+        }
+    }
+}
+
+/// Сборщик → отчёт → уведомление: сбой службы лицензирования не глушит остальные находки по обновлениям.
+#[test]
+fn licensing_failure_does_not_mute_update_notifications() {
+    type Change = fn(&mut RawUpdate);
+    let toast = |change: Change| -> (Vec<String>, Option<Toast>) {
+        let mut raw = licensing_failed();
+        let mut s = State::default();
+        let see = |s: &mut State, raw: &RawUpdate| {
+            let r = report(raw.clone());
+            s.observe(&serde_json::to_value(&r).unwrap());
+            rules(&r).iter().map(|x| x.to_string()).collect()
+        };
+        let before: Vec<String> = see(&mut s, &raw);
+        assert_eq!(before, ["WU-014"]);
+        assert!(s.due(1_800_000_000, Some(12 * 60)).is_none());
+        change(&mut raw);
+        (see(&mut s, &raw), s.due(1_800_000_000, Some(12 * 60)))
+    };
+    let cases: [(&str, bool, Change); 4] = [
+        ("WU-010", false, |r| r.use_wu_server = Val::Set(1)),
+        ("WU-011", false, |r| r.hosts_blocks_updates = Val::Set(true)),
+        ("WU-001", true, |r| r.service_start = Some(4)),
+        ("WU-007", true, |r| r.bits_start = Val::Set(4)),
+    ];
+    for (rule, warning, change) in cases {
+        let (got, t) = toast(change);
+        assert!(got.iter().any(|x| x == rule), "{rule}: {got:?}");
+        let t = t.unwrap_or_else(|| panic!("{rule}: уведомления нет"));
+        assert_eq!(
+            (t.warning, t.notices),
+            (warning, vec!["windows_update"]),
+            "{rule}"
+        );
+    }
 }

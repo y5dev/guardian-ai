@@ -30,6 +30,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_NetworkListManager", "Win32_System_Com"] }
 
 [dev-dependencies]
+# Тест «сборщик → отчёт → уведомление» (T-0206, windows_update_rules.rs).
+guardian-notify = { path = "../packages/notify" }
 # Тесты update_manifest.rs создают ключи minisign в памяти и подписывают ими манифест (ключей владельца в репо нет).
 blake2 = "0.11.0"
 

@@ -302,6 +302,7 @@ dependencies = [
  "blake2",
  "ed25519-compact",
  "guardian-ipc",
+ "guardian-notify",
  "guardian-rules-engine",
  "guardian-shared-types",
  "minisign-verify",
