@@ -42,13 +42,16 @@ pub const TOKEN_TTL: Duration = Duration::from_secs(5);
 
 /// Что служба отвечает на команды отчёта. Все методы — быстрые и не блокируют поток обслуживания канала: проверка
 /// идёт в отдельном потоке службы, здесь только запуск, отмена и чтение готового.
+///
+/// `client_sid` — SID клиента из токена его подключения ([`pipe`]), а не из сообщения: в запросе такого поля нет.
+/// Бэкенд отдаёт данные пользователя только учётной записи, в сеансе которой они собраны (УГ-13).
 pub trait ReportBackend: Sync {
-    fn latest_report(&self) -> ReportAnswer;
+    fn latest_report(&self, client_sid: &str) -> ReportAnswer;
     fn rescan(&self) -> ReportAnswer;
     fn cancel_scan(&self) -> ReportAnswer;
     /// История находок по сохранённым отчётам (T-0039). Без хранилища — пустая.
-    fn history(&self) -> History {
-        History::new(Vec::new(), Vec::new(), false).expect("пустая история проходит схему")
+    fn history(&self, _client_sid: &str) -> History {
+        History::new(Vec::new(), Vec::new(), false, None).expect("пустая история проходит схему")
     }
     /// Дано ли согласие на загрузку данных об уязвимостях (T-0155).
     fn threat_data(&self) -> bool {
@@ -80,7 +83,7 @@ impl ReportAnswer {
 pub struct NoReports;
 
 impl ReportBackend for NoReports {
-    fn latest_report(&self) -> ReportAnswer {
+    fn latest_report(&self, _client_sid: &str) -> ReportAnswer {
         ReportAnswer::state(ReportState::NoReport)
     }
     fn rescan(&self) -> ReportAnswer {
@@ -116,7 +119,8 @@ pub trait LocalData: Sync {
     /// Отчёты истории от старых к новым, начиная с файла номер `offset`, пока сумма размеров прочитанных файлов не
     /// больше `budget` (хотя бы один файл). Файл, который не прошёл разбор схемой, пропускается. `None` — историю
     /// прочитать не удалось (нет каталога и т. п.): клиент скажет «не удалось», а не «история пуста».
-    fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage>;
+    /// `client_sid` — как у [`ReportBackend`].
+    fn export_page(&self, client_sid: &str, offset: usize, budget: usize) -> Option<HistoryPage>;
     fn forget_device(&self) -> CloudDevice;
 }
 
@@ -132,7 +136,12 @@ pub struct HistoryPage {
 pub struct NoLocalData;
 
 impl LocalData for NoLocalData {
-    fn export_page(&self, _offset: usize, _budget: usize) -> Option<HistoryPage> {
+    fn export_page(
+        &self,
+        _client_sid: &str,
+        _offset: usize,
+        _budget: usize,
+    ) -> Option<HistoryPage> {
         Some(HistoryPage::default())
     }
     fn forget_device(&self) -> CloudDevice {
@@ -170,22 +179,32 @@ impl Session {
         Ok((s, hello))
     }
 
-    /// Ответ без журнала действий (`action_log` — пустой список).
+    /// Ответ без журнала действий (`action_log` — пустой список) клиенту, чья учётная запись неизвестна: данных
+    /// пользователя в нём нет.
     pub fn answer(
         self,
         request: &[u8],
         current_snapshot: &str,
         reports: &dyn ReportBackend,
     ) -> IpcResponse {
-        self.answer_with(request, current_snapshot, reports, &NoJournal, &NoLocalData)
+        self.answer_with(
+            request,
+            current_snapshot,
+            "",
+            reports,
+            &NoJournal,
+            &NoLocalData,
+        )
     }
 
     /// Ответ на запрос клиента. `current_snapshot` — снимок службы на момент исполнения: если состояние изменилось
-    /// после `IpcHello`, команда отклоняется. Ошибки — фиксированные коды, без входных данных.
+    /// после `IpcHello`, команда отклоняется. `client_sid` — SID клиента из токена его подключения (пустой —
+    /// неизвестен). Ошибки — фиксированные коды, без входных данных.
     pub fn answer_with(
         self,
         request: &[u8],
         current_snapshot: &str,
+        client_sid: &str,
         reports: &dyn ReportBackend,
         journal: &dyn ActionJournal,
         local: &dyn LocalData,
@@ -228,9 +247,11 @@ impl Session {
             return reply(None, None, Some(IpcError::BadRequest));
         }
         match req.command() {
-            IpcCommand::History => {
-                history_response(current_snapshot, reports.history(), MAX_REPORT_MESSAGE)
-            }
+            IpcCommand::History => history_response(
+                current_snapshot,
+                reports.history(client_sid),
+                MAX_REPORT_MESSAGE,
+            ),
             IpcCommand::ActionLog => {
                 let mut log = journal.log();
                 log.drain(..log.len().saturating_sub(MAX_LOG));
@@ -238,7 +259,7 @@ impl Session {
             }
             IpcCommand::ExportHistory => {
                 let offset = req.offset().unwrap_or(0) as usize;
-                match local.export_page(offset, HISTORY_BUDGET) {
+                match local.export_page(client_sid, offset, HISTORY_BUDGET) {
                     Some(page) => export_response(current_snapshot, page, MAX_REPORT_MESSAGE),
                     // Пустой ответ: клиент не примет его за страницу и скажет «не удалось получить историю».
                     None => reply(None, None, None),
@@ -265,7 +286,7 @@ impl Session {
             IpcCommand::ServiceStatus => reply(Some(ServiceState::Running), None, None),
             IpcCommand::LatestReport => report_response(
                 current_snapshot,
-                reports.latest_report(),
+                reports.latest_report(client_sid),
                 MAX_REPORT_MESSAGE,
             ),
             // Ответ без отчёта: код состояния; сама проверка идёт в потоке службы, не здесь.
@@ -347,6 +368,7 @@ fn history_response(snapshot: &str, h: History, limit: usize) -> IpcResponse {
             h.items()[..keep].to_vec(),
             h.unread().to_vec(),
             h.truncated() || keep < h.items().len(),
+            h.other_account_data(),
         )
         .expect("части проверенной истории проходят схему");
         let r = IpcResponse::new(
@@ -467,6 +489,7 @@ fn cut_report(r: &ScanReport, keep: usize, matches: usize) -> ScanReport {
         r.vulnerabilities().map(|v| cut_matches(v, matches)),
         Some(true),
         r.defender_summary().cloned(),
+        r.other_account_data(),
     )
     .expect("части проверенного отчёта проходят схему")
 }
@@ -925,7 +948,7 @@ mod tests {
     fn threat_data_consent_is_answered_alone() {
         struct On;
         impl ReportBackend for On {
-            fn latest_report(&self) -> ReportAnswer {
+            fn latest_report(&self, _: &str) -> ReportAnswer {
                 unreachable!()
             }
             fn rescan(&self) -> ReportAnswer {
@@ -1229,7 +1252,7 @@ mod tests {
     /// Бэкенд отвечает на каждую команду своим кодом: `answer` не путает команды.
     struct Fixed;
     impl ReportBackend for Fixed {
-        fn latest_report(&self) -> ReportAnswer {
+        fn latest_report(&self, _: &str) -> ReportAnswer {
             ReportAnswer::state(ReportState::ScanFailed)
         }
         fn rescan(&self) -> ReportAnswer {
@@ -1278,7 +1301,7 @@ mod tests {
             let at = "2026-12-24T10:00:00Z".to_string();
             HistoryItem::new(f, None, at.clone(), at, None).unwrap()
         };
-        let h = History::new((0..8).map(item).collect(), vec![], false).unwrap();
+        let h = History::new((0..8).map(item).collect(), vec![], false, Some(true)).unwrap();
         let cut = history_response(&snap(), h.clone(), 600);
         let got = history(&cut).unwrap();
         assert!(got.truncated() && !got.items().is_empty() && got.items().len() < 8);
@@ -1313,7 +1336,7 @@ mod tests {
             hello.token(),
             hello.snapshot_id()
         );
-        session.answer_with(req.as_bytes(), &s, &NoReports, journal, &NoLocalData)
+        session.answer_with(req.as_bytes(), &s, "", &NoReports, journal, &NoLocalData)
     }
 
     fn ask_local(local: &dyn LocalData, body: &str) -> IpcResponse {
@@ -1324,7 +1347,7 @@ mod tests {
             hello.token(),
             hello.snapshot_id()
         );
-        let r = session.answer_with(req.as_bytes(), &s, &NoReports, &NoJournal, local);
+        let r = session.answer_with(req.as_bytes(), &s, "", &NoReports, &NoJournal, local);
         // Каждый ответ проходит разбор клиента.
         assert_eq!(
             parse_ipc_response(&serde_json::to_string(&r).unwrap()).unwrap(),
@@ -1341,7 +1364,7 @@ mod tests {
         forget: CloudDevice,
     }
     impl LocalData for Files {
-        fn export_page(&self, offset: usize, _budget: usize) -> Option<HistoryPage> {
+        fn export_page(&self, _: &str, offset: usize, _budget: usize) -> Option<HistoryPage> {
             let end = (offset + self.per_page).min(self.n);
             Some(HistoryPage {
                 reports: (offset..end)
@@ -1488,7 +1511,7 @@ mod tests {
     fn unreadable_history_is_not_an_empty_page() {
         struct Broken;
         impl LocalData for Broken {
-            fn export_page(&self, _: usize, _: usize) -> Option<HistoryPage> {
+            fn export_page(&self, _: &str, _: usize, _: usize) -> Option<HistoryPage> {
                 None
             }
             fn forget_device(&self) -> CloudDevice {

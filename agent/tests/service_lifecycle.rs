@@ -806,9 +806,12 @@ fn scan_checks() {
     // Файл отчёта записан и разбирается тем же парсером.
     let path = Path::new(r"C:\ProgramData\GuardianAI\reports")
         .join(format!("report-{}.json", report.report_id()));
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("файл отчёта {path:?}: {e}"));
-    let saved = guardian_shared_types::parse_scan_report(&text).expect("файл отчёта разбирается");
+    let saved = guardian_agent::report_store::read_report(&path).expect("файл отчёта разбирается");
+    // УГ-13: владелец данных пользователя — учётная запись этого сеанса; в ответе службы SID нет.
+    let me = guardian_ipc::pipe::current_user().unwrap().user_sid;
+    assert!(saved.owner().is(&me), "владелец отчёта не определён");
+    assert!(!serde_json::to_string(&report).unwrap().contains(&me));
+    let saved = saved.for_viewer(&me);
     assert_eq!(saved.report_id(), report.report_id());
     assert_eq!(
         saved.incomplete_components(),

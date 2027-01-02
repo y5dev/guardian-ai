@@ -56,6 +56,7 @@ export const STATES = {
     load: show({ checked_components: ["defender"], incomplete_components: ["firewall", "process"] }),
   },
   unsupported: { title: "Windows без поддержки", load: show({ ...RISK, findings: [...RISK.findings.slice(0, 2), { rule_id: "WU-004", severity: "high", points: 20, component: "windows_update" }] }) },
+  otherAccount: { title: "Данные другой учётной записи", load: show({ ...RISK, other_account_data: true }) },
   truncated: { title: "Урезанный отчёт", load: show({ ...RISK, truncated: true }) },
   severity: {
     title: "Много находок по важности",

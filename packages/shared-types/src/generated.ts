@@ -9,6 +9,9 @@ export type EventKind = "protection_state_changed" | "update_missing" | "autosta
 /** Встроенный компонент защиты Windows, к которому относится событие. */
 export type Component = "defender" | "firewall" | "smartscreen" | "windows_update" | "autostart" | "program" | "process" | "network";
 
+/** Чьи это данные (УГ-13). machine — данные компьютера: их видит любой пользователь, прошедший проверку канала. user — данные пользователя: их видит только учётная запись, в сеансе которой они собраны. Перечень по видам событий: protection_state_changed и update_missing компонентов defender, firewall, smartscreen, windows_update — machine; check_failed без subject — machine; program_installed и autostart_added — machine, только если служба явно поставила scope machine (источник общий для всех пользователей); threat_detected — так же, только с явной отметкой; unusual_connection — user. Находки: с событием — как событие; «не проверен» (CHK-100) и «неполный результат» (CHK-101) без события — machine; сопоставление программ с уязвимостями — user. Всё, что не отнесено явно, — user. Единственная реализация — data_scope в крейте shared-types. */
+export type DataScope = "machine" | "user";
+
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
 export type ReportStatus = "ok" | "attention" | "risk";
@@ -47,6 +50,7 @@ export interface SecurityEvent {
   severity: Severity;
   subject?: Subject;
   anonymized: boolean;
+  scope?: DataScope;
 }
 
 /** Пакет событий службы для облака (T-0031, POST /v1/events/batch). Облако сверх схемы требует anonymized: true, компонент из каталога данных с leaves_device on_consent и уникальные event_id; нарушение отклоняет весь пакет. Повтор пакета отклоняется по одноразовому значению запроса (ADR 0004). */
@@ -138,6 +142,7 @@ export interface ScanReport {
   vulnerabilities?: VulnerabilityCheck;
   truncated?: boolean;
   defender_summary?: DefenderSummary;
+  other_account_data?: boolean;
 }
 
 /** Ответ модели — недоверенный ввод. Только объяснение и выбор действия из перечня; параметров и команд в нём нет. Идентификатор действия и ссылку на событие служба проверяет сама (перечень, наблюдённое состояние). */
@@ -197,6 +202,7 @@ export interface History {
   items: HistoryItem[];
   unread: string[];
   truncated: boolean;
+  other_account_data?: boolean;
 }
 
 /** Объект действия — то, что помощник исправлений сам прочитал в системе перед действием (профиль брандмауэра, история проверок или загрузка данных об уязвимостях), а не строка от вызывающего. */

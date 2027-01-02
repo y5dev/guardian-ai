@@ -91,7 +91,7 @@ fn action_outcome_and_log_reach_the_ui_as_codes() {
 #[test]
 fn history_goes_to_ui_as_is_or_not_at_all() {
     use guardian_ipc::pipe::ServiceReply;
-    let h = History::new(vec![], vec!["2026-12-24T10:00:00Z".into()], false).unwrap();
+    let h = History::new(vec![], vec!["2026-12-24T10:00:00Z".into()], false, None).unwrap();
     assert_eq!(
         answer::history_answer(ServiceReply::Answer(h)),
         serde_json::json!({ "state": "history", "history": {

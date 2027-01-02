@@ -53,7 +53,7 @@ fn inv(names: &[&str], missing: Vec<MissingSource>) -> Inventory {
 }
 
 fn autostart_at(b: &Baseline, s: &Snapshot, at: u64) -> Vec<SecurityEvent> {
-    autostart::report_part(b, s, at, &Identity::default(), ids())
+    autostart::report_part(b, s, at, None, &Identity::default(), ids())
         .unwrap()
         .events
 }
@@ -272,6 +272,7 @@ fn offline_network_stage_failure_does_not_hide_changes() {
             other: parts,
             defender: None,
             vulnerabilities: None,
+            owner: Default::default(),
         })
     });
     let Outcome::Done(parts) = out else {
@@ -355,12 +356,14 @@ fn gaps(b: &Baseline) -> Vec<(Component, IncompleteReason)> {
                 other: vec![b.reset_part()],
                 defender: None,
                 vulnerabilities: None,
+                owner: Default::default(),
             },
             "2026-12-24T10:00:00Z",
             ids(),
         )
         .unwrap();
     report
+        .for_viewer("")
         .incomplete_reasons()
         .iter()
         .map(|g| (g.component(), g.reason()))
@@ -596,6 +599,7 @@ fn reset_mark_survives_restart_until_delivered_to_the_app() {
                 other: vec![job.reset_part()],
                 defender: None,
                 vulnerabilities: None,
+                owner: Default::default(),
             })
         }),
         Box::new(|_| {}),
@@ -604,7 +608,7 @@ fn reset_mark_survives_restart_until_delivered_to_the_app() {
     scanner.rescan();
     assert!(scanner.wait_idle(Duration::from_secs(10)));
     // Отчёт собран и прочитан из службы, но до приложения не дошёл — отметка на месте.
-    let report = scanner.latest_report().report.unwrap();
+    let report = scanner.latest_report("").report.unwrap();
     assert_reset(&base);
     assert_reset(&Baseline::load(&path));
 
@@ -716,6 +720,7 @@ fn delivering_the_report_starts_the_day() {
                 &job,
                 &snap(&["a", "new"], vec![]),
                 found,
+                None,
                 &Identity::default(),
                 ids(),
             )
@@ -725,6 +730,7 @@ fn delivering_the_report_starts_the_day() {
                 other: vec![part],
                 defender: None,
                 vulnerabilities: None,
+                owner: Default::default(),
             })
         }),
         Box::new(|_| {}),
@@ -732,7 +738,7 @@ fn delivering_the_report_starts_the_day() {
     scanner.watch_baseline(base.clone());
     scanner.rescan();
     assert!(scanner.wait_idle(Duration::from_secs(10)));
-    let report = scanner.latest_report().report.unwrap();
+    let report = scanner.latest_report("").report.unwrap();
     assert_eq!(now_names(&base, now + 2 * RECENT_SECS), ["new"]);
 
     scanner.delivered(&report);

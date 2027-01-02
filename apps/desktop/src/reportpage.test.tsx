@@ -66,6 +66,8 @@ describe("экран «Отчёт»", () => {
     close();
     // Совет на главной ведёт к обновлению; без согласия (поля нет) раздела нет, пустой список — не «уязвимостей нет».
     expect(buildView(r).next.text).toContain("Обновите программы");
+    // Скрытые данные другой учётной записи совет не заслоняют: о них говорит отдельная заметка.
+    expect(buildView({ ...r, other_account_data: true }).next.text).toContain("Обновите программы");
     const html = (o: Parameters<typeof report>[0]) =>
       renderToStaticMarkup(<Report service={svc} load={{ kind: "report", report: report(o) }} />);
     expect(html({})).not.toContain("Уязвимые программы");

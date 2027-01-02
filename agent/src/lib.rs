@@ -26,6 +26,7 @@ pub mod log;
 pub mod monitor;
 pub mod network;
 pub mod network_watch;
+pub mod owner;
 pub mod part;
 pub mod process;
 pub mod programs;

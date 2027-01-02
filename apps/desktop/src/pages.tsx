@@ -31,6 +31,7 @@ import {
   FIX_RESULT,
   FIX_TEXT,
   formatReportTime,
+  OTHER_ACCOUNT,
   OUTCOME_SHORT,
   safeText,
   SEVERITIES,
@@ -318,6 +319,7 @@ function SeverityCard({ report, onAll }: { report: ScanReport | null; onAll?: ()
               ))}
             </ul>
           </div>
+          {report?.other_account_data === true && <p role="note">Данные другой учётной записи не показаны.</p>}
           {cut && <p role="note">Отчёт урезан по размеру — показано не всё.</p>}
           <button type="button" className="link" onClick={onAll}>
             Все проблемы
@@ -773,6 +775,7 @@ export function Dashboard({
               </>
             )}
             {v && <p className="muted">Отчёт от {v.generatedAt}</p>}
+            {v?.otherAccount && <p role="note">{OTHER_ACCOUNT}</p>}
             {v?.truncated && (
               <p role="note">
                 Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные
@@ -914,6 +917,7 @@ function FullReport({
           <p className="muted">
             Отчёт от {v.generatedAt} · оценка {v.score} из 100{v.partial ? ", только по проверенному" : ""}
           </p>
+          {v.otherAccount && <p role="note">{OTHER_ACCOUNT}</p>}
           {v.truncated && (
             <p role="note">
               Показано не всё: отчёт урезан по размеру (часть событий или находок отброшена, самые серьёзные оставлены).
@@ -1264,6 +1268,9 @@ export function HistoryPage({
             </div>
           </section>
           <section aria-label="Находки">
+            {load.history.other_account_data === true && (
+              <p role="note">Показано не всё: часть находок относится к другой учётной записи этого компьютера.</p>
+            )}
             {load.history.truncated && all.length > 0 && <p role="note">Показана не вся история.</p>}
             {found.length === 0 ? (
               all.length > 0 ? (
