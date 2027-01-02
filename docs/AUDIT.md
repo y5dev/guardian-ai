@@ -174,7 +174,7 @@
 | Кто | Куда | Когда |
 |---|---|---|
 | Служба | `https://cloud.guardian.invalid` — заглушка в зоне, которой не существует | Никогда: облако выключено константой `CONFIG` в [cloud_client.rs](../agent/src/cloud_client.rs) |
-| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — когда изменились |
+| Служба | `https://www.cisa.gov` и `https://nvd.nist.gov`: `GET` адресов из кода, без параметров, cookies и своих заголовков | Только с согласия пользователя (по умолчанию его нет), раз в сутки, после сбоя — повтор через час и реже; годовые файлы — в первый раз и после перерыва или порчи набора, не на лимитном подключении |
 | Служба | `https://updates.guardian.invalid` — заглушка: `GET` постоянных имён, без версии, параметров и cookies | Никогда: ключей выпуска в сборке нет. С ключами — только с согласия пользователя (по умолчанию его нет), раз в сутки |
 | `guardian-agent.exe update` | Списки отзыва по адресам из сертификата MSI | Только после проверки подписи манифеста; сейчас до этого шага не доходит — ключей нет |
 | Помощник, CLI, код десктопа | — | Сетевых запросов нет |
@@ -182,7 +182,8 @@
 - Выключенное облако не создаёт ни одного запроса — [cloud_client.rs](../agent/src/cloud_client.rs):
   `config_is_off_by_default_with_placeholder_address`, `disabled_cloud_makes_no_requests`, `endpoint_accepts_only_https_host`.
 - Загрузка данных об уязвимостях: без согласия и после отзыва запросов нет, адреса фиксированы — [threat_data.rs](../agent/src/threat_data.rs):
-  `no_consent_or_withdrawn_consent_means_no_requests_and_no_data`, `full_update_asks_only_fixed_addresses_and_gives_matches`.
+  `no_consent_or_withdrawn_consent_means_no_requests_and_no_data`, `full_update_asks_only_fixed_addresses_and_gives_matches`,
+  `metered_connection_never_asks_for_yearly_files`.
   Процесс разбора без сети и прав — [threat_sandbox.rs](../agent/tests/threat_sandbox.rs): `container_has_no_network_and_no_rights`.
   Вход на прокси выключен — [winhttp.rs](../agent/src/winhttp.rs): `proxy_asking_for_login_means_no_connection_and_no_credentials`.
 - Клиент (общий для облака и этой загрузки): системная проверка сертификата, без перенаправлений, с пределом ответа —
