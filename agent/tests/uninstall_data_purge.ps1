@@ -98,6 +98,10 @@ $keep = @(
     "agent.log.moved-$guid\x.txt"
     "logs\agent.log.moved-$guid.bak\x.txt"
     "logs\actions.log.moved-$guid"
+    # Похожие символы Юникода: знак кельвина (U+212A) вместо k, İ (U+0130) вместо i.
+    "updates\release-v1.json.$([char]0x212A)ey.minisig"
+    "cloud-dev$([char]0x0130)ce.bin"
+    "cloud-dev$([char]0x0130)ce.bin.moved-$guid\x.txt"
 ) | ForEach-Object { Join-Path $data $_ }
 foreach ($k in $keep) { New-File $k }
 New-File (Join-Path $data 'logs\agent.log')
@@ -121,6 +125,34 @@ foreach ($case in 'глубина', 'число записей') {
     Clear-DataDir $data
     Check (-not (Exists $data)) "${case}: в пределах — убрано"
 }
+
+# 4а. Общий предел на всю очистку (число записей, время): она останавливается с одним предупреждением о пределе и путём.
+# Учётные данные облака и статус доступа убираются первыми.
+$limits = [GuardianPurge]::MaxTotal, [GuardianPurge]::MaxSeconds
+foreach ($case in 'число записей', 'время') {
+    New-Data $data
+    New-File (Join-Path $data 'cloud-device.bin')
+    New-File (Join-Path $data 'access-status.bin')
+    1..20 | ForEach-Object { New-File (Join-Path $data "reports\report-$([guid]::NewGuid()).json") }
+    if ($case -eq 'время') { [GuardianPurge]::MaxSeconds = -1 } else { [GuardianPurge]::MaxTotal = 10 }
+    $out = @(Clear-DataDir $data 3>&1)
+    [GuardianPurge]::MaxTotal, [GuardianPurge]::MaxSeconds = $limits
+    Check (@(Get-ChildItem -LiteralPath (Join-Path $data 'reports')).Count -eq 20) "общий предел, ${case}: очистка остановлена"
+    Check (@($out -match 'общий предел').Count -eq 1 -and [bool]($out | Where-Object { "$_".Contains($data) })) "общий предел, ${case}: предупреждение с путём ($($out -join '; '))"
+    if ($case -ne 'время') { Check (-not (Exists (Join-Path $data 'cloud-device.bin')) -and -not (Exists (Join-Path $data 'access-status.bin'))) 'общий предел: учётные данные облака и статус доступа убраны первыми' }
+    Clear-DataDir $data
+    Check (-not (Exists $data)) "общий предел, ${case}: следующая очистка считает заново"
+}
+
+# 4б. Временный каталог Add-Type: убран молча, а если не удалился — предупреждение с путём.
+$tmp = Join-Path $Work 'purge-tmp'
+New-File (Join-Path $tmp 'a.txt')
+$lock = [IO.File]::Open((Join-Path $tmp 'a.txt'), 'Open', 'Read', 'None')
+$out = @(Remove-TempDir $tmp 3>&1)
+$lock.Dispose()
+Check ($out.Count -eq 1 -and "$out".Contains($tmp)) 'временный каталог не удалился: предупреждение с путём'
+$out = @(Remove-TempDir $tmp 3>&1)
+Check ($out.Count -eq 0 -and -not (Exists $tmp)) 'временный каталог удалён: без предупреждения'
 
 # 5. Путь ведёт через junction в другой каталог с данными: отказ, там всё цело.
 $real = Join-Path $Work 'real'

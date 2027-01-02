@@ -37,10 +37,12 @@ pub fn run() -> windows_service::Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
+/// Каталог журналов по известной папке Windows (`CredentialStore::default_dir`), а не по переменной окружения. Папку
+/// узнать не удалось — пустой путь: такого каталога нет, и [`Log`] пишет в журнал событий Windows.
 pub(crate) fn log_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
-        .join("GuardianAI")
-        .join("logs")
+    crate::cloud_auth::store::CredentialStore::default_dir()
+        .map(|d| d.join("logs"))
+        .unwrap_or_default()
 }
 
 fn service_main(_args: Vec<OsString>) {
@@ -77,7 +79,7 @@ struct LocalFiles;
 
 impl LocalData for LocalFiles {
     fn export_page(&self, offset: usize, budget: usize) -> Option<HistoryPage> {
-        ReportStore::new(ReportStore::default_dir())
+        ReportStore::new(ReportStore::default_dir()?)
             .page(offset, budget)
             .ok()
     }
@@ -233,13 +235,14 @@ fn status(
     }
 }
 
-/// Итоговый статус при сбое `com::init`: `SERVICE_STOPPED` и `ServiceSpecific(HRESULT)` (в SCM — ошибка 1066).
-fn com_failure_status(hr: i32) -> ServiceStatus {
+/// Итоговый статус при отказе от запуска: `SERVICE_STOPPED` с кодом. Для `com::init` — `ServiceSpecific(HRESULT)` (в SCM —
+/// ошибка 1066).
+fn failure_status(code: ServiceExitCode) -> ServiceStatus {
     status(
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         Duration::default(),
-        ServiceExitCode::ServiceSpecific(hr as u32),
+        code,
     )
 }
 
@@ -268,6 +271,15 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         status_handle.set_service_status(status(state, accept, wait, ServiceExitCode::Win32(0)))
     };
 
+    // Папка данных неизвестна — служба не работает: писать в другое место нельзя. Строка уходит в журнал событий Windows
+    // (см. `log_dir`).
+    let Some(reports) = ReportStore::default_dir() else {
+        log.line("fatal: data folder unknown");
+        return status_handle.set_service_status(failure_status(ServiceExitCode::Win32(
+            windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND,
+        )));
+    };
+
     // Безопасность COM — до любого WMI-запроса любого модуля (см. com.rs), но после `register`, чтобы сбой можно
     // было сообщить SCM. Не вышло — служба не стартует (иначе `wmi` задал бы процессу параметры по умолчанию,
     // пускающие входящие вызовы от кого угодно): `SERVICE_STOPPED` с кодом, а не ожидание таймаута 1053.
@@ -275,7 +287,8 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         Ok(com) => com,
         Err(hr) => {
             log.line_code("fatal: com security init failed", hr);
-            return status_handle.set_service_status(com_failure_status(hr));
+            return status_handle
+                .set_service_status(failure_status(ServiceExitCode::ServiceSpecific(hr as u32)));
         }
     };
 
@@ -284,13 +297,11 @@ fn serve(log: &Log) -> windows_service::Result<()> {
     let scan_live = live.clone();
     // Журнал отчётов (DI-011): политика записи — `Journal`; в журнал службы идёт только фиксированная строка.
     let saved_log = Log::new(&log_dir());
-    let journal = Arc::new(Journal::new(ReportStore::default_dir(), move |m| {
-        saved_log.line(m)
-    }));
+    let journal = Arc::new(Journal::new(reports.clone(), move |m| saved_log.line(m)));
     let offer_journal = journal.clone();
     // База фонового мониторинга — рядом с отчётами, под тем же ACL.
     let base = Arc::new(Baseline::load_logged(
-        ReportStore::default_dir().join(baseline::FILE_NAME),
+        reports.join(baseline::FILE_NAME),
         |m| Log::new(&log_dir()).line(m),
     ));
     let delivery_base = base.clone();
@@ -300,7 +311,7 @@ fn serve(log: &Log) -> windows_service::Result<()> {
         Box::new(move |report| offer_journal.offer(report, Instant::now())),
     );
     scanner.watch_baseline(delivery_base);
-    scanner.watch_history(crate::history::Reader::new(ReportStore::default_dir()));
+    scanner.watch_history(crate::history::Reader::new(reports));
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc = ipc_thread(ipc_stop.clone(), scanner.clone());
     let background = monitor_thread(wake_rx, scanner);
@@ -432,11 +443,44 @@ mod tests {
 
     #[test]
     fn com_init_failure_reports_stopped_with_service_specific_code() {
-        let st = com_failure_status(0x8001_0119u32 as i32);
+        let st = failure_status(ServiceExitCode::ServiceSpecific(0x8001_0119));
         assert_eq!(st.current_state, ServiceState::Stopped);
         assert_eq!(st.controls_accepted, ServiceControlAccept::empty());
         assert_eq!(st.exit_code, ServiceExitCode::ServiceSpecific(0x8001_0119));
         assert_eq!(st.wait_hint, Duration::default());
+    }
+
+    /// Переменная `ProgramData` с другим путём не меняет каталоги журналов и отчётов. Окружение задаётся дочернему
+    /// процессу — этому же тесту: менять его в процессе с другими потоками нельзя.
+    #[test]
+    fn program_data_variable_is_ignored() {
+        const FAKE: &str = r"C:\guardian-fake-program-data";
+        const EXPECT: &str = "GUARDIAN_TEST_DATA_DIRS";
+        let dirs = format!(
+            "{}|{}",
+            log_dir().display(),
+            ReportStore::default_dir().expect("ProgramData").display()
+        );
+        if let Ok(expected) = std::env::var(EXPECT) {
+            assert_eq!(std::env::var("ProgramData").as_deref(), Ok(FAKE));
+            assert_eq!(dirs, expected);
+            return;
+        }
+        assert!(
+            dirs.contains(r"\GuardianAI\logs|") && dirs.ends_with(r"\GuardianAI\reports"),
+            "{dirs}"
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "service::tests::program_data_variable_is_ignored",
+                "--exact",
+            ])
+            .env("ProgramData", FAKE)
+            .env(EXPECT, &dirs)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     #[test]

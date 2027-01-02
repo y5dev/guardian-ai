@@ -219,6 +219,35 @@ Remove-CloudDevice $cloud 3>$null
 $moved = @(Get-ChildItem -LiteralPath $cloud -Force -Directory)
 Check ($moved.Count -eq 1 -and $moved[0].Name -ne 'cloud-device.bin' -and (Get-Content -LiteralPath (Join-Path $moved[0].FullName 'a.txt')) -eq 'keep') 'учётные данные облака: непустой каталог переименован, содержимое цело'
 
+# 5г. Похожие символы Юникода (знак кельвина U+212A, İ U+0130) — не наши имена: запись остаётся, права не сбрасываются.
+$like = Join-Path $Work 'like'
+New-Dir $like
+$names = "cloud-dev$([char]0x0130)ce.bin", "release-v1.json.$([char]0x212A)ey.minisig"
+foreach ($n in $names) { $p = Join-Path $like $n; Set-Content -LiteralPath $p -Value x; Add-Mark $p }
+Set-Content -LiteralPath (Join-Path $like 'CLOUD-DEVICE.BIN') -Value x
+Remove-CloudDevice $like
+Reset-DataFiles $like '^(cloud-device\.bin|release-v1\.json\.[a-z0-9]{1,16}\.minisig)$' 3>$null
+Check (@($names | Where-Object { -not (Marked (Join-Path $like $_)) }).Count -eq 0) 'похожие символы Юникода: не файл данных'
+Check (-not (Test-Path -LiteralPath (Join-Path $like 'CLOUD-DEVICE.BIN'))) 'имя в верхнем регистре — наш файл'
+
+# 5д. Временный каталог Add-Type: убран молча, а если не удалился — предупреждение с путём.
+$tmp = Join-Path $Work 'pin-tmp'
+New-Dir $tmp
+Set-Content -LiteralPath (Join-Path $tmp 'a.txt') -Value x
+$lock = [IO.File]::Open((Join-Path $tmp 'a.txt'), 'Open', 'Read', 'None')
+$out = @(Remove-TempDir $tmp 3>&1)
+$lock.Dispose()
+Check ($out.Count -eq 1 -and "$out".Contains($tmp)) 'временный каталог не удалился: предупреждение с путём'
+$out = @(Remove-TempDir $tmp 3>&1)
+Check ($out.Count -eq 0 -and -not (Test-Path -LiteralPath $tmp)) 'временный каталог удалён: без предупреждения'
+
+# 5е. DACL службы сравнивается по содержимому: другая запись той же строки равна, другое право, SID или набор — нет.
+$sddl = 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWLOCRRC;;;IU)'
+Check ((Get-DaclContent $sddl) -ceq (Get-DaclContent 'O:SYD:(A;;0x201fd;;;S-1-5-18)(A;;0x2018d;;;S-1-5-4)S:(AU;FA;KA;;;WD)')) 'DACL: другая запись тех же прав равна'
+foreach ($bad in 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPLOCRRC;;;IU)', 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWLOCRRC;;;BU)', 'D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)', "$sddl(A;;RP;;;BU)", 'O:SY', 'D:') {
+    Check ((Get-DaclContent $sddl) -cne (Get-DaclContent $bad)) "DACL: $bad не равна"
+}
+
 # 6. После перечисления на месте каталога junction на другой каталог с файлом того же имени —
 # права того файла не меняются (icacls /L не переходит только по последнему элементу пути).
 $listed = Join-Path $Work 'listed'

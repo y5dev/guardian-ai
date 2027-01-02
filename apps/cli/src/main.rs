@@ -540,7 +540,8 @@ fn out_dir(arg: Option<String>) -> Result<PathBuf, String> {
             .trim_end_matches(['\\', '/'])
             .to_lowercase()
     };
-    if norm(&dir) == norm(&ReportStore::default_dir()) {
+    // На Windows каталог службы узнать не удалось — отказ: сверить не с чем.
+    if ReportStore::default_dir().map_or(cfg!(windows), |d| norm(&dir) == norm(&d)) {
         return Err("каталог службы для CLI закрыт: укажите другой --out".into());
     }
     Ok(dir)
@@ -902,8 +903,11 @@ mod tests {
 
     #[test]
     fn service_dir_is_refused() {
-        let svc = ReportStore::default_dir().to_string_lossy().to_uppercase() + "\\";
-        assert!(out_dir(Some(svc)).is_err());
+        #[cfg(windows)]
+        {
+            let svc = ReportStore::default_dir().expect("ProgramData");
+            assert!(out_dir(Some(svc.to_string_lossy().to_uppercase() + "\\")).is_err());
+        }
         assert!(out_dir(Some("C:\\tmp\\x".into())).is_ok());
     }
 

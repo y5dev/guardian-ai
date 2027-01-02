@@ -139,6 +139,8 @@ cargo test -p guardian-agent live_snapshot_cost -- --ignored --nocapture
   настраивает заново; служба, помеченная к удалению, — [installer/README.md](../installer/README.md).
 - **Журнал:** `%ProgramData%\GuardianAI\logs\agent.log` (+ один `agent.log.old`, ротация при 1 МБ). Пишутся только
   фиксированные сообщения жизненного цикла: без путей, имён пользователей, содержимого файлов и данных о системе.
+- **Каталог данных** — по известной папке Windows (`SHGetKnownFolderPath`), а не по переменной `ProgramData`. Запасного пути
+  нет: папку узнать не удалось — служба пишет «fatal: data folder unknown» в журнал событий Windows и останавливается.
 - **COM/WMI:** безопасность COM процесса задаёт только `com::init` (один раз, после `service_control_handler::register`,
   чтобы сбой можно было сообщить SCM: `SERVICE_STOPPED` с `ServiceSpecific(HRESULT)`, без ожидания таймаута 1053).
   **Правило:** любой новый пользователь COM/WMI в службе (в т. ч. Windows Update Agent API) принимает `&ComSecurity`
