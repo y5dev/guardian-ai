@@ -787,20 +787,22 @@ WebView2 Runtime в госте.
    ```
    Ожидание: «ярлыков: 1»; у обычного пользователя в меню «Пуск» один пункт «Guardian AI», и он открывает окно.
    **5г. Ремонт от обычного пользователя** (после шага 5, без отката). Окно PowerShell — **обычного** пользователя гостя, не
-   от администратора. Если Windows спросит пароль администратора, введите его. Ожидание: `msiexec` 0 в обоих прогонах, в
-   журналах нет запуска `InstallService` и `RemoveService` (строк «запущено» — 0), служба `Running`. Другой код выхода —
-   ремонт не выполнялся, шаг не пройден.
+   от администратора. Запишите в результаты, появился ли запрос UAC. Ожидание: `msiexec` 0 в обоих прогонах, в журналах нет
+   запуска действий службы (`InstallService`, `RemoveService`, `UpgradeService`, `RemoveServiceKeepData`, `RestoreService`,
+   `RollbackInstall`, `RollbackUpgrade`; строк «запущено» — 0), служба `Running`. Другой код выхода — ремонт не выполнялся,
+   шаг не пройден.
    ```powershell
    & {
       $ErrorActionPreference = 'Stop'
       $id = "$((Get-CimInstance Win32_ComputerSystem).Manufacturer) $((Get-CimInstance Win32_ComputerSystem).Model)"
       if ($id -notmatch 'Virtual Machine|VirtualBox|VMware|QEMU|KVM') { throw "Это не лабораторная ВМ ($id): блок остановлен, ничего не изменено." }
+      $actions = 'InstallService|RemoveService|UpgradeService|RemoveServiceKeepData|RestoreService|RollbackInstall|RollbackUpgrade'
       foreach ($mode in 'fa', 'fu') {
          $log = "$env:TEMP\repair-$mode.log"
          $p = Start-Process msiexec -ArgumentList "/$mode",'C:\lab-msi\GuardianAI-0.2.0-unsigned.msi','/qb','/l*v',$log -Wait -PassThru
-         $ran = @(Select-String -Path $log -Pattern 'Action=(InstallService|RemoveService),|Action start .*: (InstallService|RemoveService)\.')
+         $ran = @(Select-String -Path $log -Pattern "Action=($actions),|Action start .*: ($actions)\.")
          "/$mode msiexec: $($p.ExitCode); запущено: $($ran.Count)"
-         Select-String -Path $log -Pattern 'Skipping action: (InstallService|RemoveService) ' | ForEach-Object { $_.Line }
+         Select-String -Path $log -Pattern "Skipping action: ($actions) " | ForEach-Object { $_.Line }
       }
       (Get-Service GuardianAI).Status
    }
