@@ -443,7 +443,9 @@ installer/README). Тесты: `agent/src/actions.rs`
 реестра, файлов задач и путей процессов (PR #421). Строка не должна увести её в сеть или к устройству, поэтому раскрываются
 только пути `X:\…` на локальном фиксированном диске, ссылки в пути — отказ, а проверенные папки удерживаются открытыми до конца
 вызова (`agent/src/long_path.rs`: `system_is_not_called_for_anything_but_a_local_drive_path`,
-`path_through_a_link_is_not_followed`, `held_path_cannot_be_replaced`).
+`path_through_a_link_is_not_followed`, `held_path_cannot_be_replaced`, `parent_turned_into_a_link_is_not_followed`). Файл,
+на котором чужая программа держит oplock, не ждём, иначе она остановила бы этап проверки (`agent/src/long_path.rs`:
+`oplock_does_not_block`).
 Облако — PR #279, #340: в запрос идут только перечни и метки, ответ вне схемы или перечня действий отбрасывается целиком
 (`services/cloud/test/report.test.ts`: `в данных модели — только поля ModelFinding`). Экран ИИ-отчёта — PR #355, только
 простой текст. Поставщик модели не выбран, служба ответа от облака не получает: с настоящей моделью меры не проверялись.
