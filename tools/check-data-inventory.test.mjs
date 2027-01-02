@@ -20,6 +20,34 @@ test('rejects missing field, bad id, duplicate, unknown leaves_device, empty not
   assert.strictEqual(checkInventory({}).length, 1);
 });
 
+const errorsFor = (o) => checkInventory(inv([e(o)])).length;
+
+test('status_public must not claim more than status: planned is not «реализовано»', () => {
+  assert.strictEqual(errorsFor({ status: 'planned', status_public: 'реализовано' }), 1);
+  assert.strictEqual(errorsFor({ status: 'planned; переключатель выключен', status_public: 'Реализовано частично' }), 1);
+  assert.strictEqual(errorsFor({ status: 'planned', status_public: 'пока не реализовано' }), 0);
+});
+
+test('status_public must not claim more than status: partial is not a bare «реализовано»', () => {
+  assert.strictEqual(errorsFor({ status: 'implemented частично: CLI', status_public: 'реализовано: отчёты' }), 1);
+  assert.strictEqual(errorsFor({ status: 'implemented частично', status_public: 'реализовано частично; реализовано всё' }), 1);
+  assert.strictEqual(errorsFor({ status: 'implemented частично', status_public: 'реализовано частично: отчёты' }), 0);
+  assert.strictEqual(errorsFor({ status: 'implemented частично', status_public: 'пока не реализовано' }), 0);
+});
+
+test('unknown event kind in schema is an error, not silently dropped from the trust page', () => {
+  assert.strictEqual(errorsFor({ schema: 'SecurityEvent: kind=usb_inserted' }), 1);
+  assert.strictEqual(errorsFor({ schema: 'SecurityEvent: kind=check_failed или kind=usb_inserted' }), 1);
+  assert.strictEqual(errorsFor({ schema: 'SecurityEvent: component=x, kind=threat_detected' }), 0);
+});
+
+test('every event kind of the shared schema has a user-facing name', () => {
+  const schema = JSON.parse(readFileSync(new URL('../packages/shared-types/schema/guardian.schema.json', import.meta.url), 'utf8'));
+  for (const kind of schema.$defs.EventKind.enum) {
+    assert.ok(renderTrust(inv([e({ schema: `kind=${kind}` })])).includes('**События:**'), kind);
+  }
+});
+
 const ids = new Set(['DI-001', 'DI-002']);
 const f = (path, text) => ({ path, text });
 

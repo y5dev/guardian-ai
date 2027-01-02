@@ -37,6 +37,14 @@ export function checkInventory(inv) {
     if (!(x.leaves_device in LEAVES)) {
       out.push(err(`${id}: leaves_device «${x.leaves_device}»`, `допустимы: ${Object.keys(LEAVES).join(', ')}`, 'по умолчанию ничего не уходит с устройства; credential_to_cloud — только для учётных данных облака'));
     }
+    const status = String(x.status ?? '');
+    const pub = String(x.status_public ?? '');
+    if ((status.startsWith('planned') && /^реализовано/i.test(pub)) || (status.includes('частично') && /(?<!не )реализовано(?! частично)/i.test(pub))) {
+      out.push(err(`${id}: status_public «${pub}» сильнее status`, 'страница доверия не обещает того, чего нет в коде', 'planned — не «реализовано»; «частично» — только «реализовано частично»'));
+    }
+    for (const [, kind] of String(x.schema ?? '').matchAll(/kind=(\w+)/g)) {
+      if (!Object.hasOwn(EVENTS, kind)) out.push(err(`${id}: kind=${kind} нет в EVENTS`, 'вид события молча пропадёт со страницы доверия', 'добавь название в EVENTS'));
+    }
   }
   return out;
 }
