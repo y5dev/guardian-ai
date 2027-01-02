@@ -127,5 +127,11 @@ try {
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
+    # Проверка MSI (все ICE) той же закреплённой версией WiX. Отключать ICE — только поимённо (-sice), причина — в README.
+    try { Invoke-Native (Join-Path $tools 'wix.exe') @('msi', 'validate', $msi) }
+    catch { Remove-Item -LiteralPath $msi; throw }
+    Write-Host 'Проверка MSI (wix msi validate) пройдена.'
+    try { & (Join-Path $PSScriptRoot 'check-shortcut.ps1') -Msi $msi -WithDesktop:$WithDesktop }
+    catch { Remove-Item -LiteralPath $msi; throw }
     Write-Host "Готово: $msi"
 } finally { Pop-Location }
