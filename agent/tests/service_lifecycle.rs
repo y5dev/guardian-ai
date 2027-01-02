@@ -740,7 +740,7 @@ fn scan_checks() {
     }
     let o = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command"])
-        .arg(r"(Get-Acl C:\Windows\System32\kernel32.dll).Sddl")
+        .arg(r"[IO.File]::GetAccessControl('C:\Windows\System32\kernel32.dll', 'Access').Sddl")
         .output()
         .expect("powershell");
     let sddl = String::from_utf8_lossy(&o.stdout).into_owned();
