@@ -37,6 +37,9 @@
 
 ### Как собрать
 
+Копируйте команду только из этого документа в официальном репозитории. Если команду прислал кто-то другой — в письме,
+сообщении или по телефону, — не запускайте её.
+
 Откройте PowerShell и выполните команду ниже. В обычном окне журнал службы прочитать нельзя — вместо него будет сообщение
 об отказе в доступе. Чтобы добавить журнал, откройте PowerShell «от имени администратора».
 
@@ -48,36 +51,43 @@ function Hide-Private($text) {
   $text = $text -replace 'S-1-5-21(-\d+)+', $mask
   $text = $text -replace '(?<![\d.])(\d{1,3}\.){3}\d{1,3}(?!\.?\d)', $mask
   $text = $text -replace '(?i)(?<![\w:])(([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|([0-9a-f]{1,4}:){0,6}([0-9a-f]{1,4})?::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,6})?)(%\w+)?(?![\w:])', $mask
-  foreach ($name in $env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN) {
+  foreach ($name in $env:USERNAME, $env:COMPUTERNAME, $env:USERDNSDOMAIN, $env:USERDOMAIN) {
     if ($name) { $text = $text -replace "(?i)(?<!\w)$([regex]::Escape($name))(?!\w)", $mask }
   }
   $text
 }
-$file = Join-Path $env:TEMP 'guardian-diagnostics.txt'
+$file = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp\guardian-diagnostics.txt'
 $text = & {
   '== Windows'
   Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber
   '== Версия службы'
-  & "$env:ProgramW6432\GuardianAI\guardian-agent.exe"
+  $svc = (Get-CimInstance Win32_Service -Filter "Name='GuardianAI'").PathName -replace '^"([^"]+)".*$', '$1'
+  (Get-Item -LiteralPath $svc).VersionInfo.ProductVersion
   '== Состояние службы'
   Get-Service GuardianAI | Format-List Name, Status, StartType
   '== Сообщения Guardian в журнале Windows'
   Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'GuardianAI' } -MaxEvents 100 |
     Format-List TimeCreated, Message
   '== Журнал службы'
-  Get-Content "$env:ProgramData\GuardianAI\logs\agent.log" -Tail 200 -Encoding UTF8
+  Get-Content -LiteralPath (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GuardianAI\logs\agent.log') -Tail 200 -Encoding UTF8
 } *>&1 | Out-String -Width 4096
 Hide-Private $text | Set-Content -Encoding utf8 $file
-notepad $file
 $file
 ```
 
-Файл откроется в «Блокноте», а PowerShell напишет путь к нему. Он лежит во временной папке, а не на рабочем столе:
+PowerShell напишет путь к файлу — откройте его в «Блокноте». Он лежит во временной папке, а не на рабочем столе:
 рабочий стол может синхронизироваться с OneDrive ещё до того, как вы проверите файл. Сообщения об ошибках в нём (например,
 «служба не найдена») тоже полезны — оставьте их. Пустой раздел журнала — это нормально.
 
 ### Проверьте, прежде чем кому-то показать
 
-Автоматическая замена не гарантирует, что личного не осталось: например, она не распознаёт пароли, ключи, коды и имена
-других людей. Прочитайте файл целиком и замените такое на `<удалено>`. Когда файл больше не нужен, удалите его из временной
-папки.
+Автоматическая замена не гарантирует, что личного не осталось. Прочитайте файл целиком и замените на `<удалено>`:
+
+- имя пользователя, в том числе другой учётной записи, если PowerShell открыт от имени администратора под другим именем;
+- имя компьютера и домена организации, имена других людей;
+- пути вне `C:\Users` (OneDrive с названием организации, другие диски);
+- имена программ и файлов, которые вы не хотите показывать;
+- IP- и MAC-адреса, имена сетей Wi-Fi;
+- серийные номера, пароли, ключи и коды.
+
+Когда файл больше не нужен, удалите его из временной папки.

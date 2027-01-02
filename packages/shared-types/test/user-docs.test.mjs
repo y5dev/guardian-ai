@@ -25,6 +25,16 @@ test('сказано, что поддержки нет, и есть путь д�
   assert.ok(support.includes('https://github.com/y5dev/guardian-ai/security/advisories/new'));
 });
 
+// Команду запускают и в окне администратора, а переменные среды пользователя может подменить любой его процесс.
+test('команда не берёт пути из переменных среды и ничего не запускает', () => {
+  const block = support.match(/```powershell\r?\n([\s\S]*?)```/)[1];
+  for (const [, name] of block.matchAll(/\$\{?env:(\w+)/gi)) assert.match(name, /^(USERNAME|COMPUTERNAME|USERDOMAIN|USERDNSDOMAIN)$/);
+  assert.doesNotMatch(block, /^\s*&\s*["'$]|notepad|Start-Process|Invoke-|\.exe\b/im);
+  assert.match(block, /Win32_Service -Filter "Name='GuardianAI'"/);
+  assert.match(block, /GetFolderPath\('CommonApplicationData'\)/);
+});
+
+// SUPPORT.md выполняется в CI (Hide-Private ниже), поэтому его правки ревьюят как код.
 // Функцию берём из самого документа и запускаем в Windows PowerShell 5.1 — он есть у каждого пользователя.
 test('диагностический пакет скрывает личные сведения', { skip: process.platform !== 'win32' }, () => {
   const hide = support.match(/^function Hide-Private[\s\S]*?^}/m)?.[0];
@@ -41,10 +51,11 @@ test('диагностический пакет скрывает личные с
     'fe80::a1b2:c3d4%12',
     '2001:db8:0:0:0:0:0:1',
     'вход: testuser на LAB-PC в LABDOMAIN',
+    'узел lab.corp.example',
   ];
   const keep = ['10.0.19045', '12:34:56', 'guardian::service', 'testusers'];
   const script = `[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$env:USERNAME = 'testuser'; $env:COMPUTERNAME = 'LAB-PC'; $env:USERDOMAIN = 'LABDOMAIN'
+$env:USERNAME = 'testuser'; $env:COMPUTERNAME = 'LAB-PC'; $env:USERDOMAIN = 'LABDOMAIN'; $env:USERDNSDOMAIN = 'lab.corp.example'
 ${hide}
 Hide-Private @'
 ${[...secret, ...keep].join('\n')}
@@ -54,7 +65,7 @@ ${[...secret, ...keep].join('\n')}
     ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
   );
-  for (const s of ['Иван', 'Петров', 'other', 'ivan.petrov', '111-222', '192.0.2.15', 'db8', 'c3d4', 'testuser ', 'LAB-PC', 'LABDOMAIN'])
+  for (const s of ['Иван', 'Петров', 'other', 'ivan.petrov', '111-222', '192.0.2.15', 'db8', 'c3d4', 'testuser ', 'LAB-PC', 'LABDOMAIN', 'corp.example'])
     assert.ok(!out.includes(s), `не скрыто: ${s}\n${out}`);
   for (const s of keep) assert.ok(out.includes(s), `лишнее скрытие: ${s}\n${out}`);
 });
