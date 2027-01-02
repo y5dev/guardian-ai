@@ -23,7 +23,7 @@ Tauri v2 + React/TypeScript (Vite), стек — [ADR 0001](../../docs/adr/0001-
 ## Стенд состояний (только dev)
 
 `npm run dev` → <http://localhost:1420/preview.html>: экраны с выдуманными отчётами (`src/fixtures.ts`) без службы и Tauri; состояние —
-переключателем или якорем (`#risk`). В `vite build` не входит (тест `src/preview.test.tsx`).
+переключателем или якорем (`#risk`). В `vite build` не входит (тест `src/preview.test.tsx`). Экран ИИ-отчёта (`src/ai.tsx`, якоря `#ai…`) есть только на стенде: команды IPC для запроса отчёта пока нет.
 
 ## Команды
 
