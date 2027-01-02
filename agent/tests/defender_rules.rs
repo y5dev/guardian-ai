@@ -55,6 +55,21 @@ fn defender_fixtures_give_expected_findings() {
     assert_eq!(ids(Some(r)), ["CHK-001"]);
 }
 
+// T-0222: без AMRunningMode режим Active только предположен — проверка неполная, а не «здоров».
+#[test]
+fn assumed_active_mode_is_not_a_full_check() {
+    for mode in [None, Some(String::new())] {
+        let mut r = raw(true, "Normal", 0);
+        r.running_mode = mode;
+        assert_eq!(ids(Some(r)), ["CHK-001"]);
+    }
+    // Выключенная защита при этом остаётся находкой.
+    let mut r = raw(false, "Normal", 0);
+    r.running_mode = None;
+    let found = ids(Some(r));
+    assert!(found.contains(&"DEF-001".to_string()) && found.contains(&"CHK-001".to_string()));
+}
+
 #[test]
 fn read_failure_is_a_finding_not_silence() {
     let ev = events_from_check::<()>(Err(()), NOW, || {

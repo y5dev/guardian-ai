@@ -40,6 +40,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefenderStatus {
     pub mode: Mode,
+    /// `AMRunningMode` не вернулся: `Active` только предположен, проверка неполная (T-0222).
+    pub mode_assumed: bool,
     /// `None` — состояние неизвестно (поле не вернулось); неизвестное не считаем проблемой.
     pub antivirus_enabled: Option<bool>,
     pub realtime_enabled: Option<bool>,
@@ -52,6 +54,7 @@ pub fn classify(raw: Option<RawDefender>) -> DefenderStatus {
     let Some(r) = raw else {
         return DefenderStatus {
             mode: Mode::Absent,
+            mode_assumed: false,
             antivirus_enabled: None,
             realtime_enabled: None,
             signature_age_days: None,
@@ -66,6 +69,7 @@ pub fn classify(raw: Option<RawDefender>) -> DefenderStatus {
     };
     DefenderStatus {
         mode,
+        mode_assumed: m.is_empty(),
         // Выключенная служба антивируса равна выключенному антивирусу.
         antivirus_enabled: if r.service_enabled == Some(false) {
             Some(false)
@@ -134,9 +138,10 @@ impl DefenderStatus {
                 Some(SUBJECT_DEFENDER_PASSIVE),
             )),
             Mode::Active => {
-                // Ни антивирус, ни защита в реальном времени не определены или неизвестна защита от подделки —
-                // это не «здоров», а «не проверено» (одно событие на модуль).
-                if (self.antivirus_enabled.is_none() && self.realtime_enabled.is_none())
+                // Ни антивирус, ни защита в реальном времени не определены, неизвестна защита от подделки или режим
+                // только предположен — это не «здоров», а «не проверено» (одно событие на модуль).
+                if self.mode_assumed
+                    || (self.antivirus_enabled.is_none() && self.realtime_enabled.is_none())
                     || self.tamper_protected.is_none()
                 {
                     found.push((EventKind::CheckFailed, Severity::Info, None));
@@ -427,8 +432,9 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind(), EventKind::CheckFailed);
         assert!(ev[0].subject().is_none());
-        // Известна хотя бы одна из двух величин (и защита от подделки) — это уже проверенное состояние.
+        // Известны режим, хотя бы одна из двух величин и защита от подделки — это уже проверенное состояние.
         let r = RawDefender {
+            running_mode: Some("Normal".into()),
             realtime_enabled: Some(true),
             tamper_protected: Some(true),
             ..Default::default()

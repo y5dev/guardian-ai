@@ -99,6 +99,42 @@ describe("плашки Defender", () => {
   });
 });
 
+describe("плашки при неполной проверке Defender (T-0222)", () => {
+  const unchecked = { checked_components: ["firewall" as const], incomplete_components: ["defender" as const] };
+
+  it.each([
+    ["realtime", "Защита в реальном времени вкл"],
+    ["bases", "Базы Defender обновлены 1 дн. назад"],
+  ] as const)("%s: полная проверка — зелёная, неполная — unknown с подписью", (id, full) => {
+    const summary = { realtime: "on", signature_age_days: 1 } as const;
+    const ok = tile(withSummary(summary), id);
+    expect(text(ok)).toBe(full);
+    expect(ok).toContain("tone-ok");
+    const t = tile(withSummary(summary, unchecked), id);
+    // подпись — обычный текст: видна без цвета и читается диктором
+    expect(text(t)).toBe(`${full}, проверено не полностью`);
+    expect(t).toContain("tone-unknown");
+    expect(t).not.toContain("tone-ok");
+  });
+
+  it("выключенная защита и устаревшие базы остаются предупреждением", () => {
+    const h = withSummary(
+      { realtime: "off", signature_age_days: 30 },
+      { ...unchecked, findings: [finding("DEF-003", "medium")] },
+    );
+    expect(text(tile(h, "realtime"))).toBe("Защита в реальном времени выкл");
+    expect(tile(h, "realtime")).toContain("tone-warn");
+    expect(text(tile(h, "bases"))).toBe("Базы Defender обновлены 30 дн. назад — устарели");
+    expect(tile(h, "bases")).toContain("tone-warn");
+  });
+
+  it("плашка службы не меняется", () => {
+    const t = tile(withSummary({ realtime: "on" }, unchecked), "service");
+    expect(text(t)).toBe("Служба Guardian работает");
+    expect(t).toContain("tone-ok");
+  });
+});
+
 describe("плашка службы", () => {
   it.each([
     [describeService("running"), "работает", "tone-ok"],
