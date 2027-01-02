@@ -16,5 +16,11 @@ fn main() {
         }
         return;
     }
-    println!("{} {}", guardian_agent::name(), env!("CARGO_PKG_VERSION"));
+    // Метка лабораторной сборки (docs/TEST_LAB.md, S5): installer/build.ps1 сверяет её со своим ключом -Lab.
+    let lab = if cfg!(guardian_lab) { "-lab" } else { "" };
+    println!(
+        "{} {}{lab}",
+        guardian_agent::name(),
+        env!("CARGO_PKG_VERSION")
+    );
 }
