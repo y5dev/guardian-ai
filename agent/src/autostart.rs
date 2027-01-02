@@ -501,7 +501,6 @@ pub use win::collect;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::path::PathBuf;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
@@ -510,6 +509,7 @@ mod win {
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
         KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
     };
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
 
     const RUN: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     const RUN_ONCE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
@@ -620,15 +620,15 @@ mod win {
         for (view, sub, src) in reg {
             note(read_run(view, sub, src, &lim, r), src);
         }
-        let common = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(STARTUP));
+        // По известной папке, а не по переменной окружения: её можно подменить в настройках службы.
+        let common = crate::update::known_folder(&FOLDERID_ProgramData).map(|p| p.join(STARTUP));
         note(
             common.map_or(Err(()), |d| {
                 read_startup_dir(&d, Source::StartupCommon, &lim, r)
             }),
             Source::StartupCommon,
         );
-        let tasks =
-            std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join(r"System32\Tasks"));
+        let tasks = crate::update::windows_dir().map(|p| p.join(r"System32\Tasks"));
         note(
             tasks.map_or(Err(()), |t| read_tasks_dir(&t, &lim, r)),
             Source::Tasks,

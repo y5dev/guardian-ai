@@ -1,6 +1,8 @@
 mod answer;
 mod export;
 mod nav;
+#[cfg(windows)]
+mod startup;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -341,7 +343,30 @@ fn clear_history() -> Answer {
     }
 }
 
+/// Единственный вход. Сначала права процесса (УГ-21), и только потом окно и связь со службой: порядок проверяет
+/// tests/wiring.rs.
+#[cfg(windows)]
 pub fn run() {
+    startup::start(guardian_ipc::elevation::current(), refuse, open);
+}
+
+#[cfg(not(windows))]
+pub fn run() {
+    open();
+}
+
+/// Сообщение и выход с ненулевым кодом.
+#[cfg(windows)]
+fn refuse(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Guardian AI")
+        .set_description(text)
+        .show();
+    std::process::exit(1);
+}
+
+fn open() {
     // Devtools: в release-сборке выключены (cargo-фича `devtools` не включена).
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())

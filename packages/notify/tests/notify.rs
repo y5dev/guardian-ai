@@ -306,6 +306,7 @@ fn several_changes_are_grouped_into_one_toast_without_system_names() {
         assert!(t.body.contains(part), "{part}: {}", t.body);
     }
     assert!(!format!("{} {}", t.title, t.body).contains("evil"));
+    asks_nothing(t.title, &t.body);
     s.shown(&t, T0);
     assert_eq!(s.due(T0 + DAY, NOON), None);
 }
@@ -435,6 +436,36 @@ fn prefs_from_the_window_are_strict() {
     assert!(serde_json::from_value::<Prefs>(json!({ "title": "x" })).is_err());
 }
 
+// УГ-17: настоящее уведомление не даёт ссылок и не просит ничего скачать или запустить — это признак подделки.
+fn asks_nothing(title: &str, body: &str) {
+    let all = format!("{title} {body}").to_lowercase();
+    for bad in [
+        "://",
+        "www.",
+        "http",
+        ".exe",
+        "ссылк",
+        "скача",
+        "загрузи",
+        "запусти",
+        "установи",
+    ] {
+        assert!(!all.contains(bad), "{bad}: {all}");
+    }
+}
+
+#[test]
+fn texts_have_no_links_and_ask_to_download_or_run_nothing() {
+    for c in CATEGORIES {
+        for warning in [false, true] {
+            let (title, body) = guardian_notify::text(c, warning).expect(c);
+            asks_nothing(title, body);
+        }
+        // Названия из сгруппированного уведомления («Несколько изменений: …»).
+        asks_nothing("", guardian_notify::short(c));
+    }
+}
+
 #[test]
 fn texts_are_calm_and_fixed() {
     for c in &CATEGORIES[..6] {
@@ -474,7 +505,9 @@ fn installed(ids: &[&str]) -> Value {
     for e in r["events"].as_array_mut().unwrap() {
         e["kind"] = json!("program_installed");
         e["component"] = json!("program");
-        e["subject"] = json!({ "name": "SecretTool", "publisher": "Acme" });
+        e["subject"] = json!({
+            "name": "SecretTool", "publisher": "Acme", "path": "C:\\Users\\vymysel\\SecretTool\\tool.exe"
+        });
     }
     r
 }
@@ -521,8 +554,11 @@ fn new_program_is_announced_once_including_the_first_report() {
     let t = s.due(T0, NOON).unwrap();
     assert_eq!(t.notices, ["programs"]);
     assert!(!t.warning);
-    assert!(!format!("{} {}", t.title, t.body).contains("SecretTool"));
-    assert!(!format!("{} {}", t.title, t.body).contains("Acme"));
+    for text in [t.title, t.body.as_str()] {
+        for private in ["SecretTool", "Acme", "vymysel", "C:\\", "Users"] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -561,7 +597,7 @@ fn programs_setting_and_normal_mark_mute() {
     let mut r = installed(&["a"]);
     r["findings"] = json!([{ "rule_id": "PRG-001", "severity": "info", "points": 0, "event_id": "a", "component": "program" }]);
     let marked = Prefs {
-        normal: vec![r#"["program","PRG-001","info","SecretTool","","a"]"#.into()],
+        normal: vec![r#"["program","PRG-001","info","SecretTool","c:\\users\\vymysel\\secrettool\\tool.exe","a"]"#.into()],
         ..Prefs::default()
     };
     assert_eq!(run_with(marked.clone(), &[r.clone()]), [NONE]);
@@ -596,4 +632,326 @@ fn old_files_without_the_new_setting_count_it_as_on() {
         serde_json::from_value(json!({ "prefs": { "autostart": true }, "started": true })).unwrap();
     let mut s = old;
     assert_eq!(step(&mut s, &installed(&["a"]), T0), ["programs"]);
+}
+
+// T-0187: обновления остановлены не выключением, а службой, политикой без адреса или блокировкой серверов.
+fn found(rule: &str, severity: &str) -> Value {
+    report(&[(rule, severity)], &[], &ALL)
+}
+fn quiet_prefs() -> Prefs {
+    Prefs {
+        quiet: true,
+        ..Prefs::default()
+    }
+}
+
+#[test]
+fn disabled_update_service_warns_once_even_in_quiet_hours() {
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    s.observe(&ok());
+    s.observe(&bad("WU-007"));
+    let t = s.due(T0, NIGHT).unwrap();
+    assert!(t.warning);
+    assert_eq!(t.notices, ["windows_update"]);
+    s.shown(&t, T0);
+    s.observe(&bad("WU-007"));
+    assert_eq!(deliver(&mut s, T0 + DAY, NOON), NONE);
+}
+
+#[test]
+fn missing_server_and_blocked_servers_are_recommendations() {
+    for rule in ["WU-010", "WU-011"] {
+        let mut s = State::default();
+        s.set_prefs(quiet_prefs());
+        s.observe(&ok());
+        s.observe(&found(rule, "medium"));
+        assert_eq!(deliver(&mut s, T0, NIGHT), NONE, "{rule}");
+        let t = s.due(T0, NOON).unwrap();
+        assert!(!t.warning, "{rule}");
+        assert_eq!(t.notices, ["windows_update"]);
+        s.shown(&t, T0);
+        s.observe(&found(rule, "medium"));
+        assert_eq!(deliver(&mut s, T0 + DAY, NOON), NONE, "{rule}");
+    }
+}
+
+#[test]
+fn warning_follows_a_shown_recommendation_once() {
+    let rec = found("WU-011", "medium");
+    let both = report(&[("WU-011", "medium"), ("WU-007", "high")], &[], &ALL);
+    let mut s = State::default();
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &rec, T0), ["windows_update"]);
+    s.observe(&both);
+    let t = s.due(T0 + MIN_GAP, NOON).unwrap();
+    assert!(t.warning);
+    s.shown(&t, T0 + MIN_GAP);
+    // Повтор, уход high и его возвращение без восстановления — то же самое «остановлено».
+    for (i, r) in [&both, &both, &rec, &both].into_iter().enumerate() {
+        assert_eq!(step(&mut s, r, T0 + (i as u64 + 1) * DAY), NONE, "{i}");
+    }
+    // Предупреждение, не успевшее показаться и сменившееся рекомендацией, не считается присланным.
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&both);
+    s.observe(&rec);
+    assert!(!s.due(T0, NOON).unwrap().warning);
+    s.observe(&both);
+    assert!(s.due(T0, NOON).unwrap().warning);
+}
+
+#[test]
+fn incomplete_update_check_keeps_the_state() {
+    let partial = report(&[], &[], &["defender", "firewall", "autostart"]);
+    let off = found("WU-010", "medium");
+    assert_eq!(
+        run(&[ok(), off.clone(), partial, off]),
+        [NONE, vec!["windows_update"], NONE, NONE]
+    );
+}
+
+#[test]
+fn disabled_update_category_is_silent_for_stopped_updates() {
+    let off = Prefs {
+        windows_update: false,
+        ..Prefs::default()
+    };
+    for (rule, severity) in [
+        ("WU-007", "high"),
+        ("WU-010", "medium"),
+        ("WU-011", "medium"),
+    ] {
+        assert_eq!(
+            run_with(off.clone(), &[ok(), found(rule, severity)]),
+            [NONE, NONE]
+        );
+    }
+}
+
+#[test]
+fn stopped_updates_marked_normal_are_not_announced() {
+    let mut r = found("WU-011", "medium");
+    r["findings"][0]["component"] = json!("windows_update");
+    r["findings"][0]["event_id"] = json!("w");
+    r["events"] = json!([{
+        "event_id": "w", "kind": "protection_state_changed", "component": "windows_update",
+        "severity": "medium", "subject": { "name": "updates_blocked_hosts" }
+    }]);
+    let marked = Prefs {
+        normal: vec![
+            r#"["windows_update","WU-011","medium","updates_blocked_hosts","",""]"#.into(),
+        ],
+        ..Prefs::default()
+    };
+    assert_eq!(run_with(marked.clone(), &[ok(), r.clone()]), [NONE, NONE]);
+    // Отметили, пока рекомендация ждала, — не показываем.
+    let mut s = State::default();
+    s.observe(&ok());
+    s.observe(&r);
+    s.set_prefs(marked.clone());
+    assert_eq!(deliver(&mut s, T0, NOON), NONE);
+    // Неотмеченное рядом отметка не глушит.
+    let mut two = r;
+    two["findings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "rule_id": "WU-007", "severity": "high", "points": 10 }));
+    assert_eq!(
+        run_with(marked, &[ok(), two]),
+        [NONE, vec!["windows_update"]]
+    );
+}
+
+// Отмеченное «это нормально» не держит категорию «выключенной»: новое после него не проходит молча.
+#[test]
+fn marked_stopped_updates_do_not_hide_later_ones() {
+    let marked = Prefs {
+        normal: vec![mark("updates_server_missing").2],
+        ..Prefs::default()
+    };
+    let only = stopped(&["updates_server_missing"]);
+    let with = |rule: &str, severity: &str| {
+        let mut r = only.clone();
+        r["findings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "rule_id": rule, "severity": severity, "points": 10 }));
+        r
+    };
+    let w = vec!["windows_update"];
+    assert_eq!(
+        run_with(
+            marked.clone(),
+            &[ok(), only.clone(), with("WU-011", "medium")]
+        ),
+        [NONE, NONE, w.clone()]
+    );
+    // Предупреждение, исправление (отмеченное осталось), снова отключили — снова предупреждение.
+    let high = with("WU-007", "high");
+    assert_eq!(
+        run_with(marked, &[ok(), high.clone(), only.clone(), high]),
+        [NONE, w.clone(), NONE, w]
+    );
+}
+
+// T-0195: ключи отметок общие с окном — те же пары проверяет apps/desktop/src/normal.test.tsx.
+fn marks() -> Vec<(Value, Value, String)> {
+    let all: Vec<Value> = serde_json::from_str(include_str!("mark_keys.json")).unwrap();
+    all.into_iter()
+        .map(|m| {
+            let key = m["key"].as_str().unwrap().to_owned();
+            (m["finding"].clone(), m["event"].clone(), key)
+        })
+        .collect()
+}
+fn mark(subject: &str) -> (Value, Value, String) {
+    marks()
+        .into_iter()
+        .find(|m| m.1["subject"]["name"] == subject)
+        .unwrap()
+}
+/// Полный отчёт с находками из mark_keys.json по меткам subject.
+fn stopped(subjects: &[&str]) -> Value {
+    let mut r = ok();
+    for s in subjects {
+        let (finding, event, _) = mark(s);
+        r["findings"].as_array_mut().unwrap().push(finding);
+        r["events"].as_array_mut().unwrap().push(event);
+    }
+    r
+}
+
+#[test]
+fn window_mark_keys_mute_exactly_their_finding() {
+    let all = marks();
+    for (i, (finding, event, _)) in all.iter().enumerate() {
+        let mut r = ok();
+        r["findings"] = json!([finding]);
+        r["events"] = json!([event]);
+        for (j, (_, _, key)) in all.iter().enumerate() {
+            let prefs = Prefs {
+                normal: vec![key.clone()],
+                ..Prefs::default()
+            };
+            let said = run_with(prefs, &[ok(), r.clone()]).pop().unwrap();
+            assert_eq!(said.is_empty(), i == j, "находка {i}, ключ {key}");
+        }
+    }
+}
+
+#[test]
+fn marking_one_way_of_blocking_does_not_hide_the_other() {
+    let w = vec!["windows_update"];
+    for (marked, other) in [
+        ("updates_blocked_hosts", "updates_blocked_firewall"),
+        ("updates_blocked_firewall", "updates_blocked_hosts"),
+    ] {
+        let prefs = Prefs {
+            normal: vec![mark(marked).2],
+            ..Prefs::default()
+        };
+        // Второй способ добавился к отмеченному или сменил его.
+        for next in [stopped(&[marked, other]), stopped(&[other])] {
+            assert_eq!(
+                run_with(
+                    prefs.clone(),
+                    &[ok(), stopped(&[marked]), next.clone(), next]
+                ),
+                [NONE, NONE, w.clone(), NONE],
+                "{marked}"
+            );
+        }
+    }
+}
+
+#[test]
+fn firewall_off_warns_after_a_weakened_recommendation() {
+    let weak = found("FW-002", "medium");
+    let off = bad("FW-001");
+    let mut s = State::default();
+    s.set_prefs(quiet_prefs());
+    step(&mut s, &ok(), T0);
+    assert_eq!(step(&mut s, &weak, T0), ["firewall"]);
+    // Предупреждение приходит и в тихие часы.
+    s.observe(&off);
+    let t = s.due(T0 + MIN_GAP, NIGHT).unwrap();
+    assert!(t.warning);
+    assert_eq!(t.notices, ["firewall"]);
+    s.shown(&t, T0 + MIN_GAP);
+    for (i, r) in [&off, &off, &weak, &off].into_iter().enumerate() {
+        assert_eq!(step(&mut s, r, T0 + (i as u64 + 1) * DAY), NONE, "{i}");
+    }
+    assert_eq!(step(&mut s, &ok(), T0 + 5 * DAY), NONE);
+    s.observe(&off);
+    let t = s.due(T0 + 6 * DAY, NOON).unwrap();
+    assert!(t.warning);
+    assert_eq!(t.notices, ["firewall"]);
+}
+
+/// Отчёт, где обновления проверены не полностью.
+fn partly(findings: &[(&str, &str)]) -> Value {
+    report(findings, &[], &["defender", "firewall", "autostart"])
+}
+
+#[test]
+fn incomplete_update_check_only_moves_up() {
+    let w = vec!["windows_update"];
+    let high = partly(&[("WU-007", "high")]);
+    let rec = found("WU-011", "medium");
+    // Из «в порядке» и после рекомендации — одно предупреждение; полная проверка с тем же его не повторяет.
+    assert_eq!(
+        run(&[ok(), high.clone(), high.clone(), bad("WU-007")]),
+        [NONE, w.clone(), NONE, NONE]
+    );
+    assert_eq!(
+        run(&[ok(), rec, high.clone(), high.clone()]),
+        [NONE, w.clone(), w.clone(), NONE]
+    );
+    // Без high — молчание; «в порядке» по неполной проверке не выставляется: возврат high не новость.
+    for quiet in [partly(&[]), partly(&[("WU-011", "medium")])] {
+        assert_eq!(
+            run(&[ok(), quiet.clone(), high.clone(), quiet, high.clone()]),
+            [NONE, NONE, w.clone(), NONE, NONE]
+        );
+    }
+    // Восстановление подтверждает только полная проверка.
+    assert_eq!(
+        run(&[ok(), high.clone(), ok(), high.clone()]),
+        [NONE, w.clone(), NONE, w.clone()]
+    );
+    // Первый отчёт — точка отсчёта и при неполной проверке.
+    assert_eq!(run(&[high.clone(), high]), [NONE, NONE]);
+}
+
+#[test]
+fn incomplete_check_warning_is_not_muted_by_a_mark() {
+    let prefs = Prefs {
+        normal: vec![mark("updates_server_missing").2],
+        ..Prefs::default()
+    };
+    let mut high = partly(&[("WU-007", "high")]);
+    let (finding, event, _) = mark("updates_server_missing");
+    for both in [false, true] {
+        if both {
+            high["findings"]
+                .as_array_mut()
+                .unwrap()
+                .push(finding.clone());
+            high["events"] = json!([event]);
+        }
+        assert_eq!(
+            run_with(
+                prefs.clone(),
+                &[
+                    ok(),
+                    stopped(&["updates_server_missing"]),
+                    high.clone(),
+                    partly(&[]),
+                    high.clone()
+                ]
+            ),
+            [NONE, NONE, vec!["windows_update"], NONE, NONE]
+        );
+    }
 }

@@ -29,7 +29,7 @@
          и сорванная установка оставила бы машину без службы. Microsoft советует не начинать установку. Installed — ремонт и
          удаление уже установленного продукта не блокируются; новая и обновляющая версия (продукт ещё не установлен) — да. -->
     <Launch Condition="Installed OR NOT RollbackDisabled"
-            Message="В Windows выключен откат установки (политика DisableRollback). Без него сорванная установка или обновление Guardian AI может оставить компьютер без защиты службы, поэтому установка не начата. Установленная версия не изменена. Включите откат (параметр DisableRollback в политиках Windows Installer) и повторите." />
+            Message="В Windows выключен откат установки (политика DisableRollback): при сбое компьютер может остаться без службы Guardian AI. Установка не начата, установленная версия не изменена. Включите откат в политиках Windows Installer и повторите." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -50,6 +50,16 @@
       <?ifdef DesktopExe?>
       <Component Directory="installfolder" Guid="*">
         <File Id="DesktopExe" Source="$(DesktopExe)" Name="guardian-desktop.exe" KeyPath="yes" />
+      </Component>
+      <!-- Меню «Пуск» для всех пользователей (T-0173). Не advertised: значок берётся из самого exe.
+           AppUserModelID = identifier из tauri.conf.json: с ним приложение шлёт уведомления. KeyPath в HKCU требует
+           проверка MSI (ICE43/ICE57); сам ярлык общий, значение — только отметка компонента. Сверка: check-shortcut.ps1. -->
+      <Component Directory="installfolder" Guid="*">
+        <RegistryValue Root="HKCU" Key="SOFTWARE\GuardianAI\Installer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Guardian AI" Target="[installfolder]guardian-desktop.exe"
+                  WorkingDirectory="installfolder">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.y5.guardian-ai" />
+        </Shortcut>
       </Component>
       <?endif?>
       <Component Directory="scriptsdir" Guid="*">

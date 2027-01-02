@@ -3,7 +3,7 @@ import type { ActionOutcome, Component, ScanReport, Severity } from "../../../pa
 import { incidents, matches, NO_FILTER, toRow, type Filter, type HistoryRow } from "./history";
 import { Icon, type IconName, Shield } from "./icons";
 import { expire, loadNormal, NORMAL_CHANGED, saveNormal, type Mark } from "./normal";
-import { CATEGORIES, CATEGORY_LABEL, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
+import { CATEGORIES, CATEGORY_LABEL, FAKE_WARNING, GAPS, loadSettings, saveSettings, syncPrefs, type NotifySettings } from "./notify";
 import {
   actionLog,
   clearHistory,
@@ -761,10 +761,13 @@ export function Dashboard({
               {v ? v.verdictText : first ? "Первая проверка" : "Состояние защиты неизвестно"}
             </h2>
             {first && (
-              <p>
-                Проверка только читает состояние защиты Windows, ничего не меняет и не требует учётной записи или
-                интернета. Результат останется на этом компьютере.
-              </p>
+              <>
+                <p>
+                  Проверка только читает состояние защиты Windows, ничего не меняет и не требует учётной записи или
+                  интернета. Результат останется на этом компьютере.
+                </p>
+                <p role="note">{FAKE_WARNING}</p>
+              </>
             )}
             {v && <p className="muted">Отчёт от {v.generatedAt}</p>}
             {v?.truncated && (
@@ -1335,6 +1338,7 @@ export function Settings() {
           изменений приходят одним уведомлением, нажатие на него открывает главные проблемы. В уведомлении — только тип
           изменения, без имён файлов и программ. Настройка хранится на этом компьютере.
         </p>
+        <p role="note">{FAKE_WARNING}</p>
         <ul className="rows">
           {CATEGORIES.map((c) => (
             <li key={c}>

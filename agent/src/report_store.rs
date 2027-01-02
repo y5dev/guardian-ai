@@ -71,11 +71,13 @@ impl ReportStore {
         Self { dir: dir.into() }
     }
 
-    /// Стандартный каталог данных службы: `%ProgramData%\GuardianAI\reports`.
-    pub fn default_dir() -> PathBuf {
-        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
-            .join("GuardianAI")
-            .join("reports")
+    /// Стандартный каталог данных службы: `%ProgramData%\GuardianAI\reports` по известной папке Windows, а не по
+    /// переменной окружения. `None` — папку узнать не удалось (запасного пути нет) или это не Windows.
+    pub fn default_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        return Some(crate::cloud_auth::store::CredentialStore::default_dir()?.join("reports"));
+        #[cfg(not(windows))]
+        None
     }
 
     /// Каталог должен существовать и не быть ссылкой (symlink/junction): иначе запись ушла бы не туда.
@@ -652,9 +654,31 @@ mod tests {
         fs::write(d.join(format!("report-{ID}.json.tmp")), "x").unwrap();
         fs::write(d.join("baseline.json"), "x").unwrap();
         fs::write(d.join("notes.txt"), "x").unwrap();
-        assert_eq!(s.clear().unwrap(), (2, 0));
-        assert_eq!(s.clear().unwrap(), (0, 0));
+        let names = || -> Vec<_> {
+            let list = fs::read_dir(&d).unwrap();
+            list.map(|e| e.unwrap().file_name()).collect()
+        };
+        let first = s.clear().unwrap();
+        assert_eq!(first, (2, 0), "в каталоге: {:?}", names());
+        let second = s.clear().unwrap();
+        assert_eq!(second, (0, 0), "в каталоге: {:?}", names());
         assert!(d.join("baseline.json").exists() && d.join("notes.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Отчёт открыт другим процессом (антивирус, индексатор) с разрешённым удалением: повторная очистка его уже не
+    /// видит и не считает сбоем.
+    #[cfg(windows)]
+    #[test]
+    fn clear_removes_report_opened_by_another_process() {
+        let d = tmp("clear-open");
+        let s = ReportStore::new(&d);
+        s.save(&report(ID)).unwrap();
+        // File::open по умолчанию разрешает и удаление (FILE_SHARE_DELETE).
+        let other = fs::File::open(d.join(format!("report-{ID}.json"))).unwrap();
+        assert_eq!(s.clear().unwrap(), (1, 0));
+        assert_eq!(s.clear().unwrap(), (0, 0));
+        drop(other);
         fs::remove_dir_all(d).unwrap();
     }
 

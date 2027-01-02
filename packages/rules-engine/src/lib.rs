@@ -52,6 +52,8 @@ pub struct When {
     /// (программы, процессы, автозапуск) — иначе программа с именем `check_failed` или `defender_passive`
     /// подменит смысл находки.
     pub subject_name: Option<String>,
+    /// То же для нескольких констант: подходит любая из них (один смысл находки, разные признаки).
+    pub subject_names: Option<Vec<String>>,
     /// Правило не срабатывает, если имя объекта — одна из этих меток (константы своих сборщиков): так общее правило
     /// по серьёзности не перехватывает событие, у которого есть своё отдельное правило.
     ///
@@ -191,6 +193,9 @@ impl Engine {
             && w.subject_name
                 .as_deref()
                 .is_none_or(|n| e.subject().is_some_and(|s| s.name() == n))
+            && w.subject_names
+                .as_ref()
+                .is_none_or(|l| e.subject().is_some_and(|s| l.iter().any(|n| n == s.name())))
             && w.not_subject_names
                 .as_ref()
                 .is_none_or(|l| !e.subject().is_some_and(|s| l.iter().any(|n| n == s.name())))
@@ -524,9 +529,10 @@ mod tests {
             SUBJECT_THIRD_PARTY_AV_ACTIVE, SUBJECT_THIRD_PARTY_AV_UNVERIFIED,
             SUBJECT_THIRD_PARTY_FIREWALL_ACTIVE, SUBJECT_THIRD_PARTY_FIREWALL_UNVERIFIED,
             SUBJECT_UNSIGNED_UNUSUAL_OUTBOUND, SUBJECT_UPDATES_ACCESS_DISABLED,
+            SUBJECT_UPDATES_BLOCKED_FIREWALL, SUBJECT_UPDATES_BLOCKED_HOSTS,
             SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED,
-            SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVERS_BLOCKED,
-            SUBJECT_UPDATES_SERVER_MISSING, SUBJECT_UPDATE_SERVICE_DISABLED,
+            SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVER_MISSING,
+            SUBJECT_UPDATE_SERVICE_DISABLED,
         };
         let known = [
             SUBJECT_DEFENDER_ABSENT,
@@ -538,7 +544,8 @@ mod tests {
             SUBJECT_UPDATES_PAUSED,
             SUBJECT_UPDATES_INTERNET_BLOCKED,
             SUBJECT_UPDATES_SERVER_MISSING,
-            SUBJECT_UPDATES_SERVERS_BLOCKED,
+            SUBJECT_UPDATES_BLOCKED_HOSTS,
+            SUBJECT_UPDATES_BLOCKED_FIREWALL,
             SUBJECT_UPDATES_REDIRECTED,
             SUBJECT_UPDATE_SERVICE_DISABLED,
             SUBJECT_DEFENDER_TAMPER_OFF,
@@ -553,7 +560,12 @@ mod tests {
         ];
         let mut used = HashSet::new();
         for r in &Engine::builtin().rules {
-            if let Some(n) = &r.when.subject_name {
+            for n in r
+                .when
+                .subject_name
+                .iter()
+                .chain(r.when.subject_names.iter().flatten())
+            {
                 assert!(known.contains(&n.as_str()), "{}: {n}", r.id);
                 used.insert(n.clone());
             }
