@@ -8,9 +8,9 @@
 use crate::anonymize::{self, Identity, RawSubject};
 use guardian_shared_types::{
     Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, SUBJECT_OS_UNSUPPORTED,
-    SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_DISABLED,
-    SUBJECT_UPDATES_INTERNET_BLOCKED, SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED,
-    SUBJECT_UPDATES_SERVERS_BLOCKED, SUBJECT_UPDATES_SERVER_MISSING,
+    SUBJECT_REBOOT_PENDING, SUBJECT_UPDATES_ACCESS_DISABLED, SUBJECT_UPDATES_BLOCKED_FIREWALL,
+    SUBJECT_UPDATES_BLOCKED_HOSTS, SUBJECT_UPDATES_DISABLED, SUBJECT_UPDATES_INTERNET_BLOCKED,
+    SUBJECT_UPDATES_PAUSED, SUBJECT_UPDATES_REDIRECTED, SUBJECT_UPDATES_SERVER_MISSING,
     SUBJECT_UPDATE_SERVICE_DISABLED,
 };
 
@@ -890,13 +890,21 @@ impl RawUpdate {
         if self.hosts_blocks_updates == Val::Unknown {
             unknown.push(UnknownField::HostsBlocksUpdates);
         }
-        let ind = [self.hosts_blocks_updates, self.firewall_blocks_updates];
-        if ind.contains(&Val::Set(true)) {
-            found.push((
-                EventKind::ProtectionStateChanged,
-                Severity::Medium,
-                Some(SUBJECT_UPDATES_SERVERS_BLOCKED),
-            ));
+        // T-0195: у каждого способа своё событие — отметка «это нормально» об одном не скрывает другой.
+        for (blocks, label) in [
+            (self.hosts_blocks_updates, SUBJECT_UPDATES_BLOCKED_HOSTS),
+            (
+                self.firewall_blocks_updates,
+                SUBJECT_UPDATES_BLOCKED_FIREWALL,
+            ),
+        ] {
+            if blocks == Val::Set(true) {
+                found.push((
+                    EventKind::ProtectionStateChanged,
+                    Severity::Medium,
+                    Some(label),
+                ));
+            }
         }
 
         match (self.last_install_day, today) {
@@ -2239,18 +2247,20 @@ mod tests {
 
     #[test]
     fn indirect_blocking_is_flagged_and_unknown_is_check_failed() {
-        for f in [
-            |r: &mut RawUpdate| r.hosts_blocks_updates = Val::Set(true),
-            |r: &mut RawUpdate| r.firewall_blocks_updates = Val::Set(true),
-        ] {
-            let mut r = healthy();
-            f(&mut r);
-            assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
-            // Оба способа сразу — одно событие.
-            r.hosts_blocks_updates = Val::Set(true);
-            r.firewall_blocks_updates = Val::Set(true);
-            assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
-        }
+        let mut r = healthy();
+        r.hosts_blocks_updates = Val::Set(true);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_BLOCKED_HOSTS]);
+        // Оба способа сразу — по событию на способ.
+        r.firewall_blocks_updates = Val::Set(true);
+        assert_eq!(
+            subjects(&r),
+            [
+                SUBJECT_UPDATES_BLOCKED_HOSTS,
+                SUBJECT_UPDATES_BLOCKED_FIREWALL
+            ]
+        );
+        r.hosts_blocks_updates = Val::Set(false);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_BLOCKED_FIREWALL]);
         // Файла hosts нет или раздела правил нет — штатно.
         let mut r = healthy();
         r.hosts_blocks_updates = Val::Unset;
@@ -2262,14 +2272,14 @@ mod tests {
         r.firewall_blocks_updates = Val::Set(true);
         assert_eq!(
             subjects(&r),
-            [SUBJECT_UPDATES_SERVERS_BLOCKED, CHECK_FAILED]
+            [SUBJECT_UPDATES_BLOCKED_FIREWALL, CHECK_FAILED]
         );
         // Нечитаемые правила брандмауэра: не check_failed, а «неполно»; другие находки не теряются.
         let mut r = healthy();
         r.firewall_blocks_updates = Val::Unknown;
         assert!(events(&r).is_empty() && r.is_incomplete());
         r.hosts_blocks_updates = Val::Set(true);
-        assert_eq!(subjects(&r), [SUBJECT_UPDATES_SERVERS_BLOCKED]);
+        assert_eq!(subjects(&r), [SUBJECT_UPDATES_BLOCKED_HOSTS]);
         assert!(!healthy().is_incomplete());
     }
 

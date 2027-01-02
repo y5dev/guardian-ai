@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ReportFinding, ScanReport, SecurityEvent } from "../../../packages/shared-types/src/generated";
 import { expire, loadNormal, normalKey, saveNormal, syncNormal } from "./normal";
 import { Dashboard } from "./pages";
+import markKeys from "../../../packages/notify/tests/mark_keys.json";
 import { buildView } from "./report";
 
 const svc = { text: "работает", alarm: false };
@@ -198,6 +199,14 @@ describe("«это нормально»", () => {
     const e = event(1, { subject: { name: "Updater", path: "C:\\Apps\\Up.exe" } });
     const r = report([e], [finding("AUT-002", "info", 1)]);
     expect(normalKey(r, r.findings[0])).toBe(`["autostart","AUT-002","info","Updater","c:\\\\apps\\\\up.exe","${id(1)}"]`);
+  });
+
+  it("общие с ядром ключи отметок (packages/notify/tests/mark_keys.json)", () => {
+    expect(markKeys.length).toBeGreaterThan(0);
+    for (const m of markKeys) {
+      const r = report([m.event as SecurityEvent], [m.finding as ReportFinding]);
+      expect(normalKey(r, r.findings[0])).toBe(m.key);
+    }
   });
 
   it("метка с пустым ключом не прячет неотмечаемое: из списка", () => {
