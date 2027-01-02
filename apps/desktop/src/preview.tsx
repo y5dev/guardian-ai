@@ -1,7 +1,8 @@
 // Стенд для разработки: экраны с выдуманными отчётами и журналом, без службы и без Tauri. В `vite build` не входит.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { historyOf, report, vulnerabilitiesOf } from "./fixtures";
+import { AiReportPage, type AiLoad } from "./ai";
+import { AI_REPLY, aiSample, historyOf, report, vulnerabilitiesOf } from "./fixtures";
 import { ActionLog, Dashboard, HistoryPage, IDLE, Report, type Scan, Settings } from "./pages";
 import { describeService, type FixReply, type HistoryLoad, type LogLoad, type ReportLoad, type ServiceView } from "./service";
 import "./styles.css";
@@ -11,7 +12,8 @@ type State =
   | { title: string; log: LogLoad }
   | { title: string; report: ReportLoad; scan?: Partial<Scan>; service?: ServiceView }
   | { title: string; history: HistoryLoad }
-  | { title: string; settings: true };
+  | { title: string; settings: true }
+  | { title: string; ai: AiLoad };
 
 const show = (o: Parameters<typeof report>[0] = {}): ReportLoad => ({ kind: "report", report: report(o) });
 const RISK = {
@@ -121,6 +123,16 @@ export const STATES = {
   historyUnavailable: { title: "История: служба недоступна", history: { kind: "unavailable" } },
   historyLoading: { title: "История: загрузка", history: { kind: "loading" } },
   settings: { title: "Настройки", settings: true },
+  aiReply: { title: "ИИ-отчёт: ответ", ai: { kind: "reply", reply: AI_REPLY } },
+  aiOff: { title: "ИИ-отчёт: выключен", ai: { kind: "off" } },
+  aiLoading: { title: "ИИ-отчёт: загрузка", ai: { kind: "loading" } },
+  aiLimit: { title: "ИИ-отчёт: лимит", ai: { kind: "limit" } },
+  aiUnavailable: { title: "ИИ-отчёт: сервис недоступен", ai: { kind: "unavailable" } },
+  aiRejected: {
+    title: "ИИ-отчёт: ответ отклонён",
+    // Чужая находка — экран отклоняет ответ сам.
+    ai: { kind: "reply", reply: { ...AI_REPLY, advice: [{ ...AI_REPLY.advice[0], event_id: "99999999-9999-4999-8999-999999999999" }] } },
+  },
 } satisfies Record<string, State>;
 
 type Id = keyof typeof STATES;
@@ -172,6 +184,8 @@ export function Preview({ initial = "first" }: { initial?: Id }) {
           />
         ) : "history" in s ? (
           <HistoryPage key={id} load={s.history} clear={async () => "cancelled"} />
+        ) : "ai" in s ? (
+          <AiReportPage key={id} report={aiSample()} load={s.ai} apply={async () => "cancelled"} />
         ) : "settings" in s ? (
           <Settings />
         ) : (
