@@ -1,4 +1,4 @@
-//! Уведомления десктопа (T-0035, T-0040): что сменилось между отчётами службы и когда об этом сказать.
+//! Уведомления десктопа (T-0035, T-0040, T-0157): что сменилось между отчётами службы и когда об этом сказать.
 //! Решение принимает ядро приложения: отчёты оно получает само, окно присылает только настройки. Без зависимости от
 //! tauri и системы — время и отчёт передаются снаружи.
 //!
@@ -18,11 +18,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const CATEGORIES: [&str; 5] = [
+pub const CATEGORIES: [&str; 7] = [
     "defender",
     "firewall",
     "windows_update",
     "autostart",
+    "programs",
+    // T-0157: своей настройки не имеет — выключается, только если выключены и автозагрузка, и программы.
+    "baseline_reset",
     // T-0110: своей настройки не имеет — это про Defender, выключается вместе с ним.
     "third_party_av",
 ];
@@ -48,6 +51,7 @@ pub struct Prefs {
     pub firewall: bool,
     pub windows_update: bool,
     pub autostart: bool,
+    pub programs: bool,
     pub quiet: bool,
     /// Тихие часы по местному времени, часы 0–23; конец меньше начала — через полночь.
     pub quiet_from: u8,
@@ -64,6 +68,7 @@ impl Default for Prefs {
             firewall: true,
             windows_update: true,
             autostart: true,
+            programs: true,
             quiet: false,
             quiet_from: 22,
             quiet_to: 8,
@@ -80,6 +85,8 @@ impl Prefs {
             "firewall" => self.firewall,
             "windows_update" => self.windows_update,
             "autostart" => self.autostart,
+            "programs" => self.programs,
+            "baseline_reset" => self.autostart || self.programs,
             _ => false,
         }
     }
@@ -115,12 +122,16 @@ pub struct State {
     /// Был ли хоть один отчёт: первый — точка отсчёта для защиты.
     started: bool,
     known: BTreeMap<String, String>,
-    /// event_id записей автозагрузки, уже учтённых.
+    /// event_id записей автозагрузки и программ, уже учтённых.
     seen: Vec<String>,
     /// Ждут показа: категория → это предупреждение.
     pending: BTreeMap<String, bool>,
     /// Новые записи автозагрузки, о которых ещё не сказано: ключи их находок (для отметок «это нормально»).
     entries: Vec<Vec<String>>,
+    /// То же для новых программ.
+    programs: Vec<Vec<String>>,
+    /// В последнем отчёте был сброс базы: пока он повторяется, это тот же сброс.
+    reset: bool,
     /// Когда категорию показывали в последний раз (unix, секунды).
     last: BTreeMap<String, u64>,
     /// Показано уведомлений по дням (номер дня от 1970-01-01, UTC) — локальная метрика.
@@ -176,6 +187,11 @@ fn mark_key(finding: &Value, event: &Value) -> String {
 }
 
 impl State {
+    /// Текущие настройки (для файла экспорта на экране «Приватность», T-0044).
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
     pub fn set_prefs(&mut self, mut prefs: Prefs) {
         prefs.quiet_from = prefs.quiet_from.min(23);
         prefs.quiet_to = prefs.quiet_to.min(23);
@@ -190,9 +206,10 @@ impl State {
     fn prune(&mut self) {
         let prefs = &self.prefs;
         self.pending.retain(|c, _| prefs.enabled(c));
-        self.entries.retain(|keys| {
-            prefs.autostart && (keys.is_empty() || !keys.iter().all(|k| prefs.normal.contains(k)))
-        });
+        let unmarked =
+            |keys: &Vec<String>| keys.is_empty() || !keys.iter().all(|k| prefs.normal.contains(k));
+        self.entries.retain(|k| prefs.autostart && unmarked(k));
+        self.programs.retain(|k| prefs.programs && unmarked(k));
     }
 
     /// Учесть отчёт службы (уже проверенный по схеме).
@@ -237,7 +254,12 @@ impl State {
         }
         for event in list(report, "events") {
             let id = str_of(event, "event_id");
-            if str_of(event, "kind") != "autostart_added" || self.seen.iter().any(|s| s == id) {
+            let queue = match str_of(event, "kind") {
+                "autostart_added" => &mut self.entries,
+                "program_installed" => &mut self.programs,
+                _ => continue,
+            };
+            if self.seen.iter().any(|s| s == id) {
                 continue;
             }
             self.seen.push(id.to_owned());
@@ -246,12 +268,21 @@ impl State {
                 .filter(|f| str_of(f, "event_id") == id)
                 .map(|f| mark_key(f, event))
                 .collect();
-            self.entries.push(keys);
+            queue.push(keys);
         }
         let extra = self.seen.len().saturating_sub(MAX_SEEN);
         self.seen.drain(..extra);
         let extra = self.entries.len().saturating_sub(MAX_SEEN);
         self.entries.drain(..extra);
+        let extra = self.programs.len().saturating_sub(MAX_SEEN);
+        self.programs.drain(..extra);
+        let reset = list(report, "incomplete_reasons")
+            .iter()
+            .any(|g| str_of(g, "reason") == "baseline_reset");
+        if reset && !self.reset {
+            self.pending.insert("baseline_reset".into(), false);
+        }
+        self.reset = reset;
         self.started = true;
         self.prune();
     }
@@ -272,12 +303,10 @@ impl State {
     /// [`State::shown`], то же самое останется ждать.
     pub fn due(&self, now: u64, minute: Option<u16>) -> Option<Toast> {
         let quiet = self.prefs.quiet_at(minute);
-        let waiting = |c: &str| {
-            if c == "autostart" {
-                (!self.entries.is_empty()).then_some(false)
-            } else {
-                self.pending.get(c).copied()
-            }
+        let waiting = |c: &str| match c {
+            "autostart" => (!self.entries.is_empty()).then_some(false),
+            "programs" => (!self.programs.is_empty()).then_some(false),
+            _ => self.pending.get(c).copied(),
         };
         let due: Vec<(&'static str, bool)> = CATEGORIES
             .into_iter()
@@ -312,8 +341,10 @@ impl State {
     pub fn shown(&mut self, toast: &Toast, now: u64) {
         for &c in &toast.notices {
             self.pending.remove(c);
-            if c == "autostart" {
-                self.entries.clear();
+            match c {
+                "autostart" => self.entries.clear(),
+                "programs" => self.programs.clear(),
+                _ => {}
             }
             self.last.insert(c.into(), now);
         }
@@ -364,6 +395,8 @@ fn short(category: &str) -> &'static str {
         "firewall" => "брандмауэр",
         "windows_update" => "обновления Windows",
         "autostart" => "новые записи в автозагрузке",
+        "programs" => "новые программы",
+        "baseline_reset" => "список изменений начат заново",
         _ => "сменился антивирус",
     }
 }
@@ -384,6 +417,8 @@ pub fn text(category: &str, warning: bool) -> Option<(&'static str, &'static str
         "firewall" => body!("Похоже, брандмауэр выключен или ослаблен."),
         "windows_update" => body!("Похоже, автоматические обновления Windows выключены."),
         "autostart" => body!("В автозагрузке появилась новая запись."),
+        "programs" => body!("В списке установленных программ появилось новое."),
+        "baseline_reset" => body!("Список изменений начат заново: прежние изменения неизвестны."),
         // Текст утверждён владельцем (T-0110) — дословно, без общей приписки.
         "third_party_av" => "Защиту теперь обеспечивает другой антивирус. Если вы его не устанавливали, откройте Guardian.",
         _ => return None,

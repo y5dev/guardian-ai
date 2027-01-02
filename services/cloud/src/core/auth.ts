@@ -27,7 +27,13 @@ export const deriveSecret = (key: string, keyId: string) => hmacHex(key, `secret
 /** Что лежит в D1 (`token_hash`): HMAC keyId с другой меткой — из хеша не вывести ни keyId, ни секрет. */
 export const tokenHash = (key: string, keyId: string) => hmacHex(key, `id\n${keyId}`);
 
-/** Ключ лимита по адресу: IPv4 целиком, IPv6 — префикс /64 (иначе один клиент обходит лимит сменой адреса в своей сети). */
+/**
+ * Ключ лимита по адресу: HMAC ключом сервера с меткой назначения (addr — регистрация и ротация, radr — ИИ-отчёт).
+ * Голый sha256 IPv4 или префикса /64 восстанавливается перебором; без TOKEN_HASH_KEY HMAC не вычислить.
+ */
+export const addressHash = (key: string, label: "addr" | "radr", ip: string) => hmacHex(key, `${label}\n${addressKey(ip)}`);
+
+/** Адрес для ключа лимита: IPv4 целиком, IPv6 — префикс /64 (иначе один клиент обходит лимит сменой адреса в своей сети). */
 export function addressKey(ip: string): string {
   const v4 = ip.match(/^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/i);
   if (v4) return v4[1];
