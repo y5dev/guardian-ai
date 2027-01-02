@@ -10,6 +10,7 @@
 //! `anonymize::event`; сюда приходит готовый `ScanReport`, и новых полей с путями или персональными данными нет.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
+use crate::owner::OwnedReport;
 use crate::report_store::{ReportStore, MIN_SAVE_GAP};
 use guardian_shared_types::{ReportStatus, ScanReport, Severity};
 use std::collections::{HashSet, VecDeque};
@@ -32,7 +33,7 @@ struct State {
     /// Статус и серьёзные находки предыдущего увиденного отчёта: с ним сравнивается следующий.
     seen: Option<(ReportStatus, HashSet<String>)>,
     /// Отчёт, не попавший на диск (ждёт окна или упала запись).
-    pending: Option<ScanReport>,
+    pending: Option<OwnedReport>,
 }
 
 pub struct Journal {
@@ -79,15 +80,15 @@ impl Journal {
         }
     }
 
-    fn write(&self, report: &ScanReport) -> bool {
+    fn write(&self, report: &OwnedReport) -> bool {
         let store = ReportStore::new(&self.dir);
-        let ok = store.save(report).is_ok();
+        let ok = store.save_owned(report).is_ok();
         let _ = store.prune(SystemTime::now());
         ok
     }
 
     /// Новый завершённый отчёт. Сбой записи не ломает проверку; метка окна — только после успешной записи.
-    pub fn offer(&self, report: &ScanReport, now: Instant) {
+    pub fn offer(&self, report: &OwnedReport, now: Instant) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = (report.status(), serious(report));
         let worse = st
@@ -149,7 +150,7 @@ impl Journal {
         let dir = self.dir.clone();
         let report = Arc::new(report);
         let spawned = std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(ReportStore::new(dir).save(&report).is_ok());
+            let _ = tx.send(ReportStore::new(dir).save_owned(&report).is_ok());
         });
         if spawned.is_err() || rx.recv_timeout(limit.saturating_sub(start.elapsed())) != Ok(true) {
             (self.log)("report: not saved on stop");
@@ -168,7 +169,7 @@ mod tests {
         format!("{n:08x}-2222-4222-8222-222222222222")
     }
 
-    fn report(n: usize, status: ReportStatus) -> ScanReport {
+    fn report(n: usize, status: ReportStatus) -> OwnedReport {
         ScanReport::new(
             SchemaVersion::V20,
             id(n),
@@ -184,11 +185,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap()
+        .into()
     }
 
-    fn with_finding(n: usize, rule: &str, sev: &str, component: &str) -> ScanReport {
+    fn with_finding(n: usize, rule: &str, sev: &str, component: &str) -> OwnedReport {
         let f: ReportFinding = serde_json::from_str(&format!(
             r#"{{"rule_id":"{rule}","severity":"{sev}","component":"{component}","event_id":"{}","points":0}}"#,
             id(n + 1000)
@@ -209,8 +212,10 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap()
+        .into()
     }
 
     fn setup(tag: &str) -> (PathBuf, Journal, Arc<AtomicUsize>) {

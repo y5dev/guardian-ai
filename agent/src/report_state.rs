@@ -8,6 +8,7 @@
 //! брандмауэра до неё лишь запоминается — иначе «отчёт» состоял бы из одного компонента.
 // data-inventory: DI-011 (docs/DATA_INVENTORY.md)
 
+use crate::owner::{OwnedReport, Owner};
 use crate::part::ReportPart;
 use guardian_rules_engine::report::{build_report, ReportInput, Weights};
 use guardian_rules_engine::Engine;
@@ -22,6 +23,8 @@ pub struct Parts {
     pub other: Vec<ReportPart>,
     /// Сводка Defender этой проверки (T-0137); `None` — сводки нет, в отчёте поля не будет.
     pub defender: Option<DefenderSummary>,
+    /// Чьи данные пользователя в этой проверке (УГ-13); по умолчанию — неизвестно.
+    pub owner: Owner,
 }
 
 #[derive(Default)]
@@ -32,7 +35,9 @@ struct Inner {
     defender: Option<DefenderSummary>,
     /// Вклад брандмауэра и метка его сбора: побеждает более свежая.
     firewall: Option<(u64, ReportPart)>,
-    report: Option<Arc<ScanReport>>,
+    /// Владелец данных последней полной проверки: перепроверка брандмауэра читает только данные компьютера.
+    owner: Owner,
+    report: Option<Arc<OwnedReport>>,
     /// Время последней полной проверки: перепроверка брандмауэра обновляет только его вклад, остальное в отчёте
     /// остаётся от этой проверки — `generated_at` не должен выдавать его за свежее.
     scanned_at: String,
@@ -95,7 +100,8 @@ impl LiveReport {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub fn latest(&self) -> Option<Arc<ScanReport>> {
+    /// Последний отчёт целиком — для службы; клиенту — только `OwnedReport::for_viewer`.
+    pub fn latest(&self) -> Option<Arc<OwnedReport>> {
         self.lock().report.clone()
     }
 
@@ -106,19 +112,21 @@ impl LiveReport {
         parts: Parts,
         now: &str,
         new_id: impl FnOnce() -> String,
-    ) -> Result<Arc<ScanReport>, Error> {
+    ) -> Result<Arc<OwnedReport>, Error> {
         let mut g = self.lock();
         let firewall = match (parts.firewall, g.firewall.clone()) {
             (Some(new), Some(old)) => Some(if new.0 >= old.0 { new } else { old }),
             (new, old) => new.or(old),
         };
-        let report = Arc::new(assemble(
+        let report = assemble(
             &parts.other,
             firewall.as_ref().map(|(_, p)| p),
             parts.defender.as_ref(),
             now,
             new_id(),
-        )?);
+        )?;
+        let report = Arc::new(OwnedReport::new(report, parts.owner.clone()));
+        g.owner = parts.owner;
         g.other = Some(parts.other);
         g.defender = parts.defender;
         g.scanned_at = now.to_owned();
@@ -135,19 +143,22 @@ impl LiveReport {
         at: u64,
         part: ReportPart,
         new_id: impl FnOnce() -> String,
-    ) -> Result<Option<Arc<ScanReport>>, Error> {
+    ) -> Result<Option<Arc<OwnedReport>>, Error> {
         let mut g = self.lock();
         if g.firewall.as_ref().is_some_and(|(cur, _)| at < *cur) {
             return Ok(None);
         }
         let report = match &g.other {
-            Some(other) => Some(Arc::new(assemble(
-                other,
-                Some(&part),
-                g.defender.as_ref(),
-                &g.scanned_at,
-                new_id(),
-            )?)),
+            Some(other) => Some(Arc::new(OwnedReport::new(
+                assemble(
+                    other,
+                    Some(&part),
+                    g.defender.as_ref(),
+                    &g.scanned_at,
+                    new_id(),
+                )?,
+                g.owner.clone(),
+            ))),
             None => None,
         };
         g.firewall = Some((at, part));
@@ -191,6 +202,7 @@ mod tests {
                 ..ReportPart::default()
             }],
             defender: None,
+            owner: Owner::default(),
         }
     }
 

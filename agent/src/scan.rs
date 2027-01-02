@@ -35,6 +35,7 @@ use crate::clock;
 use crate::firewall::FirewallStatus;
 use crate::history;
 use crate::network::{self, Analysis};
+use crate::owner::OwnedReport;
 use crate::part::{self, ReportPart};
 use crate::process::{self, ProcessInfo};
 use crate::programs::{self, Inventory};
@@ -515,7 +516,7 @@ pub fn new_id() -> String {
 }
 
 type Job = dyn Fn(&Run) -> Outcome + Send + Sync;
-type OnReport = dyn Fn(&ScanReport) + Send + Sync;
+type OnReport = dyn Fn(&OwnedReport) + Send + Sync;
 
 struct Shared {
     control: Control,
@@ -617,19 +618,19 @@ impl ReportBackend for Scanner {
         }
     }
 
-    fn history(&self) -> History {
+    fn history(&self, client_sid: &str) -> History {
         match self.0.history.get() {
-            Some(h) => h.history(),
-            None => History::new(Vec::new(), Vec::new(), false).expect("пустая история"),
+            Some(h) => h.history(client_sid),
+            None => History::new(Vec::new(), Vec::new(), false, None).expect("пустая история"),
         }
     }
 
-    fn latest_report(&self) -> ReportAnswer {
+    fn latest_report(&self, client_sid: &str) -> ReportAnswer {
         let sh = &self.0;
         // Сначала состояние проверки, потом отчёт: `complete()` всегда раньше `end()`. Если проверка кончится между
         // чтениями, отчёт окажется новее состояния («идёт», с новым отчётом) — но не наоборот («report» со старым).
         let (progress, last) = (sh.control.progress(), sh.control.last());
-        let report = sh.live.latest().map(|r| (*r).clone());
+        let report = sh.live.latest().map(|r| r.for_viewer(client_sid));
         let (state, progress) = match (progress, last) {
             (Some(p), _) => (ReportState::ScanRunning, Some(p)),
             // Отменённая или упавшая проверка не выдаётся за завершённую; прежний полный отчёт, если он есть,
@@ -695,6 +696,7 @@ mod win {
     use super::*;
     use crate::baseline::Baseline;
     use crate::com::ComSecurity;
+    use crate::owner::Owner;
     use crate::security_center::{self, Kind, SecurityCenter};
     use crate::{autostart, defender, firewall, windows_update};
     use guardian_shared_types::IncompleteReason;
@@ -727,6 +729,9 @@ mod win {
         let now = clock::now();
         let secs = clock::now_secs();
         let ident = Arc::new(Identity::from_system());
+        // Чей это сеанс (УГ-13): SID пользователя консоли до и после сбора.
+        let console = || guardian_ipc::pipe::console_user().ok().map(|p| p.user_sid);
+        let before = console();
         run_stages(run, STAGES, |st| {
             let mut parts = Parts::default();
             // У Центра безопасности нет своего компонента: не прочитан — сторонние продукты «неизвестно» (строже).
@@ -830,6 +835,11 @@ mod win {
             }
             parts.other.extend(inventory);
             parts.other.push(baseline.reset_part());
+            if let Some(sid) = Owner::of_session(before, console()) {
+                let events = parts.other.iter().flat_map(|p| &p.events);
+                let foreign = baseline.claim(events, &sid);
+                parts.owner = Owner::new(Some(sid), foreign);
+            }
             Ok(parts)
         })
     }
@@ -1263,6 +1273,7 @@ mod tests {
             firewall: Some((10, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
             defender: None,
+            owner: Default::default(),
         };
         assert!(checked(&live.complete(healthy, NOW, id).unwrap()));
 
@@ -1301,6 +1312,7 @@ mod tests {
             firewall: Some((at, ok(Component::Firewall).unwrap())),
             other: vec![ok(Component::Defender).unwrap()],
             defender: None,
+            owner: Default::default(),
         };
         assert!(checked(&live.complete(healthy(15), NOW, id).unwrap()));
 

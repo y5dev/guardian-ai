@@ -1,0 +1,144 @@
+//! Чей отчёт (УГ-13): SID учётной записи, в сеансе которой собраны данные, хранится рядом с отчётом, а не в нём.
+//! В [`ScanReport`] поля для SID нет, поэтому в ответ по IPC, в выгрузку и в пакеты облака он попасть не может.
+//! Из службы отчёт уходит только через [`OwnedReport::for_viewer`]: данные компьютера видят все, данные пользователя —
+//! только та же учётная запись. Что к чему относится — `data_scope` (shared-types).
+// data-inventory: DI-011 (docs/DATA_INVENTORY.md)
+
+use guardian_rules_engine::report::visible_report;
+use guardian_shared_types::ScanReport;
+use std::fmt;
+use std::ops::Deref;
+
+/// Кому принадлежат данные пользователя одного отчёта.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Owner {
+    /// `None` — учётную запись определить не удалось: данные пользователя не видит никто.
+    sid: Option<String>,
+    /// События пользователя, собранные в этом сеансе, но впервые замеченные в сеансе другой учётной записи
+    /// (`Baseline::claim`): из этого отчёта их не видит никто.
+    foreign: Vec<String>,
+}
+
+/// SID учётной записи пользователя (локальная, доменная, Microsoft — `S-1-5-21-…`; Entra ID — `S-1-12-1-…`), а не
+/// службы или SYSTEM.
+fn is_user_sid(s: &str) -> bool {
+    s.len() <= 184
+        && ["S-1-5-21-", "S-1-12-1-"]
+            .iter()
+            .any(|p| s.strip_prefix(p).is_some_and(|r| !r.is_empty()))
+        && s[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+impl Owner {
+    /// SID не учётной записи пользователя — как неизвестный.
+    pub fn new(sid: Option<String>, foreign: Vec<String>) -> Self {
+        Self {
+            sid: sid.filter(|s| is_user_sid(s)),
+            foreign,
+        }
+    }
+
+    /// Учётная запись сеанса по опросам пользователя консоли до и после сбора: сменился или неизвестен — `None`.
+    // ponytail: два опроса; уход и возврат того же пользователя внутри одной проверки не виден — опрашивать у каждого
+    // этапа, если понадобится.
+    pub fn of_session(before: Option<String>, after: Option<String>) -> Option<String> {
+        before.filter(|b| after.as_ref() == Some(b) && is_user_sid(b))
+    }
+
+    pub fn sid(&self) -> Option<&str> {
+        self.sid.as_deref()
+    }
+
+    pub fn foreign(&self) -> &[String] {
+        &self.foreign
+    }
+
+    /// Учётная запись `viewer` — та, в сеансе которой собраны данные.
+    pub fn is(&self, viewer: &str) -> bool {
+        self.sid() == Some(viewer)
+    }
+
+    fn sees(&self, viewer: &str, event: Option<&str>) -> bool {
+        self.is(viewer) && event.is_none_or(|id| !self.foreign.iter().any(|f| f == id))
+    }
+}
+
+/// SID в журнал и тексты ошибок не попадает.
+impl fmt::Debug for Owner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.sid.is_some() {
+            "Owner(известен)"
+        } else {
+            "Owner(неизвестен)"
+        })
+    }
+}
+
+/// Отчёт службы вместе с владельцем данных пользователя. Чтение полей отчёта — для самой службы; наружу —
+/// [`OwnedReport::for_viewer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedReport {
+    owner: Owner,
+    report: ScanReport,
+}
+
+impl OwnedReport {
+    pub fn new(report: ScanReport, owner: Owner) -> Self {
+        Self { owner, report }
+    }
+
+    pub fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
+    /// Отчёт для учётной записи `viewer` (SID клиента из токена подключения). Скрытое отмечено `other_account_data`.
+    pub fn for_viewer(&self, viewer: &str) -> ScanReport {
+        visible_report(&self.report, |event| self.owner.sees(viewer, event))
+    }
+}
+
+/// Отчёт без сведений о владельце (прежний формат, CLI).
+impl From<ScanReport> for OwnedReport {
+    fn from(report: ScanReport) -> Self {
+        Self::new(report, Owner::default())
+    }
+}
+
+impl Deref for OwnedReport {
+    type Target = ScanReport;
+    fn deref(&self) -> &ScanReport {
+        &self.report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "S-1-5-21-1-2-3-1001";
+    const B: &str = "S-1-5-21-1-2-3-1002";
+
+    #[test]
+    fn owner_is_known_only_if_the_session_did_not_change() {
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(Owner::of_session(s(A), s(A)), s(A));
+        assert_eq!(Owner::of_session(s(A), s(B)), None);
+        assert_eq!(Owner::of_session(s(A), None), None);
+        assert_eq!(Owner::of_session(None, s(A)), None);
+        assert_eq!(Owner::of_session(None, None), None);
+    }
+
+    #[test]
+    fn only_user_account_sids_own_data_and_debug_hides_them() {
+        for bad in ["", "S-1-5-18", "S-1-5-21-", "S-1-5-21-1;x", "Ivan"] {
+            let o = Owner::new(Some(bad.into()), vec![]);
+            assert!(o.sid().is_none() && !o.is(bad), "{bad}");
+        }
+        let o = Owner::new(Some(A.into()), vec![]);
+        assert!(o.is(A) && !o.is(B) && !o.is(""));
+        assert!(Owner::new(Some("S-1-12-1-5-6-7-8".into()), vec![])
+            .sid()
+            .is_some());
+        assert!(!format!("{o:?}").contains("S-1-"));
+    }
+}

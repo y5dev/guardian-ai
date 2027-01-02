@@ -72,6 +72,15 @@ describe("экран истории", () => {
     expect(h).toContain("Удалить историю…");
   });
 
+  it("о данных другой учётной записи сказано, только когда они скрыты", () => {
+    const page = (other?: true) =>
+      renderToStaticMarkup(
+        <HistoryPage load={{ kind: "history", history: { ...historyOf(), other_account_data: other } }} />,
+      );
+    expect(page(true)).toContain("относится к другой учётной записи");
+    expect(page()).not.toContain("другой учётной записи");
+  });
+
   it("ответ не по форме не принимается", () => {
     const history = historyOf();
     expect(parseHistory({ state: "history", history }).kind).toBe("history");

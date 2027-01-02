@@ -17,7 +17,7 @@
 use crate::log;
 use crate::part::ReportPart;
 use crate::report_store;
-use guardian_shared_types::{Component, IncompleteReason, SecurityEvent};
+use guardian_shared_types::{data_scope, Component, DataScope, IncompleteReason, SecurityEvent};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -44,6 +44,9 @@ struct Item {
     /// Когда отчёт с записью впервые отдан приложению.
     #[serde(default)]
     delivered: Option<u64>,
+    /// SHA-256 от SID учётной записи, в сеансе которой впервые собрана запись пользователя ([`Baseline::claim`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 impl Item {
@@ -196,6 +199,41 @@ impl Baseline {
         }
     }
 
+    /// Закрепляет события пользователя за учётной записью `sid`, в сеансе которой они впервые собраны, и возвращает
+    /// id тех, что закреплены за другой: событие о новой записи повторяется в каждой проверке, и после смены
+    /// пользователя консоли без этого оно досталось бы следующему (УГ-13).
+    pub fn claim<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a SecurityEvent>,
+        sid: &str,
+    ) -> Vec<String> {
+        let ids: HashSet<&str> = events
+            .into_iter()
+            .filter(|e| data_scope(e) == DataScope::User)
+            .map(SecurityEvent::event_id)
+            .collect();
+        let me = hash(sid);
+        let mut state = self.lock();
+        let (mut changed, mut foreign) = (false, Vec::new());
+        for item in state.groups.values_mut().flat_map(BTreeMap::values_mut) {
+            if !ids.contains(item.event_id.as_str()) {
+                continue;
+            }
+            match &item.owner {
+                None => {
+                    item.owner = Some(me.clone());
+                    changed = true;
+                }
+                Some(o) if *o != me => foreign.push(item.event_id.clone()),
+                Some(_) => {}
+            }
+        }
+        if changed {
+            self.save(&state);
+        }
+        foreign
+    }
+
     /// Сверяет записи источника с базой; ответ — по одному на ключ, `Some` — недавно появившаяся.
     /// `complete = false` (источник прочитан не целиком): база не снимается и ничего не забывается, но запись,
     /// которой нет в уже снятой базе, всё равно новая.
@@ -224,6 +262,7 @@ impl Baseline {
                     event_id: if first { String::new() } else { new_id() },
                     added: !first,
                     delivered: None,
+                    owner: None,
                 }
             });
         }

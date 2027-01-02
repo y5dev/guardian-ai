@@ -11,12 +11,13 @@
 //! Служба сравнивает снимок с сохранённой базой ([`report_part`], T-0037). События — только через `anonymize::event`.
 // data-inventory: DI-005 (docs/DATA_INVENTORY.md)
 
+use crate::anonymize::scoped;
 use crate::anonymize::{self, Identity, RawSubject};
 use crate::baseline::Baseline;
 use crate::clock;
 use crate::part::ReportPart;
 use guardian_shared_types::{
-    Component, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
+    Component, DataScope, Error, EventKind, IncompleteReason, SecurityEvent, Severity, Subject,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -86,6 +87,8 @@ pub struct Entry {
     key: String,
     name: String,
     path: Option<String>,
+    /// Чья запись (УГ-13): HKLM и общая папка — компьютера; задача — по [`task_is_shared`].
+    scope: DataScope,
 }
 
 impl Entry {
@@ -158,12 +161,18 @@ pub fn normalize(raw: Vec<RawEntry>, failed: Vec<Source>) -> Snapshot {
             BAD_NAME.to_owned()
         };
         let path = r.command.as_deref().and_then(exe_of).map(clip);
+        let scope = if r.source != Source::Tasks || task_is_shared(content) {
+            DataScope::Machine
+        } else {
+            DataScope::User
+        };
         if !entries.iter().any(|e| e.source == r.source && e.key == key) {
             entries.push(Entry {
                 source: r.source,
                 key,
                 name,
                 path,
+                scope,
             });
         }
     }
@@ -308,7 +317,8 @@ fn emit(
         let (k, s) = (EventKind::AutostartAdded, Severity::Info);
         // Путь не прошёл схему (управляющие символы и т. п.) — событие без пути, запись не теряется.
         let ev = event(k, s, subject(e.path.clone()), &at, id.clone(), ident)
-            .or_else(|_| event(k, s, subject(None), &at, id, ident))?;
+            .or_else(|_| event(k, s, subject(None), &at, id, ident))
+            .and_then(|ev| scoped(&ev, e.scope))?;
         out.push(ev);
     }
     if !cur.failed.is_empty() {
@@ -393,6 +403,26 @@ pub fn task_actions(xml: &str) -> Option<String> {
             .replace("&gt;", ">")
             .replace("&amp;", "&"),
     )
+}
+
+/// Задача общая для компьютера: выполняется от системной учётной записи или от имени группы, и учётной записи
+/// пользователя нет ни в `<Principals>`, ни в триггерах. Не разобрано или непонятно — нет (данные пользователя, УГ-13).
+fn task_is_shared(xml: &str) -> bool {
+    const SYSTEM: [&str; 4] = ["S-1-5-18", "S-1-5-19", "S-1-5-20", "SYSTEM"];
+    let Some(s) = structural(xml) else {
+        return false;
+    };
+    let principals = s
+        .split_once("<Principals>")
+        .and_then(|(_, r)| r.split_once("</Principals>"))
+        .map_or("", |(block, _)| block);
+    let named = principals.contains("<UserId>") || principals.contains("<GroupId>");
+    named
+        && s.split("<UserId").skip(1).all(|r| {
+            r.strip_prefix('>')
+                .and_then(|r| r.split_once("</UserId>"))
+                .is_some_and(|(id, _)| SYSTEM.contains(&id.trim()))
+        })
 }
 
 /// Текст файла задачи: UTF-16LE с BOM (как пишет планировщик) или UTF-8.
@@ -648,6 +678,43 @@ mod tests {
             command: cmd.map(Into::into),
             content: None,
         }
+    }
+
+    /// УГ-13: HKLM и общая папка — данные компьютера; задача пользователя и непонятная задача — данные пользователя.
+    #[test]
+    fn task_of_a_user_account_is_user_data() {
+        let task = |who: &str, trigger: &str| {
+            format!("<Task><Triggers>{trigger}</Triggers><Principals><Principal id=\"A\">{who}</Principal></Principals><Actions><Exec><Command>C:\\a.exe</Command></Exec></Actions></Task>")
+        };
+        let uid = |v: &str| format!("<UserId>{v}</UserId>");
+        for (xml, shared) in [
+            (task(&uid("S-1-5-18"), ""), true),
+            (task(&uid("SYSTEM"), ""), true),
+            (task("<GroupId>S-1-5-32-545</GroupId>", ""), true),
+            (task(&uid("S-1-5-21-1-2-3-1001"), ""), false),
+            (task(&uid("PC\\user"), ""), false),
+            (task(&uid("S-1-5-18"), &uid("PC\\user")), false),
+            (task("<UserId x=\"1\">S-1-5-18</UserId>", ""), false),
+            (task("", ""), false),
+            (task("<!--<GroupId>S-1-5-32-545</GroupId>-->", ""), false),
+            ("".into(), false),
+            (format!("<!--{}", task(&uid("S-1-5-18"), "")), false),
+        ] {
+            let entry = RawEntry {
+                content: Some(xml.clone()),
+                ..raw(Source::Tasks, "t", None)
+            };
+            let ev = run(Some(&snap(vec![])), &snap(vec![entry]));
+            let want = if shared {
+                DataScope::Machine
+            } else {
+                DataScope::User
+            };
+            assert_eq!(ev[0].scope(), Some(want), "{xml}");
+        }
+        let machine = snap(vec![raw(Source::RunHklm, "r", Some("a.exe"))]);
+        let ev = run(Some(&snap(vec![])), &machine);
+        assert_eq!(ev[0].scope(), Some(DataScope::Machine));
     }
 
     fn snap(v: Vec<RawEntry>) -> Snapshot {
