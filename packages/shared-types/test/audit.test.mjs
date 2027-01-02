@@ -3,7 +3,7 @@
 // Лежит здесь, а не рядом с документом: `npm test` этого пакета уже входит в init.sh.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { closing, mask, runs } from "./named-tests.mjs";
 
@@ -169,6 +169,77 @@ function cloudRoutes(source) {
   return { routes: [...new Set([...routes, ...empty].flatMap((r) => full(r.router, r.path)))], errors };
 }
 
+const APP = "services/cloud/src/core/app.ts";
+
+/**
+ * Страховка для `cloudRoutes`, который читает только `app.ts`: ошибки о том, что маршрут мог быть объявлен мимо него.
+ * `path` — от корня репо.
+ */
+function routeGuard(path, source) {
+  const { code, strings } = mask(source, false);
+  const imports = [...code.matchAll(/\b(?:import|export)\s+([\w$\s{},*]*?)\s*\bfrom\s*(?=["'])/g)].map((m) => ({
+    names: m[1],
+    from: strings.get(m.index + m[0].length),
+  }));
+  const mount = /\.\s*mount\s*(?:<[^()]*>)?\(/.test(code);
+  const found =
+    path === APP
+      ? [
+          imports.some((i) => /\bHono\s+as\s+(?!Hono\b)\w/.test(i.names) || (i.from === "hono" && i.names.includes("*"))) &&
+            "Hono импортирован под другим именем — проверка маршрутов его не увидит",
+          mount && "mount: маршруты под префиксом не видны – опишите их в AUDIT.md и подключите через route",
+        ]
+      : [
+          /\bnew\s+Hono\b/.test(code) && "new Hono",
+          (/\bcreateFactory\b/.test(code) || imports.some((i) => i.from === "hono/factory" && /\bcreateApp\b|\*/.test(i.names))) &&
+            "createFactory или createApp из hono/factory",
+          mount && ".mount(",
+          /\.\s*route\s*(?:<[^()]*>)?\(/.test(code) && ".route(",
+        ].map((what) => what && `${what}: маршруты облака объявляются только в ${APP}`);
+  return found.filter(Boolean).map((e) => `${path}: ${e}`);
+}
+
+test("маршруты облака объявлены только в app.ts", () => {
+  const dir = "services/cloud/src";
+  const files = readdirSync(new URL(`${dir}/`, root), { recursive: true })
+    .map((f) => `${dir}/${f.replaceAll("\\", "/")}`)
+    .filter((f) => f.endsWith(".ts"));
+  assert.ok(files.includes(APP) && files.length > 1, files.join());
+  assert.deepEqual(files.flatMap((f) => routeGuard(f, repoFile(f))), []);
+});
+
+test("маршрут мимо app.ts — ошибка гейта с именем файла", () => {
+  const other = "services/cloud/src/platform/x.ts";
+  for (const [source, what] of [
+    ["const api = new Hono();", "new Hono"],
+    [`import { createFactory } from "hono/factory";`, "createFactory"],
+    [`import { createApp as make } from "hono/factory";`, "createApp"],
+    [`import * as f from "hono/factory";`, "createApp"],
+    [`app.mount("/x", handler);`, ".mount("],
+    [`app.route("/x", sub);`, ".route("],
+  ]) {
+    const got = routeGuard(other, source);
+    assert.equal(got.length, 1, source);
+    assert.ok(got[0].startsWith(`${other}: `) && got[0].includes(what), got[0]);
+  }
+  assert.deepEqual(routeGuard(other, `import { createApp } from "../core/app";\nimport { createMiddleware } from "hono/factory";\ncreateApp(deps); // new Hono, app.route("/x")\nconst s = ".mount(";`), []);
+
+  for (const [source, what] of [
+    [`import { Hono as H } from "hono";`, "под другим именем"],
+    [`import * as h from "hono";`, "под другим именем"],
+    [`app.mount("/x", handler);`, "mount: маршруты под префиксом не видны – опишите их в AUDIT.md и подключите через route"],
+  ]) {
+    const got = routeGuard(APP, source);
+    assert.equal(got.length, 1, source);
+    assert.ok(got[0].startsWith(`${APP}: `) && got[0].includes(what), got[0]);
+  }
+  assert.deepEqual(routeGuard(APP, `import { Hono, type Context } from "hono";\nconst app = new Hono(); app.route("/v1", v1);`), []);
+});
+
+test("роутер находится под любым именем", () => {
+  assert.deepEqual(cloudRoutes(`const api = new Hono(); api.get("/x", h)`), { routes: ["/x"], errors: [] });
+});
+
 test("названы все команды IPC и все маршруты облака", () => {
   const commands = (schema.$defs ?? schema.definitions).IpcCommand.enum;
   assert.ok(commands.length > 0);
@@ -296,6 +367,12 @@ test("тест JS/TS засчитывается, только если он об
     'it("другой", () => "один");',
     'it.skip("один", () => {});',
     'test.todo("один");',
+    'xit("один", () => {});',
+    'xtest("один", () => {});',
+    'xit.each([1])("один", () => {});',
+    `xdescribe("a", () => { ${T} });`,
+    'it("один", { skip: true }, () => {});',
+    "const s = `${it('один', () => {})}`;",
     `describe.skip("a", () => { ${T} });`,
     `describe.skip("a", () => { describe("b", () => { ${T} }); });`,
     `it.only("другой", () => {});\n${T}`,
@@ -311,6 +388,8 @@ test("тест JS/TS засчитывается, только если он об
     `describe.skip("группа", () => { ${T} });`,
     `describe.skip("a", () => { describe("группа", () => { ${T} }); });`,
     `describe("группа", () => {});\n${T}`,
+    `xdescribe("группа", () => { ${T} });`,
+    'describe("группа", () => { xit("x", () => {}); });',
   ])
     assert.throws(() => check(source, "группа"), assert.AssertionError, source);
 

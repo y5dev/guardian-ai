@@ -151,7 +151,7 @@ function jsTest(source, name, blocks) {
   const { code, strings } = mask(source, false);
   // Один `.only` выключает остальные тесты файла.
   if (/\b(?:it|test|describe|suite)(?:\.\w+)*\.only\b/.test(code)) return null;
-  const calls = [...code.matchAll(/(?<![\w$.])(it|test|describe|suite)((?:\.\w+)*)\s*(?:<[^()]*(?:\([^()]*\)[^()]*)*>)?\(/g)].map((m) => {
+  const calls = [...code.matchAll(/(?<![\w$.])(x(?:it|test|describe)|it|test|describe|suite)((?:\.\w+)*)\s*(?:<[^()]*(?:\([^()]*\)[^()]*)*>)?\(/g)].map((m) => {
     let open = m.index + m[0].length - 1;
     // `it.each(…)(имя, …)`: имя — во втором вызове.
     if (m[2] !== "") {
@@ -160,10 +160,12 @@ function jsTest(source, name, blocks) {
     }
     const to = closing(code, open);
     const args = code.slice(open, to);
-    const block = m[1] === "describe" || m[1] === "suite";
+    const block = /describe|suite/.test(m[1]);
     // Параметры вызова — до тела; у самого теста смотрим и тело: там бывает `t.skip()`.
     const own = block ? args.split(/=>|\bfunction\b/)[0] : args;
-    const off = !["", ".each"].includes(m[2]) || /\b(?:skip|todo|only)\s*[:,}]|\.(?:skip|todo)\s*\(/.test(own);
+    // ponytail: `skip` и `todo` видны, только когда написаны в самом вызове. Из переменной (`it(имя, opts, …)`,
+    // `{ ...opts }`) их не видно — такой тест засчитается, это смотрит ревью.
+    const off = m[1].startsWith("x") || !["", ".each"].includes(m[2]) || /\b(?:skip|todo|only)\s*[:,}]|\.(?:skip|todo)\s*\(/.test(own);
     return { block, off, from: open, to, name: strings.get(open + 1 + args.slice(1).search(/\S/)) };
   });
   const inside = (c, d) => d.from < c.from && c.from < d.to;
