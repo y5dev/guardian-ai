@@ -45,6 +45,11 @@ const OFF_RULES: [(&str, &[&str]); 3] = [
     ("windows_update", &["WU-001", "WU-007", "WU-010", "WU-011"]),
 ];
 
+/// Категории защиты, у которых есть состояние «выключено». Открыто ради теста: он требует проверить каждую.
+pub fn protection() -> impl Iterator<Item = &'static str> {
+    OFF_RULES.into_iter().map(|(category, _)| category)
+}
+
 /// Защита категории прямо прочитана как включённая, хотя проверка неполная. Это не «в порядке». Сейчас такое значение
 /// есть в отчёте только у Defender: служба пишет `on` лишь по активному Defender с прочитанной защитой.
 fn read_as_on(report: &Value, category: &str) -> bool {

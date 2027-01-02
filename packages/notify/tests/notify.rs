@@ -1,6 +1,6 @@
 //! Решение «состояние сменилось» и доставка уведомлений. Перенесено из `apps/desktop/src/notify.test.ts` и
 //! `src-tauri/tests/notify.rs` (T-0040): то же поведение, теперь в ядре.
-use guardian_notify::{Prefs, State, Toast, CATEGORIES, MIN_GAP};
+use guardian_notify::{protection, Prefs, State, Toast, CATEGORIES, MIN_GAP};
 use serde_json::{json, Value};
 
 const NOON: Option<u16> = Some(12 * 60);
@@ -1046,6 +1046,12 @@ const PROTECTION: [(&str, &str); 3] = [
     ("firewall", "FW-001"),
     ("windows_update", "WU-007"),
 ];
+/// Новая категория защиты без проверок общего правила роняет сборку.
+#[test]
+fn every_protection_category_is_covered() {
+    assert!(protection().eq(PROTECTION.map(|(category, _)| category)));
+}
+
 /// Отчёт, где `category` проверена не полностью.
 fn incomplete(category: &str, findings: &[(&str, &str)]) -> Value {
     let checked: Vec<&str> = ALL.into_iter().filter(|c| *c != category).collect();
