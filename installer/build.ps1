@@ -176,6 +176,15 @@ try {
     $msiVersion = $view.Fetch().StringData(1)
     $view.Close()
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    # Кнопок «Восстановить» и «Изменить» в списке приложений нет (T-0241).
+    $buttons = foreach ($id in 'ARPNOREPAIR', 'ARPNOMODIFY') {
+        $view = $db.OpenView("SELECT Value FROM Property WHERE Property='$id'")
+        $null = $view.Execute()
+        $record = $view.Fetch()
+        if (-not $record -or $record.StringData(1) -ne '1') { $id }
+        $null = $view.Close()
+        $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    }
     # Файлы лицензий (T-0212) есть в пакете и лежат в каталоге программы.
     $missing = foreach ($id in 'License', 'Notice', 'ThirdParty') {
         $view = $db.OpenView("SELECT File.File FROM File, Component WHERE File.Component_=Component.Component AND File.File='$id' AND Component.Directory_='installfolder'")
@@ -185,6 +194,7 @@ try {
         $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($view)
     }
     $null = [Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    if ($buttons) { Remove-Item -LiteralPath $msi; throw "В MSI не заданы свойства: $($buttons -join ', ')" }
     if ($missing) { Remove-Item -LiteralPath $msi; throw "В MSI нет файлов лицензий: $($missing -join ', ')" }
     if ($msiVersion -ne $exeVersion) { Remove-Item -LiteralPath $msi; throw "ProductVersion MSI ($msiVersion) не равна версии guardian-agent.exe ($exeVersion)." }
     # Проверка MSI (все ICE) той же закреплённой версией WiX; -wx: предупреждение тоже останавливает сборку.

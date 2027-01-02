@@ -529,6 +529,9 @@ SmartScreen — только настройки для всего компьют
   значения и сразу задаёт DACL службы. После настройки и ещё раз перед запуском он сверяет `ImagePath`, учётную запись,
   зависимости, sidtype, список прав, действия при сбое, DACL службы, права ключа и отсутствие лишнего.
   Несовпадение — ошибка и откат, служба не запускается (T-0185).
+- Службу настраивают только установка, обновление и удаление программы или команда администратора с теми же скриптами и
+  проверками (`installer/README.md`, «Если служба не работает»); скрипты без прав администратора не запускаются. Ремонт MSI
+  службу не меняет, кнопок «Восстановить» и «Изменить» в списке приложений нет (T-0241).
 - Действия при сбое службы — только перезапуск; без запуска внешних команд.
 - Явный короткий список прав службы (`sc privs`) без `SeSystemtimePrivilege`: у LOCAL SERVICE по умолчанию есть право менять
   системное время, и взломанная служба «оживила» бы просроченный манифест обновления. Установщик задаёт один
@@ -544,7 +547,8 @@ SmartScreen — только настройки для всего компьют
 (`agent/src/actions.rs`: `target_comes_from_a_fresh_read_and_the_rules`); отказ от ссылок — PR #298, #332, #333
 (`agent/tests/install_data_acl.rs`: `data_dir_acl_follows_no_links`); один `SeChangeNotifyPrivilege` — PR #264; путь в кавычках,
 DACL службы, права её раздела реестра, действия при сбое и повторная сверка перед запуском — PR #386, #390
-(`agent/tests/service_lifecycle.rs`: `install_start_stop_uninstall`, `service_dacl_gives_users_only_read`, `service_key_check_rejects_foreign_writers`).
+(`agent/tests/service_lifecycle.rs`: `install_start_stop_uninstall`, `service_dacl_gives_users_only_read`, `service_key_check_rejects_foreign_writers`);
+ремонт MSI без действий со службой — T-0241 (там же: `msi_repair_leaves_service_alone`).
 Установка через MSI на чистых ВМ ещё не прогонялась (TEST_LAB S3, #170).
 
 ### УГ-13. Утечка собранных данных
