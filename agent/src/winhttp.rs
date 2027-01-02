@@ -332,11 +332,17 @@ fn receive(
     Ok(status)
 }
 
-/// Заголовок `Location`; нет его или длиннее 8191 знака — `None`.
+/// Единственный заголовок `Location`; нет его, их несколько или он длиннее 8191 знака — `None`.
 fn location(req: &Handle) -> Option<String> {
+    let first = location_at(req, 0).ok()?;
+    (location_at(req, 1) == Err(ERROR_WINHTTP_HEADER_NOT_FOUND)).then_some(first)
+}
+
+/// `Location` с этим номером (с нуля) или код ошибки Windows.
+fn location_at(req: &Handle, mut index: u32) -> Result<String, u32> {
     let mut buf = vec![0u16; 8192];
     let mut size = (buf.len() * 2) as u32;
-    // SAFETY: буфер и его длина в байтах; имя заголовка — по индексу (null).
+    // SAFETY: буфер и его длина в байтах, номер — u32 на стеке; имя заголовка — по индексу (null).
     let got = unsafe {
         WinHttpQueryHeaders(
             req.0,
@@ -344,13 +350,16 @@ fn location(req: &Handle) -> Option<String> {
             std::ptr::null(),
             buf.as_mut_ptr().cast(),
             &mut size,
-            std::ptr::null_mut(),
+            &mut index,
         )
     };
+    if got == 0 {
+        // SAFETY: без аргументов.
+        return Err(unsafe { GetLastError() });
+    }
     // При успехе `size` — длина строки в байтах без завершающего нуля.
-    (got != 0)
-        .then(|| String::from_utf16(buf.get(..size as usize / 2)?).ok())
-        .flatten()
+    buf.truncate(size as usize / 2);
+    String::from_utf16(&buf).map_err(|_| ERROR_WINHTTP_INVALID_HEADER)
 }
 
 /// Числовой заголовок ответа; нет его или не число — `None`.
