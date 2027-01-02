@@ -567,11 +567,12 @@ fn cloud_network_failure_does_not_affect_local_scan() {
         self, Config, Endpoint, NetError, Response, Transport, Vault,
     };
 
-    struct Down(Arc<AtomicUsize>);
+    // Сообщает о попытке и «висит», пока тест не бросит отправителя `hang`, затем обрыв.
+    struct Down(mpsc::Sender<()>, mpsc::Receiver<()>);
     impl Transport for Down {
         fn post(&self, _: &str, _: &[(&str, String)], _: &[u8]) -> Result<Response, NetError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(200)); // сеть «висит», затем обрыв
+            let _ = self.0.send(());
+            let _ = self.1.recv();
             Err(NetError::Network)
         }
     }
@@ -598,14 +599,19 @@ fn cloud_network_failure_does_not_affect_local_scan() {
     let collect = || scanner(|| Ok(inventory(true)), || Ok(proc_list(3, 0)));
     let offline = summary(&scan_once(&collect()));
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let c = calls.clone();
+    let (called, calls) = mpsc::channel();
+    let (hang, hung) = mpsc::channel::<()>();
     let on = Config {
         enabled: true,
         url: "https://cloud.guardian.invalid",
     };
-    let worker = cloud_client::start(&on, move |_: &Endpoint| Some(Down(c)), NoVault, |_| {})
-        .expect("поток облака запущен");
+    let transport = move |_: &Endpoint| Some(Down(called, hung));
+    let worker =
+        cloud_client::start(&on, transport, NoVault, |_| {}).expect("поток облака запущен");
+    // Сначала попытка, потом проверка: иначе под нагрузкой проверка кончается раньше, чем поток облака начал.
+    calls
+        .recv_timeout(WAIT)
+        .expect("облако действительно пыталось");
     let t = std::time::Instant::now();
     let with_cloud_down = summary(&scan_once(&collect()));
     assert!(t.elapsed() < WAIT);
@@ -613,11 +619,8 @@ fn cloud_network_failure_does_not_affect_local_scan() {
         with_cloud_down, offline,
         "итог проверки не зависит от облака"
     );
-    assert!(
-        calls.load(Ordering::SeqCst) >= 1,
-        "облако действительно пыталось"
-    );
     drop(worker);
+    drop(hang); // отпустить «сеть»
 }
 
 /// Сбой сборщика SmartScreen (ошибка, паника, зависание): `check_failed` только у него, остальные проверки идут.
