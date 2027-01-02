@@ -81,6 +81,14 @@ try {
         }
         $defs += "-dDesktopExe=$desktopExe"
     }
+    # Сведения о версии всех exe, идущих в MSI (T-0218): по ним «Свойства», диагностика и сравнение файлов Windows Installer.
+    foreach ($def in $defs -match 'Exe=') {
+        $path = ($def -split '=', 2)[1]
+        $info = (Get-Item -LiteralPath $path).VersionInfo
+        if ($info.FileVersion -ne $Version -or $info.ProductVersion -ne $Version -or -not $info.ProductName -or -not $info.FileDescription -or $info.CompanyName -notin $null, '', 'Guardian AI') {
+            throw "Сведения о версии $(Split-Path $path -Leaf) неполны или не равны $Version`: FileVersion='$($info.FileVersion)', ProductVersion='$($info.ProductVersion)', ProductName='$($info.ProductName)', FileDescription='$($info.FileDescription)', CompanyName='$($info.CompanyName)' (пусто или Guardian AI: имён людей в ресурсе нет)."
+        }
+    }
     if ($buildTime) {
         # Cab хранит время изменения файла-источника. Меняем его у копий: у файлов репозитория и target (cargo) не трогаем.
         $stage = Join-Path $out 'stage'

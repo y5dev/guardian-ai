@@ -189,6 +189,11 @@ TrustedInstaller. Та же сверка повторяется последне
 pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop] [-Lab]   # результат: installer\out\GuardianAI-<версия>-unsigned.msi
 ```
 
+**Сведения о версии exe.** `FileVersion`, `ProductVersion`, `ProductName` и `FileDescription` всех exe заполнены, номер равен
+версии MSI (сборка это проверяет): у службы и помощника ресурс пишет `agent/build.rs`, у окна — Tauri. По версии файла
+Windows Installer решает, заменять ли exe: новый номер заменяет прежний файл и файл без версии (сборки до T-0218). Exe с
+тем же номером он поверх не ставит, поэтому изменённые exe выпускаются только с новым номером.
+
 **Номер версии один** — `version` в `agent/Cargo.toml`. `build.ps1` берёт его из собранного `guardian-agent.exe` (exe без
 параметров печатает `guardian-agent <версия>`; с этим же номером подкоманда `update` сравнивает манифест) и передаёт в MSI.
 Сборка падает, если `-Version` задан и не равен версии exe, если номер не вида `x.y.z` и если `ProductVersion` готового MSI

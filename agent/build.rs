@@ -6,6 +6,8 @@
 //! - `guardian-agent.exe` (служба и подкоманда `update`, ADR 0003): `asInvoker` — права для `update` даёт окно UAC при
 //!   запуске; проверка — agent/tests/update_exe.rs.
 //!
+//! Сведения о версии обоих exe (T-0218) — src/version_resource.rs; проверка — agent/tests/version_resource.rs.
+//!
 //! Время сборки `GUARDIAN_BUILD_TIME` — нижняя граница доверенного времени (`update_manifest::MIN_TRUSTED_TIME`, ADR 0003,
 //! «Часы»): `SOURCE_DATE_EPOCH` (сборка выпуска задаёт его), иначе часы машины при первой сборке в этом каталоге `target`;
 //! не раньше 2026-12-24. Негодное значение переменной — сборка падает (правила — src/build_time.rs).
@@ -14,9 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "src/build_time.rs"]
 mod build_time;
+#[path = "src/version_resource.rs"]
+mod version_resource;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/version_resource.rs");
+    println!("cargo:rerun-if-changed=src/build_time.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     // `--cfg guardian_lab` — лабораторная сборка S5 (release_pins.rs); задаётся только через RUSTFLAGS.
     println!("cargo:rustc-check-cfg=cfg(guardian_lab)");
@@ -31,10 +37,26 @@ fn main() {
     };
     println!("cargo:rustc-env=GUARDIAN_BUILD_TIME={built}");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        for (bin, level) in [
-            ("guardian-fix", "requireAdministrator"),
-            ("guardian-agent", "asInvoker"),
+        let out = std::env::var("OUT_DIR").expect("OUT_DIR задаёт cargo");
+        // Тот же номер, что у MSI: `version` в agent/Cargo.toml (installer/build.ps1 сверяет).
+        let version = ["MAJOR", "MINOR", "PATCH"].map(|part| {
+            std::env::var(format!("CARGO_PKG_VERSION_{part}"))
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .expect("часть версии пакета — число до 65535")
+        });
+        for (bin, level, description) in [
+            (
+                "guardian-fix",
+                "requireAdministrator",
+                "Guardian AI: помощник исправлений",
+            ),
+            ("guardian-agent", "asInvoker", "Guardian AI: служба"),
         ] {
+            let res = format!("{out}/{bin}.res");
+            std::fs::write(&res, version_resource::res(version, bin, description))
+                .expect("запись ресурса версии");
+            println!("cargo:rustc-link-arg-bin={bin}={res}");
             for a in [
                 "/MANIFEST:EMBED",
                 format!("/MANIFESTUAC:level='{level}'").as_str(),
