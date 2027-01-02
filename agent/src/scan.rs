@@ -770,6 +770,21 @@ mod win {
         );
     }
 
+    /// Почему состояние Defender не прочитано: только код ошибки WMI и только при изменении.
+    fn note_defender(e: Option<&wmi::WMIError>) {
+        static LAST: Mutex<Option<i32>> = Mutex::new(None);
+        let code = e.map(|e| match e {
+            wmi::WMIError::HResultError { hres } => *hres,
+            _ => 0, // не код Windows: ответ не разобран
+        });
+        if std::mem::replace(&mut *lock(&LAST), code) != code {
+            if let Some(c) = code {
+                crate::log::Log::new(&crate::service::log_dir())
+                    .line_code("defender: status not read", c);
+            }
+        }
+    }
+
     /// Угрозы Defender (T-0199).
     fn note_threats(read: bool) {
         static LAST: Mutex<Option<bool>> = Mutex::new(None);
@@ -824,6 +839,7 @@ mod win {
             let t = now.clone();
             let d = st.run(Stage::Defender, WMI_TIMEOUT, move || {
                 let d = defender::collect(com);
+                note_defender(d.as_ref().err());
                 let summary = defender::summary_from_check(&d, av)?;
                 let active = d.as_ref().is_ok_and(|s| s.mode == defender::Mode::Active);
                 let checked = d.is_ok().then_some(Component::Defender);

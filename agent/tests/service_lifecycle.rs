@@ -753,6 +753,19 @@ fn scan_checks() {
         )
         .output()
         .expect("powershell");
+    for line in text.lines().filter(|l| l.contains("defender: status")) {
+        log(&format!("журнал службы: {line}"));
+    }
+    log(&format!(
+        "проверено: {:?}; не удалось: {:?}",
+        report.checked_components(),
+        report
+            .events()
+            .iter()
+            .filter(|e| e.kind() == EventKind::CheckFailed)
+            .map(|e| e.component())
+            .collect::<Vec<_>>()
+    ));
     log(&format!(
         "Defender: служба {defender:?}; администратор {:?}",
         String::from_utf8_lossy(&o.stdout)
