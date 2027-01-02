@@ -1,7 +1,9 @@
 # Собирает неподписанный MSI Guardian AI v0: installer\out\GuardianAI-<версия>-unsigned.msi. Секретов не требует.
 # -WithDesktop: эта сборка проверяет только упаковку; с приложением она не работает (десктоп и служба не подписаны, а релизная
 # служба пускает по IPC лишь клиента с той же подписью). Ключей и режима «разрешить неподписанное» в релизе нет и не будет.
-#   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop]
+#   pwsh installer\build.ps1 [-Version 0.1.0] [-WithDesktop] [-Lab]
+# -Lab: лабораторная сборка S5 (docs/TEST_LAB.md) с `--cfg guardian_lab` в RUSTFLAGS; exe печатает метку -lab, MSI —
+# GuardianAI-<версия>-lab-unsigned.msi. Без -Lab этот cfg не допускается.
 # Номер версии один — `version` в agent/Cargo.toml: MSI получает номер, который печатает собранный guardian-agent.exe (с ним
 # `update` сравнивает манифест). -Version — только сверка: не совпала с exe — сборка падает.
 # Время сборки MSI (ADR 0003): SOURCE_DATE_EPOCH (секунды Unix) — то же значение, что build.rs кладёт в exe. Из него
@@ -9,7 +11,8 @@
 # Нужны: Rust (MSVC), .NET SDK 8+. WiX ставится локально (dotnet tool, версия закреплена ниже), глобально ничего не меняется.
 param(
     [string]$Version,
-    [switch]$WithDesktop
+    [switch]$WithDesktop,
+    [switch]$Lab
 )
 $ErrorActionPreference = 'Stop'
 $WixVersion = '4.0.6'
@@ -17,13 +20,17 @@ $root = Split-Path $PSScriptRoot
 $out = Join-Path $PSScriptRoot 'out'
 $tools = Join-Path $out 'wix'
 New-Item -ItemType Directory -Force $out | Out-Null
+if (-not $Lab -and "$env:RUSTFLAGS $env:CARGO_ENCODED_RUSTFLAGS" -match 'guardian_lab') {
+    throw 'В RUSTFLAGS или CARGO_ENCODED_RUSTFLAGS есть guardian_lab: это лабораторная сборка, она собирается только с -Lab.'
+}
 $buildTime = $null
 if ($env:SOURCE_DATE_EPOCH) {
-    # Раньше 1980 года не бывает времени файла в cab; проверяем до долгой сборки.
-    if ($env:SOURCE_DATE_EPOCH -notmatch '^\d{9,10}$' -or [long]$env:SOURCE_DATE_EPOCH -lt 315532800) {
-        throw "SOURCE_DATE_EPOCH — секунды Unix не раньше 1980 года, а задано '$env:SOURCE_DATE_EPOCH'"
+    # Как в agent/build.rs: пробелы обрезаются, а время раньше FLOOR (2026-12-24T00:00:00Z) поднимается до него.
+    $epoch = $env:SOURCE_DATE_EPOCH.Trim()
+    if ($epoch -notmatch '^[0-9]{1,10}$' -or [long]$epoch -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 86400) {
+        throw "SOURCE_DATE_EPOCH — секунды Unix не позже чем через сутки от текущего времени, а задано '$env:SOURCE_DATE_EPOCH'"
     }
-    $buildTime = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH)
+    $buildTime = [DateTimeOffset]::FromUnixTimeSeconds([Math]::Max([long]$epoch, 1798070400))
 }
 
 function Invoke-Native([string]$exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "$exe $($a -join ' ') — код $LASTEXITCODE" } }
@@ -45,8 +52,13 @@ try {
         }
     }
     # Exe без параметров печатает «guardian-agent <версия>». MSI принимает только x.y.z (ProductVersion).
-    $exeVersion = ((& (Join-Path $root 'target\release\guardian-agent.exe')) -split ' ')[-1]
-    if ($LASTEXITCODE -ne 0 -or $exeVersion -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,5}$') { throw "Версия guardian-agent.exe не x.y.z: '$exeVersion'" }
+    $label = ((& (Join-Path $root 'target\release\guardian-agent.exe')) -split ' ')[-1]
+    if ($LASTEXITCODE -ne 0 -or $label -notmatch '^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5})(-lab)?$') { throw "Версия guardian-agent.exe не x.y.z: '$label'" }
+    $exeVersion = $Matches[1]
+    # Метка берётся из самого exe: так ловится cfg guardian_lab, заданный мимо RUSTFLAGS (настройки cargo пользователя).
+    if ([bool]$Matches[2] -ne [bool]$Lab) {
+        throw "guardian-agent.exe печатает '$label', а -Lab: $([bool]$Lab). Лабораторная сборка — -Lab и --cfg guardian_lab в RUSTFLAGS, боевая — без них."
+    }
     if ($Version -and $Version -ne $exeVersion) {
         throw "Версия MSI ($Version) не равна версии guardian-agent.exe ($exeVersion). Номер задаётся в agent/Cargo.toml (version), затем cargo update -w."
     }
@@ -85,7 +97,7 @@ try {
     if (-not (Test-Path (Join-Path $tools 'wix.exe'))) {
         Invoke-Native dotnet @('tool', 'install', 'wix', '--version', $WixVersion, '--tool-path', $tools)
     }
-    $msi = Join-Path $out "GuardianAI-$Version-unsigned.msi"
+    $msi = Join-Path $out "GuardianAI-$Version$(if ($Lab) { '-lab' })-unsigned.msi"
     Invoke-Native (Join-Path $tools 'wix.exe') (@('build', (Join-Path $PSScriptRoot 'Package.wxs'), '-arch', 'x64', '-o', $msi) + ($defs | ForEach-Object { '-d'; $_.Substring(2) }))
     if ($buildTime) {
         # Сводка MSI: 12 — «создан», 13 — «последнее сохранение» (WiX ставит туда текущее время).

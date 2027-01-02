@@ -16,6 +16,8 @@ const FLOOR: u64 = 1_798_070_400; // 2026-12-24T00:00:00Z
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    // `--cfg guardian_lab` — лабораторная сборка S5 (release_pins.rs); задаётся только через RUSTFLAGS.
+    println!("cargo:rustc-check-cfg=cfg(guardian_lab)");
     let built = match std::env::var("SOURCE_DATE_EPOCH") {
         Ok(s) => s
             .trim()

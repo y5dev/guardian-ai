@@ -33,19 +33,6 @@ pub const fn pins_allowed(pinned: usize, version: &str) -> bool {
     pinned == 0 || !matches!(version.as_bytes(), [b'0', b'.', b'0', b'.', b'0', ..])
 }
 
-/// Лабораторные ключ и издатель (стенд S5) называются со словом `lab` (`lab`, `Guardian AI Lab`, docs/TEST_LAB.md).
-/// Настоящая версия (не `0.0.0`) с таким именем — ошибка: проверяют тесты над `RELEASE_KEYS` и `PUBLISHER`. Не `const`
-/// намеренно: лабораторная сборка S5 с настоящим номером версии должна компилироваться.
-pub fn lab_pins_allowed<'a>(names: impl IntoIterator<Item = &'a str>, version: &str) -> bool {
-    version.starts_with("0.0.0")
-        || !names.into_iter().any(|n| {
-            n.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
-                w.trim_end_matches(|c: char| c.is_ascii_digit())
-                    .eq_ignore_ascii_case("lab")
-            })
-        })
-}
-
 /// Вшитый открытый ключ выпуска.
 #[derive(Clone, Copy, Debug)]
 pub struct ReleaseKey {
@@ -723,29 +710,6 @@ mod tests {
             sha256: String::new(),
         };
         assert!(verify(&raw, &[Some(&sig), None], &rotated, Some(&gone), NOW, V0).is_ok());
-    }
-
-    #[test]
-    fn lab_keys_only_with_lab_version() {
-        for name in ["lab", "LAB2", "Guardian AI Lab", "Guardian Lab Root"] {
-            for real in ["0.1.0", "1.0.0", "0.0.1"] {
-                assert!(!lab_pins_allowed([name], real), "{name} {real}");
-            }
-            assert!(lab_pins_allowed([name], "0.0.0"), "{name}");
-            assert!(lab_pins_allowed([name], "0.0.0-lab"), "{name}");
-        }
-        assert!(lab_pins_allowed(
-            ["main", "backup", "Labuda GmbH", ""],
-            "0.1.0"
-        ));
-        assert!(!lab_pins_allowed(["main", "lab"], "0.1.0"));
-    }
-
-    /// Настоящие константы сборки выпуска. Издатель — в `update.rs`.
-    #[test]
-    fn release_keys_have_no_lab_key() {
-        let names = RELEASE_KEYS.iter().map(|k| k.name);
-        assert!(lab_pins_allowed(names, env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
