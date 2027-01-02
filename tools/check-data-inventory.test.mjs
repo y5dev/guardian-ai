@@ -44,6 +44,8 @@ test('collectors: system read APIs anywhere need a marker', () => {
     f('agent/src/process.rs', 'use windows_sys::Win32::System::Diagnostics::ToolHelp::{\n    CreateToolhelp32Snapshot, Process32FirstW,\n};\nuse windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};'),
     // имя функции без пути модуля
     f('agent/src/i.rs', 'let h = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, k, 0, KEY_READ, &mut out) };'),
+    // чтение имени файла с диска (agent/src/long_path.rs, T-0213)
+    f('agent/src/j.rs', 'let n = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), len) };'),
   ];
   assert.strictEqual(checkCollectors(bad, ids).length, bad.length);
   assert.deepStrictEqual(checkCollectors([f('agent/src/lib.rs', '// data-inventory: DI-001\nuse winreg::RegKey;')], ids), []);
