@@ -120,6 +120,49 @@ pub fn threat_data_answer(reply: guardian_ipc::pipe::ServiceReply<bool>) -> Answ
     })
 }
 
+/// Категория из аргументов `notifications_on` и `notifications_off`: ровно `{"category": код}`. Лишний ключ (например,
+/// «подтверждено») — отказ.
+#[cfg(windows)]
+pub fn choice(args: &serde_json::Value) -> Option<guardian_ipc::NotificationChoice> {
+    let args = args.as_object().filter(|a| a.len() == 1)?;
+    serde_json::from_value(args.get("category")?.clone()).ok()
+}
+
+/// Выключение (T-0196): к службе (`send`) обращаемся только после согласия в системном окне (`confirm`).
+pub fn turn_off(confirm: impl FnOnce() -> bool, send: impl FnOnce() -> Answer) -> Answer {
+    if confirm() {
+        send()
+    } else {
+        only("cancelled")
+    }
+}
+
+/// Ответ UI об уведомлениях: `{"state": "ok", "off": [{"category", "since"}…]}` — что выключено по словам службы; отказ —
+/// `not_saved` (запись в журнал не удалась, настройка прежняя), `too_often`; иначе `unavailable`/`foreign`.
+#[cfg(windows)]
+pub fn off_answer(
+    reply: guardian_ipc::pipe::ServiceReply<Result<Vec<guardian_ipc::Off>, guardian_ipc::Refusal>>,
+) -> Answer {
+    use guardian_ipc::{pipe::ServiceReply, Refusal};
+    match reply {
+        ServiceReply::Answer(Ok(off)) => match serde_json::to_value(off) {
+            Ok(off) => serde_json::json!({ "state": "ok", "off": off }),
+            Err(_) => only("unavailable"),
+        },
+        ServiceReply::Answer(Err(Refusal::NotSaved)) => only("not_saved"),
+        ServiceReply::Answer(Err(Refusal::TooOften)) => only("too_often"),
+        ServiceReply::Answer(Err(_)) | ServiceReply::Unavailable => only("unavailable"),
+        ServiceReply::Foreign => only("foreign"),
+    }
+}
+
+/// Выключенные категории из [`off_answer`]; `None` — служба их не назвала.
+pub fn off_categories(answer: &Answer) -> Option<Vec<String>> {
+    let off = answer.get("off")?.as_array()?;
+    let name = |o: &serde_json::Value| o["category"].as_str().map(str::to_owned);
+    Some(off.iter().filter_map(name).collect())
+}
+
 #[cfg(windows)]
 fn service_answer(
     reply: guardian_ipc::pipe::ServiceReply<serde_json::Result<serde_json::Value>>,

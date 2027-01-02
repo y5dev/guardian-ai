@@ -179,3 +179,83 @@ fn threat_data_answer_is_on_off_or_no_answer() {
         assert_eq!(answer::threat_data_answer(reply), answer::only(state));
     }
 }
+
+/// T-0196: у команды ровно один аргумент — категория; «подтверждено» и прочее лишнее отклоняется.
+#[test]
+fn notification_commands_take_a_category_and_nothing_else() {
+    use guardian_ipc::NotificationChoice;
+    use serde_json::json;
+    assert_eq!(
+        answer::choice(&json!({ "category": "all" })),
+        Some(NotificationChoice::All)
+    );
+    for bad in [
+        json!({ "category": "all", "confirmed": true }),
+        json!({ "category": "all", "enabled": false }),
+        json!({ "category": "all", "sid": "x" }),
+        json!({ "category": "unknown" }),
+        json!({ "category": true }),
+        json!({ "confirmed": true }),
+        json!({}),
+        json!([]),
+        json!(null),
+    ] {
+        assert_eq!(answer::choice(&bad), None, "{bad}");
+    }
+}
+
+/// T-0196: отказ (кнопка по умолчанию, Esc, закрытие) — служба не вызывается, ответ «отменено».
+#[test]
+fn refusal_never_reaches_the_service() {
+    assert_eq!(
+        answer::turn_off(|| false, || unreachable!()),
+        answer::only("cancelled")
+    );
+    let order = std::cell::RefCell::new(vec![]);
+    let a = answer::turn_off(
+        || {
+            order.borrow_mut().push("confirm");
+            true
+        },
+        || {
+            order.borrow_mut().push("send");
+            answer::only("ok")
+        },
+    );
+    assert_eq!(a, answer::only("ok"));
+    assert_eq!(*order.borrow(), ["confirm", "send"]);
+}
+
+#[test]
+fn notifications_answer_names_what_is_off_or_why_not_changed() {
+    use guardian_ipc::pipe::ServiceReply;
+    use guardian_ipc::{NotificationCategory, Off, Refusal};
+    let off = Off::new(
+        NotificationCategory::Firewall,
+        "2027-01-02T10:00:00Z".into(),
+    )
+    .unwrap();
+    let a = answer::off_answer(ServiceReply::Answer(Ok(vec![off])));
+    assert_eq!(
+        a,
+        serde_json::json!({ "state": "ok", "off": [{ "category": "firewall", "since": "2027-01-02T10:00:00Z" }] })
+    );
+    assert_eq!(answer::off_categories(&a), Some(vec!["firewall".into()]));
+    let none = answer::off_answer(ServiceReply::Answer(Ok(vec![])));
+    assert_eq!(answer::off_categories(&none), Some(vec![]));
+    for (reply, state) in [
+        (ServiceReply::Answer(Err(Refusal::NotSaved)), "not_saved"),
+        (ServiceReply::Answer(Err(Refusal::TooOften)), "too_often"),
+        (
+            ServiceReply::Answer(Err(Refusal::BadRequest)),
+            "unavailable",
+        ),
+        (ServiceReply::Unavailable, "unavailable"),
+        (ServiceReply::Foreign, "foreign"),
+    ] {
+        let a = answer::off_answer(reply);
+        assert_eq!(a, answer::only(state));
+        // Служба не сказала, что выключено, — прежнее знание ядра не меняется.
+        assert_eq!(answer::off_categories(&a), None);
+    }
+}

@@ -4,12 +4,15 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const PERMISSIONS: [&str; 14] = [
+const PERMISSIONS: [&str; 17] = [
     "allow-service-status",
     "allow-latest-report",
     "allow-rescan",
     "allow-cancel-scan",
     "allow-notify-prefs",
+    "allow-notifications",
+    "allow-notifications-off",
+    "allow-notifications-on",
     "allow-enable-firewall",
     "allow-action-log",
     "allow-history",
@@ -249,6 +252,6 @@ fn isolation_feature_and_hook() {
     let hook = include_str!("../../isolation/index.js");
     assert!(hook.contains("window.__TAURI_ISOLATION_HOOK__"));
     assert!(hook.contains(
-        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "enable_firewall", "action_log", "history", "clear_history", "export_data", "forget_device", "threat_data", "threat_data_on", "threat_data_off"])"#
+        r#"Object.freeze(["service_status", "latest_report", "rescan", "cancel_scan", "notify_prefs", "notifications", "notifications_off", "notifications_on", "enable_firewall", "action_log", "history", "clear_history", "export_data", "forget_device", "threat_data", "threat_data_on", "threat_data_off"])"#
     ));
 }

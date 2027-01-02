@@ -53,6 +53,16 @@ fn run_with(prefs: Prefs, reports: &[Value]) -> Vec<Vec<&'static str>> {
         .map(|(i, r)| step(&mut s, r, T0 + i as u64 * MIN_GAP))
         .collect()
 }
+/// То же, когда служба назвала категории `off` выключенными.
+fn run_off(off: &[&str], reports: &[Value]) -> Vec<Vec<&'static str>> {
+    let mut s = State::default();
+    s.set_off(off.iter().copied());
+    reports
+        .iter()
+        .enumerate()
+        .map(|(i, r)| step(&mut s, r, T0 + i as u64 * MIN_GAP))
+        .collect()
+}
 fn run(reports: &[Value]) -> Vec<Vec<&'static str>> {
     run_with(Prefs::default(), reports)
 }
@@ -112,18 +122,16 @@ fn autostart_is_announced_by_new_event_id_including_the_first_report() {
 
 #[test]
 fn disabled_category_is_silent_but_state_is_remembered() {
-    let mut off = Prefs {
-        defender: false,
-        ..Prefs::default()
-    };
     let mut s = State::default();
-    s.set_prefs(off.clone());
+    s.set_off(["defender"]);
     assert_eq!(step(&mut s, &ok(), T0), NONE);
     assert_eq!(step(&mut s, &bad("DEF-001"), T0), NONE);
-    s.set_prefs(Prefs::default());
+    s.set_off([""; 0]);
     assert_eq!(step(&mut s, &bad("DEF-001"), T0), NONE);
-    off.autostart = false;
-    assert_eq!(run_with(off, &[ok(), added(&["a"])]), [NONE, NONE]);
+    assert_eq!(
+        run_off(&["defender", "autostart"], &[ok(), added(&["a"])]),
+        [NONE, NONE]
+    );
 }
 
 #[test]
@@ -131,12 +139,8 @@ fn disabling_drops_what_was_waiting() {
     let mut s = State::default();
     s.observe(&ok());
     s.observe(&bad("FW-001"));
-    let p = Prefs {
-        firewall: false,
-        ..Prefs::default()
-    };
-    s.set_prefs(p);
-    s.set_prefs(Prefs::default());
+    s.set_off(["firewall"]);
+    s.set_off([""; 0]);
     assert_eq!(deliver(&mut s, T0, NOON), NONE);
 }
 
@@ -159,11 +163,10 @@ fn partially_confirmed_third_party_antivirus() {
         run(&[ok(), partial.clone(), unknown, partial.clone()]),
         [NONE, p, NONE, NONE]
     );
-    let off = Prefs {
-        defender: false,
-        ..Prefs::default()
-    };
-    assert_eq!(run_with(off, &[ok(), partial.clone()]), [NONE, NONE]);
+    assert_eq!(
+        run_off(&["defender"], &[ok(), partial.clone()]),
+        [NONE, NONE]
+    );
     // выключено → частично → снова выключено: новое событие
     assert_eq!(
         run(&[ok(), bad("DEF-001"), partial, bad("DEF-001")])[3],
@@ -434,9 +437,64 @@ fn state_survives_restart_and_corrupt_file_is_ignored() {
 
 #[test]
 fn prefs_from_the_window_are_strict() {
-    let p: Prefs = serde_json::from_value(json!({ "firewall": false })).unwrap();
-    assert!(!p.firewall && p.defender && !p.quiet);
-    assert!(serde_json::from_value::<Prefs>(json!({ "title": "x" })).is_err());
+    let p: Prefs = serde_json::from_value(json!({ "quiet_from": 20 })).unwrap();
+    assert!(!p.quiet && p.quiet_from == 20 && p.quiet_to == 8);
+    // T-0196: категории окно не присылает — выключить уведомления этим путём нельзя.
+    for key in ["title", "defender", "firewall", "programs", "all", "off"] {
+        assert!(
+            serde_json::from_value::<Prefs>(json!({ key: false })).is_err(),
+            "{key}"
+        );
+    }
+}
+
+/// T-0196: в файле профиля (`notify.json`) категории выключены, служба говорит «включены» — предупреждения приходят.
+#[test]
+fn the_profile_file_cannot_silence_what_the_service_keeps_on() {
+    let path =
+        std::env::temp_dir().join(format!("guardian-notify-off-{}.json", std::process::id()));
+    let keys = [
+        "defender",
+        "firewall",
+        "smartscreen",
+        "windows_update",
+        "autostart",
+        "programs",
+    ];
+    let mut prefs = json!({ "quiet": true, "quiet_from": 21 });
+    for k in keys {
+        prefs[k] = json!(false);
+    }
+    let file = json!({ "prefs": prefs, "off": keys, "started": true });
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut s = State::load(&path);
+    // Остальные настройки прежнего файла сохранены.
+    assert!(s.prefs().quiet && s.prefs().quiet_from == 21);
+    s.set_off([""; 0]);
+    assert_eq!(step(&mut s, &ok(), T0), NONE);
+    s.observe(&bad("DEF-001"));
+    assert_eq!(deliver(&mut s, T0, NIGHT), ["defender"]);
+    assert_eq!(step(&mut s, &added(&["a"]), T0), ["autostart"]);
+    // Выключенное службой в файл не попадает: после перезапуска до ответа службы категория включена.
+    s.set_off(["defender"]);
+    s.save(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("off").is_none() && saved["prefs"].get("defender").is_none());
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// T-0196: категория выключена — молчит и предупреждение о выключенной защите; остальные приходят.
+#[test]
+fn service_off_silences_warnings_of_that_category_only() {
+    for (c, rule) in [
+        ("defender", "DEF-001"),
+        ("firewall", "FW-001"),
+        ("windows_update", "WU-001"),
+    ] {
+        assert_eq!(run_off(&[c], &[ok(), bad(rule)]), [NONE, NONE], "{c}");
+        let others: Vec<&str> = CATEGORIES.into_iter().filter(|o| *o != c).collect();
+        assert_eq!(run_off(&others, &[ok(), bad(rule)]), [NONE, vec![c]], "{c}");
+    }
 }
 
 // УГ-17: настоящее уведомление не даёт ссылок и не просит ничего скачать или запустить — это признак подделки.
@@ -537,12 +595,11 @@ fn baseline_reset_is_silent_only_when_both_settings_are_off() {
         (false, true, vec!["baseline_reset"]),
         (false, false, NONE),
     ] {
-        let prefs = Prefs {
-            autostart,
-            programs,
-            ..Prefs::default()
-        };
-        assert_eq!(run_with(prefs, &[reset()]), [want]);
+        let off: Vec<&str> = [("autostart", autostart), ("programs", programs)]
+            .into_iter()
+            .filter_map(|(c, on)| (!on).then_some(c))
+            .collect();
+        assert_eq!(run_off(&off, &[reset()]), [want]);
     }
 }
 
@@ -586,16 +643,12 @@ fn programs_and_reset_wait_out_restart() {
 
 #[test]
 fn programs_setting_and_normal_mark_mute() {
-    let off = Prefs {
-        programs: false,
-        ..Prefs::default()
-    };
-    assert_eq!(run_with(off.clone(), &[installed(&["a"])]), [NONE]);
+    assert_eq!(run_off(&["programs"], &[installed(&["a"])]), [NONE]);
     // Выключили, пока ждало, — пропадает и не возвращается.
     let mut s = State::default();
     s.observe(&installed(&["a"]));
-    s.set_prefs(off);
-    s.set_prefs(Prefs::default());
+    s.set_off(["programs"]);
+    s.set_off([""; 0]);
     assert_eq!(step(&mut s, &installed(&["a"]), T0), NONE);
     let mut r = installed(&["a"]);
     r["findings"] = json!([{ "rule_id": "PRG-001", "severity": "info", "points": 0, "event_id": "a", "component": "program" }]);
@@ -629,8 +682,6 @@ fn programs_and_reset_obey_quiet_hours_and_frequency() {
 
 #[test]
 fn old_files_without_the_new_setting_count_it_as_on() {
-    let p: Prefs = serde_json::from_value(json!({ "autostart": false })).unwrap();
-    assert!(p.programs);
     let old: State =
         serde_json::from_value(json!({ "prefs": { "autostart": true }, "started": true })).unwrap();
     let mut s = old;
@@ -716,17 +767,13 @@ fn incomplete_update_check_keeps_the_state() {
 
 #[test]
 fn disabled_update_category_is_silent_for_stopped_updates() {
-    let off = Prefs {
-        windows_update: false,
-        ..Prefs::default()
-    };
     for (rule, severity) in [
         ("WU-007", "high"),
         ("WU-010", "medium"),
         ("WU-011", "medium"),
     ] {
         assert_eq!(
-            run_with(off.clone(), &[ok(), found(rule, severity)]),
+            run_off(&["windows_update"], &[ok(), found(rule, severity)]),
             [NONE, NONE]
         );
     }
@@ -1053,11 +1100,10 @@ fn failed_smartscreen_check_keeps_the_state() {
             "{rule}"
         );
     }
-    let prefs = Prefs {
-        smartscreen: false,
-        ..Prefs::default()
-    };
-    assert_eq!(run_with(prefs, &[smartscreen(&[]), off]), [NONE, NONE]);
+    assert_eq!(
+        run_off(&["smartscreen"], &[smartscreen(&[]), off]),
+        [NONE, NONE]
+    );
 }
 
 /// Отчёт, где брандмауэр проверен не полностью.
@@ -1131,12 +1177,8 @@ fn only_a_full_check_confirms_firewall_recovery() {
 
 #[test]
 fn disabled_firewall_category_is_silent_for_an_incomplete_check() {
-    let prefs = Prefs {
-        firewall: false,
-        ..Prefs::default()
-    };
     assert_eq!(
-        run_with(prefs, &[ok(), fw_partly(&[("FW-001", "high")])]),
+        run_off(&["firewall"], &[ok(), fw_partly(&[("FW-001", "high")])]),
         [NONE, NONE]
     );
 }
@@ -1210,10 +1252,7 @@ fn incomplete_check_only_raises_in_every_category() {
         // Первый отчёт — точка отсчёта.
         assert_eq!(run(&[high.clone(), high.clone()]), [NONE, NONE], "{c}");
         // Выключенная категория молчит.
-        let mut prefs = serde_json::to_value(Prefs::default()).unwrap();
-        prefs[c] = json!(false);
-        let prefs: Prefs = serde_json::from_value(prefs).unwrap();
-        assert_eq!(run_with(prefs, &[ok, high]), [NONE, NONE], "{c}");
+        assert_eq!(run_off(&[c], &[ok, high]), [NONE, NONE], "{c}");
     }
 }
 

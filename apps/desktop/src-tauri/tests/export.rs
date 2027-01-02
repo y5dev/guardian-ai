@@ -126,7 +126,12 @@ fn write_error_is_failed() {
 #[test]
 fn settings_are_the_core_notification_prefs_and_cloud_analytics_off() {
     let p = serde_json::to_value(guardian_notify::Prefs::default()).unwrap();
-    let s = export::settings(p.clone());
+    let off = json!([{ "category": "firewall", "since": "2027-01-02T10:00:00Z" }]);
+    let mut s = export::settings(p.clone(), off.clone());
+    // T-0196: выключенные категории — по словам службы; не ответила — null, а не «всё включено».
+    assert_eq!(s["notifications"]["off"], off);
+    assert!(export::settings(p.clone(), Value::Null)["notifications"]["off"].is_null());
+    s["notifications"].as_object_mut().unwrap().remove("off");
     assert_eq!(s["notifications"], p);
     assert_eq!(s["notifications"]["quiet_from"], 22);
     assert_eq!(s["cloud_analytics"], false);

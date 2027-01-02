@@ -1,6 +1,6 @@
 //! Уведомления десктопа (T-0035, T-0040, T-0157): что сменилось между отчётами службы и когда об этом сказать.
-//! Решение принимает ядро приложения: отчёты оно получает само, окно присылает только настройки. Без зависимости от
-//! tauri и системы — время и отчёт передаются снаружи.
+//! Решение принимает ядро приложения: отчёты и выключенные категории (T-0196) оно получает от службы само, окно
+//! присылает только тихие часы, частоту и отметки. Без зависимости от tauri и системы — время и отчёт передаются снаружи.
 //!
 //! - Уведомление — по СМЕНЕ состояния, а не по каждому отчёту. «Неизвестно» (компонент не проверен) не меняет
 //!   запомненное и никогда не читается как «снова включено». Неполная проверка любой категории защиты (T-0195, T-0197,
@@ -8,16 +8,18 @@
 //!   выставляется. Прямо прочитанное «включено» (`read_as_on`) лишь разрешает следующее предупреждение.
 //! - Приоритет — по серьёзности находки: high/critical — предупреждение (приходит и в тихие часы), остальное —
 //!   рекомендация (ждёт конца тихих часов и соблюдает выбранную частоту).
+//! - Выключенная категория молчит вся, в том числе о выключенной защите (решение владельца, T-0196). Что выключено,
+//!   хранит служба; в файле этого крейта настройки нет, прежние переключатели из него не читаются.
 //! - Всё готовое к показу объединяется в одно уведомление. Неотправленное ждёт, пока состояние не восстановилось.
 //! - В текстах только фиксированные строки: имена файлов, пути и программы из отчёта (недоверенные и личные) туда не
 //!   попадают.
 //!
 //! data-inventory: DI-023
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub const CATEGORIES: [&str; 8] = [
@@ -58,16 +60,39 @@ fn read_as_on(report: &Value, category: &str) -> bool {
     category == "defender" && report["defender_summary"]["realtime"].as_str() == Some("on")
 }
 
+/// Переключатели, которые до T-0196 хранились в профиле. Теперь их хранит служба.
+const MOVED: [&str; 6] = [
+    "defender",
+    "firewall",
+    "smartscreen",
+    "windows_update",
+    "autostart",
+    "programs",
+];
+
+/// Настройки из файла: прежние переключатели категорий отбрасываются, остальное — по обычным правилам.
+fn stored_prefs<'de, D: Deserializer<'de>>(d: D) -> Result<Prefs, D::Error> {
+    let mut v = Value::deserialize(d)?;
+    if let Some(m) = v.as_object_mut() {
+        m.retain(|k, _| !MOVED.contains(&k.as_str()));
+    }
+    serde_json::from_value(v).map_err(serde::de::Error::custom)
+}
+
+/// Говорить ли о категории, если служба назвала выключенными `off`.
+fn enabled(off: &BTreeSet<String>, category: &str) -> bool {
+    let on = |c: &str| !off.contains(c);
+    match category {
+        "third_party_av" => on("defender"),
+        "baseline_reset" => on("autostart") || on("programs"),
+        c => CATEGORIES.contains(&c) && on(c),
+    }
+}
+
 /// Настройки окна. `normal` — ключи отметок «это нормально» (`apps/desktop/src/normal.ts`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefs {
-    pub defender: bool,
-    pub firewall: bool,
-    pub smartscreen: bool,
-    pub windows_update: bool,
-    pub autostart: bool,
-    pub programs: bool,
     pub quiet: bool,
     /// Тихие часы по местному времени, часы 0–23; конец меньше начала — через полночь.
     pub quiet_from: u8,
@@ -80,12 +105,6 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            defender: true,
-            firewall: true,
-            smartscreen: true,
-            windows_update: true,
-            autostart: true,
-            programs: true,
             quiet: false,
             quiet_from: 22,
             quiet_to: 8,
@@ -96,19 +115,6 @@ impl Default for Prefs {
 }
 
 impl Prefs {
-    fn enabled(&self, category: &str) -> bool {
-        match category {
-            "defender" | "third_party_av" => self.defender,
-            "firewall" => self.firewall,
-            "smartscreen" => self.smartscreen,
-            "windows_update" => self.windows_update,
-            "autostart" => self.autostart,
-            "programs" => self.programs,
-            "baseline_reset" => self.autostart || self.programs,
-            _ => false,
-        }
-    }
-
     fn quiet_at(&self, minute: Option<u16>) -> bool {
         let Some(m) = minute else { return false };
         let (from, to) = (
@@ -136,7 +142,11 @@ pub struct Toast {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
+    #[serde(deserialize_with = "stored_prefs")]
     prefs: Prefs,
+    /// Категории, выключенные по словам службы (T-0196). В файл не пишется и из него не читается.
+    #[serde(skip)]
+    off: BTreeSet<String>,
     /// Был ли хоть один отчёт: первый — точка отсчёта для защиты.
     started: bool,
     known: BTreeMap<String, String>,
@@ -229,14 +239,22 @@ impl State {
         self.prune();
     }
 
+    /// Какие категории выключены — по ответу службы.
+    pub fn set_off<S: Into<String>>(&mut self, off: impl IntoIterator<Item = S>) {
+        self.off = off.into_iter().map(Into::into).collect();
+        self.prune();
+    }
+
     /// Убрать ожидающее, о чём говорить больше не надо: выключенные категории и отмеченные «это нормально».
     fn prune(&mut self) {
-        let prefs = &self.prefs;
-        self.pending.retain(|c, _| prefs.enabled(c));
+        let (prefs, off) = (&self.prefs, &self.off);
+        self.pending.retain(|c, _| enabled(off, c));
         let unmarked =
             |keys: &Vec<String>| keys.is_empty() || !keys.iter().all(|k| prefs.normal.contains(k));
-        self.entries.retain(|k| prefs.autostart && unmarked(k));
-        self.programs.retain(|k| prefs.programs && unmarked(k));
+        self.entries
+            .retain(|k| enabled(off, "autostart") && unmarked(k));
+        self.programs
+            .retain(|k| enabled(off, "programs") && unmarked(k));
         // Всё отмечено — для уведомлений это «в порядке»: следующее неотмеченное снова будет новостью.
         if !unmarked(&self.updates) {
             self.pending.remove("windows_update");

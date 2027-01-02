@@ -173,3 +173,62 @@ fn rights_are_checked_before_window_and_service() {
     );
     assert!(check_start(&lib, &early).is_err());
 }
+
+/// T-0196: выключить уведомления можно только через окно подтверждения ядра, и параметра «подтверждено» у команд нет.
+fn check_confirm(src: &str) -> Result<(), String> {
+    let code = compact(src);
+    for (name, enabled) in [("notifications_off", "false"), ("notifications_on", "true")] {
+        let want = format!(
+            "#[tauri::command(async)]fn{name}(app:AppHandle,request:Request<'_>)->Answer{{change_notifications(&app,&request,{enabled})}}"
+        );
+        if !code.contains(&want) {
+            return Err(format!("{name}: другие параметры или путь"));
+        }
+    }
+    if code.matches("change_notifications(").count() != 3
+        || code.matches("pipe::set_notifications(").count() != 1
+        || code.matches("send()").count() != 2
+    {
+        return Err("к службе обращаются не из одного места".into());
+    }
+    // Категория разобрана, включение — сразу, выключение — только через окно.
+    for want in [
+        "ifenabled{returnsend();}",
+        "answer::one_prompt(&OFF_PROMPT,answer::PROMPT_GAP,||{answer::turn_off(||confirm::ask(owner,category),send)})",
+        "ifconfirm(){send()}else{only(\"cancelled\")}",
+    ] {
+        if code.matches(want).count() != 1 {
+            return Err(want.into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn notifications_are_turned_off_only_after_the_core_dialog() {
+    let src = sources();
+    check_confirm(&src).unwrap();
+    for (what, from, to) in [
+        (
+            "параметр «подтверждено»",
+            "fn notifications_off(app: AppHandle, request: Request<'_>)",
+            "fn notifications_off(app: AppHandle, request: Request<'_>, confirmed: bool)",
+        ),
+        ("без окна", "|| confirm::ask(owner, category)", "|| true"),
+        (
+            "выключение идёт путём включения",
+            "change_notifications(&app, &request, false)",
+            "change_notifications(&app, &request, true)",
+        ),
+        ("окно только для включения", "if enabled {", "if !enabled {"),
+        (
+            "отказ отправляет запрос",
+            "if confirm() {",
+            "if !confirm() {",
+        ),
+    ] {
+        let bad = src.replace(from, to);
+        assert_ne!(bad, src, "{what}: замена не сработала");
+        assert!(check_confirm(&bad).is_err(), "{what}");
+    }
+}
