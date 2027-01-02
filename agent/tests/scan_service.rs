@@ -717,6 +717,11 @@ fn t0237_stress_20() {
         let o = std::process::Command::new(env!("CARGO"))
             .args(&args)
             .env("T0237_STRESS", "1")
+            // Свой target: Windows не даёт перезаписать запущенный exe.
+            .env(
+                "CARGO_TARGET_DIR",
+                concat!(env!("CARGO_TARGET_TMPDIR"), "/stress"),
+            )
             .env_remove("GUARDIAN_SERVICE_IT")
             .output()
             .unwrap();
